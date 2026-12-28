@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import socket
+import ssl
 import time
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from patient_harness.core.log_redactor import redact_text, register_runtime_secret
 from patient_harness.models.base import (
     AdapterError,
     FailClosedAdapterError,
@@ -82,25 +86,48 @@ def _parse_retry_after(headers: Mapping[str, str]) -> tuple[Optional[float], Opt
     retry_after_s: Optional[float] = None
     if retry_after_raw:
         try:
-            retry_after_s = max(0.0, float(retry_after_raw))
+            val = float(retry_after_raw)
+            if math.isfinite(val):
+                retry_after_s = max(0.0, val)
         except ValueError:
             retry_after_s = None
     if retry_after_s is None and reset_raw:
         try:
             val = float(reset_raw)
-            # Heuristic: epoch timestamp vs relative seconds.
-            if val > 1_000_000_000:
-                retry_after_s = max(0.0, val - time.time())
-            else:
-                retry_after_s = max(0.0, val)
+            if math.isfinite(val):
+                # Heuristic: epoch timestamp vs relative seconds.
+                if val > 1_000_000_000:
+                    retry_after_s = max(0.0, val - time.time())
+                else:
+                    retry_after_s = max(0.0, val)
         except ValueError:
             retry_after_s = None
     return retry_after_s, reset_raw or retry_after_raw
 
 
+def _is_timeout_exception(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    cls_names = [c.__name__.lower() for c in type(exc).__mro__]
+    return any("timeout" in name for name in cls_names)
+
+
+def _is_connection_exception(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, socket.gaierror, ssl.SSLError)):
+        return True
+    cls_names = [c.__name__.lower() for c in type(exc).__mro__]
+    return any(
+        tok in name
+        for name in cls_names
+        for tok in ("apiconnectionerror", "connecterror", "remoteprotocolerror", "readerror", "writeerror", "networkerror")
+    )
+
+
 def classify_platform_error(exc: Exception, *, model_slug: str = "") -> AdapterError:
     """Map Kimi Open Platform API errors to `QuotaPauseError`, `TransientRateLimitError`, or `FailClosedAdapterError`."""
-    status_code, err_type, err_msg, headers = _extract_error_fields(exc)
+    status_code, err_type, raw_err_msg, raw_headers = _extract_error_fields(exc)
+    err_msg = redact_text(raw_err_msg)
+    headers = {k: redact_text(v) for k, v in raw_headers.items()}
     err_type_l = err_type.lower()
     err_msg_l = err_msg.lower()
     retry_after_s, reset_hint = _parse_retry_after(headers)
@@ -137,22 +164,25 @@ def classify_platform_error(exc: Exception, *, model_slug: str = "") -> AdapterE
             raw_error=err_msg[:1000],
         )
 
-    # 3. Engine overloaded or RPM/TPM rate_limit_reached_error -> TransientRateLimitError.
+    # 3. Engine overloaded, RPM/TPM rate limit, or transient timeout/connection error -> TransientRateLimitError.
     if (
         err_type_l in {"engine_overloaded_error", "rate_limit_reached_error"}
         or "engine_overloaded_error" in err_msg_l
         or "rate_limit_reached_error" in err_msg_l
         or "engine is currently overloaded" in err_msg_l
         or status_code in {429, 500, 502, 503, 504}
+        or _is_timeout_exception(exc)
+        or _is_connection_exception(exc)
     ):
+        err_label = err_type or status_code or type(exc).__name__
         return TransientRateLimitError(
-            f"Kimi Open Platform transient error (type={err_type or status_code}): {err_msg[:400]}",
+            f"Kimi Open Platform transient error (type={err_label}): {err_msg[:400]}",
             retry_after_s=retry_after_s,
             status_code=status_code,
             adapter="kimi_platform_api",
             model_slug=model_slug,
             raw_error=err_msg[:1000],
-            details={"headers": dict(headers), "error_type": err_type},
+            details={"headers": dict(headers), "error_type": err_type or type(exc).__name__},
         )
 
     # 4. Auth / bad request / model / safety errors -> FailClosedAdapterError.
@@ -232,8 +262,28 @@ class KimiPlatformApiAdapter:
             )
         self.base_url = base_url
         self._api_key = resolved_key
+        if resolved_key:
+            register_runtime_secret(resolved_key)
         self.default_reasoning_effort = default_reasoning_effort.strip().lower()
         self._client = client
+        self._owns_client = client is None
+
+    def close(self) -> None:
+        """Close the owned underlying HTTP client if one was created lazily."""
+        if self._owns_client and self._client is not None:
+            close_fn = getattr(self._client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            self._client = None
+
+    def __enter__(self) -> "KimiPlatformApiAdapter":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def infer_family(self, model_slug: str) -> ModelFamily:
         self.validate_model_slug(model_slug)
@@ -254,6 +304,12 @@ class KimiPlatformApiAdapter:
     def _get_client(self) -> Any:
         if self._client is not None:
             return self._client
+        if os.environ.get("NO_NETWORK", "").strip().lower() in {"1", "true", "yes"}:
+            raise FailClosedAdapterError(
+                "Offline mode active (NO_NETWORK=1): refusing live Kimi Open Platform API call",
+                reason_code="no_network_blocked",
+                adapter=self.adapter_name,
+            )
         if not self._api_key:
             raise FailClosedAdapterError(
                 "MOONSHOT_API_KEY is required for KimiPlatformApiAdapter",
@@ -263,6 +319,7 @@ class KimiPlatformApiAdapter:
         import openai  # lazy import so tests without network/openai init stay light
 
         self._client = openai.OpenAI(api_key=self._api_key, base_url=self.base_url)
+        self._owns_client = True
         return self._client
 
     def build_payload(self, request: ModelRequest) -> dict[str, Any]:
@@ -335,11 +392,12 @@ class KimiPlatformApiAdapter:
 
         client = self._get_client()
         t0 = time.monotonic()
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        usage = TokenUsage(num_turns=1)
+        stream: Any = None
         try:
-            stream = client.chat.completions.create(**payload)
-            content_parts: list[str] = []
-            reasoning_parts: list[str] = []
-            usage = TokenUsage(num_turns=1)
+            stream = client.chat.completions.create(**payload, timeout=request.timeout_s)
 
             for chunk in stream:
                 choices = _attr_or_key(chunk, "choices") or []
@@ -374,12 +432,45 @@ class KimiPlatformApiAdapter:
         except AdapterError:
             raise
         except Exception as exc:
+            if _is_timeout_exception(exc):
+                return ModelResponse(
+                    text="".join(content_parts).strip(),
+                    reasoning_content="".join(reasoning_parts).strip() or None,
+                    model_family=ModelFamily.KIMI,
+                    model_slug=model_slug,
+                    adapter=self.adapter_name,
+                    status="TIMEOUT",
+                    usage=usage,
+                    duration_seconds=max(0.0, time.monotonic() - t0),
+                    raw_metadata={
+                        "base_url": self.base_url,
+                        "stream": True,
+                        "timeout_expired": True,
+                        "timeout_s": request.timeout_s,
+                        "error": redact_text(str(exc))[:500],
+                    },
+                )
             raise classify_platform_error(exc, model_slug=model_slug) from exc
+        finally:
+            close_fn = getattr(stream, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
         elapsed = max(0.0, time.monotonic() - t0)
         text = "".join(content_parts).strip()
         reasoning_text = "".join(reasoning_parts).strip() or None
         structured = extract_json_from_text(text) if request.json_schema is not None else None
+
+        if not text and structured is None:
+            raise FailClosedAdapterError(
+                "Kimi Open Platform returned empty response content and no structured_output",
+                reason_code="kimi_empty_response",
+                adapter=self.adapter_name,
+                model_slug=model_slug,
+            )
 
         return ModelResponse(
             text=text,

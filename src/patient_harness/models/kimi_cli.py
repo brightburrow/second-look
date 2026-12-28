@@ -26,6 +26,7 @@ from patient_harness.models.base import (
     TokenUsage,
     TransientRateLimitError,
     extract_json_from_text,
+    run_subprocess_isolated,
     scrub_subprocess_env,
 )
 
@@ -274,15 +275,17 @@ def parse_kimi_stream_json(
                 continue
             content = obj.get("content")
             if isinstance(content, str):
-                final_assistant_text = content
+                if content.strip():
+                    final_assistant_text = content
             elif isinstance(content, list):
                 parts = [
                     str(block.get("text", ""))
                     for block in content
                     if isinstance(block, Mapping) and block.get("type") == "text"
                 ]
-                if parts:
-                    final_assistant_text = "".join(parts)
+                joined_parts = "".join(parts)
+                if joined_parts.strip():
+                    final_assistant_text = joined_parts
 
     if tool_calls_detected and fail_on_tool_calls:
         raise FailClosedAdapterError(
@@ -324,14 +327,19 @@ class KimiCodeQuotaClassifier:
         if returncode == 0 and not error_events:
             return None
 
-        event_texts: list[str] = []
+        primary_texts: list[str] = []
+        if (stderr or "").strip():
+            primary_texts.append((stderr or "").strip())
         for ev in error_events:
-            event_texts.append(json.dumps(ev))
+            primary_texts.append(json.dumps(ev))
+        primary_text = "\n".join(primary_texts)
+
+        retry_texts: list[str] = []
         for ev in retry_events:
             msg = ev.get("error_message") or ev.get("error_name") or ""
             if msg:
-                event_texts.append(str(msg))
-        combined = "\n".join(part for part in ((stderr or "").strip(), *event_texts) if part)
+                retry_texts.append(str(msg))
+        combined = "\n".join(part for part in (primary_text, *retry_texts) if part)
 
         # 1. Exit code 4 = session locked by another process -> FailClosedAdapterError.
         if returncode == 4:
@@ -388,7 +396,16 @@ class KimiCodeQuotaClassifier:
             )
 
         # 6. Transient rate limit or engine overload -> TransientRateLimitError.
-        if _TRANSIENT_RE.search(combined) or retry_events:
+        # Avoid misclassifying a later unrelated fatal crash as transient solely because an earlier step retried.
+        last_event = events[-1] if events else None
+        ended_on_retry = (
+            isinstance(last_event, Mapping)
+            and last_event.get("role") == "meta"
+            and last_event.get("type") == "turn.step.retrying"
+        )
+        if _TRANSIENT_RE.search(primary_text) or (
+            bool(retry_events) and (ended_on_retry or not primary_text)
+        ):
             retry_after_s: Optional[float] = None
             status_code: Optional[int] = None
             if retry_events:
@@ -612,14 +629,13 @@ class KimiCodeCliAdapter:
             t0 = time.monotonic()
             with self._semaphore:
                 try:
-                    proc = subprocess.run(
+                    proc = run_subprocess_isolated(
                         cmd,
                         cwd=str(cwd_path),
                         env=env,
-                        input=full_prompt,
-                        capture_output=True,
-                        text=True,
                         timeout=request.timeout_s,
+                        input_text=full_prompt,
+                        subprocess_module=subprocess,
                     )
                 except subprocess.TimeoutExpired as exc:
                     return ModelResponse(
@@ -660,6 +676,15 @@ class KimiCodeCliAdapter:
             structured = None
             if request.json_schema is not None:
                 structured = extract_json_from_text(parsed.text)
+
+            if not parsed.text and structured is None:
+                raise FailClosedAdapterError(
+                    "kimi returned rc=0 with empty assistant response and no structured_output",
+                    reason_code="kimi_empty_response",
+                    adapter=self.adapter_name,
+                    model_slug=validated_slug,
+                    raw_error=(proc.stderr or "").strip()[:1000],
+                )
 
             return ModelResponse(
                 text=parsed.text,

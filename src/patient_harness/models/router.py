@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import threading
 from typing import Any, Iterable, Literal, Mapping, Optional, Sequence, Union
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from patient_harness.models.agy_cli import AgyCliAdapter
 from patient_harness.models.base import (
@@ -38,6 +39,7 @@ class RoleBinding(BaseModel):
     profile: AdapterProfile = AdapterProfile.PURE_TEXT_ZERO_TOOL
     allow_python_exec: bool = False
     stage: str = ""
+    packet_cap_bytes: Optional[int] = None
 
 
 class Stage4IdeationResult(BaseModel):
@@ -173,6 +175,12 @@ def _parse_role_binding(raw: Mapping[str, Any], default_stage: str = "") -> Role
     profile = profile_raw if isinstance(profile_raw, AdapterProfile) else AdapterProfile(str(profile_raw))
     allow_py = bool(raw.get("allow_python_exec", False))
     stage = str(raw.get("stage") or default_stage)
+    raw_cap = raw.get("packet_cap_bytes")
+    packet_cap = (
+        raw_cap
+        if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0
+        else None
+    )
     return RoleBinding(
         adapter=adapter,
         model_slug=slug,
@@ -181,6 +189,7 @@ def _parse_role_binding(raw: Mapping[str, Any], default_stage: str = "") -> Role
         profile=profile,
         allow_python_exec=allow_py,
         stage=stage,
+        packet_cap_bytes=packet_cap,
     )
 
 
@@ -427,6 +436,12 @@ class ModelRouter:
         if not self.kimi_agent_file.is_absolute():
             self.kimi_agent_file = (self.repo_root / self.kimi_agent_file).resolve()
 
+        self._adapters_cfg: dict[str, dict[str, Any]] = {
+            _normalize_adapter_key(str(k)): dict(v)
+            for k, v in adapters_cfg.items()
+            if isinstance(v, Mapping)
+        }
+        self._adapters_lock = threading.Lock()
         self._adapters: dict[str, LLMAdapter] = {}
         if adapters:
             for key, adapter in adapters.items():
@@ -449,18 +464,44 @@ class ModelRouter:
 
     def get_adapter(self, adapter_key: str) -> LLMAdapter:
         norm = _normalize_adapter_key(adapter_key)
-        if norm in self._adapters:
-            return self._adapters[norm]
-        if norm == "agy_cli":
-            adapter: LLMAdapter = AgyCliAdapter()
-        elif norm == "kimi_code_cli":
-            adapter = KimiCodeCliAdapter(agent_file=self.kimi_agent_file)
-        elif norm == "kimi_platform_api":
-            adapter = KimiPlatformApiAdapter()
-        else:  # pragma: no cover
-            raise FailClosedAdapterError(f"Unknown adapter '{adapter_key}'")
-        self._adapters[norm] = adapter
-        return adapter
+        with self._adapters_lock:
+            if norm in self._adapters:
+                return self._adapters[norm]
+            adapter_spec = self._adapters_cfg.get(norm, {})
+            if norm == "agy_cli":
+                agy_kwargs: dict[str, Any] = {}
+                binary = adapter_spec.get("binary")
+                if isinstance(binary, str) and binary.strip():
+                    agy_kwargs["agy_bin"] = binary.strip()
+                grace = adapter_spec.get("subprocess_timeout_grace_sec")
+                if isinstance(grace, (int, float)) and not isinstance(grace, bool) and float(grace) >= 40.0:
+                    agy_kwargs["timeout_pad_s"] = float(grace)
+                adapter: LLMAdapter = AgyCliAdapter(**agy_kwargs)
+            elif norm == "kimi_code_cli":
+                kimi_kwargs: dict[str, Any] = {"agent_file": self.kimi_agent_file}
+                binary = adapter_spec.get("binary")
+                if isinstance(binary, str) and binary.strip():
+                    kimi_kwargs["kimi_bin"] = binary.strip()
+                effort = adapter_spec.get("thinking_effort")
+                if isinstance(effort, str) and effort.strip():
+                    kimi_kwargs["default_thinking_effort"] = effort.strip().lower()
+                max_conc = adapter_spec.get("max_concurrency")
+                if isinstance(max_conc, int) and not isinstance(max_conc, bool) and max_conc >= 1:
+                    kimi_kwargs["max_concurrency"] = max_conc
+                adapter = KimiCodeCliAdapter(**kimi_kwargs)
+            elif norm == "kimi_platform_api":
+                plat_kwargs: dict[str, Any] = {}
+                base_url = adapter_spec.get("base_url")
+                if isinstance(base_url, str) and base_url.strip():
+                    plat_kwargs["base_url"] = base_url.strip()
+                effort = adapter_spec.get("reasoning_effort")
+                if isinstance(effort, str) and effort.strip():
+                    plat_kwargs["default_reasoning_effort"] = effort.strip().lower()
+                adapter = KimiPlatformApiAdapter(**plat_kwargs)
+            else:  # pragma: no cover
+                raise FailClosedAdapterError(f"Unknown adapter '{adapter_key}'")
+            self._adapters[norm] = adapter
+            return adapter
 
     def resolve_single_model_binding(
         self,
@@ -640,6 +681,11 @@ class ModelRouter:
             # Pure-text call when no artifact slice is passed.
             profile = AdapterProfile.PURE_TEXT_ZERO_TOOL if not binding.allow_python_exec else profile
 
+        effective_cap = (
+            binding.packet_cap_bytes
+            if binding.packet_cap_bytes is not None
+            else self.max_packet_bytes
+        )
         req = ModelRequest(
             prompt=prompt,
             model_slug=binding.model_slug,
@@ -653,7 +699,7 @@ class ModelRouter:
             allow_python_exec=binding.allow_python_exec,
             stage=binding.stage,
             interactive_human_initiated=interactive_human_initiated,
-            enforce_packet_cap_bytes=self.max_packet_bytes if enforce_packet_cap else None,
+            enforce_packet_cap_bytes=effective_cap if enforce_packet_cap else None,
         )
         try:
             return adapter.invoke(req)
@@ -797,17 +843,24 @@ class ModelRouter:
             single_model_binding=single_model_binding,
         )
         # Always fresh context (conversation_id=None) and zero python execution on Stage 6C.
-        safe_binding = critic_binding.model_copy(
-            update={
-                "allow_python_exec": False,
-                "stage": "stage6c",
-                "profile": (
-                    AdapterProfile.SCOPED_READ_ONLY_INSPECTION
-                    if scoped_ro_files and critic_binding.adapter == "agy_cli"
-                    else AdapterProfile.PURE_TEXT_ZERO_TOOL
-                ),
-            }
+        configured_cap = (
+            critic_binding.packet_cap_bytes
+            if critic_binding.packet_cap_bytes is not None
+            else self.max_packet_bytes
         )
+        critic_updates: dict[str, Any] = {
+            "allow_python_exec": False,
+            "stage": "stage6c",
+            "profile": (
+                AdapterProfile.SCOPED_READ_ONLY_INSPECTION
+                if scoped_ro_files and critic_binding.adapter == "agy_cli"
+                else AdapterProfile.PURE_TEXT_ZERO_TOOL
+            ),
+        }
+        if critic_binding.adapter != "agy_cli":
+            # Text-only Stage 6C critics receive bounded inlined deliverables instead of scoped RO tools.
+            critic_updates["packet_cap_bytes"] = max(configured_cap, 120_000)
+        safe_binding = critic_binding.model_copy(update=critic_updates)
         return self.invoke_binding(
             safe_binding,
             prompt,

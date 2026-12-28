@@ -12,13 +12,14 @@ import re
 from typing import Any, Literal, Mapping, Optional, Sequence
 from urllib.parse import quote, urlencode
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from patient_harness.bio_apis.rate_limiter import (
     ALPHAGENOME_GRPC_ADDRESS,
     ALPHAGENOME_GRPC_HOST,
     BioApiClient,
     BioApiError,
+    HostNotAllowedError,
     OfflineCacheMissError,
     validate_bio_api_url,
 )
@@ -458,6 +459,23 @@ def _clamp_telomere_interval(
     return interval
 
 
+def _clean_str(val: Any) -> str:
+    """Convert scalar/pandas cell value to stripped string, treating None/NaN/pd.NA as empty."""
+    if val is None:
+        return ""
+    if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+        return ""
+    if type(val).__name__ in {"NAType", "NaTType"}:
+        return ""
+    try:
+        if val != val:
+            return ""
+    except TypeError:
+        return ""
+    text = str(val).strip()
+    return "" if text.lower() in {"nan", "none", "<na>", "nat"} else text
+
+
 def _extract_atlas_scores(
     atlas_scores: Mapping[str, Any],
     *,
@@ -538,7 +556,7 @@ def _extract_atlas_scores(
         obs_df = getattr(sp_adata, "obs", None) if sp_adata is not None else None
         if obs_df is not None and hasattr(obs_df, "columns") and "gene_name" in obs_df.columns:
             for gname in list(obs_df["gene_name"]):
-                g_str = str(gname or "").strip()
+                g_str = _clean_str(gname)
                 if g_str and g_str not in target_genes:
                     target_genes.append(g_str)
 
@@ -563,7 +581,7 @@ def _extract_atlas_scores(
         candidate_row_indices: list[int] = list(range(n_obs))
         obs_gene_names: list[str] = [""] * n_obs
         if obs_df is not None and hasattr(obs_df, "columns") and "gene_name" in obs_df.columns:
-            obs_gene_names = [str(g or "").strip() for g in list(obs_df["gene_name"])]
+            obs_gene_names = [_clean_str(g) for g in list(obs_df["gene_name"])]
             if target_genes:
                 matched = [i for i, g in enumerate(obs_gene_names) if g in target_genes]
                 if matched:
@@ -589,7 +607,7 @@ def _extract_atlas_scores(
                         best_row_i = i
                         best_col_j = j
             if best_val is not None:
-                tname = str(var_df.iloc[best_col_j]["name"]).strip() if has_name_col else scorer_name.lower()
+                tname = (_clean_str(var_df.iloc[best_col_j]["name"]) if has_name_col else "") or scorer_name.lower()
                 label = f"consensus:{scorer_name.lower()}"
                 if is_splice_scorer:
                     splice_scores[label] = best_val
@@ -611,9 +629,9 @@ def _extract_atlas_scores(
         # Per-biosample tracks: find max-abs score per ontology CURIE across candidate genes & tracks
         best_by_curie: dict[str, tuple[float, int, int, str, str]] = {}
         for j in range(n_var):
-            curie = str(var_df.iloc[j]["ontology_curie"] or "").strip()
-            biosample = str(var_df.iloc[j]["biosample_name"] or "").strip() if has_bio_col else ""
-            tname = str(var_df.iloc[j]["name"] or "").strip() if has_name_col else f"track_{j}"
+            curie = _clean_str(var_df.iloc[j]["ontology_curie"])
+            biosample = _clean_str(var_df.iloc[j]["biosample_name"]) if has_bio_col else ""
+            tname = (_clean_str(var_df.iloc[j]["name"]) if has_name_col else "") or f"track_{j}"
             if not curie:
                 continue
             for i in candidate_row_indices:
@@ -688,6 +706,7 @@ def _extract_v2_tidy_scores(
     tidy_df: Any,
     *,
     include_lcl_proxy: bool,
+    explicit_tissue_ontologies: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Summarize AlphaGenome v2 `tidy_scores()` DataFrame while strictly banning `imputed_exploratory`."""
     tissue_scores: dict[str, float] = {}
@@ -716,8 +735,8 @@ def _extract_v2_tidy_scores(
     # 1. Hard ban filter: drop every row tagged `imputed_exploratory` BEFORE any aggregation
     clean_rows: list[dict[str, Any]] = []
     for row in records:
-        imp_mode = str(row.get("imputation_mode") or "observed").strip().lower()
-        tname = str(row.get("track_name") or "").strip()
+        imp_mode = (_clean_str(row.get("imputation_mode")) or "observed").lower()
+        tname = _clean_str(row.get("track_name"))
         if "imputed_exploratory" in imp_mode or "imputed_exploratory" in tname.lower():
             excluded_exploratory_count += 1
             continue
@@ -741,17 +760,22 @@ def _extract_v2_tidy_scores(
 
     # 2. Identify overlapping target genes from SPLICE_* scorers
     for row in clean_rows:
-        otype = str(row.get("output_type") or "").strip().upper()
+        otype = _clean_str(row.get("output_type")).upper()
         if otype.startswith("SPLICE"):
-            gname = str(row.get("gene_name") or "").strip()
+            gname = _clean_str(row.get("gene_name"))
             if gname and gname not in target_genes:
                 target_genes.append(gname)
 
     # 3. Group by (biosample_curie, output_type), prioritizing target_genes and observed tracks
+    explicit_set = {t.strip().upper() for t in explicit_tissue_ontologies if str(t).strip()}
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for row in clean_rows:
-        curie = str(row.get("biosample_curie") or row.get("ontology_curie") or row.get("condition") or "").strip()
-        otype = str(row.get("output_type") or "SCORE").strip().upper()
+        curie = (
+            _clean_str(row.get("biosample_curie"))
+            or _clean_str(row.get("ontology_curie"))
+            or _clean_str(row.get("condition"))
+        )
+        otype = (_clean_str(row.get("output_type")) or "SCORE").upper()
         if not curie:
             curie = "consensus"
         grouped.setdefault((curie, otype), []).append(row)
@@ -759,7 +783,7 @@ def _extract_v2_tidy_scores(
     for (curie, otype), rows in sorted(grouped.items()):
         subset = rows
         if target_genes:
-            gene_matched = [r for r in subset if str(r.get("gene_name") or "").strip() in target_genes]
+            gene_matched = [r for r in subset if _clean_str(r.get("gene_name")) in target_genes]
             if gene_matched:
                 subset = gene_matched
         observed_only = [r for r in subset if r["_imp_mode"] == "observed"]
@@ -768,10 +792,13 @@ def _extract_v2_tidy_scores(
 
         best_row = max(subset, key=lambda r: abs(r["_score"]))
         score_val = float(best_row["_score"])
-        biosample = str(best_row.get("biosample_name") or "").strip()
+        biosample = _clean_str(best_row.get("biosample_name"))
         label = f"{curie}:{otype.lower()}"
         is_splice = "splice" in otype.lower()
         is_lcl = _is_lcl_track_key(curie) or _is_lcl_track_key(biosample) or _is_lcl_track_key(label)
+
+        if is_lcl and not (include_lcl_proxy or curie.upper() in explicit_set):
+            continue
 
         if is_splice:
             splice_scores[label] = score_val
@@ -784,10 +811,10 @@ def _extract_v2_tidy_scores(
             {
                 "source": "v2_sdk",
                 "output_type": otype,
-                "gene_name": str(best_row.get("gene_name") or "").strip() or None,
+                "gene_name": _clean_str(best_row.get("gene_name")) or None,
                 "biosample_curie": curie,
                 "biosample_name": biosample or None,
-                "track_name": str(best_row.get("track_name") or "").strip() or None,
+                "track_name": _clean_str(best_row.get("track_name")) or None,
                 "imputation_mode": best_row["_imp_mode"],
                 "raw_score": score_val,
             }
@@ -881,8 +908,11 @@ class AlphaGenomeClient:
     def _read_sdk_disk_cache(self, path: Optional[Path]) -> Optional[AlphaGenomeVariantResult]:
         if path is None or not path.is_file():
             return None
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        res = AlphaGenomeVariantResult.model_validate(raw)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            res = AlphaGenomeVariantResult.model_validate(raw)
+        except (OSError, ValueError, TypeError, ValidationError):
+            return None
         updated_meta = dict(res.raw_metadata)
         updated_meta["from_cache"] = True
         return res.model_copy(update={"raw_metadata": redact_obj(updated_meta)})
@@ -1041,7 +1071,7 @@ class AlphaGenomeClient:
                 include_lcl_proxy=include_lcl_proxy,
                 track_types=track_types,
             )
-        except ValueError:
+        except (ValueError, HostNotAllowedError, PermissionError):
             raise
         except Exception as exc:
             raise BioApiError(
@@ -1222,11 +1252,16 @@ class AlphaGenomeClient:
                     self.bio_client.rate_limiter.acquire(ALPHAGENOME_GRPC_HOST)
                     conds_df = client.supported_conditions()
                     if conds_df is not None and hasattr(conds_df, "columns") and "condition" in conds_df.columns:
-                        supported_set = {str(c).strip() for c in list(conds_df["condition"]) if str(c).strip()}
+                        supported_set = {
+                            c_str
+                            for c_str in (_clean_str(c) for c in list(conds_df["condition"]))
+                            if c_str
+                        }
                         if "rna_seq" in conds_df.columns:
                             for cond_val, rna_mode in zip(list(conds_df["condition"]), list(conds_df["rna_seq"])):
-                                if str(rna_mode).strip().lower() == "observed":
-                                    observed_rna_set.add(str(cond_val).strip())
+                                cond_clean = _clean_str(cond_val)
+                                if cond_clean and _clean_str(rna_mode).lower() == "observed":
+                                    observed_rna_set.add(cond_clean)
                 except Exception:
                     supported_set = None
 
@@ -1286,7 +1321,11 @@ class AlphaGenomeClient:
             if all_raw_adatas and v2_scorers_mod is not None and hasattr(v2_scorers_mod, "tidy_scores"):
                 tidy_df = v2_scorers_mod.tidy_scores(all_raw_adatas, stringify_objects=True)
 
-            v2_extracted = _extract_v2_tidy_scores(tidy_df, include_lcl_proxy=include_lcl_proxy)
+            v2_extracted = _extract_v2_tidy_scores(
+                tidy_df,
+                include_lcl_proxy=include_lcl_proxy,
+                explicit_tissue_ontologies=explicit_tissue_ontologies,
+            )
 
             tissue_scores: dict[str, float] = dict(v2_extracted["ag2_tissue_scores"])
             lcl_scores: dict[str, float] = dict(v2_extracted["ag2_lcl_scores"])
@@ -1343,7 +1382,7 @@ class AlphaGenomeClient:
                 },
                 raw_metadata=safe_meta,
             )
-        except ValueError:
+        except (ValueError, HostNotAllowedError, PermissionError):
             raise
         except Exception as exc:
             raise BioApiError(
@@ -1355,14 +1394,18 @@ class AlphaGenomeClient:
         variant_grch38: str,
         *,
         assembly: str = "GRCh38",
-        ontology_terms: Optional[Sequence[str]] = None,
+        ontology_terms: Optional[Sequence[str] | str] = None,
         include_lcl_proxy: bool = True,
-        track_types: Optional[Sequence[str]] = None,
+        track_types: Optional[Sequence[str] | str] = None,
         include_atlas_avi: bool = True,
         use_cache: bool = True,
     ) -> AlphaGenomeVariantResult:
         """Score a GRCh38 variant via official AlphaGenome v2 SDK & Atlas gRPC API (or offline replay)."""
         chrom, pos, ref, alt, canonical = parse_grch38_variant(variant_grch38, assembly=assembly)
+        if isinstance(ontology_terms, str):
+            ontology_terms = [t.strip() for t in ontology_terms.split(",") if t.strip()]
+        if isinstance(track_types, str):
+            track_types = [t.strip() for t in track_types.split(",") if t.strip()]
         _assert_no_imputed_exploratory(ontology_terms or [], context="ontology_terms")
         _assert_no_imputed_exploratory(track_types or [], context="track_types")
 
@@ -1452,7 +1495,7 @@ class AlphaGenomeClient:
         try:
             resp = self.bio_client.get(atlas_url, params=atlas_params, use_cache=use_cache)
             payload = resp.json()
-        except OfflineCacheMissError:
+        except (OfflineCacheMissError, HostNotAllowedError, PermissionError):
             raise
         except Exception as exc:
             raise BioApiError(

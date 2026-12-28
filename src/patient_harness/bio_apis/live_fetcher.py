@@ -309,7 +309,49 @@ def summarize_openfda_label(
         candidate["section_12_clinical_pharmacology"] = _truncate_str(sec12, char_cap)
         if _utf8_json_len(candidate) <= max_bytes:
             return candidate
-    return base
+
+    # Ultra-tight budget fallback: preserve all four section_* keys while respecting max_bytes
+    fallback = dict(base)
+    fallback["section_2_dosage"] = ""
+    fallback["section_5_warnings"] = ""
+    fallback["section_7_drug_interactions"] = ""
+    fallback["section_12_clinical_pharmacology"] = ""
+    fallback["ddi_separation"] = {
+        "drug_name": _truncate_str(str(ddi_compact.get("drug_name") or ""), 40),
+        "tested_negative_substrates": ddi_compact["tested_negative_substrates"][:2],
+        "in_vitro_enzymes_flagged": ddi_compact["in_vitro_enzymes_flagged"][:2],
+        "clinical_pk_and_tested_negative_ddis": [],
+        "in_vitro_enzyme_induction": [],
+    }
+    if _utf8_json_len(fallback) <= max_bytes:
+        return fallback
+
+    fallback.pop("cached_full_path", None)
+    fallback["generic_names"] = []
+    fallback["brand_names"] = []
+    fallback["ddi_separation"] = {}
+    fallback["query"] = _truncate_str(str(fallback.get("query") or ""), 32)
+    fallback["drug_name"] = _truncate_str(str(fallback.get("drug_name") or ""), 32)
+    if _utf8_json_len(fallback) <= max_bytes:
+        return fallback
+
+    minimal: dict[str, Any] = {
+        "source": "openfda_label",
+        "drug_name": _truncate_str(str(fallback.get("drug_name") or ""), 16),
+        "section_2_dosage": "",
+        "section_5_warnings": "",
+        "section_7_drug_interactions": "",
+        "section_12_clinical_pharmacology": "",
+    }
+    if _utf8_json_len(minimal) <= max_bytes:
+        return minimal
+    return {
+        "source": "openfda_label",
+        "section_2_dosage": "",
+        "section_5_warnings": "",
+        "section_7_drug_interactions": "",
+        "section_12_clinical_pharmacology": "",
+    }
 
 
 def _shrink_obj_strings(obj: Any, max_str_len: int, max_list_len: int) -> Any:
@@ -527,6 +569,14 @@ def _safe_slug(text: str, max_len: int = 48) -> str:
     return f"{cleaned}_{digest}"
 
 
+def _safe_id_token(raw_id: Any, *, max_len: int = 64) -> str:
+    """Preserve clean alphanumeric IDs (PMID/NCT) while neutralizing path traversal characters."""
+    text = str(raw_id or "").strip()
+    if text and len(text) <= max_len and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", text):
+        return text
+    return _safe_slug(text or "unknown", max_len=min(48, max_len))
+
+
 class LiveBioEvidenceFetcher:
     """Unified read-only biomedical evidence fetcher with safe credential vaulting and redacted caching.
 
@@ -580,8 +630,22 @@ class LiveBioEvidenceFetcher:
     def _write_evidence_cache(self, subdir: str, filename: str, payload: Any) -> Optional[Path]:
         if self.cache_dir is None:
             return None
+        safe_subdir = _safe_id_token(subdir)
+        raw_name = Path(filename).name
+        if (
+            not raw_name
+            or raw_name != filename
+            or raw_name in {".", ".."}
+            or "/" in filename
+            or "\\" in filename
+            or "\x00" in filename
+        ):
+            raw_name = f"{_safe_slug(filename)}.json"
+        target_dir = (self.cache_dir / safe_subdir).resolve()
+        out_path = (target_dir / raw_name).resolve()
+        if not out_path.is_relative_to(target_dir):
+            raise ValueError(f"Refusing evidence cache write outside {target_dir}: {filename!r}")
         safe_payload = redact_obj(payload)
-        out_path = self.cache_dir / subdir / filename
         atomic_write_json(out_path, safe_payload)
         return out_path
 
@@ -649,7 +713,7 @@ class LiveBioEvidenceFetcher:
             }
             for art in articles:
                 if art.get("pmid"):
-                    self._write_evidence_cache("pubmed", f"pmid_{art['pmid']}.json", art)
+                    self._write_evidence_cache("pubmed", f"pmid_{_safe_id_token(art['pmid'])}.json", art)
             return payload
 
         search_res = self.pubmed.search_pubmed(q, retmax=limit)
@@ -659,7 +723,7 @@ class LiveBioEvidenceFetcher:
             articles = self.pubmed.fetch_pubmed_abstracts(pmids)
             for art in articles:
                 if art.get("pmid"):
-                    self._write_evidence_cache("pubmed", f"pmid_{art['pmid']}.json", art)
+                    self._write_evidence_cache("pubmed", f"pmid_{_safe_id_token(art['pmid'])}.json", art)
         payload = {
             "source": "ncbi_pubmed",
             "query": q,
@@ -821,17 +885,22 @@ class LiveBioEvidenceFetcher:
 
     def _query_openalex(self, q: str, *, limit: int, **kwargs: Any) -> dict[str, Any]:
         q_low = q.lower()
-        if q_low.startswith(("10.", "doi:", "https://doi.org/", "http://dx.doi.org/")):
+        if q_low.startswith(
+            ("10.", "doi:", "https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/")
+        ):
             work = self.openalex.fetch_work_by_doi(q)
             work_dict = work.model_dump(mode="json")
             payload = {"source": "openalex", "query": q, "mode": "doi", "works": [work_dict]}
             self._write_evidence_cache("openalex", f"doi_{_safe_slug(work.doi or q)}.json", work_dict)
             return payload
-        if q_low.startswith("pmid:"):
-            work = self.openalex.fetch_work_by_pmid(q)
+        pubmed_url_m = re.match(r"^https?://pubmed\.ncbi\.nlm\.nih\.gov/(\d+)/?$", q_low)
+        if q_low.startswith("pmid:") or pubmed_url_m:
+            pmid_q = f"PMID:{pubmed_url_m.group(1)}" if pubmed_url_m else q
+            work = self.openalex.fetch_work_by_pmid(pmid_q)
             work_dict = work.model_dump(mode="json")
             payload = {"source": "openalex", "query": q, "mode": "pmid", "works": [work_dict]}
-            self._write_evidence_cache("openalex", f"pmid_{work.pmid or _safe_slug(q)}.json", work_dict)
+            pmid_tok = _safe_id_token(work.pmid) if work.pmid else _safe_slug(q)
+            self._write_evidence_cache("openalex", f"pmid_{pmid_tok}.json", work_dict)
             return payload
 
         works = self.openalex.search_works(q, per_page=limit, sort=kwargs.get("sort"))
@@ -846,7 +915,7 @@ class LiveBioEvidenceFetcher:
         self._write_evidence_cache("openalex", f"search_{_safe_slug(q)}.json", payload)
         for wd in work_dicts:
             if wd.get("pmid"):
-                self._write_evidence_cache("openalex", f"pmid_{wd['pmid']}.json", wd)
+                self._write_evidence_cache("openalex", f"pmid_{_safe_id_token(wd['pmid'])}.json", wd)
         return payload
 
     def _query_ctgov(self, q: str, *, limit: int) -> dict[str, Any]:
@@ -883,7 +952,7 @@ class LiveBioEvidenceFetcher:
             ident = (protocol or {}).get("identificationModule") or {}
             nct = str(ident.get("nctId") or "").strip().upper()
             if nct:
-                self._write_evidence_cache("trials", f"{nct}.json", study)
+                self._write_evidence_cache("trials", f"{_safe_id_token(nct)}.json", study)
             summaries.append(summarize_ctgov_study(study))
         payload: dict[str, Any] = {
             "source": "ctgov",
@@ -962,15 +1031,23 @@ class LiveBioEvidenceFetcher:
     def _query_uniprot(self, q: str, *, limit: int) -> dict[str, Any]:
         if _UNIPROT_ACC_RE.fullmatch(q):
             acc = q.upper()
-            entry = self.uniprot.fetch_protein_entry(acc)
-            payload = {
-                "source": "uniprot",
-                "query": acc,
-                "mode": "accession",
-                **entry,
-            }
-            self._write_evidence_cache("uniprot", f"{_safe_slug(acc)}.json", payload)
-            return payload
+            entry: Optional[dict[str, Any]] = None
+            try:
+                entry = self.uniprot.fetch_protein_entry(acc)
+            except BioApiError as exc:
+                if isinstance(exc, OfflineCacheMissError) or (
+                    "HTTP 400" not in str(exc) and "HTTP 404" not in str(exc)
+                ):
+                    raise
+            if entry is not None:
+                payload = {
+                    "source": "uniprot",
+                    "query": acc,
+                    "mode": "accession",
+                    **entry,
+                }
+                self._write_evidence_cache("uniprot", f"{_safe_slug(acc)}.json", payload)
+                return payload
 
         records = self.uniprot.search_proteins(q, limit=limit)
         payload = {
@@ -1022,7 +1099,7 @@ class LiveBioEvidenceFetcher:
         self._write_evidence_cache("europepmc", f"search_{_safe_slug(q)}.json", payload)
         for art in articles:
             if art.get("pmid") and art.get("abstract"):
-                self._write_evidence_cache("europepmc", f"pmid_{art['pmid']}.json", art)
+                self._write_evidence_cache("europepmc", f"pmid_{_safe_id_token(art['pmid'])}.json", art)
         return payload
 
 

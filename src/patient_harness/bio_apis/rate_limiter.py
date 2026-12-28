@@ -6,19 +6,21 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from patient_harness.core.credentials import CredentialStore
 from patient_harness.core.io_utils import atomic_write_json
-from patient_harness.core.log_redactor import redact_text, register_runtime_secret
+from patient_harness.core.log_redactor import redact_obj, redact_text, register_runtime_secret
 
 # Strictly allowlisted core 11 read-only biomedical API hosts (Stage 3A/3B & Stage 5A on-demand hook).
 ALLOWED_BIO_API_HOSTS: frozenset[str] = frozenset(
@@ -228,9 +230,9 @@ def validate_bio_api_url(
         raise HostNotAllowedError("Bio-API URL must be a non-empty string")
     parsed = urlparse(url.strip())
     safe_url = redact_text(strip_sensitive_query_params(url))
-    if parsed.scheme.lower() not in {"https", "http"}:
+    if parsed.scheme.lower() != "https":
         raise HostNotAllowedError(
-            f"Unsupported Bio-API URL scheme {parsed.scheme!r} for URL {safe_url!r}"
+            f"Unsupported Bio-API URL scheme {parsed.scheme!r} for URL {safe_url!r} (only 'https' is permitted)"
         )
     if parsed.username or parsed.password:
         raise HostNotAllowedError("URLs containing embedded userinfo credentials are forbidden")
@@ -292,9 +294,18 @@ class TokenBucketRateLimiter:
         self._clock = clock
         self._sleeper = sleeper
         self._lock_dir = Path(lock_dir) if lock_dir is not None else None
-        self._mutex = threading.Lock()
+        self._registry_lock = threading.Lock()
+        self._host_locks: dict[str, threading.Lock] = {}
         # host -> (tokens, last_refill_ts)
         self._buckets: dict[str, tuple[float, float]] = {}
+
+    def _lock_for_host(self, norm_host: str) -> threading.Lock:
+        with self._registry_lock:
+            lock = self._host_locks.get(norm_host)
+            if lock is None:
+                lock = threading.Lock()
+                self._host_locks[norm_host] = lock
+            return lock
 
     def rate_for(self, host: str) -> float:
         return self._rates.get(host.lower(), self._default_rate)
@@ -307,7 +318,7 @@ class TokenBucketRateLimiter:
         rate = self.rate_for(norm_host)
         capacity = max(self._capacity, tokens)
 
-        with self._mutex:
+        with self._lock_for_host(norm_host):
             if self._lock_dir is not None:
                 return self._acquire_cross_process(norm_host, rate, capacity, tokens)
             return self._acquire_in_memory(norm_host, rate, capacity, tokens)
@@ -360,8 +371,13 @@ class TokenBucketRateLimiter:
                 if raw:
                     try:
                         data = json.loads(raw)
-                        cur_tokens = float(data.get("tokens", capacity))
-                        last_ts = float(data.get("last_ts", now))
+                        if isinstance(data, Mapping):
+                            cur_tokens = float(data.get("tokens", capacity))
+                            last_ts = float(data.get("last_ts", now))
+                            if not (math.isfinite(cur_tokens) and math.isfinite(last_ts)):
+                                cur_tokens, last_ts = capacity, now
+                        else:
+                            cur_tokens, last_ts = capacity, now
                     except (ValueError, TypeError):
                         cur_tokens, last_ts = capacity, now
                 else:
@@ -390,14 +406,66 @@ class TokenBucketRateLimiter:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+_GQL_STR_OR_COMMENT_RE = re.compile(
+    r'"""(?:\\.|[^\\])*?"""|"(?:\\.|[^"\\\r\n])*"|#[^\r\n]*'
+)
+_GQL_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[{}()]")
+
+
 def _is_readonly_graphql_query(json_body: Mapping[str, Any]) -> bool:
     query = str(json_body.get("query") or "").strip()
     if not query:
         return False
-    lowered = query.lstrip().lower()
-    if lowered.startswith("mutation") or lowered.startswith("subscription"):
-        return False
-    return True
+    # Strip GraphQL comments and string literals before scanning top-level operations.
+    stripped = _GQL_STR_OR_COMMENT_RE.sub(" ", query)
+    brace_depth = 0
+    paren_depth = 0
+    expect_fragment_name = False
+    expect_fragment_on = False
+    expect_fragment_type = False
+    saw_operation_or_shorthand = False
+
+    for match in _GQL_TOKEN_RE.finditer(stripped):
+        tok = match.group(0)
+        if tok == "{":
+            if brace_depth == 0 and paren_depth == 0:
+                saw_operation_or_shorthand = True
+            brace_depth += 1
+            continue
+        if tok == "}":
+            brace_depth = max(0, brace_depth - 1)
+            continue
+        if tok == "(":
+            paren_depth += 1
+            continue
+        if tok == ")":
+            paren_depth = max(0, paren_depth - 1)
+            continue
+        if brace_depth != 0 or paren_depth != 0:
+            continue
+
+        low = tok.lower()
+        if expect_fragment_name:
+            expect_fragment_name = False
+            expect_fragment_on = True
+            continue
+        if expect_fragment_on:
+            expect_fragment_on = False
+            expect_fragment_type = low == "on"
+            continue
+        if expect_fragment_type:
+            expect_fragment_type = False
+            continue
+
+        if low == "fragment":
+            expect_fragment_name = True
+            continue
+        if low in {"mutation", "subscription"}:
+            return False
+        if low == "query":
+            saw_operation_or_shorthand = True
+
+    return saw_operation_or_shorthand
 
 
 class BioApiClient:
@@ -424,6 +492,7 @@ class BioApiClient:
         timeout_s: float = 20.0,
         max_retries: int = 3,
         backoff_base_s: float = 0.5,
+        max_retry_delay_s: float = 60.0,
         user_agent: str = DEFAULT_USER_AGENT,
         http_client: Optional[httpx.Client] = None,
         sleeper: Callable[[float], None] = time.sleep,
@@ -442,11 +511,12 @@ class BioApiClient:
         self.offline_only = (
             bool(offline_only)
             if offline_only is not None
-            else (os.environ.get("NO_NETWORK", "").strip() == "1")
+            else (os.environ.get("NO_NETWORK", "").strip().lower() in {"1", "true", "yes"})
         )
         self.timeout_s = float(timeout_s)
         self.max_retries = max(0, int(max_retries))
         self.backoff_base_s = float(backoff_base_s)
+        self.max_retry_delay_s = max(0.0, float(max_retry_delay_s))
         self.user_agent = user_agent
         self._http_client = http_client
         self._sleeper = sleeper
@@ -553,8 +623,11 @@ class BioApiClient:
         path = self._disk_cache_path(cache_key)
         if path is None or not path.is_file():
             return None
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return BioApiResponse.model_validate(raw).model_copy(update={"from_cache": True})
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            return BioApiResponse.model_validate(raw).model_copy(update={"from_cache": True})
+        except (OSError, ValueError, TypeError, ValidationError):
+            return None
 
     def _write_disk_cache(self, response: BioApiResponse) -> None:
         path = self._disk_cache_path(response.cache_key)
@@ -571,6 +644,7 @@ class BioApiClient:
         json_body: Optional[Mapping[str, Any]] = None,
         headers: Optional[Mapping[str, str]] = None,
         use_cache: bool = True,
+        expect_json: bool = False,
     ) -> BioApiResponse:
         """Execute an allowlisted read-only request with replay/disk cache and rate limiting."""
         verb = method.strip().upper()
@@ -658,10 +732,12 @@ class BioApiClient:
                 if raw_resp.status_code == 429 or 500 <= raw_resp.status_code < 600:
                     if attempt < self.max_retries:
                         retry_after = raw_resp.headers.get("Retry-After")
-                        delay = self.backoff_base_s * (2**attempt)
+                        delay = min(self.backoff_base_s * (2**attempt), self.max_retry_delay_s)
                         if retry_after:
                             try:
-                                delay = max(delay, float(retry_after))
+                                ra_val = float(retry_after)
+                                if math.isfinite(ra_val) and ra_val >= 0.0:
+                                    delay = min(max(delay, ra_val), self.max_retry_delay_s)
                             except ValueError:
                                 pass
                         self._sleeper(delay)
@@ -677,23 +753,34 @@ class BioApiClient:
                     )
 
                 parsed_json: Optional[Any] = None
+                json_valid = False
                 try:
                     parsed_json = raw_resp.json()
+                    json_valid = True
                 except ValueError:
                     parsed_json = None
+                    json_valid = False
+
+                if expect_json and not json_valid:
+                    safe_body = redact_text(raw_resp.text[:300])
+                    raise BioApiError(
+                        f"Bio-API returned non-JSON HTTP {raw_resp.status_code} response for {norm_url}: {safe_body}"
+                    )
 
                 safe_resp_headers = {
                     k.lower(): redact_text(v)
                     for k, v in raw_resp.headers.items()
                     if k.lower() not in _SENSITIVE_HEADER_KEYS
                 }
+                safe_text = redact_text(raw_resp.text)
+                safe_json = redact_obj(parsed_json) if json_valid else None
                 result = BioApiResponse(
                     url=norm_url,
                     method=verb,
                     status_code=raw_resp.status_code,
                     headers=safe_resp_headers,
-                    text=raw_resp.text,
-                    json_data=parsed_json,
+                    text=safe_text,
+                    json_data=safe_json,
                     from_cache=False,
                     cache_key=cache_key,
                 )
@@ -705,7 +792,7 @@ class BioApiClient:
             except (httpx.HTTPError, BioApiError) as exc:
                 last_exc = exc
                 if attempt < self.max_retries and isinstance(exc, httpx.HTTPError):
-                    self._sleeper(self.backoff_base_s * (2**attempt))
+                    self._sleeper(min(self.backoff_base_s * (2**attempt), self.max_retry_delay_s))
                     continue
                 safe_msg = redact_text(str(exc))
                 raise BioApiError(f"Bio-API request failed for {norm_url}: {safe_msg}") from None
@@ -731,7 +818,20 @@ class BioApiClient:
         headers: Optional[Mapping[str, str]] = None,
         use_cache: bool = True,
     ) -> Any:
-        return self.get(url, params=params, headers=headers, use_cache=use_cache).json()
+        resp = self.request(
+            "GET",
+            url,
+            params=params,
+            headers=headers,
+            use_cache=use_cache,
+            expect_json=True,
+        )
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise BioApiError(
+                f"Bio-API returned invalid JSON for {resp.url}: {redact_text(str(exc))}"
+            ) from None
 
     def post_graphql(
         self,
@@ -745,10 +845,17 @@ class BioApiClient:
         body: dict[str, Any] = {"query": query}
         if variables is not None:
             body["variables"] = dict(variables)
-        return self.request(
+        resp = self.request(
             "POST",
             url,
             json_body=body,
             headers=headers,
             use_cache=use_cache,
-        ).json()
+            expect_json=True,
+        )
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise BioApiError(
+                f"Bio-API returned invalid GraphQL JSON for {resp.url}: {redact_text(str(exc))}"
+            ) from None

@@ -218,7 +218,9 @@ def parse_europe_pmc_results(payload: Mapping[str, Any]) -> tuple[int, list[dict
         doi = str(item.get("doi") or "").strip() or None
         title = _strip_xml_tags(str(item.get("title") or "")).strip()
         abstract = _strip_xml_tags(str(item.get("abstractText") or "")).strip()
-        journal = str(item.get("journalTitle") or item.get("bookOrReportDetails", {}).get("publisher") or "").strip()
+        book_details = item.get("bookOrReportDetails")
+        publisher = book_details.get("publisher") if isinstance(book_details, Mapping) else None
+        journal = str(item.get("journalTitle") or publisher or "").strip()
         year_raw = str(item.get("pubYear") or "").strip()
         year: Optional[int] = int(year_raw) if year_raw.isdigit() else None
         author_str = str(item.get("authorString") or "").strip()
@@ -518,15 +520,37 @@ def audit_ddi_claim_for_in_vitro_conflation(
     """Detect when a clinical claim improperly upgrades *in vitro* enzyme induction into a clinical DDI."""
     violations: list[str] = []
     c_low = claim_text.lower()
-    claims_clinical_ddi = bool(
-        re.search(
-            r"\b(?:clinically\s+(?:significant|proven|confirmed)\s+(?:ddi|interaction|induction)|"
-            r"contraindicated\s+due\s+to\s+(?:cyp|ugt)|"
-            r"causes\s+clinical\s+(?:cyp|ugt)[0-9a-z]*\s+induction|"
-            r"reduces\s+(?:clinical\s+)?(?:levels|exposure)\s+of)\b",
-            c_low,
-        )
+
+    negation_prefix_re = re.compile(
+        r"(?:\bno|\bnot|\bwithout|\bneither|\bnor|\bnone|\bfailed\s+to|\bdoes\s+not|\bdid\s+not|"
+        r"\bdo\s+not|\bhas\s+not|\bhave\s+not|\bwere\s+not|\bwas\s+not|\babsence\s+of|\black\s+of)\s+"
+        r"(?:(?:show(?:ed|n|s)?|demonstrate(?:d|s)?|indicate(?:d|s)?|cause(?:d|s)?|result\s+in|evidence\s+of|any)\s+){0,2}$"
     )
+
+    def _has_unnegated_match(text: str, pattern: re.Pattern[str]) -> bool:
+        for match in pattern.finditer(text):
+            clause_start = max(
+                text.rfind(".", 0, match.start()),
+                text.rfind(";", 0, match.start()),
+                text.rfind(":", 0, match.start()),
+                text.rfind("\n", 0, match.start()),
+            )
+            prefix_start = max(0, match.start() - 50, clause_start + 1)
+            prefix = text[prefix_start : match.start()]
+            if not negation_prefix_re.search(prefix):
+                return True
+        return False
+
+    clinical_ddi_re = re.compile(
+        r"\b(?:clinically\s+(?:significant|proven|confirmed)\s+(?:ddi|interaction|induction)|"
+        r"contraindicated\s+due\s+to\s+(?:cyp|ugt)|"
+        r"causes\s+clinical\s+(?:cyp|ugt)[0-9a-z]*\s+induction|"
+        r"reduces\s+(?:clinical\s+)?(?:levels|exposure)\s+of)\b"
+    )
+    substrate_ddi_re = re.compile(
+        r"\b(?:clinically\s+significant\s+interaction|reduces|depletes|contraindicated|avoid\s+co-?admin)\b"
+    )
+    claims_clinical_ddi = _has_unnegated_match(c_low, clinical_ddi_re)
     mentions_in_vitro_caveat = "in vitro" in c_low
 
     # 1. Catch upgrading an in-vitro-only enzyme (e.g., UGT1A4 / CYP2B6 / CYP2C19) into clinical DDI
@@ -539,10 +563,7 @@ def audit_ddi_claim_for_in_vitro_conflation(
 
     # 2. Catch claiming a clinical DDI against an explicitly tested-negative substrate (e.g., omeprazole, lamotrigine)
     for substrate in fda_ddi.tested_negative_substrates:
-        if substrate in c_low and re.search(
-            r"\b(?:clinically\s+significant\s+interaction|reduces|depletes|contraindicated|avoid\s+co-?admin)\b",
-            c_low,
-        ):
+        if substrate in c_low and _has_unnegated_match(c_low, substrate_ddi_re):
             violations.append(
                 f"IN_VITRO_AS_CLINICAL: Claim asserts clinical DDI with '{substrate}', contradicting "
                 f"openFDA clinical PK tested-negative interaction for {fda_ddi.drug_name}."
@@ -947,8 +968,10 @@ class PubMedEuropePmcClient:
 
     def fetch_fulltext_xml(self, pmcid: str) -> str:
         clean_id = pmcid.strip().upper()
-        if not clean_id.startswith("PMC"):
+        if clean_id.isdigit():
             clean_id = f"PMC{clean_id}"
+        if not re.fullmatch(r"PMC\d+", clean_id):
+            raise ValueError(f"Invalid PMCID identifier: {pmcid!r}")
         url = EUROPE_PMC_FULLTEXT_URL.format(pmcid=clean_id)
         return self.bio_client.get(url).text
 
@@ -975,26 +998,32 @@ class OpenFdaClient:
     def __init__(self, bio_client: BioApiClient) -> None:
         self.bio_client = bio_client
 
+    @staticmethod
+    def _escape_lucene(value: str) -> str:
+        return value.replace("\\", "\\\\").replace('"', '\\"')
+
     def fetch_drug_label(self, drug_name: str) -> dict[str, Any]:
+        escaped = self._escape_lucene(drug_name.strip().lower())
         return self.bio_client.get_json(
             OPENFDA_LABEL_URL,
-            params={"search": f'openfda.generic_name:"{drug_name.strip().lower()}"', "limit": 1},
+            params={"search": f'openfda.generic_name:"{escaped}"', "limit": 1},
         )
 
     def fetch_openfda_label(self, drug_name: str, *, limit: int = 1) -> dict[str, Any]:
         """Fetch structured openFDA drug label (generic fallback to brand) with DDI separation."""
         clean = drug_name.strip()
+        escaped = self._escape_lucene(clean.lower())
         try:
             payload = self.bio_client.get_json(
                 OPENFDA_LABEL_URL,
-                params={"search": f'openfda.generic_name:"{clean.lower()}"', "limit": max(1, int(limit))},
+                params={"search": f'openfda.generic_name:"{escaped}"', "limit": max(1, int(limit))},
             )
         except BioApiError as exc:
             if isinstance(exc, OfflineCacheMissError) or "HTTP 404" not in str(exc):
                 raise
             payload = self.bio_client.get_json(
                 OPENFDA_LABEL_URL,
-                params={"search": f'openfda.brand_name:"{clean.lower()}"', "limit": max(1, int(limit))},
+                params={"search": f'openfda.brand_name:"{escaped}"', "limit": max(1, int(limit))},
             )
         results = payload.get("results") if isinstance(payload, Mapping) else []
         first = results[0] if (isinstance(results, list) and results and isinstance(results[0], Mapping)) else {}
@@ -1015,7 +1044,7 @@ class OpenFdaClient:
             "brand_names": list((openfda or {}).get("brand_name") or []),
             "indications_and_usage": _as_list("indications_and_usage"),
             "dosage_and_administration": _as_list("dosage_and_administration"),
-            "warnings_and_precautions": _as_list("warnings_and_precautions"),
+            "warnings_and_precautions": _as_list("warnings_and_precautions") or _as_list("warnings_and_cautions"),
             "adverse_reactions": _as_list("adverse_reactions"),
             "drug_interactions": _as_list("drug_interactions"),
             "clinical_pharmacology": _as_list("clinical_pharmacology"),
@@ -1028,10 +1057,11 @@ class OpenFdaClient:
         return parse_fda_label_ddi(payload, drug_name=drug_name)
 
     def fetch_faers_counts(self, drug_name: str, *, limit: int = 100) -> dict[str, Any]:
+        escaped = self._escape_lucene(drug_name.strip().upper())
         return self.bio_client.get_json(
             OPENFDA_FAERS_URL,
             params={
-                "search": f'patient.drug.medicinalproduct:"{drug_name.strip().upper()}"',
+                "search": f'patient.drug.medicinalproduct:"{escaped}"',
                 "count": "patient.reaction.reactionmeddrapt.exact",
                 "limit": limit,
             },
@@ -1081,15 +1111,19 @@ class OpenFdaClient:
                     OPENFDA_FAERS_URL,
                     params={
                         "search": (
-                            f'patient.drug.medicinalproduct:"{clean.upper()}" '
-                            f'AND patient.reaction.reactionmeddrapt.exact:"{rx.upper()}"'
+                            f'patient.drug.medicinalproduct:"{self._escape_lucene(clean.upper())}" '
+                            f'AND patient.reaction.reactionmeddrapt.exact:"{self._escape_lucene(rx.upper())}"'
                         ),
                         "limit": 1,
                     },
                 )
-                total = int(((sub_payload.get("meta") or {}).get("results") or {}).get("total") or 0)
+                meta = sub_payload.get("meta") if isinstance(sub_payload, Mapping) else {}
+                res_meta = meta.get("results") if isinstance(meta, Mapping) else {}
+                total = int((res_meta.get("total") if isinstance(res_meta, Mapping) else 0) or 0)
                 requested_counts[rx] = total
-            except BioApiError:
+            except BioApiError as exc:
+                if isinstance(exc, OfflineCacheMissError) or "HTTP 404" not in str(exc):
+                    raise
                 requested_counts[rx] = 0
 
         return {
@@ -1218,9 +1252,26 @@ class ClinVarGnomadClient:
             query,
             variables={"variantId": variant_id, "datasetId": dataset},
         )
-        variant = (payload.get("data") or {}).get("variant") or {}
-        exome = variant.get("exome") or {}
-        genome = variant.get("genome") or {}
+        if not isinstance(payload, Mapping):
+            raise BioApiError(f"gnomAD v4 returned non-object JSON payload for {variant_id!r}")
+        raw_errors = payload.get("errors")
+        if isinstance(raw_errors, list) and raw_errors:
+            err_msgs = [
+                str(e.get("message") if isinstance(e, Mapping) else e).strip()
+                for e in raw_errors
+                if e
+            ]
+            non_not_found = [m for m in err_msgs if m and "variant not found" not in m.lower()]
+            if non_not_found or not err_msgs:
+                raise BioApiError(
+                    f"gnomAD v4 GraphQL error for {variant_id!r}: {'; '.join(non_not_found or ['unknown error'])}"
+                )
+
+        data_obj = payload.get("data")
+        variant_raw = data_obj.get("variant") if isinstance(data_obj, Mapping) else None
+        variant = variant_raw if isinstance(variant_raw, Mapping) else {}
+        exome = variant.get("exome") if isinstance(variant.get("exome"), Mapping) else {}
+        genome = variant.get("genome") if isinstance(variant.get("genome"), Mapping) else {}
 
         ac_total = int(exome.get("ac") or 0) + int(genome.get("ac") or 0)
         an_total = int(exome.get("an") or 0) + int(genome.get("an") or 0)
@@ -1231,7 +1282,12 @@ class ClinVarGnomadClient:
         pop_ac: dict[str, int] = {}
         pop_an: dict[str, int] = {}
         for block in (exome, genome):
-            for pop in block.get("populations") or []:
+            pops = block.get("populations")
+            if not isinstance(pops, list):
+                continue
+            for pop in pops:
+                if not isinstance(pop, Mapping):
+                    continue
                 pid = str(pop.get("id") or "").lower()
                 # Ignore sex-stratified keys ("afr_xx") and HGDP/1KG micro-cohort keys ("hgdp:*", "1kg:*")
                 if not pid or "_" in pid or ":" in pid or pid in {"xx", "xy"}:
@@ -1279,8 +1335,21 @@ class ClinVarGnomadClient:
             gql,
             variables={"query": query.strip(), "datasetId": dataset},
         )
-        rows = (payload.get("data") or {}).get("variant_search") or []
-        return [dict(r) for r in rows if isinstance(r, Mapping) and r.get("variant_id")]
+        if not isinstance(payload, Mapping):
+            raise BioApiError(f"gnomAD v4 search returned non-object JSON for {query!r}")
+        raw_errors = payload.get("errors")
+        if isinstance(raw_errors, list) and raw_errors:
+            err_msgs = [
+                str(e.get("message") if isinstance(e, Mapping) else e).strip()
+                for e in raw_errors
+                if e
+            ]
+            raise BioApiError(
+                f"gnomAD v4 GraphQL search error for {query!r}: {'; '.join(err_msgs or ['unknown error'])}"
+            )
+        data_obj = payload.get("data")
+        rows = data_obj.get("variant_search") if isinstance(data_obj, Mapping) else []
+        return [dict(r) for r in (rows or []) if isinstance(r, Mapping) and r.get("variant_id")]
 
 
 class ChemblClient:
@@ -1417,7 +1486,12 @@ class GtexClient:
             tissue = str(row.get("tissueSiteDetailId") or row.get("tissue") or "").strip()
             median = row.get("median")
             if tissue and median is not None:
-                out[tissue] = float(median)
+                try:
+                    val = float(median)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(val):
+                    out[tissue] = val
         return out
 
     def resolve_gencode_id(
@@ -1471,13 +1545,24 @@ class GtexClient:
 
     def fetch_blood_and_lcl_tpm(self, gencode_id_or_gene: str) -> GtexExpressionRecord:
         gene = gencode_id_or_gene.strip()
+        gencode_id_v10 = gene
+        gencode_id_v8 = gene
+        if not gene.upper().startswith("ENSG"):
+            try:
+                gencode_id_v10 = self.resolve_gencode_id(gene, gencode_version="v39")
+            except (OfflineCacheMissError, BioApiError):
+                gencode_id_v10 = gene
+            try:
+                gencode_id_v8 = self.resolve_gencode_id(gene, gencode_version="v26")
+            except (OfflineCacheMissError, BioApiError):
+                gencode_id_v8 = gencode_id_v10
         v10_data = self.bio_client.get_json(
             GTEX_EXPRESSION_URL,
-            params={"gencodeId": gene, "datasetId": "gtex_v10"},
+            params={"gencodeId": gencode_id_v10, "datasetId": "gtex_v10"},
         )
         v8_data = self.bio_client.get_json(
             GTEX_EXPRESSION_URL,
-            params={"gencodeId": gene, "datasetId": "gtex_v8"},
+            params={"gencodeId": gencode_id_v8, "datasetId": "gtex_v8"},
         )
         t10 = self._extract_tissues(v10_data)
         t8 = self._extract_tissues(v8_data)

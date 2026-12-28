@@ -94,10 +94,44 @@ def load_checkpoint_target_synonyms(
 _CHECKPOINT_TARGET_SYNONYMS: dict[str, tuple[str, ...]] = load_checkpoint_target_synonyms()
 
 _SECTION_INCLUSION_RE = re.compile(
-    r"^\s*(?:key\s+)?inclusion\s+criteria\s*:?\s*$", re.IGNORECASE
+    r"^\s*(?:(?:key|main|major|general|core|all)\s+|"
+    r"(?:part|cohort|arm|phase|group|stage)\s+[a-z0-9]+(?:\s*(?:and|&|/|-)\s*[a-z0-9]+)*\s*[-–—:]?\s*)*"
+    r"inclusion\s+criteria"
+    r"(?:\s*(?:"
+    r"\([^)\n]{1,60}\)"
+    r"|[-–—]\s*(?:(?:for|of)\s+)?(?:all\s+)?(?:parts?|cohorts?|arms?|phases?|groups?|stages?|dose\s+\w+|patients?|subjects?)(?:\s+[a-z0-9,&/\-]+){0,6}"
+    r"|(?:for|of)\s+(?:all\s+)?(?:parts?|cohorts?|arms?|phases?|groups?|stages?|dose\s+\w+|patients?|subjects?)(?:\s+(?!\d{1,3}[.)]\s)(?![-*•●◦]\s)[a-z0-9,&/\-]+){0,6}"
+    r"|(?:parts?|cohorts?|arms?|phases?|groups?|stages?)\s+[a-z0-9]+(?:\s*(?:and|&|/|-)\s*[a-z0-9]+)*"
+    r"))?\s*:?\s*$",
+    re.IGNORECASE,
 )
 _SECTION_EXCLUSION_RE = re.compile(
-    r"^\s*(?:key\s+)?exclusion\s+criteria\s*:?\s*$", re.IGNORECASE
+    r"^\s*(?:(?:key|main|major|general|core|all)\s+|"
+    r"(?:part|cohort|arm|phase|group|stage)\s+[a-z0-9]+(?:\s*(?:and|&|/|-)\s*[a-z0-9]+)*\s*[-–—:]?\s*)*"
+    r"exclusion\s+criteria"
+    r"(?:\s*(?:"
+    r"\([^)\n]{1,60}\)"
+    r"|[-–—]\s*(?:(?:for|of)\s+)?(?:all\s+)?(?:parts?|cohorts?|arms?|phases?|groups?|stages?|dose\s+\w+|patients?|subjects?)(?:\s+[a-z0-9,&/\-]+){0,6}"
+    r"|(?:for|of)\s+(?:all\s+)?(?:parts?|cohorts?|arms?|phases?|groups?|stages?|dose\s+\w+|patients?|subjects?)(?:\s+(?!\d{1,3}[.)]\s)(?![-*•●◦]\s)[a-z0-9,&/\-]+){0,6}"
+    r"|(?:parts?|cohorts?|arms?|phases?|groups?|stages?)\s+[a-z0-9]+(?:\s*(?:and|&|/|-)\s*[a-z0-9]+)*"
+    r"))?\s*:?\s*$",
+    re.IGNORECASE,
+)
+_SECTION_HEADER_INLINE_RE = re.compile(
+    r"^\s*(?:(?:key|main|major|general|core|all)\s+|"
+    r"(?:part|cohort|arm|phase|group|stage)\s+[a-z0-9]+(?:\s*(?:and|&|/|-)\s*[a-z0-9]+)*\s*[-–—:]?\s*)*"
+    r"(?P<kind>inclusion|exclusion)\s+criteria"
+    r"(?:\s*(?:"
+    r"\([^)\n]{1,60}\)"
+    r"|[-–—]\s*(?:(?:for|of)\s+)?(?:all\s+)?(?:parts?|cohorts?|arms?|phases?|groups?|stages?|dose\s+\w+|patients?|subjects?)(?:\s+(?!\d{1,3}[.)]\s)(?![-*•●◦]\s)[a-z0-9,&/\-]+){0,6}"
+    r"|(?:for|of)\s+(?:all\s+)?(?:parts?|cohorts?|arms?|phases?|groups?|stages?|dose\s+\w+|patients?|subjects?)(?:\s+(?!\d{1,3}[.)]\s)(?![-*•●◦]\s)[a-z0-9,&/\-]+){0,6}"
+    r"|(?:parts?|cohorts?|arms?|phases?|groups?|stages?)\s+[a-z0-9]+(?:\s*(?:and|&|/|-)\s*[a-z0-9]+)*"
+    r"))?"
+    r"\s*(?:"
+    r":\s*(?P<after_colon>.+)"
+    r"|\s+(?P<inline_bullet>(?:\d{1,3}[.)]|[-*•●◦])\s+.+)"
+    r")\s*$",
+    re.IGNORECASE,
 )
 _BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*•●◦]|(?:\d{1,3}|[a-zA-Z])[.)])\s+")
 
@@ -105,6 +139,14 @@ _PRIOR_VACCINE_EXCLUSION_RE = re.compile(
     r"\b(?:prior|previous|history\s+of|received|any)\b.{0,120}\b"
     r"(?:personalized|peptide|neoantigen|cancer|tumor|tumour|dendritic|mrna|idh1?)?\s*"
     r"(?:vaccine|vaccination|vaccines)\b",
+    re.IGNORECASE,
+)
+_LIVE_ATTENUATED_VACCINE_RE = re.compile(
+    r"\blive(?:[- ]attenuated)?\s+vaccines?\b",
+    re.IGNORECASE,
+)
+_CANCER_VACCINE_QUALIFIER_RE = re.compile(
+    r"\b(?:personalized|peptide|neoantigen|cancer|tumor|tumour|dendritic|mrna|idh1?|autologous)\b",
     re.IGNORECASE,
 )
 _PRIOR_IDH_INH_EXCLUSION_RE = re.compile(
@@ -221,21 +263,17 @@ def parse_eligibility_criteria(criteria_text: str) -> tuple[list[str], list[str]
             section = "exclusion"
             continue
 
-        # Handle inline header like "Exclusion Criteria: Prior vaccine..."
-        low = line.lower()
-        if low.startswith("inclusion criteria:") and len(line) > len("inclusion criteria:"):
+        # Handle inline headers like "Exclusion Criteria: Prior vaccine..." or
+        # "Key Exclusion Criteria for Part 2 1. Active infection..."
+        inline_match = _SECTION_HEADER_INLINE_RE.match(line)
+        if inline_match:
             _flush()
-            section = "inclusion"
-            remainder = line.split(":", 1)[1].strip()
+            section = inline_match.group("kind").lower()
+            remainder = (inline_match.group("after_colon") or inline_match.group("inline_bullet") or "").strip()
             if remainder:
-                current_bullet.append(_BULLET_PREFIX_RE.sub("", remainder).strip())
-            continue
-        if low.startswith("exclusion criteria:") and len(line) > len("exclusion criteria:"):
-            _flush()
-            section = "exclusion"
-            remainder = line.split(":", 1)[1].strip()
-            if remainder:
-                current_bullet.append(_BULLET_PREFIX_RE.sub("", remainder).strip())
+                cleaned_rem = _BULLET_PREFIX_RE.sub("", remainder).strip()
+                if cleaned_rem:
+                    current_bullet.append(cleaned_rem)
             continue
 
         if section is None:
@@ -474,8 +512,12 @@ def build_trial_eligibility_card(
     for idx, bullet in enumerate(exclusions, start=1):
         b_low = bullet.lower()
         matched_bullet = False
+        is_live_infectious_vaccine_only = bool(
+            _LIVE_ATTENUATED_VACCINE_RE.search(bullet)
+            and not _CANCER_VACCINE_QUALIFIER_RE.search(bullet)
+        )
 
-        if has_vaccine and _PRIOR_VACCINE_EXCLUSION_RE.search(bullet):
+        if has_vaccine and not is_live_infectious_vaccine_only and _PRIOR_VACCINE_EXCLUSION_RE.search(bullet):
             conflicts.append(
                 f"EXCLUSION_CONFLICT[E{idx}:PRIOR_VACCINE]: Patient has prior personalized/peptide vaccine "
                 f"conflicting with exclusion: {bullet}"
@@ -496,13 +538,17 @@ def build_trial_eligibility_card(
                 # Extract core drug word (first alphanumeric word >= 4 chars)
                 words = [w for w in re.findall(r"[a-z0-9-]{4,}", tok) if w not in {"prior", "oral", "daily", "dose", "therapy", "treatment"}]
                 for w in words:
-                    if w in {"vaccine", "peptide", "personalized"} and has_vaccine:
-                        conflicts.append(
-                            f"EXCLUSION_CONFLICT[E{idx}:PRIOR_THERAPY({w})]: Patient therapy '{tok}' "
-                            f"matches exclusion: {bullet}"
-                        )
-                        matched_bullet = True
-                        break
+                    if w in {"vaccine", "peptide", "personalized"}:
+                        if is_live_infectious_vaccine_only:
+                            continue
+                        if has_vaccine and re.search(rf"\b{re.escape(w)}s?\b", b_low):
+                            conflicts.append(
+                                f"EXCLUSION_CONFLICT[E{idx}:PRIOR_THERAPY({w})]: Patient therapy '{tok}' "
+                                f"matches exclusion: {bullet}"
+                            )
+                            matched_bullet = True
+                            break
+                        continue
                     if len(w) >= 5 and re.search(rf"\b{re.escape(w)}\b", b_low):
                         conflicts.append(
                             f"EXCLUSION_CONFLICT[E{idx}:PRIOR_THERAPY({w})]: Patient therapy '{tok}' "

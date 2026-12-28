@@ -25,6 +25,7 @@ from patient_harness.models.base import (
     TokenUsage,
     TransientRateLimitError,
     extract_json_from_text,
+    run_subprocess_isolated,
     scrub_subprocess_env,
 )
 
@@ -295,8 +296,10 @@ def _extract_group_remaining_pct(group: Mapping[str, Any]) -> Optional[float]:
     if isinstance(used_ratio, (int, float)) and not isinstance(used_ratio, bool):
         return max(0.0, (1.0 - float(used_ratio)) * 100.0)
     rem = group.get("remaining")
-    if isinstance(rem, (int, float)) and not isinstance(rem, bool):
-        return float(rem) * 100.0 if 0.0 <= float(rem) <= 1.0 else float(rem)
+    if isinstance(rem, float) and not isinstance(rem, bool):
+        return rem * 100.0 if 0.0 <= rem <= 1.0 else rem
+    if isinstance(rem, int) and not isinstance(rem, bool):
+        return float(rem)
     return None
 
 
@@ -416,7 +419,7 @@ class AgyCliAdapter:
             allow_rules = [f"read_file({scoped_ro_dir})"]
             if allow_python_exec:
                 stage_l = (stage or "").strip().lower()
-                if stage_l and ("6b" not in stage_l and "cleanroom" not in stage_l):
+                if not stage_l or ("6b" not in stage_l and "cleanroom" not in stage_l):
                     raise FailClosedAdapterError(
                         f"allow_python_exec=True is strictly restricted to Stage 6B clean-room recomputation "
                         f"(got stage='{stage}')",
@@ -641,14 +644,13 @@ class AgyCliAdapter:
 
                 t0 = time.monotonic()
                 try:
-                    proc = subprocess.run(
+                    proc = run_subprocess_isolated(
                         cmd,
                         cwd=str(cwd_path),
                         env=env,
-                        capture_output=True,
-                        text=True,
                         timeout=subprocess_timeout,
-                        stdin=subprocess.DEVNULL,
+                        stdin_devnull=True,
+                        subprocess_module=subprocess,
                     )
                 except subprocess.TimeoutExpired as exc:
                     timeout_meta: dict[str, Any] = {
@@ -732,12 +734,14 @@ class AgyCliAdapter:
                 # and a non-empty `denied_actions` list. Under SCOPED_READ_ONLY_INSPECTION with a non-empty
                 # conversation_id, execute up to `max_denied_recoveries` bounded `--conversation` recovery
                 # nudges inside the SAME sandbox & settings before failing closed.
+                structured_raw = envelope.get("structured_output")
+                has_output = bool(reply_text) or (structured_raw is not None)
                 denied_actions = envelope.get("denied_actions")
                 has_denied_actions = isinstance(denied_actions, list) and len(denied_actions) > 0
-                if has_denied_actions and (not reply_text or request.profile == AdapterProfile.PURE_TEXT_ZERO_TOOL):
+                if has_denied_actions and (not has_output or request.profile == AdapterProfile.PURE_TEXT_ZERO_TOOL):
                     if (
                         request.profile == AdapterProfile.SCOPED_READ_ONLY_INSPECTION
-                        and not reply_text
+                        and not has_output
                         and raw_status == "SUCCESS"
                         and proc.returncode == 0
                         and conv_id

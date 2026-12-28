@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
+import subprocess
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, Mapping, Optional, Protocol, Union, runtime_checkable
+from typing import Any, Literal, Mapping, Optional, Protocol, Sequence, Union, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -35,6 +37,7 @@ SAFE_BASE_ENV_KEYS: tuple[str, ...] = (
     "LANG",
     "LC_ALL",
     "SSL_CERT_FILE",
+    "NO_NETWORK",
 )
 
 FORBIDDEN_ENV_EXACT: frozenset[str] = frozenset(
@@ -66,6 +69,11 @@ FORBIDDEN_ENV_PREFIXES: tuple[str, ...] = (
 ALLOWED_KIMI_THINKING_EFFORTS: frozenset[str] = frozenset({"low", "high", "max"})
 
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_LINE_ANCHORED_FENCE_RE = re.compile(
+    r"^[ \t]*```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```[ \t]*(?=\r?\n|$)",
+    re.DOTALL | re.MULTILINE | re.IGNORECASE,
+)
+_REAL_SUBPROCESS_RUN = subprocess.run
 
 
 class AdapterError(RuntimeError):
@@ -262,7 +270,7 @@ def scrub_subprocess_env(
     """Build an explicitly scrubbed OS environment for sandboxed LLM CLI subprocesses.
 
     Preserves only minimal safe runtime variables (`PATH`, `HOME`, `TMPDIR`,
-    `LANG`, `LC_ALL`, `SSL_CERT_FILE`), plus `KIMI_CODE_HOME` when
+    `LANG`, `LC_ALL`, `SSL_CERT_FILE`, `NO_NETWORK`), plus `KIMI_CODE_HOME` when
     `include_kimi_home=True` (or `kimi_code_home` is given) and explicit
     `KIMI_MODEL_THINKING_EFFORT` when `kimi_thinking_effort` is requested.
 
@@ -306,8 +314,105 @@ def scrub_subprocess_env(
     return cleaned
 
 
+def run_subprocess_isolated(
+    cmd: Sequence[str],
+    *,
+    cwd: str,
+    env: Mapping[str, str],
+    timeout: float,
+    input_text: Optional[str] = None,
+    stdin_devnull: bool = False,
+    subprocess_module: Any = subprocess,
+) -> subprocess.CompletedProcess[str]:
+    """Run a CLI subprocess in an isolated process group so timeout kills all grandchildren.
+
+    Preserves 100% compatibility with unit tests that monkeypatch `subprocess.run` on the
+    caller's imported `subprocess` module by delegating to `subprocess_module.run` whenever
+    it is not the real stdlib `subprocess.run`.
+    """
+    run_fn = getattr(subprocess_module, "run", None)
+    if run_fn is not _REAL_SUBPROCESS_RUN:
+        kwargs: dict[str, Any] = {
+            "cwd": cwd,
+            "env": dict(env),
+            "capture_output": True,
+            "text": True,
+            "timeout": timeout,
+        }
+        if input_text is not None:
+            kwargs["input"] = input_text
+        elif stdin_devnull:
+            kwargs["stdin"] = subprocess.DEVNULL
+        return run_fn(list(cmd), **kwargs)
+
+    popen_cls = getattr(subprocess_module, "Popen", subprocess.Popen)
+    stdin_arg = (
+        subprocess.PIPE
+        if input_text is not None
+        else (subprocess.DEVNULL if stdin_devnull else None)
+    )
+    use_new_session = os.name != "nt"
+    proc = popen_cls(
+        list(cmd),
+        cwd=cwd,
+        env=dict(env),
+        stdin=stdin_arg,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=use_new_session,
+    )
+
+    def _terminate_tree() -> None:
+        try:
+            if use_new_session:
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    try:
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_tree()
+        try:
+            stdout, stderr = proc.communicate(timeout=5.0)
+        except Exception:
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            stdout, stderr = "", ""
+        raise subprocess.TimeoutExpired(
+            cmd=list(cmd),
+            timeout=timeout,
+            output=stdout,
+            stderr=stderr,
+        )
+    except BaseException:
+        _terminate_tree()
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+        raise
+
+    return subprocess.CompletedProcess(
+        args=list(cmd),
+        returncode=int(proc.returncode if proc.returncode is not None else 0),
+        stdout=stdout or "",
+        stderr=stderr or "",
+    )
+
+
 def extract_json_from_text(text: str) -> Optional[Any]:
-    """Parse raw JSON or a ```json fenced block from model output text."""
+    """Parse raw JSON, fenced JSON (handling inline backticks & multiple blocks), or prose-wrapped JSON."""
     s = (text or "").strip()
     if not s:
         return None
@@ -315,12 +420,59 @@ def extract_json_from_text(text: str) -> Optional[Any]:
         return json.loads(s)
     except ValueError:
         pass
-    for match in _FENCED_JSON_RE.finditer(s):
-        candidate = match.group(1).strip()
-        if not candidate:
-            continue
+
+    structured_candidates: list[Any] = []
+    scalar_candidates: list[Any] = []
+
+    def _record_candidate(val: Any) -> None:
+        if isinstance(val, (dict, list)):
+            structured_candidates.append(val)
+        else:
+            scalar_candidates.append(val)
+
+    # 1. Line-anchored fenced blocks first (handles JSON strings containing inline triple backticks).
+    for pattern in (_LINE_ANCHORED_FENCE_RE, _FENCED_JSON_RE):
+        for match in pattern.finditer(s):
+            candidate = match.group(1).strip()
+            if not candidate:
+                continue
+            try:
+                _record_candidate(json.loads(candidate))
+            except ValueError:
+                continue
+        if structured_candidates:
+            return structured_candidates[-1]
+
+    # 2. Fallback: scan for top-level JSON objects/arrays embedded in unfenced prose.
+    # Prefer dict objects over bare lists so trailing citation brackets like `[1]` or `[1, 2]`
+    # never clobber an earlier JSON object.
+    decoder = json.JSONDecoder()
+    prose_dicts: list[dict[str, Any]] = []
+    prose_lists: list[list[Any]] = []
+    idx = 0
+    n = len(s)
+    while idx < n:
+        next_obj = s.find("{", idx)
+        next_arr = s.find("[", idx)
+        starts = [p for p in (next_obj, next_arr) if p != -1]
+        if not starts:
+            break
+        start = min(starts)
         try:
-            return json.loads(candidate)
+            val, end = decoder.raw_decode(s, start)
         except ValueError:
+            idx = start + 1
             continue
+        if isinstance(val, dict):
+            prose_dicts.append(val)
+        elif isinstance(val, list):
+            prose_lists.append(val)
+        idx = end
+
+    if prose_dicts:
+        return prose_dicts[-1]
+    if prose_lists:
+        return prose_lists[-1]
+    if scalar_candidates:
+        return scalar_candidates[0]
     return None

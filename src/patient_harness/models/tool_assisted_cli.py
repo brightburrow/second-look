@@ -36,6 +36,7 @@ from patient_harness.models.base import (
     ModelResponse,
     TokenUsage,
     extract_json_from_text,
+    run_subprocess_isolated,
     scrub_subprocess_env,
 )
 from patient_harness.models.kimi_cli import (
@@ -157,23 +158,99 @@ def resolve_harness_bin(repo_root: Optional[Path] = None) -> str:
     return "second-look"
 
 
-def _copy_sanitized_tree(src: Path, dst: Path) -> int:
-    """Copy `src` (file or dir) to `dst`, stripping any rubric/env files and setting files 0o444."""
+def _copy_sanitized_tree(
+    src: Path,
+    dst: Path,
+    *,
+    root_dir: Optional[Path] = None,
+    _active_ancestors: frozenset[Path] = frozenset(),
+) -> int:
+    """Copy `src` (file or dir) to `dst`, stripping rubrics/envs, blocking escaping/cyclic symlinks, setting 0o444."""
     copied = 0
     if _is_forbidden_path(src):
         return 0
+    allowed_root = (
+        root_dir.resolve()
+        if root_dir is not None
+        else (src.resolve() if (not src.is_symlink() and src.is_dir()) else src.parent.resolve())
+    )
+    if src.is_symlink():
+        resolved_target = src.resolve()
+        if _is_forbidden_path(resolved_target):
+            raise ValueError(
+                f"Refusing to follow symlink '{src.name}' pointing to forbidden artifact '{resolved_target.name}'"
+            )
+        if not resolved_target.is_relative_to(allowed_root):
+            raise ValueError(
+                f"Refusing to follow escaping symlink '{src.name}' pointing outside staged source root"
+            )
+        if resolved_target.is_dir() and resolved_target in _active_ancestors:
+            raise ValueError(
+                f"Refusing to follow cyclic directory symlink '{src.name}' inside staged source tree"
+            )
+        src = resolved_target
     if src.is_file():
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         os.chmod(dst, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
         return 1
     if src.is_dir():
+        resolved_dir = src.resolve()
+        if resolved_dir in _active_ancestors:
+            raise ValueError(
+                f"Refusing to follow cyclic directory '{src.name}' inside staged source tree"
+            )
+        next_ancestors = _active_ancestors | {resolved_dir}
         dst.mkdir(parents=True, exist_ok=True)
         for child in sorted(src.iterdir()):
             if _is_forbidden_path(child):
                 continue
-            copied += _copy_sanitized_tree(child, dst / child.name)
+            copied += _copy_sanitized_tree(
+                child,
+                dst / child.name,
+                root_dir=allowed_root,
+                _active_ancestors=next_ancestors,
+            )
     return copied
+
+
+def _scan_dir_for_forbidden_or_escaping_artifacts(
+    root: Path,
+    *,
+    forbid_all_symlinks: bool = False,
+) -> None:
+    """Walk `root` (including symlinked dirs) and fail closed on any forbidden or escaping artifact."""
+    resolved_root = root.resolve()
+    if not resolved_root.is_dir():
+        return
+    visited_dirs: set[Path] = set()
+    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=True):
+        cur_dir = Path(dirpath)
+        cur_resolved = cur_dir.resolve()
+        if cur_resolved in visited_dirs:
+            dirnames[:] = []
+            continue
+        visited_dirs.add(cur_resolved)
+        for name in [*dirnames, *filenames]:
+            fp = cur_dir / name
+            if _is_forbidden_path(fp):
+                raise ValueError(
+                    f"forbidden artifact '{fp.name}' detected inside scoped_ro_dir"
+                )
+            if fp.is_symlink():
+                target = fp.resolve()
+                if forbid_all_symlinks:
+                    raise ValueError(
+                        f"forbidden symlink '{fp.name}' inside sanitized scoped_ro_dir"
+                    )
+                if _is_forbidden_path(target):
+                    raise ValueError(
+                        f"forbidden artifact via symlink '{fp.name}' -> '{target.name}' inside scoped_ro_dir"
+                    )
+                if not target.is_relative_to(resolved_root):
+                    raise ValueError(
+                        f"forbidden escaping symlink '{fp.name}' outside scoped_ro_dir boundary"
+                    )
 
 
 def stage_sanitized_scoped_ro_dir(
@@ -199,6 +276,7 @@ def stage_sanitized_scoped_ro_dir(
     dst.mkdir(parents=True, exist_ok=True)
 
     if ds.exists():
+        ds_root = ds.resolve()
         for entry_name in _ALLOWED_DATASET_ENTRIES:
             src_entry = ds / entry_name
             if not src_entry.exists() or _is_forbidden_path(src_entry):
@@ -222,18 +300,17 @@ def stage_sanitized_scoped_ro_dir(
                         and (src_entry / preferred).exists()
                     ):
                         continue
-                    _copy_sanitized_tree(child, sub_dst / child.name)
+                    _copy_sanitized_tree(child, sub_dst / child.name, root_dir=ds_root)
             else:
-                _copy_sanitized_tree(src_entry, dst / entry_name)
+                _copy_sanitized_tree(src_entry, dst / entry_name, root_dir=ds_root)
 
-    # Hard post-condition check: ZERO rubric or secret files may ever exist in target_dir.
-    for fp in dst.rglob("*"):
-        if _is_forbidden_path(fp):
-            _make_tree_writable(dst)
-            shutil.rmtree(dst, ignore_errors=True)
-            raise ValueError(
-                f"Sanitized staging aborted: forbidden artifact '{fp.name}' detected in scoped_ro_dir"
-            )
+    # Hard post-condition check: ZERO rubric, secret, or symlink files may ever exist in target_dir.
+    try:
+        _scan_dir_for_forbidden_or_escaping_artifacts(dst, forbid_all_symlinks=True)
+    except ValueError as exc:
+        _make_tree_writable(dst)
+        shutil.rmtree(dst, ignore_errors=True)
+        raise ValueError(f"Sanitized staging aborted: {exc}") from exc
     return dst
 
 
@@ -266,11 +343,10 @@ def build_tool_assisted_agy_settings(
     if _is_forbidden_path(ro_path):
         raise ValueError(f"Refusing to build tool-assisted settings for forbidden path: {ro_path.name}")
     if ro_path.is_dir():
-        for fp in ro_path.rglob("*"):
-            if _is_forbidden_path(fp):
-                raise ValueError(
-                    f"Refusing to build tool-assisted settings: forbidden artifact '{fp.name}' inside scoped_ro_dir"
-                )
+        try:
+            _scan_dir_for_forbidden_or_escaping_artifacts(ro_path, forbid_all_symlinks=False)
+        except ValueError as exc:
+            raise ValueError(f"Refusing to build tool-assisted settings: {exc}") from exc
 
     bin_str = str(harness_bin or "").strip()
     if not bin_str:
@@ -306,11 +382,11 @@ def build_tool_assisted_agy_settings(
     _add_deny_read(resolved_home / ".env")
     _add_deny_read(resolved_repo / ".env")
 
-    # Dynamically deny any held-out rubric JSON files present under <repo>/benchmarks/*
-    # without hardcoding any benchmark or case identifier.
+    # Dynamically deny any held-out rubric JSON files present under <repo>/benchmarks
+    # at any nesting depth without hardcoding any benchmark or case identifier.
     benchmarks_root = resolved_repo / "benchmarks"
     if benchmarks_root.is_dir():
-        for rubric_fp in sorted(benchmarks_root.glob("*/*rubric*.json")):
+        for rubric_fp in sorted(benchmarks_root.rglob("*rubric*.json")):
             rp = rubric_fp.resolve()
             if not ro_path.is_relative_to(rp):
                 _add_deny_read(rp)
@@ -444,11 +520,17 @@ class ToolAssistedAgyCliAdapter(AgyCliAdapter):
         extra_deny_read_paths: Optional[Sequence[str | Path]] = None,
         max_denied_recoveries: int = DEFAULT_MAX_DENIED_RECOVERIES,
     ) -> None:
+        if use_symlinks_for_ro:
+            raise FailClosedAdapterError(
+                "use_symlinks_for_ro=True is forbidden in ToolAssistedAgyCliAdapter (prevents symlink sandbox escapes)",
+                reason_code="tool_assisted_symlink_forbidden",
+                adapter=self.adapter_name,
+            )
         super().__init__(
             agy_bin=agy_bin,
             base_env=base_env,
             timeout_pad_s=timeout_pad_s,
-            use_symlinks_for_ro=use_symlinks_for_ro,
+            use_symlinks_for_ro=False,
             max_denied_recoveries=max_denied_recoveries,
         )
         self.harness_bin = str(harness_bin)
@@ -456,6 +538,71 @@ class ToolAssistedAgyCliAdapter(AgyCliAdapter):
         self.extra_deny_read_paths: tuple[Path, ...] = tuple(
             Path(p).resolve() for p in (extra_deny_read_paths or ()) if str(p or "").strip()
         )
+
+    def prepare_scoped_ro_dir(
+        self,
+        scoped_ro_files: Sequence[Union[str, Path]],
+        target_dir: Path,
+    ) -> list[Path]:
+        """Stage strictly sanitized read-only copies into `target_dir`, blocking rubric/escaping symlinks."""
+        if self.use_symlinks_for_ro:
+            raise FailClosedAdapterError(
+                "use_symlinks_for_ro=True is forbidden in ToolAssistedAgyCliAdapter",
+                reason_code="tool_assisted_symlink_forbidden",
+                adapter=self.adapter_name,
+            )
+        staged: list[Path] = []
+        used_names: set[str] = set()
+        for raw_path in scoped_ro_files:
+            src = Path(raw_path)
+            if _is_forbidden_path(src):
+                raise FailClosedAdapterError(
+                    f"Refusing to stage forbidden path into ToolAssistedAgyCliAdapter cwd: {src.name}",
+                    reason_code="forbidden_scoped_ro_artifact",
+                    adapter=self.adapter_name,
+                )
+            resolved = src.resolve()
+            if _is_forbidden_path(resolved):
+                raise FailClosedAdapterError(
+                    f"Refusing to stage symlink resolving to forbidden path: {resolved.name}",
+                    reason_code="forbidden_scoped_ro_artifact",
+                    adapter=self.adapter_name,
+                )
+            if not resolved.exists():
+                raise FailClosedAdapterError(
+                    f"Scoped read-only artifact does not exist: {raw_path}",
+                    reason_code="missing_scoped_ro_artifact",
+                    adapter=self.adapter_name,
+                )
+            name = resolved.name
+            if name in used_names:
+                stem, suffix = resolved.stem, resolved.suffix
+                counter = 1
+                while f"{stem}_{counter}{suffix}" in used_names:
+                    counter += 1
+                name = f"{stem}_{counter}{suffix}"
+            used_names.add(name)
+            dst = target_dir / name
+            root_bound = resolved if resolved.is_dir() else resolved.parent
+            try:
+                _copy_sanitized_tree(resolved, dst, root_dir=root_bound)
+            except ValueError as exc:
+                raise FailClosedAdapterError(
+                    str(exc),
+                    reason_code="forbidden_scoped_ro_artifact",
+                    adapter=self.adapter_name,
+                ) from exc
+            staged.append(dst)
+
+        try:
+            _scan_dir_for_forbidden_or_escaping_artifacts(target_dir, forbid_all_symlinks=True)
+        except ValueError as exc:
+            raise FailClosedAdapterError(
+                str(exc),
+                reason_code="forbidden_scoped_ro_artifact",
+                adapter=self.adapter_name,
+            ) from exc
+        return staged
 
     def build_denied_recovery_nudge(self, *, allow_python_exec: bool = False) -> str:
         """Build the tool-assisted sandbox recovery nudge naming exact allowed `<harness_bin>` commands."""
@@ -594,6 +741,12 @@ class ToolAssistedKimiCliAdapter(KimiCodeCliAdapter):
                     adapter=self.adapter_name,
                 )
             resolved = src.resolve()
+            if _is_forbidden_path(resolved):
+                raise FailClosedAdapterError(
+                    f"Refusing to stage symlink resolving to forbidden path into Kimi tool-assisted cwd: {resolved.name}",
+                    reason_code="forbidden_scoped_ro_artifact",
+                    adapter=self.adapter_name,
+                )
             if not resolved.exists():
                 raise FailClosedAdapterError(
                     f"Scoped read-only artifact does not exist: {raw_path}",
@@ -608,15 +761,24 @@ class ToolAssistedKimiCliAdapter(KimiCodeCliAdapter):
                     counter += 1
                 name = f"{stem}_{counter}{suffix}"
             used_names.add(name)
-            _copy_sanitized_tree(resolved, target_dir / name)
-
-        for fp in target_dir.rglob("*"):
-            if _is_forbidden_path(fp):
+            root_bound = resolved if resolved.is_dir() else resolved.parent
+            try:
+                _copy_sanitized_tree(resolved, target_dir / name, root_dir=root_bound)
+            except ValueError as exc:
                 raise FailClosedAdapterError(
-                    f"Forbidden artifact detected in Kimi tool-assisted cwd: {fp.name}",
+                    str(exc),
                     reason_code="forbidden_scoped_ro_artifact",
                     adapter=self.adapter_name,
-                )
+                ) from exc
+
+        try:
+            _scan_dir_for_forbidden_or_escaping_artifacts(target_dir, forbid_all_symlinks=True)
+        except ValueError as exc:
+            raise FailClosedAdapterError(
+                str(exc),
+                reason_code="forbidden_scoped_ro_artifact",
+                adapter=self.adapter_name,
+            ) from exc
 
     def _run_subprocess(
         self,
@@ -627,14 +789,13 @@ class ToolAssistedKimiCliAdapter(KimiCodeCliAdapter):
         input_text: str,
         timeout_s: float,
     ) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        return run_subprocess_isolated(
             cmd,
             cwd=cwd,
             env=env,
-            input=input_text,
-            capture_output=True,
-            text=True,
             timeout=timeout_s,
+            input_text=input_text,
+            subprocess_module=subprocess,
         )
 
     def invoke(self, request: ModelRequest) -> ModelResponse:
@@ -738,24 +899,48 @@ class ToolAssistedKimiCliAdapter(KimiCodeCliAdapter):
                 model_slug=validated_slug,
             )
 
-            # Audit every invoked tool name against the strict 4-tool read-only allowlist.
+            # Audit every invoked tool name against the strict 4-tool read-only allowlist (fail closed on malformed calls).
             allowed_tool_set = set(KIMI_TOOL_ASSISTED_ALLOWED_TOOLS)
             invoked_tools: list[str] = []
             disallowed_tools: list[str] = []
             for ev in parsed.raw_events:
-                if ev.get("role") == "assistant" and isinstance(ev.get("tool_calls"), list):
-                    for tc in ev["tool_calls"]:
-                        fn_name = ""
-                        if isinstance(tc, Mapping):
-                            fn = tc.get("function")
-                            if isinstance(fn, Mapping):
-                                fn_name = str(fn.get("name") or "").strip()
+                role = ev.get("role")
+                if role == "assistant":
+                    if isinstance(ev.get("tool_calls"), list):
+                        for tc in ev["tool_calls"]:
+                            fn_name = ""
+                            if isinstance(tc, Mapping):
+                                fn = tc.get("function")
+                                if isinstance(fn, Mapping):
+                                    fn_name = str(fn.get("name") or "").strip()
+                                else:
+                                    fn_name = str(tc.get("name") or "").strip()
+                            if not fn_name:
+                                disallowed_tools.append("<unknown_tool>")
                             else:
-                                fn_name = str(tc.get("name") or "").strip()
-                        if fn_name:
-                            invoked_tools.append(fn_name)
-                            if fn_name not in allowed_tool_set:
-                                disallowed_tools.append(fn_name)
+                                invoked_tools.append(fn_name)
+                                if fn_name not in allowed_tool_set:
+                                    disallowed_tools.append(fn_name)
+                    if isinstance(ev.get("content"), list):
+                        for block in ev["content"]:
+                            if not isinstance(block, Mapping):
+                                continue
+                            btype = str(block.get("type") or "").strip().lower()
+                            if btype in {"tool_use", "tool_call"}:
+                                fn_name = str(block.get("name") or "").strip()
+                                if not fn_name:
+                                    disallowed_tools.append("<unknown_tool>")
+                                else:
+                                    invoked_tools.append(fn_name)
+                                    if fn_name not in allowed_tool_set:
+                                        disallowed_tools.append(fn_name)
+                elif role == "tool":
+                    tool_name = str(ev.get("name") or ev.get("tool_name") or "").strip()
+                    if tool_name:
+                        if tool_name not in allowed_tool_set:
+                            disallowed_tools.append(tool_name)
+                    elif not invoked_tools:
+                        disallowed_tools.append("<untracked_tool>")
 
             if disallowed_tools:
                 raise FailClosedAdapterError(
@@ -777,6 +962,15 @@ class ToolAssistedKimiCliAdapter(KimiCodeCliAdapter):
             structured = None
             if request.json_schema is not None:
                 structured = extract_json_from_text(parsed.text)
+
+            if not parsed.text and structured is None:
+                raise FailClosedAdapterError(
+                    "Kimi tool-assisted run returned rc=0 with empty assistant response and no structured_output",
+                    reason_code="kimi_empty_response",
+                    adapter=self.adapter_name,
+                    model_slug=validated_slug,
+                    raw_error=(proc.stderr or "").strip()[:1000],
+                )
 
             return ModelResponse(
                 text=parsed.text,
