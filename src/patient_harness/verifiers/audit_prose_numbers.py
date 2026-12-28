@@ -55,6 +55,16 @@ _STRUCTURAL_TOKEN_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:L\d+[-_.]D\d+[-_.]\d+|D\d+[-_.]\d+|[HLPRQTSF][-_]\d{1,4}|HYP[-_]\d+[A-Za-z0-9_-]*)\b", re.IGNORECASE),
     # Bracketed item/comment/reference indices (e.g. comment[10], proposal[2], ref[1-3])
     re.compile(r"\b[A-Za-z][A-Za-z0-9_.-]*\[\s*\d+(?:\s*[-–,]\s*\d+)*\s*\]"),
+    # Ensembl/GENCODE transcript-isoform identifiers (e.g. ENST00000371953/PTEN-201, CDKN2A-001, PTEN-001, TP53-201, IDH1-201)
+    # Placed before generic Ensembl ID masking so `ENST.../<GENE>-<ISO>` stays intact;
+    # case-sensitive and bounded so lab pairs like ALT-999, AST-201, Hb-99.9, VAF-88%, and DS-99.9 remain unmasked.
+    re.compile(
+        r"\b(?:"
+        r"ENS[A-Z]*[GTP]\d+(?:\.\d+)?/[A-Z][A-Z0-9]{1,12}-\d{3,4}"
+        r"|[A-Z][A-Z0-9]{1,12}-0\d{2,3}"
+        r"|[A-Z][A-Z0-9]*\d[A-Z0-9]*-[0-2]\d{2}"
+        r")(?![\d%])(?!\.\d)\b"
+    ),
     # RefSeq / Ensembl / ontology / dbSNP / ChEMBL versioned identifiers
     re.compile(
         r"\b(?:(?:NM|NP|NC|NR|XM|XP)_\d+(?:\.\d+)?|ENS[A-Z]*[GTP]\d+(?:\.\d+)?|CHEMBL\d+|"

@@ -1786,3 +1786,28 @@ def test_review_7_safe_disclaimer_oxford_comma_and_coordinated_bypasses() -> Non
     ):
         rep_bad = run_preflight_gate(ledger, {"A": "Clean.", "B": "Clean.", "C": bypass_line})
         assert any("DIRECTIVE_LEAK" in hf for hf in rep_bad.hard_fails), f"Missed directive bypass: {bypass_line}"
+
+
+def test_review_8_ensembl_gencode_transcript_isoforms_masked_while_lab_pairs_fail() -> None:
+    ledger = _make_ledger(case_id="isoform-case-01")
+    truth = CanonicalTruthIndex()
+    truth.add_number(12.5)
+
+    for valid_isoform_line in (
+        "Transcript ENST00000304494/CDKN2A-001 showed homozygous deletion.",
+        "Canonical isoform CDKN2A-001 and PTEN-001 reviewed.",
+        "Isoforms TP53-201, IDH1-201, and CDKN2A-201 documented.",
+        "Ensembl transcript ENST00000371953/PTEN-201 reviewed.",
+    ):
+        res_ok = audit_prose_numbers(ledger, valid_isoform_line, truth_index=truth)
+        assert res_ok.passed, f"Unexpected false positive on {valid_isoform_line!r}: {res_ok.findings}"
+
+    for bad_lab_line in (
+        "ALT-999 elevated.",
+        "AST-201 recorded.",
+        "Hb-99.9 reported.",
+        "VAF-88% detected.",
+        "DS-99.9 reported.",
+    ):
+        res_bad = audit_prose_numbers(ledger, bad_lab_line, truth_index=truth)
+        assert not res_bad.passed, f"Expected UNGROUNDED_NUMBER failure for {bad_lab_line!r}"
