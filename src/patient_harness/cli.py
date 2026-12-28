@@ -10,6 +10,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,38 @@ def _default_runs_dir() -> Path:
     return Path.cwd() / "runs"
 
 
+_SIGNED_RANGE_RE = re.compile(
+    r"^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s*-\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)))?\s*$"
+)
+
+
+def _validate_case_id(case_id: str) -> str:
+    """Reject empty or path-traversing case IDs before constructing workspace paths."""
+    cleaned = str(case_id).strip()
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or cleaned in {".", ".."}
+        or ".." in cleaned
+    ):
+        raise ValueError(
+            f"Invalid case_id {case_id!r}: must not contain path separators, '..', or null bytes"
+        )
+    return cleaned
+
+
+def _safe_case_subdir(base_dir: Path, case_id: str) -> Path:
+    """Resolve `base_dir / case_id` while enforcing strict single-level containment."""
+    clean_id = _validate_case_id(case_id)
+    resolved_base = base_dir.resolve()
+    target = (resolved_base / clean_id).resolve()
+    if not target.is_relative_to(resolved_base) or target.parent != resolved_base:
+        raise ValueError(f"Path traversal rejected for case_id {case_id!r}")
+    return base_dir / clean_id
+
+
 def _resolve_status_case_dir(
     case_id: str,
     *,
@@ -59,14 +92,15 @@ def _resolve_status_case_dir(
     cases_dir: str | None = None,
 ) -> Path:
     """Resolve run_state workspace: explicit --runs-dir, explicit --cases-dir, else runs/ then cases/."""
+    clean_id = _validate_case_id(case_id)
     if runs_dir is not None:
-        return Path(runs_dir) / case_id
+        return _safe_case_subdir(Path(runs_dir), clean_id)
     if cases_dir is not None:
-        return Path(cases_dir) / case_id
-    runs_candidate = _default_runs_dir() / case_id
+        return _safe_case_subdir(Path(cases_dir), clean_id)
+    runs_candidate = _safe_case_subdir(_default_runs_dir(), clean_id)
     if RunStateManager(runs_candidate).exists():
         return runs_candidate
-    cases_candidate = _default_cases_dir() / case_id
+    cases_candidate = _safe_case_subdir(_default_cases_dir(), clean_id)
     if RunStateManager(cases_candidate).exists():
         return cases_candidate
     return runs_candidate
@@ -74,11 +108,13 @@ def _resolve_status_case_dir(
 
 def _default_mistakes_ledger(case_id: str | None = None, cases_dir: Path | None = None) -> Path:
     if case_id:
-        runs_path = Path.cwd() / "runs" / case_id / "mistakes.jsonl"
+        clean_id = _validate_case_id(case_id)
+        if cases_dir is not None:
+            return _safe_case_subdir(cases_dir, clean_id) / "mistakes.jsonl"
+        runs_path = _safe_case_subdir(_default_runs_dir(), clean_id) / "mistakes.jsonl"
         if runs_path.exists():
             return runs_path
-        base = cases_dir or _default_cases_dir()
-        case_path = base / case_id / "mistakes.jsonl"
+        case_path = _safe_case_subdir(_default_cases_dir(), clean_id) / "mistakes.jsonl"
         if case_path.exists():
             return case_path
         return runs_path
@@ -145,9 +181,14 @@ def _fallback_summarize_by_model(events: list[MistakeEvent]) -> tuple[dict[str, 
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
+    try:
+        clean_case_id = _validate_case_id(args.case_id)
+        case_dir = _safe_case_subdir(Path(args.cases_dir), clean_case_id)
+    except ValueError as exc:
+        print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
+        return 1
     policy_mode = parse_policy_mode(args.policy)
     compute_backend, cli_gpu = validate_compute_backend(args.compute, colab_gpu=args.colab_gpu)
-    case_dir = Path(args.cases_dir) / args.case_id
     for subdir in ("state", "data", "packets", "deliverables"):
         (case_dir / subdir).mkdir(parents=True, exist_ok=True)
     mgr = RunStateManager(case_dir)
@@ -155,7 +196,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         print(f"Case already initialized at {mgr.state_path} (use --force to reinitialize)", file=sys.stderr)
         return 1
     mgr.init_run(
-        args.case_id,
+        clean_case_id,
         policy_mode=policy_mode,
         compute_backend=compute_backend,
         metadata={"colab_gpu": cli_gpu or "none"},
@@ -164,7 +205,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     state = mgr.complete_stage(
         "stage0_init",
         exit_code=0,
-        message=f"Initialized {args.case_id} ({policy_mode.value}, compute={compute_backend.value})",
+        message=f"Initialized {clean_case_id} ({policy_mode.value}, compute={compute_backend.value})",
     )
     if args.json:
         print(json.dumps(state.model_dump(mode="json"), indent=2))
@@ -177,11 +218,15 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    case_dir = _resolve_status_case_dir(
-        args.case_id,
-        runs_dir=getattr(args, "runs_dir", None),
-        cases_dir=getattr(args, "cases_dir", None),
-    )
+    try:
+        case_dir = _resolve_status_case_dir(
+            args.case_id,
+            runs_dir=getattr(args, "runs_dir", None),
+            cases_dir=getattr(args, "cases_dir", None),
+        )
+    except ValueError as exc:
+        print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
+        return 1
     mgr = RunStateManager(case_dir)
     if not mgr.exists():
         print(f"No run state found for case '{args.case_id}' at {mgr.state_path}", file=sys.stderr)
@@ -205,11 +250,18 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_mistakes(args: argparse.Namespace) -> int:
-    ledger_path = (
-        Path(args.ledger)
-        if args.ledger
-        else _default_mistakes_ledger(args.case_id, Path(args.cases_dir))
-    )
+    try:
+        ledger_path = (
+            Path(args.ledger)
+            if args.ledger
+            else _default_mistakes_ledger(
+                args.case_id,
+                Path(args.cases_dir) if args.cases_dir else None,
+            )
+        )
+    except ValueError as exc:
+        print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
+        return 1
     if not ledger_path.exists():
         if args.json:
             print(json.dumps({"ledger": str(ledger_path), "total_events": 0, "by_model": {}}, indent=2))
@@ -247,11 +299,18 @@ def _cmd_mistakes(args: argparse.Namespace) -> int:
 
 
 def _cmd_export_vf_fixture(args: argparse.Namespace) -> int:
-    ledger_path = (
-        Path(args.ledger)
-        if args.ledger
-        else _default_mistakes_ledger(args.case_id, Path(args.cases_dir))
-    )
+    try:
+        ledger_path = (
+            Path(args.ledger)
+            if args.ledger
+            else _default_mistakes_ledger(
+                args.case_id,
+                Path(args.cases_dir) if args.cases_dir else None,
+            )
+        )
+    except ValueError as exc:
+        print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
+        return 1
     if not ledger_path.exists():
         print(f"Mistake ledger not found: {ledger_path}", file=sys.stderr)
         return 1
@@ -419,7 +478,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
     ingest_only = bool(getattr(args, "ingest_only", False))
     use_single_model = not bool(getattr(args, "multi_model", False))
     model_arg = getattr(args, "model", None)
+    case_id_arg = getattr(args, "case_id", None)
     try:
+        if case_id_arg is not None and str(case_id_arg).strip():
+            case_id_arg = _validate_case_id(str(case_id_arg))
         result = run_pipeline(
             case_arg,
             offline_bundle_path=args.offline_bundle,
@@ -427,7 +489,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             folder_path=folder_arg,
             source_url=url_arg,
             join_txt_path=join_txt_arg,
-            case_id_override=getattr(args, "case_id", None),
+            case_id_override=case_id_arg,
             patient_question_override=getattr(args, "question", None),
             policy_mode_override=getattr(args, "policy", None),
             page_code=getattr(args, "page_code", None),
@@ -440,7 +502,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             model_slug_override=model_arg,
             single_model=use_single_model,
         )
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError, PermissionError) as exc:
         msg = redact_text(str(exc))
         if args.json:
             print(json.dumps({"status": "FAILED", "error_message": msg}, indent=2))
@@ -449,7 +511,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 1
 
     if args.json:
-        print(json.dumps(result.model_dump(mode="json"), indent=2))
+        payload = result.model_dump(mode="json")
+        if payload.get("paused_reason"):
+            payload["paused_reason"] = redact_text(str(payload["paused_reason"]))
+        if payload.get("error_message"):
+            payload["error_message"] = redact_text(str(payload["error_message"]))
+        print(json.dumps(payload, indent=2))
     elif ingest_only and result.status == "COMPLETED":
         _print_ingest_only_summary(result)
     else:
@@ -458,13 +525,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
             f"| preflight_passed={result.preflight_passed} | critic={result.blind_critic_verdict or 'N/A'}"
         )
         if result.final_dir:
-            print(f"  Final deliverables: {result.final_dir}")
+            print(f"  Final deliverables: {redact_text(str(result.final_dir))}")
         if result.stage7d_dry_run_path:
-            print(f"  Stage 7D dry-run:   {result.stage7d_dry_run_path}")
+            print(f"  Stage 7D dry-run:   {redact_text(str(result.stage7d_dry_run_path))}")
         if result.paused_stage:
-            print(f"  PAUSED_QUOTA at {result.paused_stage}: {result.paused_reason}")
+            print(f"  PAUSED_QUOTA at {result.paused_stage}: {redact_text(str(result.paused_reason or ''))}")
         if result.error_message:
-            print(f"  Error: {result.error_message}", file=sys.stderr)
+            print(f"  Error: {redact_text(str(result.error_message))}", file=sys.stderr)
     if result.status == "COMPLETED":
         return 0
     if result.status == "PAUSED_QUOTA":
@@ -504,10 +571,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     pytest_rc = 0
     if not args.skip_pytest:
         pytest_bin = root / ".venv" / "bin" / "pytest"
-        cmd = [str(pytest_bin) if pytest_bin.exists() else sys.executable, "-m", "pytest", "-q"]
-        if pytest_bin.exists():
-            cmd = [str(pytest_bin), "-q"]
-        proc = subprocess.run(cmd, cwd=root, check=False)
+        cmd = [str(pytest_bin), "-q"] if pytest_bin.exists() else [sys.executable, "-m", "pytest", "-q"]
+        proc = subprocess.run(cmd, cwd=root, check=False, timeout=600)
         pytest_rc = proc.returncode
 
     passed = (len(workspace_leaks) == 0) and (len(git_leaks) == 0) and (pytest_rc == 0)
@@ -602,7 +667,7 @@ def _resolve_bench_grade_case_id(
                 val = str(rubric_obj.get("benchmark_id") or rubric_obj.get("case_id") or "").strip()
                 if val:
                     return val
-        except Exception:
+        except (OSError, ValueError, TypeError):
             pass
     return sub_path.stem or "unknown-case"
 
@@ -729,14 +794,13 @@ def _cmd_keys_set(args: argparse.Namespace) -> int:
 
 def _smoke_test_bio_keys(store: CredentialStore) -> list[dict[str, Any]]:
     from patient_harness.bio_apis.openalex_and_alphagenome import (
-        ALPHAGENOME_TERMS_URL,
         OPENALEX_RATE_LIMIT_URL,
         OPENALEX_WORKS_URL,
         _load_alphagenome_sdk,
     )
     from patient_harness.bio_apis.rate_limiter import BioApiClient, BioApiError
 
-    if os.environ.get("NO_NETWORK", "").strip() == "1":
+    if os.environ.get("NO_NETWORK", "").strip().lower() in {"1", "true", "yes"}:
         return [
             {
                 "service": svc,
@@ -760,170 +824,177 @@ def _smoke_test_bio_keys(store: CredentialStore) -> list[dict[str, Any]]:
         timeout_s=15.0,
     )
     results: list[dict[str, Any]] = []
-
-    # 1. openFDA (Drug Label smoke check)
-    fda_present = bool(store.get_key("FDA_API_KEY"))
     try:
-        resp = client.get(
-            "https://api.fda.gov/drug/label.json",
-            params={"search": 'openfda.generic_name:"imatinib"', "limit": 1},
-            use_cache=False,
-        )
-        results.append(
-            {
-                "service": "openFDA",
-                "key_name": "FDA_API_KEY",
-                "status": "OK",
-                "http_status": resp.status_code,
-                "detail": "authenticated" if fda_present else "unauthenticated (key missing)",
-            }
-        )
-    except Exception as exc:
-        results.append(
-            {
-                "service": "openFDA",
-                "key_name": "FDA_API_KEY",
-                "status": "ERROR",
-                "http_status": None,
-                "detail": redact_text(str(exc))[:180],
-            }
-        )
-
-    # 2. NCBI E-utilities (PubMed esummary smoke check)
-    ncbi_present = bool(store.get_key("NCBI_API_KEY"))
-    try:
-        resp = client.get(
-            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi",
-            params={"db": "pubmed", "id": "11287972", "retmode": "json"},
-            use_cache=False,
-        )
-        data = resp.json()
-        ok = isinstance(data, dict) and "result" in data
-        results.append(
-            {
-                "service": "NCBI",
-                "key_name": "NCBI_API_KEY",
-                "status": "OK" if ok else "ERROR",
-                "http_status": resp.status_code,
-                "detail": ("authenticated" if ncbi_present else "unauthenticated (key missing)")
-                if ok
-                else "unexpected JSON payload",
-            }
-        )
-    except Exception as exc:
-        results.append(
-            {
-                "service": "NCBI",
-                "key_name": "NCBI_API_KEY",
-                "status": "ERROR",
-                "http_status": None,
-                "detail": redact_text(str(exc))[:180],
-            }
-        )
-
-    # 3. OpenAlex (rate-limit / works smoke check)
-    oa_present = bool(store.get_key("OPENALEX_API_KEY"))
-    try:
+        # 1. openFDA (Drug Label smoke check)
+        fda_present = bool(store.get_key("FDA_API_KEY"))
         try:
-            resp = client.get(OPENALEX_RATE_LIMIT_URL, use_cache=False)
-            detail = "authenticated (rate-limit verified)" if oa_present else "reachable (key missing)"
-        except BioApiError:
             resp = client.get(
-                OPENALEX_WORKS_URL,
-                params={"search": "imatinib", "per-page": 1},
+                "https://api.fda.gov/drug/label.json",
+                params={"search": 'openfda.generic_name:"imatinib"', "limit": 1},
                 use_cache=False,
             )
-            detail = "authenticated (works verified)" if oa_present else "unauthenticated (key missing)"
-        results.append(
-            {
-                "service": "OpenAlex",
-                "key_name": "OPENALEX_API_KEY",
-                "status": "OK",
-                "http_status": resp.status_code,
-                "detail": detail,
-            }
-        )
-    except Exception as exc:
-        results.append(
-            {
-                "service": "OpenAlex",
-                "key_name": "OPENALEX_API_KEY",
-                "status": "ERROR",
-                "http_status": None,
-                "detail": redact_text(str(exc))[:180],
-            }
-        )
+            results.append(
+                {
+                    "service": "openFDA",
+                    "key_name": "FDA_API_KEY",
+                    "status": "OK",
+                    "http_status": resp.status_code,
+                    "detail": "authenticated" if fda_present else "unauthenticated (key missing)",
+                }
+            )
+        except Exception as exc:
+            results.append(
+                {
+                    "service": "openFDA",
+                    "key_name": "FDA_API_KEY",
+                    "status": "ERROR",
+                    "http_status": None,
+                    "detail": redact_text(str(exc))[:180],
+                }
+            )
 
-    # 4. AlphaGenome (SDK live auth if installed, else vault key + terms endpoint reachability)
-    ag_key = store.get_key("ALPHAGENOME_API_KEY")
-    if not ag_key:
-        results.append(
-            {
-                "service": "AlphaGenome",
-                "key_name": "ALPHAGENOME_API_KEY",
-                "status": "ERROR",
-                "http_status": None,
-                "detail": "ALPHAGENOME_API_KEY missing from credential vault",
-            }
-        )
-    else:
-        dna_client_mod, _ = _load_alphagenome_sdk()
-        if dna_client_mod is not None and hasattr(dna_client_mod, "create"):
+        # 2. NCBI E-utilities (PubMed esummary smoke check)
+        ncbi_present = bool(store.get_key("NCBI_API_KEY"))
+        try:
+            resp = client.get(
+                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi",
+                params={"db": "pubmed", "id": "11287972", "retmode": "json"},
+                use_cache=False,
+            )
+            data = resp.json()
+            ok = isinstance(data, dict) and "result" in data
+            results.append(
+                {
+                    "service": "NCBI",
+                    "key_name": "NCBI_API_KEY",
+                    "status": "OK" if ok else "ERROR",
+                    "http_status": resp.status_code,
+                    "detail": ("authenticated" if ncbi_present else "unauthenticated (key missing)")
+                    if ok
+                    else "unexpected JSON payload",
+                }
+            )
+        except Exception as exc:
+            results.append(
+                {
+                    "service": "NCBI",
+                    "key_name": "NCBI_API_KEY",
+                    "status": "ERROR",
+                    "http_status": None,
+                    "detail": redact_text(str(exc))[:180],
+                }
+            )
+
+        # 3. OpenAlex (rate-limit / works smoke check)
+        oa_present = bool(store.get_key("OPENALEX_API_KEY"))
+        try:
             try:
-                sdk_client = dna_client_mod.create(ag_key)
-                if hasattr(sdk_client, "output_metadata"):
-                    sdk_client.output_metadata()
-                elif hasattr(sdk_client, "supported_conditions"):
-                    sdk_client.supported_conditions()
-                results.append(
-                    {
-                        "service": "AlphaGenome",
-                        "key_name": "ALPHAGENOME_API_KEY",
-                        "status": "OK",
-                        "http_status": 200,
-                        "detail": "SDK authenticated",
-                    }
-                )
-            except Exception as exc:
-                results.append(
-                    {
-                        "service": "AlphaGenome",
-                        "key_name": "ALPHAGENOME_API_KEY",
-                        "status": "ERROR",
-                        "http_status": None,
-                        "detail": redact_text(str(exc))[:180],
-                    }
-                )
-        else:
-            try:
+                resp = client.get(OPENALEX_RATE_LIMIT_URL, use_cache=False)
+                detail = "authenticated (rate-limit verified)" if oa_present else "reachable (key missing)"
+            except BioApiError:
                 resp = client.get(
-                    "https://deepmind.google.com/science/alphagenome/terms",
+                    OPENALEX_WORKS_URL,
+                    params={"search": "imatinib", "per-page": 1},
                     use_cache=False,
                 )
-                key_ok = len(ag_key.strip()) >= 20
-                results.append(
-                    {
-                        "service": "AlphaGenome",
-                        "key_name": "ALPHAGENOME_API_KEY",
-                        "status": "OK" if (resp.status_code == 200 and key_ok) else "ERROR",
-                        "http_status": resp.status_code,
-                        "detail": (
-                            "key loaded & terms endpoint reachable (optional `alphagenome` SDK not installed in venv)"
-                            if key_ok
-                            else "ALPHAGENOME_API_KEY appears unusually short"
-                        ),
-                    }
-                )
-            except Exception as exc:
-                results.append(
-                    {
-                        "service": "AlphaGenome",
-                        "key_name": "ALPHAGENOME_API_KEY",
-                        "status": "ERROR",
-                        "http_status": None,
-                        "detail": redact_text(str(exc))[:180],
-                    }
-                )
+                detail = "authenticated (works verified)" if oa_present else "unauthenticated (key missing)"
+            results.append(
+                {
+                    "service": "OpenAlex",
+                    "key_name": "OPENALEX_API_KEY",
+                    "status": "OK",
+                    "http_status": resp.status_code,
+                    "detail": detail,
+                }
+            )
+        except Exception as exc:
+            results.append(
+                {
+                    "service": "OpenAlex",
+                    "key_name": "OPENALEX_API_KEY",
+                    "status": "ERROR",
+                    "http_status": None,
+                    "detail": redact_text(str(exc))[:180],
+                }
+            )
+
+        # 4. AlphaGenome (SDK live auth if installed, else vault key + terms endpoint reachability)
+        ag_key = store.get_key("ALPHAGENOME_API_KEY")
+        if not ag_key:
+            results.append(
+                {
+                    "service": "AlphaGenome",
+                    "key_name": "ALPHAGENOME_API_KEY",
+                    "status": "ERROR",
+                    "http_status": None,
+                    "detail": "ALPHAGENOME_API_KEY missing from credential vault",
+                }
+            )
+        else:
+            dna_client_mod, _ = _load_alphagenome_sdk()
+            if dna_client_mod is not None and hasattr(dna_client_mod, "create"):
+                try:
+                    sdk_client = dna_client_mod.create(ag_key)
+                    if hasattr(sdk_client, "output_metadata"):
+                        sdk_client.output_metadata()
+                    elif hasattr(sdk_client, "supported_conditions"):
+                        sdk_client.supported_conditions()
+                    results.append(
+                        {
+                            "service": "AlphaGenome",
+                            "key_name": "ALPHAGENOME_API_KEY",
+                            "status": "OK",
+                            "http_status": 200,
+                            "detail": "SDK authenticated",
+                        }
+                    )
+                except Exception as exc:
+                    results.append(
+                        {
+                            "service": "AlphaGenome",
+                            "key_name": "ALPHAGENOME_API_KEY",
+                            "status": "ERROR",
+                            "http_status": None,
+                            "detail": redact_text(str(exc))[:180],
+                        }
+                    )
+            else:
+                try:
+                    resp = client.get(
+                        "https://deepmind.google.com/science/alphagenome/terms",
+                        use_cache=False,
+                    )
+                    key_ok = len(ag_key.strip()) >= 20
+                    results.append(
+                        {
+                            "service": "AlphaGenome",
+                            "key_name": "ALPHAGENOME_API_KEY",
+                            "status": "OK" if (resp.status_code == 200 and key_ok) else "ERROR",
+                            "http_status": resp.status_code,
+                            "detail": (
+                                "key loaded & terms endpoint reachable (optional `alphagenome` SDK not installed in venv)"
+                                if key_ok
+                                else "ALPHAGENOME_API_KEY appears unusually short"
+                            ),
+                        }
+                    )
+                except Exception as exc:
+                    results.append(
+                        {
+                            "service": "AlphaGenome",
+                            "key_name": "ALPHAGENOME_API_KEY",
+                            "status": "ERROR",
+                            "http_status": None,
+                            "detail": redact_text(str(exc))[:180],
+                        }
+                    )
+    finally:
+        if hasattr(client, "close"):
+            client.close()
+        elif getattr(client, "_http_client", None) is not None and hasattr(
+            client._http_client, "close"
+        ):
+            client._http_client.close()
 
     return redact_obj(results)
 
@@ -1006,11 +1077,12 @@ def _load_scoped_bio_cache_for_gene(
 
     # 1. Cached gnomAD JSONs inside dataset_root/bio_cache/gnomad/
     gnomad_dir = dataset_root / "bio_cache" / "gnomad"
+    gene_tok_re = re.compile(rf"(?<![a-z0-9]){re.escape(q_low)}(?![a-z0-9])")
     if gnomad_dir.is_dir():
         for fp in sorted(gnomad_dir.iterdir()):
             if not fp.is_file() or fp.suffix.lower() != ".json":
                 continue
-            if q_low not in fp.name.lower():
+            if not gene_tok_re.search(fp.stem.lower()):
                 continue
             safe_fp = safe_file_fn(dataset_root, "bio_cache", "gnomad", fp.name)
             if safe_fp is None:
@@ -1027,7 +1099,11 @@ def _load_scoped_bio_cache_for_gene(
             ac = int(exome.get("ac") or 0) + int(genome.get("ac") or 0)
             an = int(exome.get("an") or 0) + int(genome.get("an") or 0)
             hom = int(exome.get("homozygote_count") or 0) + int(genome.get("homozygote_count") or 0)
-            af = (ac / an) if an > 0 else exome.get("af")
+            af = (
+                (ac / an)
+                if an > 0
+                else (exome.get("af") if exome.get("af") is not None else genome.get("af"))
+            )
             gnomad_records.append(
                 {
                     "variant_id": str(variant.get("variant_id") or fp.stem),
@@ -1072,7 +1148,7 @@ def _raw_labs_to_series_list(
     triangle_json: Any = None,
 ) -> list[dict[str, Any]]:
     """Convert universal-loader `raw_labs` rows (and optional Triangle JSON results) into `harmonize_raw_lab_series` format."""
-    from patient_harness.ingest.lab_normalizer import parse_lab_date
+    from patient_harness.ingest.lab_normalizer import parse_lab_date, parse_raw_lab_value
 
     all_series: list[dict[str, Any]] = []
     extra_flat_rows: list[Mapping[str, Any]] = []
@@ -1119,9 +1195,13 @@ def _raw_labs_to_series_list(
         except ValueError:
             iso_dt = str(raw_dt).strip()
         raw_val = row.get("value") if row.get("value") is not None else row.get("value_num")
-        num_val = _to_float_opt(row.get("value_num") if row.get("value_num") is not None else raw_val)
-        val_str = str(raw_val).strip() if raw_val is not None else (f"{num_val:g}" if num_val is not None else "")
+        raw_val_str, parsed_num, embedded_flag = parse_raw_lab_value(raw_val)
+        explicit_num = _to_float_opt(row.get("value_num"))
+        num_val = explicit_num if explicit_num is not None else parsed_num
+        val_str = raw_val_str if raw_val is not None else (f"{num_val:g}" if num_val is not None else "")
         flag = row.get("abnormal_flag") if row.get("abnormal_flag") is not None else row.get("flag")
+        if flag is None or (isinstance(flag, str) and not flag.strip()):
+            flag = embedded_flag
         low = _to_float_opt(row.get("ref_low") if "ref_low" in row else row.get("low"))
         high = _to_float_opt(row.get("ref_high") if "ref_high" in row else row.get("high"))
 
@@ -1245,25 +1325,27 @@ def _run_upgraded_lab_summary(
             or (len(q_low) > 4 and q_low in h["name"].lower())
         ]
         # Re-harmonize strictly over matched_raw when query matched multiple non-canonical raw series
-        primary = matched_harm[0] if matched_harm else (
-            harmonize_raw_lab_series(matched_raw, include_cross_lab_hints=True)[0]
-            if matched_raw
-            else None
-        )
+        if matched_harm:
+            primary = matched_harm[0]
+        elif matched_raw:
+            re_harm = harmonize_raw_lab_series(matched_raw, include_cross_lab_hints=True)
+            primary = re_harm[0] if re_harm else None
+        else:
+            primary = None
 
         merged_block: dict[str, Any] | None = None
         if primary is not None:
             # Build structured by_year (compatible with existing `range`/`n_draws`/`min`/`max` + explicit `full_year`)
             by_year_struct: dict[str, Any] = {}
             for yr, rng_str in (primary.get("by_year") or {}).items():
-                # Parse "min-max(n=K)"
+                # Parse "min-max(n=K)" including signed negative bounds such as "-4.2--1.5(n=2)"
                 base_rng, _, cnt_part = rng_str.partition("(n=")
                 n_draws = int(cnt_part.rstrip(")")) if cnt_part.rstrip(")").isdigit() else 0
-                lo_s, _, hi_s = base_rng.partition("-")
-                try:
-                    min_v = float(lo_s)
-                    max_v = float(hi_s) if hi_s else min_v
-                except ValueError:
+                rm = _SIGNED_RANGE_RE.match(base_rng)
+                if rm:
+                    min_v: float | None = float(rm.group(1))
+                    max_v: float | None = float(rm.group(2)) if rm.group(2) is not None else min_v
+                else:
                     min_v, max_v = None, None
                 yr_entry: dict[str, Any] = {
                     "n_draws": n_draws,
@@ -1274,8 +1356,9 @@ def _run_upgraded_lab_summary(
                 fy_key = f"full_year_{yr}"
                 if primary.get(fy_key):
                     yr_entry["full_year"] = primary[fy_key]
-                if yr == "2026" and "all_normal_2026" in primary:
-                    yr_entry["all_normal"] = primary["all_normal_2026"]
+                an_key = f"all_normal_{yr}"
+                if an_key in primary:
+                    yr_entry["all_normal"] = primary[an_key]
                 by_year_struct[yr] = yr_entry
 
             merged_block = {
@@ -1288,9 +1371,11 @@ def _run_upgraded_lab_summary(
                 "by_year": by_year_struct,
                 "sub_windows": primary.get("sub_windows", {}),
             }
-            for ek in ("full_year_2026", "recent_aug_dec_2026", "full_year_2025", "all_normal_2026", "cross_lab_offset_hint"):
-                if ek in primary:
-                    merged_block[ek] = primary[ek]
+            for ek, ev in primary.items():
+                if ek == "cross_lab_offset_hint" or ek.startswith(
+                    ("full_year_", "recent_aug_dec_", "all_normal_")
+                ):
+                    merged_block[ek] = ev
             if primary.get("draws_2025_2026"):
                 merged_block["draws_2025_2026"] = primary["draws_2025_2026"]
 
@@ -1733,7 +1818,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_mistakes.add_argument("--ledger", default=None, help="Explicit path to mistakes.jsonl")
     p_mistakes.add_argument("--case-id", default=None, help="Optional case ID to resolve ledger")
-    p_mistakes.add_argument("--cases-dir", default=str(_default_cases_dir()), help="Root cases directory")
+    p_mistakes.add_argument("--cases-dir", default=None, help="Explicit root cases directory override")
     p_mistakes.add_argument("--json", action="store_true", help="Emit JSON output")
     p_mistakes.set_defaults(func=_cmd_mistakes)
 
@@ -1744,7 +1829,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("mistake_id", help="MistakeEvent event_id to export")
     p_export.add_argument("--ledger", default=None, help="Explicit path to mistakes.jsonl")
     p_export.add_argument("--case-id", default=None, help="Optional case ID to resolve ledger")
-    p_export.add_argument("--cases-dir", default=str(_default_cases_dir()), help="Root cases directory")
+    p_export.add_argument("--cases-dir", default=None, help="Explicit root cases directory override")
     p_export.add_argument(
         "--out-dir",
         default=str(Path.cwd() / "exported_fixtures"),

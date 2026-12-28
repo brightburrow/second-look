@@ -15,16 +15,15 @@ from pathlib import Path
 import re
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 import yaml
 
-from patient_harness.core.io_utils import compute_md5, compute_sha256, verify_checksum
 from patient_harness.ingest.clinical_folder_adapter import (
     MANIFEST_FILENAMES,
     SIDECAR_EXTENSIONS,
+    _verify_file_checksums,
     is_junk_file,
-    parse_checksum_manifest,
-    parse_checksum_sidecar,
+    merge_manifest_digests,
 )
 from patient_harness.schemas.contracts import CoverageManifest
 
@@ -257,7 +256,7 @@ def load_liftover_intervals(
     if path.is_file():
         try:
             loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, yaml.YAMLError):
             loaded = None
         caches = loaded.get("offline_fallback_caches") if isinstance(loaded, Mapping) else None
         raw_ivs = caches.get("liftover_intervals") if isinstance(caches, Mapping) else None
@@ -266,7 +265,7 @@ def load_liftover_intervals(
                 if isinstance(entry, Mapping):
                     try:
                         resolved.append(LiftoverInterval.model_validate(entry))
-                    except Exception:
+                    except (ValidationError, TypeError, ValueError):
                         continue
     resolved.extend(DEFAULT_LIFTOVER_INTERVALS)
     return tuple(resolved)
@@ -351,21 +350,34 @@ def _parse_sample_column(
     if gt == ".":
         gt = None
 
+    ad_positional: list[Optional[int]] = []
     ad_list: list[int] = []
     if "AD" in raw_fields and raw_fields["AD"] not in {".", ""}:
         for part in raw_fields["AD"].split(","):
+            token = part.strip()
+            if token in {".", ""}:
+                ad_positional.append(None)
+                continue
             try:
-                ad_list.append(int(part))
+                parsed_ad = int(token)
             except ValueError:
-                pass
+                ad_positional.append(None)
+                continue
+            if parsed_ad < 0:
+                ad_positional.append(None)
+                continue
+            ad_positional.append(parsed_ad)
+            ad_list.append(parsed_ad)
 
-    ref_ad = ad_list[0] if len(ad_list) >= 1 else None
-    alt_ad = ad_list[1] if len(ad_list) >= 2 else None
+    ref_ad = ad_positional[0] if len(ad_positional) >= 1 else None
+    alt_ad = ad_positional[1] if len(ad_positional) >= 2 else None
 
     dp: Optional[int] = None
     if "DP" in raw_fields and raw_fields["DP"] not in {".", ""}:
         try:
-            dp = int(raw_fields["DP"])
+            parsed_dp = int(raw_fields["DP"])
+            if parsed_dp >= 0:
+                dp = parsed_dp
         except ValueError:
             dp = None
     if dp is None and ad_list:
@@ -420,7 +432,8 @@ def detect_genome_build(
     all_names = list(contigs.keys()) + list(chroms_seen)
     if any(c.startswith("chr") for c in all_names):
         return "GRCh38"
-    if any(c in {"1", "2", "10", "17", "19", "MT"} for c in all_names):
+    bare_grch37_chroms = {*(str(i) for i in range(1, 23)), "X", "Y", "MT"}
+    if any(c in bare_grch37_chroms for c in all_names):
         return "GRCh37"
     return "UNKNOWN"
 
@@ -466,17 +479,23 @@ def parse_vcf_text(
                         contigs[cid] = clen
             continue
 
-        if line.startswith("#CHROM"):
-            cols = line.split("\t")
-            if len(cols) > 9:
-                sample_names = cols[9:]
+        if line.startswith("#"):
+            if line.upper().startswith("#CHROM"):
+                cols = line.split("\t")
+                if len(cols) > 9:
+                    sample_names = cols[9:]
             continue
 
         cols = line.split("\t")
         if len(cols) < 8:
             continue
         chrom = cols[0]
-        pos = int(cols[1])
+        try:
+            pos = int(cols[1])
+        except ValueError:
+            continue
+        if pos < 1:
+            continue
         vid = cols[2]
         ref = cols[3].upper()
         alt_field = cols[4].upper()
@@ -553,12 +572,17 @@ def parse_vcf_file(vcf_path: Path | str) -> ParsedVcfFile:
     return parse_vcf_text(text, source_path=str(path))
 
 
-def load_fasta_sequences(fasta_path: Path | str) -> dict[str, tuple[int, str]]:
-    """Load a local FASTA file into `{chrom: (1, uppercase_sequence)}`.
+ReferenceWindowValue = tuple[int, str] | str | Sequence[tuple[int, str] | str]
+
+
+def load_fasta_sequences(
+    fasta_path: Path | str,
+) -> dict[str, tuple[int, str] | list[tuple[int, str]]]:
+    """Load a local FASTA file into `{chrom: (start_1b, seq)}` (or list when multiple windows share a chrom).
 
     Also parses optional 1-based start offset if header is formatted `>chr2:208248380-208248410`.
     """
-    sequences: dict[str, tuple[int, str]] = {}
+    raw_windows: dict[str, list[tuple[int, str]]] = {}
     current_key: Optional[str] = None
     current_start = 1
     chunks: list[str] = []
@@ -570,7 +594,9 @@ def load_fasta_sequences(fasta_path: Path | str) -> dict[str, tuple[int, str]]:
                 continue
             if line.startswith(">"):
                 if current_key is not None:
-                    sequences[current_key] = (current_start, "".join(chunks).upper())
+                    raw_windows.setdefault(current_key, []).append(
+                        (current_start, "".join(chunks).upper())
+                    )
                 header_tok = line[1:].split()[0]
                 m = re.match(r"^([^:]+):(\d+)-\d+$", header_tok)
                 if m:
@@ -583,21 +609,55 @@ def load_fasta_sequences(fasta_path: Path | str) -> dict[str, tuple[int, str]]:
             else:
                 chunks.append(line)
         if current_key is not None:
-            sequences[current_key] = (current_start, "".join(chunks).upper())
+            raw_windows.setdefault(current_key, []).append(
+                (current_start, "".join(chunks).upper())
+            )
+    sequences: dict[str, tuple[int, str] | list[tuple[int, str]]] = {}
+    for chrom_key, win_list in raw_windows.items():
+        sequences[chrom_key] = win_list[0] if len(win_list) == 1 else win_list
     return sequences
+
+
+def _chrom_lookup_candidates(chrom: str) -> tuple[str, ...]:
+    raw = chrom.strip()
+    bare = raw[3:] if raw.lower().startswith("chr") else raw
+    if bare.upper() in {"M", "MT"}:
+        return tuple(dict.fromkeys((raw, "chrM", "MT", "M", "chrMT")))
+    return tuple(dict.fromkeys((raw, f"chr{bare}", bare)))
+
+
+def _unpack_reference_windows(entry: ReferenceWindowValue) -> list[tuple[int, str]]:
+    if isinstance(entry, str):
+        return [(1, entry.upper())]
+    if (
+        isinstance(entry, tuple)
+        and len(entry) == 2
+        and isinstance(entry[0], int)
+        and not isinstance(entry[0], bool)
+        and isinstance(entry[1], str)
+    ):
+        return [(int(entry[0]), entry[1].upper())]
+    windows: list[tuple[int, str]] = []
+    for item in entry:
+        if isinstance(item, str):
+            windows.append((1, item.upper()))
+        else:
+            windows.append((int(item[0]), str(item[1]).upper()))
+    return windows
 
 
 def verify_ref_base(
     chrom: str,
     pos_1b: int,
     expected_ref: str,
-    reference_windows: Mapping[str, tuple[int, str] | str],
+    reference_windows: Mapping[str, ReferenceWindowValue],
 ) -> RefBaseVerificationResult:
     """Verify exact 1-based closed `ref == seq[pos_1b]` invariant against local reference sequence.
 
-    `reference_windows` maps `chrom` (with or without `chr`) to either:
+    `reference_windows` maps `chrom` (with or without `chr`, including `chrM`<->`MT`) to either:
       - `(window_start_1b, sequence_str)`
       - `sequence_str` (assumed 1-based from position 1)
+      - a sequence of multiple windows `[(start_1b, seq), ...]` for the same chromosome
     """
     exp = expected_ref.strip().upper()
     if pos_1b < 1 or not exp:
@@ -610,11 +670,11 @@ def verify_ref_base(
             failure_reason="Invalid 1-based position or empty REF allele",
         )
 
-    entry = reference_windows.get(chrom)
-    if entry is None:
-        alt_chrom = chrom[3:] if chrom.startswith("chr") else f"chr{chrom}"
-        entry = reference_windows.get(alt_chrom)
-    if entry is None:
+    windows: list[tuple[int, str]] = []
+    for cand_key in _chrom_lookup_candidates(chrom):
+        if cand_key in reference_windows:
+            windows.extend(_unpack_reference_windows(reference_windows[cand_key]))
+    if not windows:
         return RefBaseVerificationResult(
             chrom=chrom,
             pos_1b=pos_1b,
@@ -624,13 +684,15 @@ def verify_ref_base(
             failure_reason=f"Chromosome '{chrom}' not present in local reference sequence store",
         )
 
-    if isinstance(entry, str):
-        start_1b, seq = 1, entry.upper()
-    else:
-        start_1b, seq = int(entry[0]), entry[1].upper()
+    covering: Optional[tuple[int, str]] = None
+    for start_1b, seq in windows:
+        offset = pos_1b - start_1b
+        if 0 <= offset and offset + len(exp) <= len(seq):
+            covering = (start_1b, seq)
+            break
 
-    offset = pos_1b - start_1b
-    if offset < 0 or offset + len(exp) > len(seq):
+    if covering is None:
+        ranges_desc = ", ".join(f"{s}..{s + len(sq) - 1}" for s, sq in windows)
         return RefBaseVerificationResult(
             chrom=chrom,
             pos_1b=pos_1b,
@@ -639,10 +701,12 @@ def verify_ref_base(
             ref_base_verified=False,
             failure_reason=(
                 f"Coordinate {chrom}:{pos_1b}..{pos_1b + len(exp) - 1} outside local window "
-                f"{start_1b}..{start_1b + len(seq) - 1}"
+                f"{ranges_desc}"
             ),
         )
 
+    start_1b, seq = covering
+    offset = pos_1b - start_1b
     observed = seq[offset : offset + len(exp)]
     matched = observed == exp
     return RefBaseVerificationResult(
@@ -667,7 +731,7 @@ def liftover_coordinate(
     *,
     source_build: Literal["GRCh37", "GRCh38"] = "GRCh37",
     target_build: Literal["GRCh37", "GRCh38"] = "GRCh38",
-    reference_windows: Optional[Mapping[str, tuple[int, str] | str]] = None,
+    reference_windows: Optional[Mapping[str, ReferenceWindowValue]] = None,
     intervals: Optional[Sequence[LiftoverInterval]] = None,
     assembly_mapper: Optional[Callable[[str, int, str, str], Optional[tuple[str, int, str]]]] = None,
     config_path: Optional[Path | str] = None,
@@ -698,10 +762,15 @@ def liftover_coordinate(
         if mapped_live is not None:
             raw_tgt_chrom, raw_tgt_pos, strand = mapped_live
             tgt_chrom = normalize_chrom(str(raw_tgt_chrom), target_build)
-            tgt_pos = int(raw_tgt_pos)
             if str(strand).strip() == "-":
+                tgt_pos = int(raw_tgt_pos) - (len(ref_u) - 1)
+                if tgt_pos < 1:
+                    raise ValueError(
+                        f"Minus-strand liftover yielded invalid 1-based target coordinate {tgt_chrom}:{tgt_pos}"
+                    )
                 tgt_ref, tgt_alt = reverse_complement(ref_u), reverse_complement(alt_u)
             else:
+                tgt_pos = int(raw_tgt_pos)
                 tgt_ref, tgt_alt = ref_u, alt_u
         else:
             effective_intervals = (
@@ -789,6 +858,7 @@ def scan_genomics_archive(
 
     excluded_junk: list[str] = []
     manifest_digests: dict[str, tuple[str, Literal["md5", "sha256"]]] = {}
+    root_basename_digests: dict[str, tuple[str, Literal["md5", "sha256"]]] = {}
     candidate_files: list[Path] = []
 
     for dirpath, dirnames, filenames in os.walk(root):
@@ -800,7 +870,7 @@ def scan_genomics_archive(
                 excluded_junk.append(rel)
                 continue
             if fname.lower() in MANIFEST_FILENAMES:
-                manifest_digests.update(parse_checksum_manifest(fpath))
+                merge_manifest_digests(fpath, root, manifest_digests, root_basename_digests)
                 continue
             if fpath.suffix.lower() in SIDECAR_EXTENSIONS:
                 continue
@@ -818,30 +888,7 @@ def scan_genomics_archive(
         rel = fpath.relative_to(root).as_posix()
         archive_files.append(rel)
 
-        checks: list[tuple[str, Literal["md5", "sha256"]]] = []
-        md5_sc = Path(f"{fpath}.md5")
-        if md5_sc.is_file():
-            exp = parse_checksum_sidecar(md5_sc)
-            if exp:
-                checks.append((exp, "md5"))
-        sha_sc = Path(f"{fpath}.sha256")
-        if sha_sc.is_file():
-            exp = parse_checksum_sidecar(sha_sc)
-            if exp:
-                checks.append((exp, "sha256"))
-        for key in (rel, fpath.name):
-            if key in manifest_digests:
-                checks.append(manifest_digests[key])
-                break
-
-        if not checks:
-            status: Literal["PASS", "FAIL", "UNCHECKED"] = "UNCHECKED"
-        else:
-            status = (
-                "PASS"
-                if all(verify_checksum(fpath, exp, algorithm=algo) for exp, algo in checks)
-                else "FAIL"
-            )
+        status = _verify_file_checksums(fpath, rel, manifest_digests, root_basename_digests)
         checksum_status[rel] = status
         if status == "FAIL":
             checksum_failures.append(rel)

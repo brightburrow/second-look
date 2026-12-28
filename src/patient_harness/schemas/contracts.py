@@ -195,6 +195,8 @@ class CoverageManifest(BaseModel):
 
 
 class PatientSafetyProfile(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     age_years_or_bracket: str
     is_pediatric: bool = False
     pregnancy_or_lactation_status: Literal[
@@ -222,6 +224,8 @@ class MedicationTimelineEntry(BaseModel):
 
 
 class ClinicalFindingRecord(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     finding_id: str
     category: Literal["IMAGING", "PATHOLOGY", "DIAGNOSIS", "PROCEDURE", "DONOR_UPDATE"]
     event_date: Optional[date] = None
@@ -231,6 +235,8 @@ class ClinicalFindingRecord(BaseModel):
 
 
 class TranscriptomeTargetRecord(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     gene: str
     source_pipeline: str  # e.g., "clinical_targets_pdf" vs "salmon_gencode_v44" (strictly isolated)
     metric_unit: Literal["TPM", "log2_TPM", "log2_TPM_plus_1", "FPKM"]
@@ -240,6 +246,8 @@ class TranscriptomeTargetRecord(BaseModel):
 
 
 class ImmunomonitoringAssayRecord(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     assay_date: date
     assay_name: str
     target_peptide: str
@@ -272,6 +280,8 @@ class ProvenanceAttribution(BaseModel):
 
 
 class LabDraw(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     draw_date: date
     value_raw: str
     value_num: Optional[float] = None
@@ -282,6 +292,8 @@ class LabDraw(BaseModel):
 
 
 class LabWindowStats(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     min_val: float
     max_val: float
     count: int = Field(ge=0)
@@ -313,6 +325,8 @@ class LabSeriesAudit(BaseModel):
 
 
 class VerifiedVariant(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     gene: str
     hgvs_c: str
     hgvs_p: Optional[str] = None
@@ -414,6 +428,8 @@ class TrialEligibilityCard(BaseModel):
 
 
 class PharmacologyGateResult(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     candidate_name: str
     modality: Literal[
         "small_molecule", "biologic_mab_adc", "vaccine", "aso", "cell_therapy", "combination"
@@ -639,6 +655,8 @@ class TriageDecision(BaseModel):
 
 
 class PreflightReport(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     run_id: str
     hard_fails: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

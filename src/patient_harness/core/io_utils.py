@@ -146,7 +146,15 @@ def verify_checksum(
     algorithm: Literal["sha256", "md5"] = "sha256",
 ) -> bool:
     """Verify file checksum against expected hex digest (case-insensitive)."""
-    actual = compute_sha256(path) if algorithm == "sha256" else compute_md5(path)
+    algo = str(algorithm).strip().lower()
+    if algo == "sha256":
+        actual = compute_sha256(path)
+    elif algo == "md5":
+        actual = compute_md5(path)
+    else:
+        raise ValueError(
+            f"Unsupported checksum algorithm {algorithm!r}; expected 'sha256' or 'md5'"
+        )
     return actual.lower() == expected.strip().lower()
 
 

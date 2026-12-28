@@ -28,6 +28,7 @@ Security invariants:
 from __future__ import annotations
 
 import base64
+import binascii
 from html.parser import HTMLParser
 import ipaddress
 import json
@@ -215,7 +216,7 @@ _LAB_UNIT_ALIASES: tuple[str, ...] = ("unit", "units", "unit_canonical", "uom")
 _LAB_FLAG_ALIASES: tuple[str, ...] = ("abnormal_flag", "flag", "abnormal", "interpretation", "status_flag")
 _LAB_LOW_ALIASES: tuple[str, ...] = ("ref_low", "low", "reference_low", "lower_limit", "normal_low")
 _LAB_HIGH_ALIASES: tuple[str, ...] = ("ref_high", "high", "reference_high", "upper_limit", "normal_high")
-_LAB_FACILITY_ALIASES: tuple[str, ...] = ("performing_lab", "facility", "lab_name", "laboratory", "site", "source_lab")
+_LAB_FACILITY_ALIASES: tuple[str, ...] = ("performing_lab", "facility", "lab_name", "laboratory", "site", "source_lab", "lab")
 
 _MED_STRONG_NAME_ALIASES: tuple[str, ...] = (
     "medication",
@@ -599,18 +600,27 @@ def validate_public_http_url(
         _assert_public_ip(ip_obj, host_no_dot)
     else:
         # Catch obfuscated numeric IPv4 literals (decimal 2130706433, hex 0x7f000001, octal 0177.0.0.1, shorthand 127.1)
+        # while allowing legitimate domains whose characters fall in [a-f, x] (e.g. cafe.de, fax.de).
         if re.fullmatch(r"[0-9a-fxX.]+", host_no_dot):
+            labels = [lbl for lbl in host_no_dot.split(".") if lbl]
+            looks_numeric_ip = bool(labels) and all(
+                bool(re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|[0-9]+)", lbl)) for lbl in labels
+            )
+            packed: Optional[bytes] = None
             try:
                 packed = socket.inet_aton(host_no_dot)
-            except OSError as exc:
+            except OSError:
+                packed = None
+            if packed is not None:
+                obfuscated_ip = ipaddress.IPv4Address(packed)
+                _assert_public_ip(obfuscated_ip, host_no_dot)
+                raise UnsafeUrlError(
+                    f"Non-canonical numeric IP literal {host_no_dot!r} is disallowed; use standard dotted-quad or hostname."
+                )
+            if looks_numeric_ip:
                 raise UnsafeUrlError(
                     f"Malformed numeric hostname {host_no_dot!r}; rejected by SSRF guard."
-                ) from exc
-            obfuscated_ip = ipaddress.IPv4Address(packed)
-            _assert_public_ip(obfuscated_ip, host_no_dot)
-            raise UnsafeUrlError(
-                f"Non-canonical numeric IP literal {host_no_dot!r} is disallowed; use standard dotted-quad or hostname."
-            )
+                )
 
         # Reject bare single-label hostnames (e.g. intranet, db, metadata)
         if "." not in host_no_dot:
@@ -691,7 +701,7 @@ def _safe_http_get(
     ) as client:
         for _hop in range(max_redirects + 1):
             hop_headers = dict(base_headers)
-            if _is_triangle_domain(current_url):
+            if _is_triangle_domain(current_url) and urlparse(current_url).scheme.lower() == "https":
                 if triangle_api_key:
                     hop_headers["Authorization"] = f"Bearer {triangle_api_key}"
                 if triangle_page_code:
@@ -985,7 +995,7 @@ def _decode_fhir_attachment(att: Mapping[str, Any]) -> str:
                     decoded = base64.b64decode(raw_b64, validate=False)
                     if len(decoded) <= MAX_FHIR_ATTACHMENT_DECODE_BYTES:
                         return decoded.decode("utf-8", errors="replace").strip()
-                except Exception:
+                except (ValueError, binascii.Error):
                     return ""
     return ""
 
@@ -1061,9 +1071,10 @@ def parse_fhir_bundle(
                 )
 
         elif rtype == "Observation":
+            obs_eff_period = res.get("effectivePeriod")
             obs_date = str(
                 res.get("effectiveDateTime")
-                or (res.get("effectivePeriod") or {}).get("start")
+                or (obs_eff_period.get("start") if isinstance(obs_eff_period, Mapping) else None)
                 or res.get("issued")
                 or ""
             ).strip()
@@ -1166,8 +1177,9 @@ def parse_fhir_bundle(
                 dlist = res.get(dkey)
                 if isinstance(dlist, list) and dlist and isinstance(dlist[0], Mapping):
                     dose_text = str(dlist[0].get("text") or "").strip()
-                    if not dose_text and isinstance(dlist[0].get("doseAndRate"), list):
-                        dar = dlist[0]["doseAndRate"][0]
+                    dar_list = dlist[0].get("doseAndRate")
+                    if not dose_text and isinstance(dar_list, list) and dar_list:
+                        dar = dar_list[0]
                         if isinstance(dar, Mapping) and isinstance(dar.get("doseQuantity"), Mapping):
                             dq = dar["doseQuantity"]
                             if dq.get("value") is not None:
@@ -1587,6 +1599,44 @@ def _walk_special_artifacts(
     }
 
 
+def _dedupe_clinical_doc_ids(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Guarantee unique `doc_id` values across merged folders, ZIPs, and join.txt sources."""
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for idx, doc in enumerate(docs, start=1):
+        item = dict(doc)
+        raw_id = str(item.get("doc_id") or f"doc_{idx:03d}").strip() or f"doc_{idx:03d}"
+        unique_id = raw_id
+        if unique_id in seen:
+            suffix = 2
+            while f"{raw_id}_{suffix}" in seen:
+                suffix += 1
+            unique_id = f"{raw_id}_{suffix}"
+        seen.add(unique_id)
+        item["doc_id"] = unique_id
+        out.append(item)
+    return out
+
+
+def _unique_dest_path(dest_dir: Path, filename: str) -> Path:
+    """Return a non-colliding file path inside `dest_dir`, preserving extensions such as `.vcf.gz`."""
+    candidate = dest_dir / filename
+    if not candidate.exists():
+        return candidate
+    low = filename.lower()
+    if low.endswith(".vcf.gz"):
+        stem, suffix = filename[:-7], filename[-7:]
+    else:
+        p = Path(filename)
+        stem, suffix = p.stem, p.suffix
+    counter = 2
+    while True:
+        alt = dest_dir / f"{stem}_{counter}{suffix}"
+        if not alt.exists():
+            return alt
+        counter += 1
+
+
 def load_folder_as_bundle(
     folder_path: str | Path,
     *,
@@ -1594,7 +1644,7 @@ def load_folder_as_bundle(
     case_id: Optional[str] = None,
     patient_question: Optional[str] = None,
     policy_mode: Optional[CasePolicyMode | str] = None,
-    min_chars_per_page: float = 50.0,
+    min_chars_per_page: Optional[float] = None,
     max_zip_uncompressed_bytes: int = MAX_ZIP_UNCOMPRESSED_BYTES_DEFAULT,
 ) -> UniversalIngestResult:
     """Ingest a local patient folder, ZIP archive, or single clinical file into a Stage 1 bundle."""
@@ -1605,6 +1655,12 @@ def load_folder_as_bundle(
     source_display = _safe_display_path(src_path)
     source_kind: IngestedSourceKind = "folder"
     resolved_staging: Optional[Path] = Path(staging_dir) if staging_dir is not None else None
+
+    def _get_stage_root() -> Path:
+        nonlocal resolved_staging
+        resolved_staging = _resolve_staging_dir(resolved_staging)
+        return resolved_staging
+
     summary = _empty_summary()
 
     scan_roots: list[Path] = []
@@ -1613,7 +1669,7 @@ def load_folder_as_bundle(
     cumulative_zip_bytes = 0
 
     if src_path.is_file() and src_path.suffix.lower() == ".zip":
-        stage_root = _resolve_staging_dir(resolved_staging)
+        stage_root = _get_stage_root()
         ext_dir = stage_root / "extracted_zips" / _slugify_case_id(src_path.stem, fallback="archive")
         _, cumulative_zip_bytes = safe_extract_zip(
             src_path,
@@ -1627,7 +1683,7 @@ def load_folder_as_bundle(
         inferred_fallback_id = _slugify_case_id(src_path.stem)
     elif src_path.is_file():
         source_kind = "single_file"
-        stage_root = _resolve_staging_dir(resolved_staging)
+        stage_root = _get_stage_root()
         single_dir = stage_root / "single_file"
         single_dir.mkdir(parents=True, exist_ok=True)
         staged_target = single_dir / src_path.name
@@ -1643,7 +1699,7 @@ def load_folder_as_bundle(
         # Find and safely extract any .zip archives inside the folder
         initial_scan = _walk_special_artifacts([src_path])
         if initial_scan["zip_files"]:
-            stage_root = _resolve_staging_dir(resolved_staging)
+            stage_root = _get_stage_root()
             for z_idx, zpath in enumerate(initial_scan["zip_files"], start=1):
                 ext_sub = (
                     stage_root
@@ -1682,16 +1738,14 @@ def load_folder_as_bundle(
             bundle["genomics_dir"] = str(scan_roots[0])
         elif len(scan_roots) > 1 and all(not p.is_relative_to(scan_roots[0]) for p in vcf_paths):
             # All VCFs came from extracted zips
-            stage_root = _resolve_staging_dir(resolved_staging)
+            stage_root = _get_stage_root()
             bundle["genomics_dir"] = str(stage_root / "extracted_zips")
         else:
-            stage_root = _resolve_staging_dir(resolved_staging)
+            stage_root = _get_stage_root()
             gen_combined = stage_root / "genomics_combined"
             gen_combined.mkdir(parents=True, exist_ok=True)
-            for v_idx, vp in enumerate(vcf_paths, start=1):
-                dest_v = gen_combined / vp.name
-                if dest_v.exists():
-                    dest_v = gen_combined / f"{v_idx:02d}_{vp.name}"
+            for vp in vcf_paths:
+                dest_v = _unique_dest_path(gen_combined, vp.name)
                 shutil.copy2(vp, dest_v)
             bundle["genomics_dir"] = str(gen_combined)
 
@@ -1868,7 +1922,7 @@ def load_folder_as_bundle(
     if raw_medications:
         bundle["raw_medications"] = raw_medications
     if clinical_docs:
-        bundle["clinical_docs"] = clinical_docs
+        bundle["clinical_docs"] = _dedupe_clinical_doc_ids(clinical_docs)
     if fhir_conditions:
         bundle["conditions"] = fhir_conditions
         if not bundle.get("diagnosis_summary"):
@@ -2105,6 +2159,7 @@ def _merge_ingest_results(
     patient_question_override: Optional[str] = None,
     join_txt_notes: Optional[str] = None,
     extra_warnings: Sequence[str] = (),
+    staging_dir: Optional[str | Path] = None,
 ) -> UniversalIngestResult:
     """Merge multiple ``UniversalIngestResult`` objects cleanly into one Stage 1 result."""
     merged_bundle: dict[str, Any] = {"case_id": inferred_case_id}
@@ -2117,6 +2172,8 @@ def _merge_ingest_results(
     conditions: list[dict[str, Any]] = []
     warnings: list[str] = list(extra_warnings)
     discovered_question: Optional[str] = None
+    genomics_dirs: list[Path] = []
+    seen_genomics_dirs: set[Path] = set()
 
     for res in results:
         b = res.bundle
@@ -2139,9 +2196,17 @@ def _merge_ingest_results(
         if b.get("patient_question") and not discovered_question:
             discovered_question = str(b["patient_question"]).strip()
 
+        raw_gdir = b.get("genomics_dir")
+        if raw_gdir is not None:
+            gp = Path(str(raw_gdir))
+            if gp.is_dir():
+                gp_res = gp.resolve()
+                if gp_res not in seen_genomics_dirs:
+                    seen_genomics_dirs.add(gp_res)
+                    genomics_dirs.append(gp)
+
         for scalar_key in (
             "clinical_folder",
-            "genomics_dir",
             "analysis_tables_dir",
             "raw_bam_metrics_neutral",
             "raw_drive_manifest",
@@ -2176,12 +2241,36 @@ def _merge_ingest_results(
         if b.get("join_txt_notes") and not join_txt_notes:
             join_txt_notes = str(b["join_txt_notes"])
 
+    if len(genomics_dirs) == 1:
+        merged_bundle["genomics_dir"] = str(genomics_dirs[0])
+    elif len(genomics_dirs) > 1:
+        from patient_harness.ingest.genomics_archive_adapter import GENOMICS_ARCHIVE_SUFFIXES
+
+        gen_combined = _resolve_staging_dir(staging_dir) / "genomics_combined"
+        gen_combined.mkdir(parents=True, exist_ok=True)
+        for gdir in genomics_dirs:
+            for dirpath, dirnames, filenames in os.walk(gdir):
+                dirnames[:] = sorted(d for d in dirnames if d != "__MACOSX" and not d.startswith("."))
+                for fname in sorted(filenames):
+                    src_f = Path(dirpath) / fname
+                    if is_junk_file(src_f):
+                        continue
+                    low_f = fname.lower()
+                    if any(low_f.endswith(sfx) for sfx in GENOMICS_ARCHIVE_SUFFIXES):
+                        dst_f = _unique_dest_path(gen_combined, fname)
+                        shutil.copy2(src_f, dst_f)
+                        for side_ext in SIDECAR_EXTENSIONS:
+                            sc_src = Path(f"{src_f}{side_ext}")
+                            if sc_src.is_file():
+                                shutil.copy2(sc_src, Path(f"{dst_f}{side_ext}"))
+        merged_bundle["genomics_dir"] = str(gen_combined)
+
     if raw_labs:
         merged_bundle["raw_labs"] = raw_labs
     if raw_medications:
         merged_bundle["raw_medications"] = raw_medications
     if clinical_docs:
-        merged_bundle["clinical_docs"] = clinical_docs
+        merged_bundle["clinical_docs"] = _dedupe_clinical_doc_ids(clinical_docs)
     if untrusted_web_sources:
         merged_bundle["untrusted_web_sources"] = untrusted_web_sources
     if conditions:
@@ -2282,12 +2371,27 @@ def load_website_as_bundle(
                             api_resp.body,
                         )
                         downloaded_any_file = True
+                    elif is_direct_agent_door:
+                        raise RuntimeError(
+                            f"Triangle Agent Door API returned non-object JSON for {safe_url}"
+                        )
                 else:
+                    if is_direct_agent_door:
+                        raise RuntimeError(
+                            f"Failed to fetch Triangle Agent Door page {safe_url}: HTTP {api_resp.status_code}"
+                        )
                     warnings.append(
                         f"Triangle Agent Door API returned HTTP {api_resp.status_code} for slug '{tri_slug}'; "
                         "falling back to public page."
                     )
+            except UnsafeUrlError:
+                raise
             except Exception as exc:
+                if is_direct_agent_door:
+                    raise RuntimeError(
+                        f"Triangle Agent Door API fetch failed for {safe_url}: "
+                        f"{redact_text(str(exc), extra_secrets=extra_secrets)[:180]}"
+                    ) from exc
                 warnings.append(
                     f"Triangle Agent Door API fetch skipped/failed ({redact_text(str(exc), extra_secrets=extra_secrets)[:180]})."
                 )
@@ -2319,7 +2423,7 @@ def load_website_as_bundle(
                         page_resp.content_disposition,
                         idx=1,
                     )
-                    atomic_write_bytes(web_dl_dir / fname, page_resp.body)
+                    atomic_write_bytes(_unique_dest_path(web_dl_dir, fname), page_resp.body)
                     downloaded_any_file = True
                 else:
                     html_str = page_resp.body.decode("utf-8", errors="replace")
@@ -2380,7 +2484,7 @@ def load_website_as_bundle(
                                 fname = _filename_from_response(
                                     dl.final_url, dl.content_type, dl.content_disposition, idx=fetched_links + 1
                                 )
-                                atomic_write_bytes(web_dl_dir / fname, dl.body)
+                                atomic_write_bytes(_unique_dest_path(web_dl_dir, fname), dl.body)
                                 downloaded_any_file = True
                         except Exception as exc:
                             warnings.append(
@@ -2407,6 +2511,7 @@ def load_website_as_bundle(
             recommended_policy_mode=resolved_policy,
             patient_question_override=patient_question,
             extra_warnings=warnings,
+            staging_dir=stage_root / "merged_stage",
         )
         if triangle_api_payload is not None:
             if "triangle_public_json" not in merged.bundle:
@@ -2547,7 +2652,7 @@ def load_website_as_bundle(
                 fname = _filename_from_response(
                     dl.final_url, dl.content_type, dl.content_disposition, idx=fetched_links
                 )
-                atomic_write_bytes(web_dl_dir / fname, dl.body)
+                atomic_write_bytes(_unique_dest_path(web_dl_dir, fname), dl.body)
                 downloaded_any_file = True
         except Exception as exc:
             warnings.append(f"Failed to fetch linked data file: {redact_text(str(exc))[:160]}")
@@ -2577,6 +2682,7 @@ def load_website_as_bundle(
         recommended_policy_mode=resolved_policy,
         patient_question_override=patient_question,
         extra_warnings=warnings,
+        staging_dir=stage_root / "merged_stage",
     )
     if untrusted_web_sources:
         existing_untrusted = list(merged.bundle.get("untrusted_web_sources") or [])
@@ -2640,6 +2746,23 @@ def parse_join_txt(
     in_code_fence = False
     active_list_key: Optional[str] = None
 
+    def _resolve_contained_local_path(raw_item: str, kind_label: str) -> Optional[str]:
+        if resolved_base_dir is None:
+            warnings.append(f"Ignored local {kind_label} path {raw_item!r} from remote join.txt.")
+            return None
+        if "\x00" in raw_item:
+            warnings.append(f"Rejected unsafe {kind_label} path containing null byte in join.txt.")
+            return None
+        p = Path(raw_item).expanduser()
+        resolved_p = p.resolve() if p.is_absolute() else (resolved_base_dir / p).resolve()
+        if not resolved_p.is_relative_to(resolved_base_dir):
+            warnings.append(
+                f"Rejected escaping local {kind_label} path in join.txt outside base directory: "
+                f"{redact_text(raw_item)}"
+            )
+            return None
+        return str(resolved_p)
+
     for raw_line in text.splitlines():
         stripped = raw_line.strip()
         if stripped.startswith("```"):
@@ -2665,15 +2788,13 @@ def parse_join_txt(
         if active_list_key and not in_code_fence and re.match(r"^[-*]\s+(.+)$", stripped):
             item_val = re.sub(r"^[-*]\s+", "", stripped).strip().strip("'\"")
             if active_list_key == "folders":
-                if resolved_base_dir is not None:
-                    folders.append(str((resolved_base_dir / item_val).resolve()))
-                else:
-                    warnings.append(f"Ignored local folder path {item_val!r} from remote join.txt.")
+                contained = _resolve_contained_local_path(item_val, "folder")
+                if contained is not None:
+                    folders.append(contained)
             elif active_list_key == "files":
-                if resolved_base_dir is not None:
-                    files.append(str((resolved_base_dir / item_val).resolve()))
-                else:
-                    warnings.append(f"Ignored local file path {item_val!r} from remote join.txt.")
+                contained = _resolve_contained_local_path(item_val, "file")
+                if contained is not None:
+                    files.append(contained)
             elif active_list_key in {"urls", "data_urls", "agent_door_urls"}:
                 resolved_u = urljoin(base_url, item_val) if (base_url and not _SCHEME_PREFIX_RE.match(item_val)) else item_val
                 raw_url_candidates.append((_clean_extracted_url(resolved_u), True))
@@ -2706,20 +2827,14 @@ def parse_join_txt(
                     page_code = clean_val
                 elif canonical_key == "folders":
                     for part in _split_multi_value(clean_val):
-                        if resolved_base_dir is not None:
-                            p = Path(part).expanduser()
-                            resolved_p = p.resolve() if p.is_absolute() else (resolved_base_dir / p).resolve()
-                            folders.append(str(resolved_p))
-                        else:
-                            warnings.append(f"Ignored local folder path {part!r} from remote join.txt.")
+                        contained = _resolve_contained_local_path(part, "folder")
+                        if contained is not None:
+                            folders.append(contained)
                 elif canonical_key == "files":
                     for part in _split_multi_value(clean_val):
-                        if resolved_base_dir is not None:
-                            p = Path(part).expanduser()
-                            resolved_p = p.resolve() if p.is_absolute() else (resolved_base_dir / p).resolve()
-                            files.append(str(resolved_p))
-                        else:
-                            warnings.append(f"Ignored local file path {part!r} from remote join.txt.")
+                        contained = _resolve_contained_local_path(part, "file")
+                        if contained is not None:
+                            files.append(contained)
                 elif canonical_key in {"urls", "data_urls", "agent_door_urls"}:
                     for part in _split_multi_value(clean_val, is_url_field=True):
                         resolved_u = (
@@ -2854,7 +2969,7 @@ def load_join_txt_as_bundle(
     page_code: Optional[str] = None,
     api_key: Optional[str] = None,
     transport: Optional[httpx.BaseTransport] = None,
-    min_chars_per_page: float = 50.0,
+    min_chars_per_page: Optional[float] = None,
     timeout_s: float = 30.0,
     max_download_bytes: int = MAX_DOWNLOAD_BYTES_DEFAULT,
     max_text_bytes: int = MAX_TEXT_DOWNLOAD_BYTES_DEFAULT,
@@ -2863,7 +2978,7 @@ def load_join_txt_as_bundle(
     """Load a local OR remote ``join.txt`` onboarding/manifest file into a Stage 1 bundle."""
     raw_src = str(source).strip()
     is_remote = bool(_SCHEME_PREFIX_RE.match(raw_src))
-    extra_secrets = (api_key,) if api_key else ()
+    base_secrets: tuple[str, ...] = tuple(s for s in (api_key, page_code) if s)
     no_network = _is_no_network_active()
 
     stage_root = _resolve_staging_dir(staging_dir)
@@ -2892,8 +3007,12 @@ def load_join_txt_as_bundle(
                 f"Failed to fetch remote join.txt ({_safe_display_url(validated_url)}): HTTP {resp.status_code}"
             )
         raw_text = resp.body.decode("utf-8", errors="replace")
-        source_display = _safe_display_url(resp.final_url, extra_secrets=extra_secrets)
         parsed = parse_join_txt(raw_text, base_dir=None, base_url=resp.final_url)
+        effective_page_code = page_code or parsed.page_code
+        extra_secrets: tuple[str, ...] = tuple(
+            dict.fromkeys(s for s in (*base_secrets, effective_page_code) if s)
+        )
+        source_display = _safe_display_url(resp.final_url, extra_secrets=extra_secrets)
         notes_payload = wrap_untrusted_source(
             redact_text(raw_text, extra_secrets=extra_secrets),
             source_label=f"JOIN_TXT:{source_display}",
@@ -2906,10 +3025,13 @@ def load_join_txt_as_bundle(
         raw_text = local_path.read_text(encoding="utf-8", errors="replace")
         source_display = _safe_display_path(local_path)
         parsed = parse_join_txt(raw_text, base_dir=local_path.parent, base_url=None)
+        effective_page_code = page_code or parsed.page_code
+        extra_secrets = tuple(
+            dict.fromkeys(s for s in (*base_secrets, effective_page_code) if s)
+        )
         notes_payload = redact_text(raw_text, extra_secrets=extra_secrets)
         fallback_id = _infer_case_id_from_path(local_path.parent, is_single_file=False)
 
-    effective_page_code = page_code or parsed.page_code
     effective_question = (patient_question or "").strip() or (parsed.question or "").strip() or None
 
     # Determine policy mode
@@ -3070,6 +3192,7 @@ def load_join_txt_as_bundle(
         patient_question_override=effective_question,
         join_txt_notes=notes_payload,
         extra_warnings=warnings,
+        staging_dir=stage_root / "merged_stage",
     )
     merged.summary["web_pages_fetched"] += web_pages_fetched
     merged.bundle["ingestion_summary"] = dict(merged.summary)
@@ -3094,7 +3217,7 @@ def load_patient_input(
     page_code: Optional[str] = None,
     api_key: Optional[str] = None,
     transport: Optional[httpx.BaseTransport] = None,
-    min_chars_per_page: float = 50.0,
+    min_chars_per_page: Optional[float] = None,
     timeout_s: float = 30.0,
     max_download_bytes: int = MAX_DOWNLOAD_BYTES_DEFAULT,
     max_text_bytes: int = MAX_TEXT_DOWNLOAD_BYTES_DEFAULT,
@@ -3248,4 +3371,5 @@ def load_patient_input(
         inferred_case_id=resolved_case_id,
         recommended_policy_mode=resolved_policy,
         patient_question_override=patient_question,
+        staging_dir=stage_root / "merged_stage",
     )

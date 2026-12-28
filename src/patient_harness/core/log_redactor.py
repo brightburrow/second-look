@@ -15,6 +15,11 @@ from urllib.parse import quote
 
 _RUNTIME_SECRETS_LOCK = threading.Lock()
 _RUNTIME_SECRETS: set[str] = set()
+_EXC_FORMATTER = logging.Formatter()
+_GLOBAL_FILTER_LOCK = threading.Lock()
+_GLOBAL_REDACT_FILTER: "RedactingLogFilter | None" = None
+_ORIG_LOGGER_ADD_HANDLER = logging.Logger.addHandler
+_ADD_HANDLER_HOOKED = False
 
 
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -38,7 +43,23 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "secret_env_assignment",
         re.compile(
             r"\b(?:FDA|ALPHAGENOME|ALPHA_GENOME|NCBI|OPENALEX|MOONSHOT|TRIANGLE|KIMI|ANTHROPIC|OPENAI)_API_KEY"
-            r"\s*[:=]\s*(?!\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\])['\"]?[A-Za-z0-9._~+/=-]{4,}['\"]?"
+            r"\s*[:=]\s*(?!None\b|True\b|False\b|\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\])['\"]?[A-Za-z0-9._~+/=-]{4,}['\"]?"
+        ),
+    ),
+    (
+        "json_secret_env_assignment",
+        re.compile(
+            r"(?P<kq>['\"])(?P<key>(?:FDA|ALPHAGENOME|ALPHA_GENOME|NCBI|OPENALEX|MOONSHOT|TRIANGLE|KIMI|ANTHROPIC|OPENAI)_API_KEY)(?P=kq)"
+            r"\s*:\s*(?P<vq>['\"])(?!None\b|True\b|False\b|\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\])[A-Za-z0-9._~+/=-]{4,}(?P=vq)"
+        ),
+    ),
+    (
+        "api_key_header",
+        re.compile(
+            r"(?i)(?P<kq>['\"]?)\b(?P<hdr>x-goog-api-key|x-api-key)\b(?P=kq)"
+            r"\s*(?P<sep>[:=])\s*"
+            r"(?P<vq>['\"]?)(?!None\b|True\b|False\b|\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\])"
+            r"[A-Za-z0-9._~+/=-]{4,}(?P=vq)"
         ),
     ),
 )
@@ -170,6 +191,23 @@ def redact_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
                 lambda m: m.group(0).split("=")[0].split(":")[0].strip() + "=[REDACTED]",
                 redacted,
             )
+        elif name == "json_secret_env_assignment":
+            redacted = pattern.sub(
+                lambda m: (
+                    f"{m.group('kq')}{m.group('key')}{m.group('kq')}: "
+                    f"{m.group('vq')}[REDACTED]{m.group('vq')}"
+                ),
+                redacted,
+            )
+        elif name == "api_key_header":
+            redacted = pattern.sub(
+                lambda m: (
+                    f"{m.group('kq')}{m.group('hdr')}{m.group('kq')}"
+                    f"{': ' if m.group('sep') == ':' else '='}"
+                    f"{m.group('vq')}[REDACTED]{m.group('vq')}"
+                ),
+                redacted,
+            )
         else:
             redacted = pattern.sub(f"[REDACTED:{name}]", redacted)
     home_pat = _home_path_pattern()
@@ -181,11 +219,16 @@ def redact_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
 
 
 def redact_obj(obj: Any, extra_secrets: Sequence[str] = ()) -> Any:
-    """Recursively redact strings inside dicts, lists, and tuples."""
+    """Recursively redact strings (including dict keys) inside dicts, lists, and tuples."""
     if isinstance(obj, str):
         return redact_text(obj, extra_secrets=extra_secrets)
     if isinstance(obj, dict):
-        return {k: redact_obj(v, extra_secrets=extra_secrets) for k, v in obj.items()}
+        return {
+            (redact_text(k, extra_secrets=extra_secrets) if isinstance(k, str) else k): redact_obj(
+                v, extra_secrets=extra_secrets
+            )
+            for k, v in obj.items()
+        }
     if isinstance(obj, list):
         return [redact_obj(v, extra_secrets=extra_secrets) for v in obj]
     if isinstance(obj, tuple):
@@ -198,31 +241,99 @@ class RedactingLogFilter(logging.Filter):
 
     def __init__(self, extra_secrets: Sequence[str] = ()) -> None:
         super().__init__()
-        self._extra_secrets = tuple(s for s in extra_secrets if s)
+        self._lock = threading.Lock()
+        self._extra_secrets: tuple[str, ...] = tuple(dict.fromkeys(s for s in extra_secrets if s))
+
+    def add_extra_secrets(self, extra_secrets: Sequence[str]) -> None:
+        cleaned = [s for s in extra_secrets if s]
+        if not cleaned:
+            return
+        with self._lock:
+            self._extra_secrets = tuple(dict.fromkeys((*self._extra_secrets, *cleaned)))
+
+    def _snapshot_extra_secrets(self) -> tuple[str, ...]:
+        with self._lock:
+            return self._extra_secrets
 
     def filter(self, record: logging.LogRecord) -> bool:
+        extra = self._snapshot_extra_secrets()
         try:
             rendered = record.getMessage()
-            record.msg = redact_text(rendered, extra_secrets=self._extra_secrets)
+            record.msg = redact_text(rendered, extra_secrets=extra)
             record.args = ()
         except Exception:
-            record.msg = redact_text(str(record.msg), extra_secrets=self._extra_secrets)
+            record.msg = redact_text(str(record.msg), extra_secrets=extra)
             record.args = ()
-        if record.exc_text:
-            record.exc_text = redact_text(record.exc_text, extra_secrets=self._extra_secrets)
+        if record.exc_info:
+            has_exc = not isinstance(record.exc_info, tuple) or record.exc_info[0] is not None
+            if has_exc:
+                try:
+                    exc_rendered = _EXC_FORMATTER.formatException(record.exc_info)
+                except Exception:
+                    exc_rendered = str(record.exc_info)
+                record.exc_text = redact_text(exc_rendered, extra_secrets=extra)
+            record.exc_info = None
+        elif record.exc_text:
+            record.exc_text = redact_text(record.exc_text, extra_secrets=extra)
+        if record.stack_info:
+            record.stack_info = redact_text(str(record.stack_info), extra_secrets=extra)
+        if isinstance(record.pathname, str) and record.pathname:
+            record.pathname = redact_text(record.pathname, extra_secrets=extra)
         return True
+
+
+def _attach_filter_once(target: logging.Filterer, log_filter: logging.Filter) -> None:
+    if log_filter not in target.filters:
+        target.addFilter(log_filter)
 
 
 def install_global_log_redactor(
     logger: logging.Logger | None = None,
     extra_secrets: Sequence[str] = (),
 ) -> RedactingLogFilter:
-    """Attach RedactingLogFilter to the target logger (root logger by default) and its handlers."""
-    target = logger if logger is not None else logging.getLogger()
-    log_filter = RedactingLogFilter(extra_secrets=extra_secrets)
-    target.addFilter(log_filter)
-    for handler in target.handlers:
-        handler.addFilter(log_filter)
+    """Attach RedactingLogFilter to the target logger (root + all/future handlers by default)."""
+    global _GLOBAL_REDACT_FILTER, _ADD_HANDLER_HOOKED
+    if logger is None:
+        with _GLOBAL_FILTER_LOCK:
+            if _GLOBAL_REDACT_FILTER is None:
+                _GLOBAL_REDACT_FILTER = RedactingLogFilter(extra_secrets=extra_secrets)
+            elif extra_secrets:
+                _GLOBAL_REDACT_FILTER.add_extra_secrets(extra_secrets)
+            log_filter = _GLOBAL_REDACT_FILTER
+
+            if not _ADD_HANDLER_HOOKED:
+                def _redacting_add_handler(self_logger: logging.Logger, hdlr: logging.Handler) -> None:
+                    gf = _GLOBAL_REDACT_FILTER
+                    if gf is not None:
+                        _attach_filter_once(hdlr, gf)
+                    _ORIG_LOGGER_ADD_HANDLER(self_logger, hdlr)
+
+                logging.Logger.addHandler = _redacting_add_handler  # type: ignore[method-assign]
+                _ADD_HANDLER_HOOKED = True
+
+        root = logging.getLogger()
+        _attach_filter_once(root, log_filter)
+        if logging.lastResort is not None:
+            _attach_filter_once(logging.lastResort, log_filter)
+        for handler in list(root.handlers):
+            _attach_filter_once(handler, log_filter)
+        for existing in list(logging.root.manager.loggerDict.values()):
+            if isinstance(existing, logging.Logger):
+                for handler in list(existing.handlers):
+                    _attach_filter_once(handler, log_filter)
+        return log_filter
+
+    existing_filter = next(
+        (f for f in logger.filters if isinstance(f, RedactingLogFilter)),
+        None,
+    )
+    if existing_filter is not None and not extra_secrets:
+        log_filter = existing_filter
+    else:
+        log_filter = RedactingLogFilter(extra_secrets=extra_secrets)
+        _attach_filter_once(logger, log_filter)
+    for handler in list(logger.handlers):
+        _attach_filter_once(handler, log_filter)
     return log_filter
 
 
@@ -242,19 +353,26 @@ def scan_text_for_leaks(
             patterns.append(("current_home_path", home_pat))
 
     runtime_secrets = get_runtime_secrets()
+    runtime_probes: list[tuple[str, str]] = []
+    for secret in runtime_secrets:
+        runtime_probes.append((secret, "registered_runtime_secret"))
+        encoded = quote(secret, safe="")
+        if encoded != secret and len(encoded) >= 6:
+            runtime_probes.append((encoded, "registered_runtime_secret_urlencoded"))
+
     seen: set[tuple[int, str, int]] = set()
     for lineno, line in enumerate(text.splitlines(), start=1):
-        for secret in runtime_secrets:
-            pos = line.find(secret)
+        for probe, probe_name in runtime_probes:
+            pos = line.find(probe)
             if pos != -1:
-                key = (lineno, "registered_runtime_secret", pos)
+                key = (lineno, probe_name, pos)
                 if key not in seen:
                     seen.add(key)
                     findings.append(
                         LeakFinding(
                             source=source,
                             line_number=lineno,
-                            pattern_name="registered_runtime_secret",
+                            pattern_name=probe_name,
                             masked_excerpt="[REDACTED_RUNTIME_SECRET]",
                         )
                     )
@@ -331,6 +449,7 @@ def scan_git_history_for_leaks(
         capture_output=True,
         text=True,
         check=False,
+        timeout=15,
     )
     if head_check.returncode != 0:
         return []
@@ -338,7 +457,7 @@ def scan_git_history_for_leaks(
     if pathspecs:
         cmd.append("--")
         cmd.extend(pathspecs)
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=120)
     if proc.returncode != 0:
         return []
     return scan_text_for_leaks(proc.stdout, source="git-log-p", check_paths=check_paths)

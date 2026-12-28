@@ -159,12 +159,40 @@ def format_source_display(path: Path, *, project_root: Optional[Path] = None) ->
 
 
 def _strip_env_value(raw_val: str) -> str:
-    """Parse a dotenv value, handling quotes and trailing comments cleanly."""
+    """Parse a dotenv value, handling quotes, escape sequences, and trailing comments cleanly."""
     val = raw_val.strip()
     if not val:
         return ""
-    if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
-        return val[1:-1].strip()
+    if val[0] == '"':
+        chars: list[str] = []
+        i = 1
+        closed = False
+        while i < len(val):
+            ch = val[i]
+            if ch == "\\" and i + 1 < len(val):
+                nxt = val[i + 1]
+                if nxt in {'"', "\\"}:
+                    chars.append(nxt)
+                else:
+                    chars.append(ch)
+                    chars.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                rest = val[i + 1 :].strip()
+                if not rest or rest.startswith("#"):
+                    closed = True
+                break
+            chars.append(ch)
+            i += 1
+        if closed:
+            return "".join(chars).strip()
+    elif val[0] == "'":
+        close_idx = val.find("'", 1)
+        if close_idx != -1:
+            rest = val[close_idx + 1 :].strip()
+            if not rest or rest.startswith("#"):
+                return val[1:close_idx].strip()
     # Unquoted value: strip inline comment preceded by whitespace
     comment_match = re.search(r"\s+#.*$", val)
     if comment_match:
@@ -197,7 +225,7 @@ def parse_env_file(path: Path | str) -> dict[str, str]:
 
 
 def _format_env_value(value: str) -> str:
-    if any(ch in value for ch in (" ", "\t", "#", '"', "'")):
+    if any(ch in value for ch in (" ", "\t", "#", '"', "'", "\\")):
         escaped = value.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{escaped}"'
     return value

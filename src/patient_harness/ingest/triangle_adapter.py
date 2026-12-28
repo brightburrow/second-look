@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any, Literal, Mapping, Optional, Sequence
@@ -49,10 +50,25 @@ DONOR_ROLE_VALUES: frozenset[str] = frozenset(
 
 
 def is_junk_filename(name: str) -> bool:
-    """Return True for OS metadata junk files such as `.DS_Store`, `Thumbs.db`, or `._*`."""
-    base = Path(name).name
+    """Return True for OS metadata junk files such as `.DS_Store`, `Thumbs.db`, `._*`, or `__MACOSX/`."""
+    normalized = str(name).replace("\\", "/")
+    parts = [p for p in normalized.split("/") if p]
+    if any(p == "__MACOSX" for p in parts):
+        return True
+    base = parts[-1] if parts else normalized
     lower = base.lower()
     return lower in EXCLUDED_JUNK_FILENAMES or base.startswith("._")
+
+
+def _parse_bool_flag(value: Any) -> bool:
+    """Parse booleans strictly so string values like 'false' or '0' never evaluate True."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes", "y", "on"}
+    return False
 
 
 def delimit_third_party_comment(text: str) -> str:
@@ -185,13 +201,16 @@ def classify_board_updates(
             or entry.get("type")
             or ""
         ).strip().lower()
-        explicit_donor_flag = bool(
-            entry.get("isDonor")
-            or entry.get("is_donor")
-            or entry.get("isCaseOwner")
-            or entry.get("is_case_owner")
-            or entry.get("donorVerified")
-            or entry.get("donor_verified")
+        explicit_donor_flag = any(
+            _parse_bool_flag(entry.get(key))
+            for key in (
+                "isDonor",
+                "is_donor",
+                "isCaseOwner",
+                "is_case_owner",
+                "donorVerified",
+                "donor_verified",
+            )
         )
         raw_text = str(
             entry.get("text")
@@ -270,6 +289,7 @@ class TriangleReadOnlyClient:
         )
         self.min_interval_sec = max(0.0, float(min_interval_sec))
         self._last_request_monotonic: float = 0.0
+        self._has_custom_transport: bool = transport is not None
 
         headers: dict[str, str] = {
             "Accept": "application/json",
@@ -322,6 +342,14 @@ class TriangleReadOnlyClient:
     ) -> httpx.Response:
         """Dispatch an HTTP request ONLY if `method == 'GET'`; otherwise raise PermissionError."""
         self._enforce_get_only(method)
+        if not self._has_custom_transport and os.environ.get("NO_NETWORK", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }:
+            raise RuntimeError(
+                f"NO_NETWORK=1 active: refusing live Triangle HTTP GET to {url!r}"
+            )
         self._pace()
         return self._client.request("GET", url, params=params, headers=headers)
 
@@ -402,7 +430,7 @@ class TriangleReadOnlyClient:
                     body = resp.json()
                     if isinstance(body, dict):
                         error_code = str(body.get("error") or body.get("code") or error_code)
-                except Exception:
+                except (ValueError, TypeError):
                     pass
                 return TableDownloadResult(
                     table_id=table_id,
@@ -465,10 +493,25 @@ class TriangleReadOnlyClient:
         """Download multiple Agent Door tables, trapping HTTP 413 tables into raw fallback list."""
         results: dict[str, TableDownloadResult] = {}
         tables_413: list[str] = []
-        out_root = Path(output_dir) if output_dir is not None else None
+        out_root = Path(output_dir).resolve() if output_dir is not None else None
 
         for table_id, url in table_endpoints.items():
-            target = (out_root / f"{table_id}.txt") if out_root is not None else None
+            if out_root is not None:
+                tid_str = str(table_id).strip()
+                if (
+                    not tid_str
+                    or "\x00" in tid_str
+                    or "/" in tid_str
+                    or "\\" in tid_str
+                    or tid_str in {".", ".."}
+                    or ".." in tid_str
+                ):
+                    raise ValueError(f"Unsafe table_id rejected for file output: {table_id!r}")
+                target: Optional[Path] = (out_root / f"{tid_str}.txt").resolve()
+                if not target.is_relative_to(out_root) or target.parent != out_root:
+                    raise ValueError(f"Path traversal rejected for table_id {table_id!r}")
+            else:
+                target = None
             res = self.fetch_agent_door_table(
                 table_id=table_id,
                 endpoint_url=url,

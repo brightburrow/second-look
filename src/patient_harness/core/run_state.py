@@ -213,7 +213,7 @@ class RunStateManager:
         ok, reason = self.can_enter_stage(state, stage)
         if not ok:
             raise StageGateError(reason)
-        rec = state.stages[stage]
+        rec = state.stages.setdefault(stage, StageRecord(stage=stage))
         rec.status = "RUNNING"
         rec.attempt += 1
         rec.started_at_utc = _utc_now()
@@ -271,6 +271,10 @@ class RunStateManager:
         rec.exit_code = 0
         rec.finished_at_utc = _utc_now()
         rec.message = reason
+        if stage == "stage7d_triangle":
+            seal_rec = state.stages.get("stage7_seal")
+            if seal_rec is not None and seal_rec.status == "PASSED" and seal_rec.exit_code == 0:
+                state.status = "COMPLETED"
         self.save(state)
         return state
 
@@ -311,7 +315,7 @@ class RunStateManager:
         if state.status != "PAUSED_QUOTA" or state.quota_checkpoint is None:
             raise StageGateError(f"Run is not paused on quota (status={state.status})")
         checkpoint = state.quota_checkpoint
-        rec = state.stages[checkpoint.stage]
+        rec = state.stages.setdefault(checkpoint.stage, StageRecord(stage=checkpoint.stage))
         rec.status = "PENDING"
         rec.message = f"Resumed after quota pause ({checkpoint.model_slug})"
         state.quota_checkpoint = None

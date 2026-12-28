@@ -20,9 +20,36 @@ import re
 from typing import Any, Literal, Optional, Sequence
 
 from pydantic import BaseModel, Field
+import yaml
 
 from patient_harness.core.io_utils import compute_md5, compute_sha256, verify_checksum
 from patient_harness.schemas.contracts import CoverageManifest
+
+DEFAULT_SPARSE_PDF_CHARS_PER_PAGE: float = 50.0
+
+
+def load_sparse_pdf_threshold(config_path: Optional[Path | str] = None) -> float:
+    """Load `gate3_pharmacology_defaults.sparse_pdf_chars_per_page_threshold` from YAML config."""
+    path = (
+        Path(config_path)
+        if config_path is not None
+        else (Path(__file__).resolve().parents[3] / "config" / "oncology_multiomic.yaml")
+    )
+    if path.is_file():
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            loaded = None
+        if isinstance(loaded, dict):
+            g3 = loaded.get("gate3_pharmacology_defaults")
+            if isinstance(g3, dict) and g3.get("sparse_pdf_chars_per_page_threshold") is not None:
+                try:
+                    val = float(g3["sparse_pdf_chars_per_page_threshold"])
+                    if val > 0.0:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+    return DEFAULT_SPARSE_PDF_CHARS_PER_PAGE
 
 EXCLUDED_JUNK_FILENAMES: frozenset[str] = frozenset(
     {".ds_store", "thumbs.db", "desktop.ini"}
@@ -36,9 +63,16 @@ CLINICAL_EXTENSIONS: frozenset[str] = frozenset(
 )
 
 _BSD_CHECKSUM_RE = re.compile(
-    r"^(?:MD5|SHA256)\s*\((.+?)\)\s*=\s*([0-9a-fA-F]{32,64})\s*$"
+    r"^(?:MD5|SHA256)\s*\((.+?)\)\s*=\s*([0-9a-fA-F]{32}|[0-9a-fA-F]{64})\s*$"
 )
-_HEX_RE = re.compile(r"^[0-9a-fA-F]{32,64}$")
+_HEX_RE = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{64})$")
+
+
+def _normalize_manifest_entry_path(raw_name: str) -> str:
+    """Normalize a manifest path entry (`*`, backslashes, leading `./`) into POSIX form."""
+    cleaned = raw_name.strip().lstrip("*").replace("\\", "/")
+    parts = [p for p in cleaned.split("/") if p not in {"", "."}]
+    return "/".join(parts)
 
 
 def is_junk_file(path: Path) -> bool:
@@ -85,29 +119,55 @@ def parse_checksum_manifest(manifest_path: Path) -> dict[str, tuple[str, Literal
             continue
         bsd = _BSD_CHECKSUM_RE.match(stripped)
         if bsd:
-            fname = bsd.group(1).strip()
+            fname = _normalize_manifest_entry_path(bsd.group(1))
             digest = bsd.group(2).lower()
             algo: Literal["md5", "sha256"] = "sha256" if len(digest) == 64 else "md5"
-            results[fname] = (digest, algo)
+            if fname:
+                results[fname] = (digest, algo)
             continue
         parts = stripped.split(maxsplit=1)
         if len(parts) == 2 and _HEX_RE.match(parts[0]):
             digest = parts[0].lower()
-            fname = parts[1].strip().lstrip("*")
+            fname = _normalize_manifest_entry_path(parts[1])
             algo = "sha256" if len(digest) == 64 else default_algo
-            results[fname] = (digest, algo)
+            if fname:
+                results[fname] = (digest, algo)
     return results
+
+
+def merge_manifest_digests(
+    manifest_path: Path,
+    root: Path,
+    scoped_digests: dict[str, tuple[str, Literal["md5", "sha256"]]],
+    root_basename_digests: dict[str, tuple[str, Literal["md5", "sha256"]]],
+) -> None:
+    """Merge checksum manifest entries rebased relative to `root` without subdir clobbering."""
+    parsed = parse_checksum_manifest(manifest_path)
+    rel_dir = manifest_path.parent.relative_to(root).as_posix()
+    is_root = rel_dir in {"", "."}
+    for entry_name, digest_info in parsed.items():
+        if not entry_name:
+            continue
+        scoped_key = entry_name if is_root else f"{rel_dir}/{entry_name}"
+        scoped_digests[scoped_key] = digest_info
+        if is_root and "/" not in entry_name:
+            root_basename_digests[entry_name] = digest_info
 
 
 def extract_pdf_with_density(
     pdf_path: Path | str,
     *,
-    min_chars_per_page: float = 50.0,
+    min_chars_per_page: Optional[float] = None,
 ) -> tuple[str, int, float, bool]:
     """Extract PDF text using PyMuPDF and flag sparse/scanned PDFs (`chars_per_page < threshold`).
 
     Returns `(text, page_count, chars_per_page, ocr_fallback_required)`.
     """
+    threshold = (
+        float(min_chars_per_page)
+        if min_chars_per_page is not None
+        else load_sparse_pdf_threshold()
+    )
     try:
         import pymupdf as _pdf_mod  # type: ignore[import-untyped]
     except ImportError:
@@ -123,7 +183,7 @@ def extract_pdf_with_density(
     full_text = "\n".join(page_texts)
     non_ws_chars = len("".join(full_text.split()))
     chars_per_page = (non_ws_chars / page_count) if page_count > 0 else 0.0
-    ocr_required = page_count == 0 or chars_per_page < float(min_chars_per_page)
+    ocr_required = page_count == 0 or chars_per_page < threshold
     return full_text, page_count, round(chars_per_page, 2), ocr_required
 
 
@@ -161,8 +221,9 @@ def _verify_file_checksums(
     file_path: Path,
     rel_path: str,
     manifest_digests: dict[str, tuple[str, Literal["md5", "sha256"]]],
+    root_basename_digests: Optional[dict[str, tuple[str, Literal["md5", "sha256"]]]] = None,
 ) -> Literal["PASS", "FAIL", "UNCHECKED"]:
-    """Check sibling `.md5`/`.sha256` sidecars or directory checksum manifest."""
+    """Check sibling `.md5`/`.sha256`/`.sha256sum` sidecars or directory checksum manifest."""
     checks: list[tuple[str, Literal["md5", "sha256"]]] = []
 
     md5_sidecar = Path(f"{file_path}.md5")
@@ -171,16 +232,19 @@ def _verify_file_checksums(
         if expected:
             checks.append((expected, "md5"))
 
-    sha_sidecar = Path(f"{file_path}.sha256")
-    if sha_sidecar.is_file():
-        expected = parse_checksum_sidecar(sha_sidecar)
-        if expected:
-            checks.append((expected, "sha256"))
+    for sha_ext in (".sha256", ".sha256sum"):
+        sha_sidecar = Path(f"{file_path}{sha_ext}")
+        if sha_sidecar.is_file():
+            expected = parse_checksum_sidecar(sha_sidecar)
+            if expected:
+                checks.append((expected, "sha256"))
 
-    for key in (rel_path, file_path.name):
-        if key in manifest_digests:
-            checks.append(manifest_digests[key])
-            break
+    if rel_path in manifest_digests:
+        checks.append(manifest_digests[rel_path])
+    elif root_basename_digests is not None and file_path.name in root_basename_digests:
+        checks.append(root_basename_digests[file_path.name])
+    elif root_basename_digests is None and file_path.name in manifest_digests:
+        checks.append(manifest_digests[file_path.name])
 
     if not checks:
         return "UNCHECKED"
@@ -195,7 +259,7 @@ def ingest_clinical_folder(
     folder_path: Path | str,
     *,
     case_id: str,
-    min_chars_per_page: float = 50.0,
+    min_chars_per_page: Optional[float] = None,
     recursive: bool = True,
     extra_exclude_names: Sequence[str] = (),
     captured_at_utc: Optional[datetime] = None,
@@ -208,6 +272,7 @@ def ingest_clinical_folder(
     extra_excl = {name.lower() for name in extra_exclude_names}
     excluded_junk: list[str] = []
     manifest_digests: dict[str, tuple[str, Literal["md5", "sha256"]]] = {}
+    root_basename_digests: dict[str, tuple[str, Literal["md5", "sha256"]]] = {}
     candidate_files: list[Path] = []
 
     # Collect files deterministically in sorted order
@@ -221,7 +286,7 @@ def ingest_clinical_folder(
                     excluded_junk.append(rel)
                     continue
                 if fname.lower() in MANIFEST_FILENAMES:
-                    manifest_digests.update(parse_checksum_manifest(fpath))
+                    merge_manifest_digests(fpath, root, manifest_digests, root_basename_digests)
                     continue
                 if fpath.suffix.lower() in SIDECAR_EXTENSIONS:
                     continue
@@ -235,7 +300,7 @@ def ingest_clinical_folder(
                 excluded_junk.append(rel)
                 continue
             if fpath.name.lower() in MANIFEST_FILENAMES:
-                manifest_digests.update(parse_checksum_manifest(fpath))
+                merge_manifest_digests(fpath, root, manifest_digests, root_basename_digests)
                 continue
             if fpath.suffix.lower() in SIDECAR_EXTENSIONS:
                 continue
@@ -255,7 +320,7 @@ def ingest_clinical_folder(
     for fpath in candidate_files:
         rel = fpath.relative_to(root).as_posix()
         suffix = fpath.suffix.lower()
-        chk_status = _verify_file_checksums(fpath, rel, manifest_digests)
+        chk_status = _verify_file_checksums(fpath, rel, manifest_digests, root_basename_digests)
         if chk_status != "UNCHECKED":
             raw_archives_md5_verified[rel] = chk_status
             if chk_status == "FAIL":
@@ -300,7 +365,7 @@ def ingest_clinical_folder(
                 docs_extracted += 1
 
             elif suffix == ".json":
-                raw_text = fpath.read_text(encoding="utf-8")
+                raw_text = fpath.read_text(encoding="utf-8-sig")
                 parsed_json = json.loads(raw_text)
                 modalities_seen.add("structured_json")
                 documents.append(
