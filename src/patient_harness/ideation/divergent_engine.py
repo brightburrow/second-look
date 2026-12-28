@@ -479,6 +479,15 @@ def _parse_veto_list(payload: Mapping[str, Any], family: ModelFamily) -> list[Ar
     return entries
 
 
+def _coerce_proposal_ids(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        s = raw.strip()
+        return [s] if s else []
+    if isinstance(raw, (list, tuple, set)):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return []
+
+
 def _parse_domain_coverage(
     payload: Mapping[str, Any],
     parsed_proposals: Sequence[RawModelProposal],
@@ -498,7 +507,7 @@ def _parse_domain_coverage(
                     no_gap_rationale=v.strip() or None,
                 )
             elif isinstance(v, Mapping):
-                pids = [str(x) for x in (v.get("proposal_ids") or []) if str(x).strip()]
+                pids = _coerce_proposal_ids(v.get("proposal_ids"))
                 rat = str(v.get("no_gap_rationale") or v.get("rationale") or "").strip() or None
                 status_raw = str(v.get("status") or ("PROPOSAL_EMITTED" if pids else "NO_GAP")).strip().upper()
                 status: Literal["PROPOSAL_EMITTED", "NO_GAP"] = (
@@ -517,7 +526,7 @@ def _parse_domain_coverage(
             dom = _normalize_coverage_domain(item.get("domain_id") or item.get("domain"))
             if dom is None:
                 continue
-            pids = [str(x) for x in (item.get("proposal_ids") or []) if str(x).strip()]
+            pids = _coerce_proposal_ids(item.get("proposal_ids"))
             rat = str(item.get("no_gap_rationale") or item.get("rationale") or "").strip() or None
             status_raw = str(item.get("status") or ("PROPOSAL_EMITTED" if pids else "NO_GAP")).strip().upper()
             status = "PROPOSAL_EMITTED" if (status_raw == "PROPOSAL_EMITTED" or pids) else "NO_GAP"
@@ -719,10 +728,12 @@ def _append_hydrated_doc_sids(
     *,
     fallback_item: Optional[Mapping[str, Any]] = None,
 ) -> None:
-    clean_sids = list(dict.fromkeys(int(s) for s in sids if int(s) >= 1))
+    clean_sids = sorted({int(s) for s in sids if int(s) >= 1})
     if not doc_id or not clean_sids:
         return
-    if sentence_index is not None and sentence_index.has_document(doc_id):
+    if sentence_index is not None:
+        if not sentence_index.has_document(doc_id):
+            raise KeyError(f"Unknown doc_id '{doc_id}' not present in SentenceIndex")
         groups = [[sid] for sid in clean_sids] if _should_split_sentence_ref_ids(doc_id, clean_sids) else [clean_sids]
         for grp in groups:
             key = (doc_id, tuple(grp))
@@ -746,17 +757,22 @@ def _append_hydrated_doc_sids(
 
 
 def _hydrate_proposal_sentence_refs(
-    raw_refs: Sequence[Any],
+    raw_refs: Any,
     sentence_index: Optional[SentenceIndex],
 ) -> list[SentenceRef]:
+    if raw_refs is None:
+        return []
+    if isinstance(raw_refs, (str, bytes)) or not isinstance(raw_refs, Sequence):
+        raise TypeError(f"sentence_refs must be a list of reference items, got {type(raw_refs).__name__}")
     refs: list[SentenceRef] = []
     seen: set[tuple[str, tuple[int, ...]]] = set()
     for item in raw_refs:
         if isinstance(item, SentenceRef):
-            if sentence_index is not None and sentence_index.has_document(item.doc_id):
+            if sentence_index is not None:
                 _append_hydrated_doc_sids(refs, seen, item.doc_id, item.sentence_ids, sentence_index)
             else:
-                key = (item.doc_id, tuple(item.sentence_ids))
+                sorted_sids = sorted({int(s) for s in item.sentence_ids if int(s) >= 1})
+                key = (item.doc_id, tuple(sorted_sids))
                 if key not in seen:
                     seen.add(key)
                     refs.append(item)
@@ -773,12 +789,12 @@ def _hydrate_proposal_sentence_refs(
                     for tok in re.split(r"[,\s]+", m_bracket.group(2))
                     if (sid := _parse_sentence_id_token(tok)) is not None
                 ]
-                if doc_id and sids and sentence_index is not None and sentence_index.has_document(doc_id):
+                if doc_id and sids and sentence_index is not None:
                     _append_hydrated_doc_sids(refs, seen, doc_id, sids, sentence_index)
             elif m_colon:
                 doc_id = m_colon.group(1).strip()
                 sid = int(m_colon.group(2))
-                if doc_id and sid >= 1 and sentence_index is not None and sentence_index.has_document(doc_id):
+                if doc_id and sid >= 1 and sentence_index is not None:
                     _append_hydrated_doc_sids(refs, seen, doc_id, [sid], sentence_index)
             continue
         if isinstance(item, Mapping):
@@ -1180,8 +1196,10 @@ class DivergentIdeationEngine:
             )
             if target_channel not in {"CHANNEL_A_CLINICAL", "CHANNEL_B_FRONTIER_QUARANTINE"}:
                 target_channel = "CHANNEL_B_FRONTIER_QUARANTINE"
-            # Enforce epistemic quarantine cleanly when model mislabels TIER_3/4 into Channel A
-            if ep_tier in {EpistemicTier.TIER_3_RESEARCH_PIPELINE, EpistemicTier.TIER_4_IN_SILICO}:
+            # Enforce epistemic quarantine cleanly when model mislabels TIER_3/4 or E2_PRIOR_NEGATIVE_TRIAL outside LANE1 into Channel A
+            if ep_tier in {EpistemicTier.TIER_3_RESEARCH_PIPELINE, EpistemicTier.TIER_4_IN_SILICO} or (
+                ev_stratum == EvidenceStratum.E2_PRIOR_NEGATIVE_TRIAL and item_lane != "LANE1_SOC_AUDIT"
+            ):
                 target_channel = "CHANNEL_B_FRONTIER_QUARANTINE"
 
             # Enforce mandatory Day-1 Falsification + Numeric Kill-Switch on frontier / non-SoC proposals
@@ -1240,10 +1258,10 @@ class DivergentIdeationEngine:
             # Programmatically hydrate SentenceRefs from SentenceIndex (never trust LLM-transcribed quotes)
             try:
                 hydrated_refs = _hydrate_proposal_sentence_refs(
-                    item.get("sentence_refs") or [],
+                    item.get("sentence_refs") if "sentence_refs" in item else [],
                     self.sentence_index,
                 )
-            except KeyError as exc:
+            except (KeyError, TypeError, ValueError) as exc:
                 reason = f"Invalid [S#] reference in proposal '{item.get('title', '')}': {exc}"
                 rejected.append({"family": family.value, "index": idx, "reason": reason})
                 self._record_mistake(
@@ -1513,14 +1531,20 @@ class DivergentIdeationEngine:
                     )
                     return binding.family, tool_adapter.invoke(req)
 
+                can_use_ro_tools = bool(use_tools and binding.adapter == "agy_cli")
                 eff_binding = (
                     binding.model_copy(
                         update={
-                            "profile": AdapterProfile.SCOPED_READ_ONLY_INSPECTION,
+                            "profile": (
+                                AdapterProfile.SCOPED_READ_ONLY_INSPECTION
+                                if can_use_ro_tools
+                                else AdapterProfile.PURE_TEXT_ZERO_TOOL
+                            ),
                             "allow_python_exec": False,
+                            "stage": binding.stage or "stage4",
                         }
                     )
-                    if use_tools and hasattr(binding, "model_copy")
+                    if hasattr(binding, "model_copy")
                     else binding
                 )
                 resp = self.router.invoke_binding(
@@ -1529,7 +1553,7 @@ class DivergentIdeationEngine:
                     system_prompt=sys_prompt,
                     timeout_s=timeout_s,
                     conversation_id=None,
-                    scoped_ro_files=self.scoped_ro_files if use_tools else (),
+                    scoped_ro_files=self.scoped_ro_files if can_use_ro_tools else (),
                     interactive_human_initiated=self.interactive_human_initiated,
                     enforce_packet_cap=router_enforce_cap,
                 )

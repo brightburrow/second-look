@@ -11,7 +11,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from patient_harness.grounding.ontology_tables import resolve_hgnc_symbol
 from patient_harness.ideation.divergent_engine import ArtifactVetoEntry, RawModelProposal
 from patient_harness.ingest.lab_normalizer import load_medication_aliases
-from patient_harness.schemas.contracts import FrontierHypothesis, ModelFamily
+from patient_harness.schemas.contracts import (
+    EpistemicTier,
+    EvidenceStratum,
+    FrontierHypothesis,
+    ModelFamily,
+)
 from patient_harness.verifiers.mistake_ledger import MistakeLedger
 
 _DIAGNOSTIC_ENTITY_SYNONYMS: dict[str, str] = {
@@ -1013,7 +1018,7 @@ def canonicalize_action_dedup_key(prop: RawModelProposal) -> str:
 
     # 4. Specialty referrals (Allergy/Immunology vs Oncology Pharmacist)
     if "specialty_allergy_toxicity_referral" in cat_ids:
-        if re.search(r"\b(?:cardio|hepatolog|neurolog|genetic)\b", title, re.IGNORECASE):
+        if re.search(r"\b(?:cardio|hepatolog|neurolog|genetic)", title, re.IGNORECASE):
             return f"action:referral:{canonicalize_entity_key(title)}"
         return "action:allergy_immunology_referral"
     if "medication_reconciliation_pharmacy" in cat_ids:
@@ -1422,11 +1427,35 @@ def reconcile_hypotheses(
         slug_part = re.sub(r"[^A-Za-z0-9]+", "_", action_key).strip("_")[:24].upper()
         hyp_id = f"HYP_{idx:03d}_{slug_part}"
         merged_lanes = sorted({p.lane for p in group})
+        resolved_lane = primary.lane
+
+        # Guard cross-lane merges so a valid LANE1 (TIER_2, day1=None) + LANE4 (TIER_1, day1=None)
+        # merge preserves LANE1 exemption instead of tripping FrontierHypothesis Day-1 validation.
+        if (
+            day1_plan is None
+            and resolved_lane != "LANE1_SOC_AUDIT"
+            and epistemic_tier == EpistemicTier.TIER_2_RAW_SEQUENCING
+            and target_channel == "CHANNEL_A_CLINICAL"
+        ):
+            if any(p.lane == "LANE1_SOC_AUDIT" for p in group):
+                resolved_lane = "LANE1_SOC_AUDIT"
+            elif primary.epistemic_tier == EpistemicTier.TIER_1_CLINICAL_RECORD:
+                epistemic_tier = EpistemicTier.TIER_1_CLINICAL_RECORD
+
+        if (
+            primary.evidence_stratum == EvidenceStratum.E2_PRIOR_NEGATIVE_TRIAL
+            and target_channel == "CHANNEL_A_CLINICAL"
+            and resolved_lane != "LANE1_SOC_AUDIT"
+        ):
+            if any(p.lane == "LANE1_SOC_AUDIT" for p in group):
+                resolved_lane = "LANE1_SOC_AUDIT"
+            else:
+                target_channel = "CHANNEL_B_FRONTIER_QUARANTINE"
 
         try:
             hyp = FrontierHypothesis(
                 hypothesis_id=hyp_id,
-                lane=primary.lane,
+                lane=resolved_lane,
                 title=primary.title,
                 summary=summary,
                 epistemic_tier=epistemic_tier,
@@ -1452,14 +1481,16 @@ def reconcile_hypotheses(
         disagreement_map.append(
             {
                 "hypothesis_id": hyp_id,
-                "lane": primary.lane,
+                "lane": resolved_lane,
                 "merged_lanes": merged_lanes,
                 "merged_proposal_count": len(group),
                 "canonical_entity": action_key,
                 "consensus_status": consensus_status,
                 "proposing_model_families": [f.value for f in unique_families],
                 "stances_by_family": {
-                    p.proposing_family.value: (p.stance or "propose") for p in ranked_group
+                    fam.value: (best_by_family[fam].stance or "propose")
+                    for fam in unique_families
+                    if fam in best_by_family
                 },
                 "distinguishing_diagnostic_tests": distinguishing_tests,
                 "evidence_ids": merged_ev_ids,

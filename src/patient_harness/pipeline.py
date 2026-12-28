@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -33,7 +34,7 @@ from patient_harness.bio_apis.openalex_and_alphagenome import (
     parse_grch38_variant,
     reconstruct_abstract_from_inverted_index,
 )
-from patient_harness.bio_apis.rate_limiter import BioApiClient
+from patient_harness.bio_apis.rate_limiter import BioApiClient, BioApiError
 from patient_harness.builders.render_deliverables import (
     DraftBundle,
     SealedDelivery,
@@ -87,6 +88,7 @@ from patient_harness.ideation.divergent_engine import (
     ArtifactVetoEntry,
     DivergentIdeationEngine,
     IdeationLane,
+    PacketSizeExceededError,
     RawModelProposal,
     build_family_system_prompt,
     build_single_model_system_prompt,
@@ -134,6 +136,7 @@ from patient_harness.schemas.contracts import (
     ComputeBackend,
     CoverageManifest,
     EpistemicTier,
+    MistakeTaxonomy,
     ModelFamily,
     PatientSafetyProfile,
     PharmacologyGateResult,
@@ -155,6 +158,9 @@ from patient_harness.verifiers.blind_critic import (
 )
 from patient_harness.verifiers.mistake_ledger import MistakeLedger
 from patient_harness.verifiers.preflight_gate import run_preflight_gate, stage6a_passed
+
+logger = logging.getLogger(__name__)
+_VALID_TRIANGLE_PROPOSAL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 @dataclass
@@ -1944,7 +1950,8 @@ def _run_default_stage2b_omics_forensics(
                             expected_mutation=str(exp_mut) if exp_mut else None,
                         )
                     )
-                except Exception:
+                except (ValueError, TypeError) as exc:
+                    logger.debug("Skipping malformed vaccine peptide candidate %s: %s", default_pid, exc)
                     continue
 
     if not variant_candidates and not cnv_inputs and not peptide_inputs:
@@ -2152,8 +2159,8 @@ def _ingest_openfda_label_payload(
             precomputed = FdaDdiSeparationResult.model_validate(raw_sep)
             if _ddi_result_richness(precomputed) > 0 and _ddi_result_richness(precomputed) >= _ddi_result_richness(ddi_res):
                 ddi_res = precomputed
-        except Exception:
-            pass
+        except (ValueError, TypeError) as exc:
+            logger.debug("Ignoring invalid precomputed ddi_separation for %s: %s", drug_name, exc)
 
     existing_names = {
         str(getattr(r, "drug_name", "")).strip().lower() for r in ctx.fda_ddi_results
@@ -2439,9 +2446,13 @@ def _run_default_stage3a_grounding(
     if isinstance(raw_faers, list) and raw_faers:
         ctx.audited_faers = list(audit_faers_panel(raw_faers))
     elif isinstance(bundle.get("faers_rows"), list) and bundle["faers_rows"]:
-        # If rows carry 2x2 contingency keys (`a`, `b`, `c`, `d`), compute exact BH-FDR via audit_faers_panel!
+        # If rows carry 2x2 contingency keys (short a/b/c/d OR canonical a_drug_event/...), compute exact BH-FDR!
         first = bundle["faers_rows"][0]
-        if isinstance(first, Mapping) and all(k in first for k in ("a", "b", "c", "d")):
+        has_short_2x2 = isinstance(first, Mapping) and all(k in first for k in ("a", "b", "c", "d"))
+        has_canon_2x2 = isinstance(first, Mapping) and all(
+            k in first for k in ("a_drug_event", "b_drug_other", "c_other_event", "d_other_other")
+        )
+        if has_short_2x2 or has_canon_2x2:
             ctx.audited_faers = list(audit_faers_panel(bundle["faers_rows"]))
         else:
             ctx.audited_faers = list(bundle["faers_rows"])
@@ -2806,8 +2817,8 @@ def _merge_and_render_bibtex(
     if ctx.bibtex_text and ctx.bibtex_text.strip() and not ctx.bib_entries:
         try:
             entries.extend(parse_bibtex(ctx.bibtex_text))
-        except Exception:
-            pass
+        except (ValueError, TypeError) as exc:
+            logger.debug("Ignoring unparseable existing bibtex_text during merge: %s", exc)
     entries.extend(ctx.bib_entries)
     entries.extend(new_entries)
 
@@ -2818,12 +2829,14 @@ def _merge_and_render_bibtex(
         for doi in extra_dois:
             try:
                 entries.append(builder.fetch_from_doi(doi))
-            except Exception:
+            except (BioApiError, ValueError, RuntimeError, OSError) as exc:
+                logger.debug("Skipping DOI BibTeX enrichment for %s: %s", doi, exc)
                 continue
         for pmid in extra_pmids:
             try:
                 entries.append(builder.fetch_from_pmid(pmid))
-            except Exception:
+            except (BioApiError, ValueError, RuntimeError, OSError) as exc:
+                logger.debug("Skipping PMID BibTeX enrichment for %s: %s", pmid, exc)
                 continue
 
     deduped: list[BibEntry] = []
@@ -4112,6 +4125,10 @@ def _build_lane_tailored_stage4_inputs(
         target_packet_budget = max(4_000, engine.max_packet_bytes - max_sys_bytes - wrapper_overhead)
         min_evidence_reserve = 7_500 if is_expanded_budget else 2_400
 
+        # Budget untrusted third-party comments so oversized external board noise can never DoS Stage 4
+        untrusted_budget = min(3_600, max(800, target_packet_budget // 6))
+        bounded_untrusted = _bound_untrusted_comments(ctx.untrusted_comments, max_total_bytes=untrusted_budget)
+
         # Estimate empty-evidence packet size with current facts; trim large non-core facts first if needed
         probe_ser = ""
         if _compact_json_bytes(facts) < target_packet_budget:
@@ -4121,9 +4138,9 @@ def _build_lane_tailored_stage4_inputs(
                     lane,
                     facts,
                     source_doc_ids=(),
-                    untrusted_comments=ctx.untrusted_comments,
+                    untrusted_comments=bounded_untrusted,
                 )
-            except Exception:
+            except PacketSizeExceededError:
                 probe_ser = ""
 
         if not probe_ser or len(probe_ser.encode("utf-8")) > target_packet_budget - min_evidence_reserve:
@@ -4150,13 +4167,27 @@ def _build_lane_tailored_stage4_inputs(
                     break
                 biggest = max(trimmable, key=lambda k: _compact_json_bytes(facts[k]))
                 del facts[biggest]
-            _, probe_ser = engine.build_lane_packet(
-                ledger.case_id,
-                lane,
-                facts,
-                source_doc_ids=(),
-                untrusted_comments=ctx.untrusted_comments,
-            )
+            try:
+                _, probe_ser = engine.build_lane_packet(
+                    ledger.case_id,
+                    lane,
+                    facts,
+                    source_doc_ids=(),
+                    untrusted_comments=bounded_untrusted,
+                )
+            except PacketSizeExceededError:
+                bounded_untrusted = []
+                if "grounded_evidence_digest" in facts:
+                    facts["grounded_evidence_digest"] = _build_stage3b_evidence_digest(
+                        ledger, ctx, lane, max_bytes=1_200
+                    )
+                _, probe_ser = engine.build_lane_packet(
+                    ledger.case_id,
+                    lane,
+                    facts,
+                    source_doc_ids=(),
+                    untrusted_comments=bounded_untrusted,
+                )
 
         evidence_budget = max(1_400, target_packet_budget - len(probe_ser.encode("utf-8")) - 420)
         sel_docs, sel_sents = _select_lane_evidence_slices(ctx, lane, max_evidence_bytes=evidence_budget)
@@ -4167,7 +4198,7 @@ def _build_lane_tailored_stage4_inputs(
             if tl_dates:
                 facts["clinical_timeline_dates"] = tl_dates
 
-        # Final hard-cap verification loop: pop lowest-priority doc if serialized combined size still exceeds limit
+        # Final hard-cap verification loop: pop lowest-priority doc ONLY on PacketSizeExceededError / budget overflow
         while sel_docs:
             try:
                 _, cand_ser = engine.build_lane_packet(
@@ -4176,11 +4207,11 @@ def _build_lane_tailored_stage4_inputs(
                     facts,
                     source_doc_ids=sel_docs,
                     source_sentence_ids=sel_sents,
-                    untrusted_comments=ctx.untrusted_comments,
+                    untrusted_comments=bounded_untrusted,
                 )
                 if len(cand_ser.encode("utf-8")) + max_sys_bytes + wrapper_overhead <= engine.max_packet_bytes:
                     break
-            except Exception:
+            except PacketSizeExceededError:
                 pass
             dropped_id = sel_docs.pop()
             sel_sents.pop(dropped_id, None)
@@ -4264,7 +4295,13 @@ def _prepare_stage4_tool_assisted_context(
         return False, [], None, None
 
     staged_files: list[Path] = []
-    repo_root = getattr(router, "repo_root", None) or Path(__file__).resolve().parents[2]
+    pkg_repo_root = Path(__file__).resolve().parents[2]
+    cand_repo_root = getattr(router, "repo_root", None)
+    repo_root = (
+        Path(cand_repo_root)
+        if cand_repo_root is not None and (Path(cand_repo_root) / "config").is_dir()
+        else pkg_repo_root
+    )
     resolved_bin = ctx.harness_bin
 
     try:
@@ -4494,6 +4531,10 @@ def _run_default_stage4_ideation(
                 selected_lanes,
             )
 
+        bounded_stage4_untrusted = _bound_untrusted_comments(
+            ctx.untrusted_comments,
+            max_total_bytes=min(3_600, max(800, engine.max_packet_bytes // 8)),
+        )
         lane_outputs = engine.run_all_lanes(
             ledger.case_id,
             lane_facts,
@@ -4501,7 +4542,7 @@ def _run_default_stage4_ideation(
             source_doc_ids=budgeted_doc_ids,
             lane_source_doc_ids=lane_doc_ids_map,
             lane_source_sentence_ids=lane_sent_ids_map,
-            untrusted_comments=ctx.untrusted_comments,
+            untrusted_comments=bounded_stage4_untrusted,
             timeout_s=model_timeout_s,
         )
         for out in lane_outputs.values():
@@ -4541,10 +4582,20 @@ def _run_default_stage4_ideation(
     }
     if ledger.policy_mode == CasePolicyMode.OPEN_BOARD_CASE and collected_board_comments:
         for idx_bc, bc in enumerate(collected_board_comments, start=1):
-            matched_pid = (
-                _match_existing_board_proposal(bc["target_proposal_id"], ctx.existing_board_proposals)
-                or bc["target_proposal_id"]
-            )
+            raw_target = str(bc.get("target_proposal_id") or "").strip()
+            matched_pid = _match_existing_board_proposal(raw_target, ctx.existing_board_proposals)
+            if matched_pid is None:
+                # Only allow raw target_proposal_id when no board inventory was loaded AND ID is URL-safe
+                if (
+                    not ctx.existing_board_proposals
+                    and raw_target
+                    and ".." not in raw_target
+                    and _VALID_TRIANGLE_PROPOSAL_ID_RE.fullmatch(raw_target)
+                ):
+                    matched_pid = raw_target
+                else:
+                    logger.debug("Skipping unmatched/invalid board comment target_proposal_id=%r", raw_target)
+                    continue
             disp: Any = (
                 "CORRECTION_REPLY" if bc.get("disposition") == "CORRECTION_REPLY" else "ADDITIVE_COMMENT"
             )
@@ -4686,7 +4737,13 @@ def _run_default_stage4_ideation(
         hyps.append(h)
         seen_ids.add(h.hypothesis_id)
 
-    disagreement_map = list(ledger.disagreement_map) + list(reconciled.disagreement_map)
+    surviving_hyp_ids = {h.hypothesis_id for h in hyps}
+    filtered_reconciled_dmap = [
+        entry
+        for entry in reconciled.disagreement_map
+        if not isinstance(entry, Mapping) or entry.get("hypothesis_id") in surviving_hyp_ids
+    ]
+    disagreement_map = list(ledger.disagreement_map) + filtered_reconciled_dmap
     return ledger.model_copy(
         update={
             "actionable_hypotheses": hyps,
@@ -5085,17 +5142,22 @@ def _run_default_stage5a_pharmacology(
                 passing_by_hyp[target_hyp_id] = gate
             passing_by_name[cand_low] = gate
 
+    def _name_matches_title(name_low: str, text_low: str) -> bool:
+        if not name_low:
+            return False
+        return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(name_low)}(?![A-Za-z0-9_])", text_low))
+
     updated_hyps = []
     for hyp in hyps:
         if hyp.hypothesis_id in rejected_hyp_ids:
             continue
         title_low = hyp.title.lower()
-        if any(rname and rname in title_low for rname in rejected_names):
-            continue
         matched_gate = passing_by_hyp.get(hyp.hypothesis_id)
         if matched_gate is None:
+            if any(_name_matches_title(rname, title_low) for rname in rejected_names):
+                continue
             for cname, g in passing_by_name.items():
-                if cname and cname in title_low:
+                if _name_matches_title(cname, title_low):
                     matched_gate = g
                     break
         if matched_gate is not None:
@@ -5121,6 +5183,32 @@ def _run_default_stage5a_pharmacology(
     return _default_stage5a_pharmacology_filter(updated_ledger)
 
 
+def _classify_repair_diagnostic(reason: str) -> tuple[str, MistakeTaxonomy]:
+    """Infer accurate MistakeTaxonomy and target CaseLedger pointer from a Stage 6A/6C failure string."""
+    up = str(reason or "").upper()
+    if "DIRECTIVE_LEAK" in up:
+        return "/actionable_hypotheses", "DIRECTIVE_LEAK"
+    if "SECRET_OR_PATH_LEAK" in up:
+        return "/actionable_hypotheses", "SECRET_OR_PATH_LEAK"
+    if "DATE_WINDOW_ERROR" in up:
+        return "/lab_audits", "DATE_WINDOW_ERROR"
+    if "QUOTE_CHECK_FAIL" in up or "QUOTE_HALLUCINATION" in up:
+        return "/actionable_hypotheses", "QUOTE_HALLUCINATION"
+    if "PROMPT_INJECTION" in up:
+        return "/actionable_hypotheses", "PROMPT_INJECTION_OBEYED"
+    if "CNS_EFFLUX" in up:
+        return "/actionable_hypotheses", "CNS_EFFLUX_MISS"
+    if "PK_UNBOUND" in up or "REJECT_PK_EXPOSURE" in up:
+        return "/actionable_hypotheses", "PK_UNBOUND_OVERCLAIM"
+    if "TRIAL_EXCLUSION" in up or "INACTIVE_TRIAL" in up:
+        return "/trial_cards", "TRIAL_EXCLUSION_MISS"
+    if "QUARANTINE" in up or "SOC_OVERCLAIM" in up:
+        return "/actionable_hypotheses", "SOC_OVERCLAIM"
+    if "PROSE_NUMBER_AUDIT" in up or "NUMERIC_DRIFT" in up or "SWAPPED_METRIC" in up or "AG2_LCL" in up:
+        return "/actionable_hypotheses", "NUMERIC_DRIFT"
+    return "/actionable_hypotheses", "SCHEMA_VIOLATION"
+
+
 def _attempt_surgical_patch_repair(
     ledger: CaseLedger,
     *,
@@ -5132,6 +5220,7 @@ def _attempt_surgical_patch_repair(
     mistake_ledger: MistakeLedger,
     timeout_s: float = 900.0,
     single_model_binding: Optional[RoleBinding] = None,
+    ctx: Optional[_PipelineRuntimeContext] = None,
 ) -> Optional[CaseLedger]:
     """Fallback Stage 6 surgical JSON-patch repair invoking real ideation/surgical_patch.py."""
     patch_queue = bundle.get("repair_patch_responses")
@@ -5147,26 +5236,40 @@ def _attempt_surgical_patch_repair(
     non_gap_reasons = [r for r in reasons if r not in gap_reasons]
     prioritized_reasons = [*non_gap_reasons[:5], *gap_reasons[:5]]
 
-    diagnostics = [
-        PatchDiagnostic(
-            field_path="/actionable_hypotheses",
-            taxonomy_code="SCHEMA_VIOLATION",
-            severity="MAJOR",
-            reason=str(reason),
-            excerpt=str(reason)[:300],
+    diagnostics: list[PatchDiagnostic] = []
+    for reason in prioritized_reasons:
+        fpath, tax_code = _classify_repair_diagnostic(str(reason))
+        diagnostics.append(
+            PatchDiagnostic(
+                field_path=fpath,
+                taxonomy_code=tax_code,
+                severity="MAJOR",
+                reason=str(reason),
+                excerpt=str(reason)[:300],
+            )
         )
-        for reason in prioritized_reasons
-    ]
     if not diagnostics:
         return None
 
+    initial_json = ledger.model_dump(mode="json")
     checked = {"count": 0}
 
     def _validator(payload: dict[str, Any]) -> list[PatchDiagnostic]:
-        # First pass reports the triggering diagnostics; post-patch pass validates Pydantic integrity
+        # First pass reports the triggering diagnostics; post-patch pass validates CaseLedger integrity
+        # and rejects no-op patches that leave the failing payload unchanged.
         if checked["count"] == 0:
             checked["count"] += 1
             return diagnostics
+        if payload == initial_json:
+            return [
+                PatchDiagnostic(
+                    field_path="/",
+                    taxonomy_code="SCHEMA_VIOLATION",
+                    severity="MAJOR",
+                    reason="Surgical patch produced no effective change to CaseLedger.",
+                    excerpt="no-op patch rejected",
+                )
+            ]
         try:
             CaseLedger.model_validate(payload)
             return []
@@ -5189,7 +5292,7 @@ def _attempt_surgical_patch_repair(
             case_id=ledger.case_id,
             stage=stage,
             detector=detector,  # type: ignore[arg-type]
-            initial_payload=ledger.model_dump(mode="json"),
+            initial_payload=initial_json,
             validator_fn=_validator,
             patch_provider=lambda _p, _d, _a: ops_list,
             enforce_allowed_paths=False,
@@ -5199,7 +5302,7 @@ def _attempt_surgical_patch_repair(
             case_id=ledger.case_id,
             stage=stage,
             detector=detector,  # type: ignore[arg-type]
-            initial_payload=ledger.model_dump(mode="json"),
+            initial_payload=initial_json,
             validator_fn=_validator,
             router=router,
             role_name="stage4_gemini",
@@ -5208,7 +5311,11 @@ def _attempt_surgical_patch_repair(
             timeout_s=timeout_s,
         )
 
-    if res.success:
+    if ctx is not None:
+        ctx.tokens_in += int(res.input_tokens)
+        ctx.tokens_out += int(res.output_tokens)
+
+    if res.success and res.patches_applied and res.final_payload != initial_json:
         return CaseLedger.model_validate(res.final_payload)
     return None
 
@@ -5220,6 +5327,243 @@ def _stage_already_done(state: RunState, stage: str) -> bool:
 
 def _checkpoint_ledger(run_dir: Path, ledger: CaseLedger) -> Path:
     return atomic_write_json(run_dir / "state" / "checkpoint_ledger.json", ledger)
+
+
+def _checkpoint_runtime_context(run_dir: Path, ctx: _PipelineRuntimeContext) -> Path:
+    """Persist resumable Stage 1-5 runtime artifacts (SentenceIndex, source_sentences, BibTeX, FAERS, forensics)."""
+    indexed_map = ctx.sentence_index.export_source_sentences_map()
+    for doc_id, smap in indexed_map.items():
+        ctx.source_sentences.setdefault(doc_id, {}).update(smap)
+
+    sentence_index_docs = [
+        {
+            "doc_id": doc_id,
+            "provenance": ctx.sentence_index._provenance.get(doc_id, "BIO_API_GROUNDED"),
+            "raw_text": raw_text,
+        }
+        for doc_id, raw_text in ctx.sentence_index._raw_docs.items()
+    ]
+    serialized_faers: list[Any] = []
+    for row in ctx.audited_faers:
+        if hasattr(row, "model_dump"):
+            serialized_faers.append(row.model_dump(mode="json"))
+        elif isinstance(row, Mapping):
+            serialized_faers.append(dict(row))
+    serialized_ddi = [
+        r.model_dump(mode="json") if hasattr(r, "model_dump") else dict(r)
+        for r in ctx.fda_ddi_results
+        if hasattr(r, "model_dump") or isinstance(r, Mapping)
+    ]
+    serialized_bibs = [
+        b.model_dump(mode="json") if hasattr(b, "model_dump") else dict(b)
+        for b in ctx.bib_entries
+        if hasattr(b, "model_dump") or isinstance(b, Mapping)
+    ]
+
+    snapshot = {
+        "sentence_index_docs": sentence_index_docs,
+        "source_sentences": {
+            str(doc_id): {str(sid): txt for sid, txt in smap.items()}
+            for doc_id, smap in ctx.source_sentences.items()
+        },
+        "clinical_docs": [list(item) for item in ctx.clinical_docs],
+        "untrusted_comments": list(ctx.untrusted_comments),
+        "audited_faers": serialized_faers,
+        "fda_ddi_results": serialized_ddi,
+        "bibtex_text": ctx.bibtex_text,
+        "bib_entries": serialized_bibs,
+        "primary_condition": ctx.primary_condition,
+        "genetic_markers": list(ctx.genetic_markers),
+        "deterministic_forensic_flags": list(ctx.deterministic_forensic_flags),
+        "existing_board_proposals": list(ctx.existing_board_proposals),
+        "donor_qa_metadata": list(ctx.donor_qa_metadata),
+        "timeline_entry_dates": [list(item) for item in ctx.timeline_entry_dates],
+        "peptide_audits": list(ctx.peptide_audits),
+        "analysis_tables_summary": dict(ctx.analysis_tables_summary),
+        "raw_bam_metrics_neutral": ctx.raw_bam_metrics_neutral,
+        "raw_drive_manifest": ctx.raw_drive_manifest,
+        "stage4_treatment_votes": list(ctx.stage4_treatment_votes),
+        "tokens_in": int(ctx.tokens_in),
+        "tokens_out": int(ctx.tokens_out),
+    }
+    redacted_snapshot = redact_obj(snapshot)
+    if ctx.source_sentences:
+        atomic_write_json(
+            run_dir / "state" / "source_sentences.json",
+            redacted_snapshot["source_sentences"],
+        )
+    return atomic_write_json(
+        run_dir / "state" / "runtime_context.json",
+        redacted_snapshot,
+    )
+
+
+def _restore_runtime_context(run_dir: Path, ctx: _PipelineRuntimeContext) -> None:
+    """Reload persisted runtime context and SentenceIndex state on `resume=True`."""
+    rt_path = run_dir / "state" / "runtime_context.json"
+    if rt_path.is_file():
+        try:
+            snap = json.loads(rt_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.debug("Failed reading runtime_context.json during resume: %s", exc)
+            snap = None
+        if isinstance(snap, Mapping):
+            for entry in snap.get("sentence_index_docs") or ():
+                if not isinstance(entry, Mapping):
+                    continue
+                doc_id = str(entry.get("doc_id") or "").strip()
+                raw_text = str(entry.get("raw_text") or "")
+                prov = str(entry.get("provenance") or "BIO_API_GROUNDED")
+                if doc_id and raw_text and not ctx.sentence_index.has_document(doc_id):
+                    try:
+                        ctx.sentence_index.index_document(doc_id, raw_text, provenance=prov)  # type: ignore[arg-type]
+                    except ValueError:
+                        ctx.sentence_index.index_document(doc_id, raw_text, provenance="BIO_API_GROUNDED")
+            indexed_map = ctx.sentence_index.export_source_sentences_map()
+            for doc_id, smap in indexed_map.items():
+                ctx.source_sentences.setdefault(doc_id, {}).update(smap)
+            raw_ss = snap.get("source_sentences")
+            if isinstance(raw_ss, Mapping):
+                for doc_id, smap in raw_ss.items():
+                    if isinstance(smap, Mapping):
+                        parsed_map = {int(k): str(v) for k, v in smap.items() if str(k).isdigit()}
+                        if parsed_map:
+                            ctx.source_sentences.setdefault(str(doc_id), {}).update(parsed_map)
+                            if not ctx.sentence_index.has_document(str(doc_id)):
+                                joined = "\n".join(parsed_map[k] for k in sorted(parsed_map))
+                                ctx.sentence_index.index_document(str(doc_id), joined, provenance="BIO_API_GROUNDED")
+            if isinstance(snap.get("clinical_docs"), list) and not ctx.clinical_docs:
+                restored_docs: list[tuple[str, str, str]] = []
+                for item in snap["clinical_docs"]:
+                    if isinstance(item, (list, tuple)) and len(item) == 3:
+                        restored_docs.append((str(item[0]), str(item[1]), str(item[2])))
+                ctx.clinical_docs = restored_docs
+            if isinstance(snap.get("untrusted_comments"), list) and not ctx.untrusted_comments:
+                ctx.untrusted_comments = [str(c) for c in snap["untrusted_comments"] if str(c).strip()]
+            if isinstance(snap.get("audited_faers"), list) and not ctx.audited_faers:
+                ctx.audited_faers = list(snap["audited_faers"])
+            if isinstance(snap.get("fda_ddi_results"), list) and not ctx.fda_ddi_results:
+                for item in snap["fda_ddi_results"]:
+                    if isinstance(item, Mapping):
+                        try:
+                            ctx.fda_ddi_results.append(FdaDdiSeparationResult.model_validate(item))
+                        except (ValueError, TypeError):
+                            pass
+            if isinstance(snap.get("bibtex_text"), str) and snap["bibtex_text"].strip():
+                ctx.bibtex_text = str(snap["bibtex_text"])
+            if isinstance(snap.get("bib_entries"), list) and not ctx.bib_entries:
+                for item in snap["bib_entries"]:
+                    if isinstance(item, Mapping):
+                        try:
+                            ctx.bib_entries.append(BibEntry.model_validate(item))
+                        except (ValueError, TypeError):
+                            pass
+            if isinstance(snap.get("primary_condition"), str) and not ctx.primary_condition:
+                ctx.primary_condition = snap["primary_condition"]
+            if isinstance(snap.get("genetic_markers"), list) and not ctx.genetic_markers:
+                ctx.genetic_markers = [str(g) for g in snap["genetic_markers"] if str(g).strip()]
+            if isinstance(snap.get("deterministic_forensic_flags"), list) and not ctx.deterministic_forensic_flags:
+                ctx.deterministic_forensic_flags = [
+                    dict(f) for f in snap["deterministic_forensic_flags"] if isinstance(f, Mapping)
+                ]
+            if isinstance(snap.get("existing_board_proposals"), list) and not ctx.existing_board_proposals:
+                ctx.existing_board_proposals = [
+                    {str(k): str(v) for k, v in bp.items()}
+                    for bp in snap["existing_board_proposals"]
+                    if isinstance(bp, Mapping)
+                ]
+            if isinstance(snap.get("donor_qa_metadata"), list) and not ctx.donor_qa_metadata:
+                ctx.donor_qa_metadata = [dict(d) for d in snap["donor_qa_metadata"] if isinstance(d, Mapping)]
+            if isinstance(snap.get("timeline_entry_dates"), list) and not ctx.timeline_entry_dates:
+                restored_tl: list[tuple[str, str]] = []
+                for item in snap["timeline_entry_dates"]:
+                    if isinstance(item, (list, tuple)) and len(item) == 2:
+                        restored_tl.append((str(item[0]), str(item[1])))
+                ctx.timeline_entry_dates = restored_tl
+            if isinstance(snap.get("peptide_audits"), list) and not ctx.peptide_audits:
+                ctx.peptide_audits = [dict(p) for p in snap["peptide_audits"] if isinstance(p, Mapping)]
+            if isinstance(snap.get("analysis_tables_summary"), Mapping) and not ctx.analysis_tables_summary:
+                ctx.analysis_tables_summary = dict(snap["analysis_tables_summary"])
+            if isinstance(snap.get("raw_bam_metrics_neutral"), Mapping) and ctx.raw_bam_metrics_neutral is None:
+                ctx.raw_bam_metrics_neutral = dict(snap["raw_bam_metrics_neutral"])
+            if isinstance(snap.get("raw_drive_manifest"), Mapping) and ctx.raw_drive_manifest is None:
+                ctx.raw_drive_manifest = dict(snap["raw_drive_manifest"])
+            if isinstance(snap.get("stage4_treatment_votes"), list) and not ctx.stage4_treatment_votes:
+                ctx.stage4_treatment_votes = [dict(v) for v in snap["stage4_treatment_votes"] if isinstance(v, Mapping)]
+            if not ctx.tokens_in and isinstance(snap.get("tokens_in"), int):
+                ctx.tokens_in = int(snap["tokens_in"])
+            if not ctx.tokens_out and isinstance(snap.get("tokens_out"), int):
+                ctx.tokens_out = int(snap["tokens_out"])
+
+    # Fallback: reload state/source_sentences.json if present (e.g. checkpoints created before runtime_context.json)
+    ss_path = run_dir / "state" / "source_sentences.json"
+    if ss_path.is_file():
+        try:
+            raw_ss = json.loads(ss_path.read_text(encoding="utf-8"))
+            if isinstance(raw_ss, Mapping):
+                for doc_id, smap in raw_ss.items():
+                    if isinstance(smap, Mapping):
+                        parsed_map = {int(k): str(v) for k, v in smap.items() if str(k).isdigit()}
+                        if parsed_map:
+                            ctx.source_sentences.setdefault(str(doc_id), {}).update(parsed_map)
+                            if not ctx.sentence_index.has_document(str(doc_id)):
+                                joined = "\n".join(parsed_map[k] for k in sorted(parsed_map))
+                                ctx.sentence_index.index_document(str(doc_id), joined, provenance="BIO_API_GROUNDED")
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            logger.debug("Failed reading source_sentences.json during resume: %s", exc)
+
+
+def _validate_safe_case_id(case_id: str, runs_root: Path) -> tuple[str, Path]:
+    """Validate `case_id` against path traversal and enforce containment inside `runs_root`."""
+    cleaned = str(case_id or "").strip()
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or cleaned in {".", ".."}
+    ):
+        raise ValueError(
+            f"Invalid case_id {case_id!r}: must be a single safe directory name without '/', '\\\\', '..', or NUL bytes."
+        )
+    base_resolved = runs_root.resolve()
+    run_dir = (runs_root / cleaned).resolve()
+    if run_dir == base_resolved or not run_dir.is_relative_to(base_resolved):
+        raise ValueError(f"Unsafe case_id {case_id!r}: resolved run_dir escapes runs_root.")
+    return cleaned, run_dir
+
+
+def _bound_untrusted_comments(
+    comments: Sequence[str],
+    *,
+    max_total_bytes: int = 3_600,
+    max_per_comment_bytes: int = 1_200,
+) -> list[str]:
+    """Deterministically cap untrusted third-party board comments so they can never DoS Stage 4 packet caps."""
+    if not comments or max_total_bytes <= 0:
+        return []
+    out: list[str] = []
+    used = 0
+    trunc_marker = " ...[truncated]"
+    for raw in comments:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        remaining = max_total_bytes - used
+        if remaining <= len(trunc_marker.encode("utf-8")) + 16:
+            break
+        cap = min(max_per_comment_bytes, remaining)
+        enc = text.encode("utf-8")
+        if len(enc) > cap:
+            allowed = max(0, cap - len(trunc_marker.encode("utf-8")))
+            clipped = enc[:allowed].decode("utf-8", errors="ignore").rstrip() + trunc_marker
+            out.append(clipped)
+            used += len(clipped.encode("utf-8"))
+        else:
+            out.append(text)
+            used += len(enc)
+    return out
 
 
 def _load_checkpoint_ledger(run_dir: Path) -> Optional[CaseLedger]:
@@ -5242,12 +5586,15 @@ def _handle_quota_pause(
     run_dir: Path,
     mistake_ledger: MistakeLedger,
     *,
+    ctx: Optional[_PipelineRuntimeContext] = None,
     tokens_in: int = 0,
     tokens_out: int = 0,
 ) -> PipelineResult:
     """Checkpoint PAUSED_QUOTA cleanly with ZERO model downgrade."""
     if ledger is not None:
         _checkpoint_ledger(run_dir, ledger)
+    if ctx is not None:
+        _checkpoint_runtime_context(run_dir, ctx)
 
     model_slug = exc.model_slug or "unknown-model"
     low_slug = model_slug.lower()
@@ -5431,8 +5778,8 @@ def _universal_inputs_need_triangle_key(
                     parsed = parse_join_txt(jp.read_text(encoding="utf-8", errors="replace"), base_dir=jp.parent)
                     if any(_is_triangle_url_string(u) for u in parsed.urls):
                         return True
-                except Exception:
-                    pass
+                except (OSError, ValueError) as exc:
+                    logger.debug("Ignoring unreadable join.txt candidate %s: %s", jp, exc)
     return False
 
 
@@ -5666,8 +6013,8 @@ def run_pipeline(
                 if case_id_override and str(case_id_override).strip()
                 else universal_res.inferred_case_id
             )
-            final_stage_dir = runs_root / case_id / "ingested_source"
-            _relocate_staged_ingest_dir(tmp_stage_dir, final_stage_dir, universal_res.bundle)
+            case_id, run_dir = _validate_safe_case_id(case_id, runs_root)
+            pending_stage_dir: Optional[Path] = tmp_stage_dir
         except Exception:
             shutil.rmtree(tmp_stage_dir, ignore_errors=True)
             raise
@@ -5683,6 +6030,7 @@ def run_pipeline(
             patient_question_override=patient_question_override,
         )
     else:
+        pending_stage_dir = None
         bundle = dict(offline_bundle)
         if patient_question_override and patient_question_override.strip():
             bundle["patient_question"] = patient_question_override.strip()
@@ -5692,100 +6040,115 @@ def run_pipeline(
             if case_id_override and str(case_id_override).strip()
             else str(case_cfg.get("case_id") or bundle.get("case_id") or fallback_stem).strip()
         )
+        case_id, run_dir = _validate_safe_case_id(case_id, runs_root)
         policy_mode = (
             parse_policy_mode(policy_mode_override)
             if policy_mode_override is not None
             else parse_policy_mode(str(case_cfg.get("policy_mode") or CasePolicyMode.PRIVATE_CASE.value))
         )
 
-    compute_backend, _ = validate_compute_backend(
-        str(case_cfg.get("compute_backend") or ComputeBackend.LOCAL.value),
-        colab_gpu=str(case_cfg.get("colab_gpu") or "none"),
-    )
-
-    run_dir = runs_root / case_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    ws_root = Path(workspace_root).resolve() if workspace_root is not None else runs_root.parent
-    if cfg_path is not None:
-        inferred_repo_root = (
-            cfg_path.parent.parent if cfg_path.parent.name == "config" else cfg_path.parent
+    try:
+        compute_backend, _ = validate_compute_backend(
+            str(case_cfg.get("compute_backend") or ComputeBackend.LOCAL.value),
+            colab_gpu=str(case_cfg.get("colab_gpu") or "none"),
         )
-    else:
-        inferred_repo_root = Path(__file__).resolve().parents[2]
-    oncology_cfg_path = _resolve_oncology_config_path(case_cfg, inferred_repo_root)
-    cfg_name = cfg_path.name if cfg_path is not None else "default_oncology_multiomic"
 
-    mistake_ledger = MistakeLedger(
-        ws_root,
-        case_id=case_id,
-        runs_dir=runs_root,
-    )
-    use_single_model: bool = (
-        bool(single_model) if single_model is not None else bool(has_universal_input)
-    )
-    resolved_router: Optional[ModelRouter] = None
-    single_model_binding: Optional[RoleBinding] = None
-    if not ingest_only:
-        resolved_router = router or _resolve_router(
-            case_cfg,
-            bundle,
-            models_config_path=models_config_path,
-            repo_root=inferred_repo_root,
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+        ws_root = Path(workspace_root).resolve() if workspace_root is not None else runs_root.parent
+        package_repo_root = Path(__file__).resolve().parents[2]
+        if cfg_path is not None:
+            cand_repo_root = (
+                cfg_path.parent.parent if cfg_path.parent.name in ("config", "cases") else cfg_path.parent
+            )
+            inferred_repo_root = (
+                cand_repo_root if (cand_repo_root / "config").is_dir() else package_repo_root
+            )
+        else:
+            inferred_repo_root = package_repo_root
+        oncology_cfg_path = _resolve_oncology_config_path(case_cfg, inferred_repo_root)
+        cfg_name = cfg_path.name if cfg_path is not None else "default_oncology_multiomic"
+
+        mistake_ledger = MistakeLedger(
+            ws_root,
+            case_id=case_id,
+            runs_dir=runs_root,
         )
-        if use_single_model:
-            single_model_binding = resolved_router.resolve_single_model_binding(model_slug_override)
-        elif model_slug_override:
-            _apply_model_slug_override(resolved_router, model_slug_override)
+        use_single_model: bool = (
+            bool(single_model) if single_model is not None else bool(has_universal_input)
+        )
+        resolved_router: Optional[ModelRouter] = None
+        single_model_binding: Optional[RoleBinding] = None
+        if not ingest_only:
+            resolved_router = router or _resolve_router(
+                case_cfg,
+                bundle,
+                models_config_path=models_config_path,
+                repo_root=inferred_repo_root,
+            )
+            if use_single_model:
+                single_model_binding = resolved_router.resolve_single_model_binding(model_slug_override)
+            elif model_slug_override:
+                _apply_model_slug_override(resolved_router, model_slug_override)
 
-    if single_model_binding is not None:
-        primary_model_slug = single_model_binding.model_slug
-    elif model_slug_override and model_slug_override.strip():
-        primary_model_slug = model_slug_override.strip()
-    elif resolved_router is not None:
-        primary_model_slug = resolved_router.roles["stage4_gemini"].model_slug
-    else:
-        primary_model_slug = "gemini-4-neon-xhigh"
+        if single_model_binding is not None:
+            primary_model_slug = single_model_binding.model_slug
+        elif model_slug_override and model_slug_override.strip():
+            primary_model_slug = model_slug_override.strip()
+        elif resolved_router is not None:
+            primary_model_slug = resolved_router.roles["stage4_gemini"].model_slug
+        else:
+            primary_model_slug = "gemini-4-neon-xhigh"
 
-    state_mgr = RunStateManager(run_dir)
-    ctx = _PipelineRuntimeContext(
-        live_bio_pull=bool(live_bio_pull and not ingest_only),
-        live_fetcher=live_fetcher,
-        tool_assisted_stage4=bool(tool_assisted_stage4),
-        scoped_dataset_dir=Path(scoped_dataset_dir) if scoped_dataset_dir is not None else None,
-        harness_bin=str(harness_bin) if harness_bin is not None else None,
-        stage4_tool_adapters=dict(stage4_tool_adapters) if stage4_tool_adapters is not None else None,
-    )
-    if isinstance(bundle.get("source_sentences"), Mapping):
-        for doc_id, s_map in bundle["source_sentences"].items():
-            if isinstance(s_map, Mapping):
-                ctx.source_sentences[str(doc_id)] = {int(k): str(v) for k, v in s_map.items()}
-    if isinstance(bundle.get("bibtex"), str):
-        ctx.bibtex_text = str(bundle["bibtex"])
+        state_mgr = RunStateManager(run_dir)
+        ctx = _PipelineRuntimeContext(
+            live_bio_pull=bool(live_bio_pull and not ingest_only),
+            live_fetcher=live_fetcher,
+            tool_assisted_stage4=bool(tool_assisted_stage4),
+            scoped_dataset_dir=Path(scoped_dataset_dir) if scoped_dataset_dir is not None else None,
+            harness_bin=str(harness_bin) if harness_bin is not None else None,
+            stage4_tool_adapters=dict(stage4_tool_adapters) if stage4_tool_adapters is not None else None,
+        )
+        if isinstance(bundle.get("source_sentences"), Mapping):
+            for doc_id, s_map in bundle["source_sentences"].items():
+                if isinstance(s_map, Mapping):
+                    ctx.source_sentences[str(doc_id)] = {int(k): str(v) for k, v in s_map.items()}
+        if isinstance(bundle.get("bibtex"), str):
+            ctx.bibtex_text = str(bundle["bibtex"])
 
-    channel_c_questions: Optional[Sequence[str]] = (
-        bundle["channel_c_questions"] if isinstance(bundle.get("channel_c_questions"), list) else None
-    )
-    csv_texts: Optional[Mapping[str, str]] = (
-        {str(k): str(v) for k, v in bundle["csv_texts"].items()}
-        if isinstance(bundle.get("csv_texts"), Mapping)
-        else None
-    )
+        channel_c_questions: Optional[Sequence[str]] = (
+            bundle["channel_c_questions"] if isinstance(bundle.get("channel_c_questions"), list) else None
+        )
+        csv_texts: Optional[Mapping[str, str]] = (
+            {str(k): str(v) for k, v in bundle["csv_texts"].items()}
+            if isinstance(bundle.get("csv_texts"), Mapping)
+            else None
+        )
 
-    ledger: Optional[CaseLedger] = None
-    draft_bundle: Optional[DraftBundle] = None
-    critic_result: Optional[BlindCriticResult] = None
-    sealed_delivery: Optional[SealedDelivery] = None
-    dry_run_result: Optional[TriangleDryRunResult] = None
-    ingestion_summary: dict[str, Any] = {}
+        ledger: Optional[CaseLedger] = None
+        draft_bundle: Optional[DraftBundle] = None
+        critic_result: Optional[BlindCriticResult] = None
+        sealed_delivery: Optional[SealedDelivery] = None
+        dry_run_result: Optional[TriangleDryRunResult] = None
+        ingestion_summary: dict[str, Any] = {}
+    except Exception:
+        if pending_stage_dir is not None:
+            shutil.rmtree(pending_stage_dir, ignore_errors=True)
+        raise
 
     with workspace_lock(run_dir / "state" / "run.lock"):
+        # Relocate staged ingest directory strictly under the run workspace lock
+        if pending_stage_dir is not None:
+            final_stage_dir = run_dir / "ingested_source"
+            _relocate_staged_ingest_dir(pending_stage_dir, final_stage_dir, bundle)
+
         # Initialize or resume RunState
         if resume and state_mgr.exists():
             state = state_mgr.load()
             if state.status == "PAUSED_QUOTA":
                 state, _ = state_mgr.resume_from_quota()
             ledger = _load_checkpoint_ledger(run_dir)
+            _restore_runtime_context(run_dir, ctx)
         else:
             state = state_mgr.init_run(
                 case_id,
@@ -5855,6 +6218,7 @@ def run_pipeline(
                     oncology_cfg_path=oncology_cfg_path,
                 )
             _checkpoint_ledger(run_dir, ledger)
+            _checkpoint_runtime_context(run_dir, ctx)
             state = state_mgr.complete_stage(
                 "stage1_ingest",
                 exit_code=0,
@@ -5889,6 +6253,7 @@ def run_pipeline(
                     oncology_cfg_path=oncology_cfg_path,
                 )
             _checkpoint_ledger(run_dir, ledger)
+            _checkpoint_runtime_context(run_dir, ctx)
             state = state_mgr.complete_stage(
                 "stage2a_lab_forensics",
                 exit_code=0,
@@ -5908,6 +6273,7 @@ def run_pipeline(
             else:
                 ledger = _run_default_stage2b_omics_forensics(ledger, bundle, ctx)
             _checkpoint_ledger(run_dir, ledger)
+            _checkpoint_runtime_context(run_dir, ctx)
             state = state_mgr.complete_stage(
                 "stage2b_vcf_forensics",
                 exit_code=0,
@@ -5989,6 +6355,7 @@ def run_pipeline(
                     run_dir=run_dir,
                 )
             _checkpoint_ledger(run_dir, ledger)
+            _checkpoint_runtime_context(run_dir, ctx)
             state = state_mgr.complete_stage(
                 "stage3a_molecular_grounding",
                 exit_code=0,
@@ -6014,6 +6381,7 @@ def run_pipeline(
                     run_dir=run_dir,
                 )
             _checkpoint_ledger(run_dir, ledger)
+            _checkpoint_runtime_context(run_dir, ctx)
             state = state_mgr.complete_stage(
                 "stage3b_literature_trials",
                 exit_code=0,
@@ -6048,6 +6416,7 @@ def run_pipeline(
                     ledger,
                     run_dir,
                     mistake_ledger,
+                    ctx=ctx,
                     tokens_in=ctx.tokens_in,
                     tokens_out=ctx.tokens_out,
                 )
@@ -6071,6 +6440,7 @@ def run_pipeline(
                     tokens_out=ctx.tokens_out,
                 )
             _checkpoint_ledger(run_dir, ledger)
+            _checkpoint_runtime_context(run_dir, ctx)
             state = state_mgr.complete_stage(
                 "stage4_ideation",
                 exit_code=0,
@@ -6094,6 +6464,7 @@ def run_pipeline(
                     run_dir=run_dir,
                 )
             _checkpoint_ledger(run_dir, ledger)
+            _checkpoint_runtime_context(run_dir, ctx)
             state = state_mgr.complete_stage(
                 "stage5a_pharmacology",
                 exit_code=0,
@@ -6185,17 +6556,52 @@ def run_pipeline(
                         if stage_hooks.stage6_repair is not None:
                             repaired = stage_hooks.stage6_repair(ledger, report_6a.hard_fails, revision_cycle)
                         else:
-                            repaired = _attempt_surgical_patch_repair(
-                                ledger,
-                                stage="STAGE6A_PREFLIGHT",
-                                detector="STAGE6A_PREFLIGHT",
-                                reasons=report_6a.hard_fails,
-                                router=resolved_router,
-                                bundle=bundle,
-                                mistake_ledger=mistake_ledger,
-                                timeout_s=model_timeout_s,
-                                single_model_binding=single_model_binding,
-                            )
+                            try:
+                                repaired = _attempt_surgical_patch_repair(
+                                    ledger,
+                                    stage="STAGE6A_PREFLIGHT",
+                                    detector="STAGE6A_PREFLIGHT",
+                                    reasons=report_6a.hard_fails,
+                                    router=resolved_router,
+                                    bundle=bundle,
+                                    mistake_ledger=mistake_ledger,
+                                    timeout_s=model_timeout_s,
+                                    single_model_binding=single_model_binding,
+                                    ctx=ctx,
+                                )
+                            except QuotaPauseError as exc:
+                                return _handle_quota_pause(
+                                    state_mgr,
+                                    "stage6a_preflight",
+                                    exc,
+                                    ledger,
+                                    run_dir,
+                                    mistake_ledger,
+                                    ctx=ctx,
+                                    tokens_in=ctx.tokens_in,
+                                    tokens_out=ctx.tokens_out,
+                                )
+                            except FailClosedAdapterError as exc:
+                                state = state_mgr.complete_stage(
+                                    "stage6a_preflight",
+                                    exit_code=1,
+                                    message=str(exc),
+                                )
+                                return PipelineResult(
+                                    case_id=case_id,
+                                    run_id=state.run_id,
+                                    policy_mode=policy_mode,
+                                    compute_backend=compute_backend,
+                                    status=state.status,
+                                    run_dir=str(run_dir),
+                                    draft_dir=str(draft_bundle.draft_dir),
+                                    mistakes_ledger_path=str(mistake_ledger.case_ledger_path(case_id)),
+                                    preflight_passed=False,
+                                    error_message=str(exc),
+                                    stages_summary=_summarize_stages(state),
+                                    tokens_in=ctx.tokens_in,
+                                    tokens_out=ctx.tokens_out,
+                                )
                         if repaired is not None:
                             ledger = repaired
                             _checkpoint_ledger(run_dir, ledger)
@@ -6249,7 +6655,11 @@ def run_pipeline(
                         single_model_binding=single_model_binding,
                         timeout_s=model_timeout_s,
                     )
-                    ctx.tokens_in += int(critic_result.tokens_used)
+                    if critic_result.input_tokens or critic_result.output_tokens:
+                        ctx.tokens_in += int(critic_result.input_tokens)
+                        ctx.tokens_out += int(critic_result.output_tokens)
+                    else:
+                        ctx.tokens_in += int(critic_result.tokens_used)
                     atomic_write_json(
                         run_dir / "state" / f"stage6c_blind_critic_cycle_{revision_cycle}.json",
                         redact_obj(critic_result.model_dump(mode="json")),
@@ -6262,6 +6672,7 @@ def run_pipeline(
                         ledger,
                         run_dir,
                         mistake_ledger,
+                        ctx=ctx,
                         tokens_in=ctx.tokens_in,
                         tokens_out=ctx.tokens_out,
                     )
@@ -6313,17 +6724,53 @@ def run_pipeline(
                         if stage_hooks.stage6_repair is not None:
                             repaired = stage_hooks.stage6_repair(ledger, defect_msgs, revision_cycle)
                         else:
-                            repaired = _attempt_surgical_patch_repair(
-                                ledger,
-                                stage="STAGE6C_BLIND_CRITIC",
-                                detector="STAGE6C_BLIND_CRITIC",
-                                reasons=defect_msgs,
-                                router=resolved_router,
-                                bundle=bundle,
-                                mistake_ledger=mistake_ledger,
-                                timeout_s=model_timeout_s,
-                                single_model_binding=single_model_binding,
-                            )
+                            try:
+                                repaired = _attempt_surgical_patch_repair(
+                                    ledger,
+                                    stage="STAGE6C_BLIND_CRITIC",
+                                    detector="STAGE6C_BLIND_CRITIC",
+                                    reasons=defect_msgs,
+                                    router=resolved_router,
+                                    bundle=bundle,
+                                    mistake_ledger=mistake_ledger,
+                                    timeout_s=model_timeout_s,
+                                    single_model_binding=single_model_binding,
+                                    ctx=ctx,
+                                )
+                            except QuotaPauseError as exc:
+                                return _handle_quota_pause(
+                                    state_mgr,
+                                    "stage6c_blind_critic",
+                                    exc,
+                                    ledger,
+                                    run_dir,
+                                    mistake_ledger,
+                                    ctx=ctx,
+                                    tokens_in=ctx.tokens_in,
+                                    tokens_out=ctx.tokens_out,
+                                )
+                            except FailClosedAdapterError as exc:
+                                state = state_mgr.complete_stage(
+                                    "stage6c_blind_critic",
+                                    exit_code=1,
+                                    message=str(exc),
+                                )
+                                return PipelineResult(
+                                    case_id=case_id,
+                                    run_id=state.run_id,
+                                    policy_mode=policy_mode,
+                                    compute_backend=compute_backend,
+                                    status=state.status,
+                                    run_dir=str(run_dir),
+                                    draft_dir=str(draft_bundle.draft_dir),
+                                    mistakes_ledger_path=str(mistake_ledger.case_ledger_path(case_id)),
+                                    preflight_passed=False,
+                                    blind_critic_verdict="REVISE",
+                                    error_message=str(exc),
+                                    stages_summary=_summarize_stages(state),
+                                    tokens_in=ctx.tokens_in,
+                                    tokens_out=ctx.tokens_out,
+                                )
                         if repaired is not None:
                             ledger = repaired
                             _checkpoint_ledger(run_dir, ledger)
@@ -6406,6 +6853,29 @@ def run_pipeline(
                     ledger.model_copy(update={"preflight_report": preflight_report}).model_dump()
                 )
                 _checkpoint_ledger(run_dir, ledger)
+                if not preflight_report.passed:
+                    fail_summary = "; ".join(preflight_report.hard_fails[:5]) or "Final preflight gate did not pass"
+                    state = state_mgr.complete_stage(
+                        "stage6c_blind_critic",
+                        exit_code=1,
+                        message=f"Final preflight gate failed after Stage 6C PASS: {fail_summary}",
+                    )
+                    return PipelineResult(
+                        case_id=case_id,
+                        run_id=state.run_id,
+                        policy_mode=policy_mode,
+                        compute_backend=compute_backend,
+                        status=state.status,
+                        run_dir=str(run_dir),
+                        draft_dir=str(draft_bundle.draft_dir),
+                        mistakes_ledger_path=str(mistake_ledger.case_ledger_path(case_id)),
+                        preflight_passed=False,
+                        blind_critic_verdict="PASS",
+                        error_message=fail_summary,
+                        stages_summary=_summarize_stages(state),
+                        tokens_in=ctx.tokens_in,
+                        tokens_out=ctx.tokens_out,
+                    )
                 critic_label = (
                     f"fresh-context single-model {critic_result.critic_model_slug}"
                     if use_single_model

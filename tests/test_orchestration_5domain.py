@@ -1237,7 +1237,15 @@ def test_pipeline_major2_stage6c_check7_coverage_gaps_preserved_past_5_defects_a
 
         def invoke(self, request: ModelRequest) -> ModelResponse:
             seen_prompts.append(request.prompt)
-            payload = {"patches": [{"op": "replace", "path": "/patient_question", "value": ledger.patient_question}]}
+            payload = {
+                "patches": [
+                    {
+                        "op": "replace",
+                        "path": "/patient_question",
+                        "value": f"{ledger.patient_question} (vaccine safety reviewed)",
+                    }
+                ]
+            }
             return ModelResponse(
                 text=json.dumps(payload),
                 structured_output=payload,

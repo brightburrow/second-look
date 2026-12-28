@@ -60,6 +60,9 @@ class PatchRepairResult(BaseModel):
     remaining_diagnostics: list[PatchDiagnostic] = Field(default_factory=list)
     recorded_events: list[MistakeEvent] = Field(default_factory=list)
     escalate_human: bool = False
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
 
 
 def _parse_path_tokens(path: str) -> list[str]:
@@ -205,10 +208,13 @@ def _compact_value_for_repair(value: Any, *, max_chars: int = 3500) -> Any:
             else:
                 compact_items.append(str(item)[:180])
         c_ser = json.dumps(compact_items, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        while len(c_ser) > max_chars and len(compact_items) > 1:
+            compact_items = compact_items[: max(1, len(compact_items) // 2)]
+            c_ser = json.dumps(compact_items, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         if len(c_ser) <= max_chars:
             return compact_items
-        return compact_items[: max(1, len(compact_items) // 2)]
-    return ser[: max_chars - 16] + "...[truncated]"
+        return c_ser[: max(0, max_chars - 16)] + "...[truncated]"
+    return ser[: max(0, max_chars - 16)] + "...[truncated]"
 
 
 def build_surgical_repair_prompt(
@@ -305,16 +311,29 @@ class SurgicalPatchEngine:
             raise ValueError("Either patch_provider or router must be supplied to repair_payload")
 
         applied_all: list[JsonPatchOp] = []
-        repeat_events_raw: list[dict[str, Any]] = []
+        repeat_events_by_attempt: dict[int, list[dict[str, Any]]] = {}
+        attempt_tokens: dict[int, int] = {}
         tokens_spent = 0
+        input_tokens_spent = 0
+        output_tokens_spent = 0
         current_diags = turn1_diagnostics
         attempts_used = 0
-        if binding is not None:
-            fam_str = binding.family.value
-            model_slug = binding.model_slug
+
+        resolved_binding: Optional[RoleBinding] = binding
+        if resolved_binding is None and router is not None:
+            roles_map = getattr(router, "roles", None)
+            if isinstance(roles_map, Mapping) and role_name in roles_map:
+                cand_b = roles_map[role_name]
+                if isinstance(cand_b, RoleBinding) or hasattr(cand_b, "model_slug"):
+                    resolved_binding = cand_b
+
+        valid_adapters = {"agy_cli", "kimi_code_cli", "kimi_platform_api", "deterministic_code"}
+        if resolved_binding is not None:
+            fam_str = resolved_binding.family.value
+            model_slug = resolved_binding.model_slug
             adapter = (
-                binding.adapter
-                if binding.adapter in {"agy_cli", "kimi_code_cli", "kimi_platform_api", "deterministic_code"}
+                resolved_binding.adapter
+                if resolved_binding.adapter in valid_adapters
                 else adapter
             )  # type: ignore[assignment]
         else:
@@ -323,33 +342,50 @@ class SurgicalPatchEngine:
         for attempt in range(1, self.max_attempts + 1):
             attempts_used = attempt
             allowed = [d.field_path for d in current_diags] if enforce_allowed_paths else None
+            this_attempt_tokens = 0
 
             if patch_provider is not None:
                 raw_patches = list(patch_provider(current, current_diags, attempt))
             else:
                 assert router is not None
                 prompt = build_surgical_repair_prompt(current, current_diags)
-                if binding is not None:
+                if resolved_binding is not None and hasattr(router, "invoke_binding"):
+                    safe_binding = (
+                        resolved_binding.model_copy(
+                            update={"stage": "stage6_repair", "allow_python_exec": False}
+                        )
+                        if hasattr(resolved_binding, "model_copy")
+                        else resolved_binding
+                    )
                     resp = router.invoke_binding(
-                        binding.model_copy(update={"stage": "stage6_repair", "allow_python_exec": False}),
+                        safe_binding,
                         prompt,
                         timeout_s=timeout_s,
                     )
                 else:
                     resp = router.invoke_role(role_name, prompt, timeout_s=timeout_s)
-                tokens_spent += resp.usage.total_tokens
+                this_attempt_tokens = int(resp.usage.total_tokens)
+                tokens_spent += this_attempt_tokens
+                input_tokens_spent += int(resp.usage.input_tokens)
+                output_tokens_spent += int(resp.usage.output_tokens)
                 parsed = resp.structured_output or extract_json_from_text(resp.text) or {}
                 raw_patches = parsed.get("patches", []) if isinstance(parsed, Mapping) else []
+
+            attempt_tokens[attempt] = this_attempt_tokens
 
             try:
                 parsed_ops = [
                     p if isinstance(p, JsonPatchOp) else JsonPatchOp.model_validate(p)
                     for p in raw_patches
                 ]
+                if not parsed_ops:
+                    raise PatchApplicationError(
+                        "Surgical patch response contained zero patch operations (empty or unparseable JSON)"
+                    )
                 current = apply_json_patches(current, parsed_ops, allowed_paths=allowed)
                 applied_all.extend(parsed_ops)
             except Exception as exc:
-                repeat_events_raw.append(
+                repeat_events_by_attempt.setdefault(attempt, []).append(
                     {
                         "event_id": f"sp_{uuid.uuid4().hex[:12]}",
                         "case_id": case_id,
@@ -365,7 +401,7 @@ class SurgicalPatchEngine:
                         "verifier_reason": f"Surgical patch attempt {attempt} failed to apply: {exc}",
                         "input_packet_path": input_packet_path,
                         "bad_output_excerpt": str(raw_patches)[:1000],
-                        "tokens_wasted": tokens_spent,
+                        "tokens_wasted": 0,
                     }
                 )
                 continue
@@ -376,7 +412,7 @@ class SurgicalPatchEngine:
 
             # Log repeat failure on turn >= 2
             for diag in current_diags:
-                repeat_events_raw.append(
+                repeat_events_by_attempt.setdefault(attempt, []).append(
                     {
                         "event_id": f"sp_{uuid.uuid4().hex[:12]}",
                         "case_id": case_id,
@@ -392,15 +428,25 @@ class SurgicalPatchEngine:
                         "verifier_reason": f"Post-patch attempt {attempt}: {diag.reason}",
                         "input_packet_path": input_packet_path,
                         "bad_output_excerpt": (diag.excerpt or str(_get_at_path(current, diag.field_path)))[:1000],
-                        "tokens_wasted": tokens_spent,
+                        "tokens_wasted": 0,
                     }
                 )
 
         rescued = len(current_diags) == 0
 
-        # Record turn-1 native MistakeEvent(s) with accurate rescued_by_harness=True/False
+        def _split_tokens(total: int, count: int) -> list[int]:
+            if count <= 0:
+                return []
+            if total <= 0:
+                return [0] * count
+            base, rem = divmod(total, count)
+            return [base + (1 if i < rem else 0) for i in range(count)]
+
+        # Distribute tokens without N-fold inflation:
+        # Turn-1 diagnostics caused attempt 1; attempt k repeat events caused attempt k+1.
+        t1_alloc = _split_tokens(attempt_tokens.get(1, 0), len(turn1_diagnostics))
         recorded_events: list[MistakeEvent] = []
-        for diag in turn1_diagnostics:
+        for idx, diag in enumerate(turn1_diagnostics):
             ev_dict: dict[str, Any] = {
                 "event_id": f"t1_{uuid.uuid4().hex[:12]}",
                 "case_id": case_id,
@@ -416,19 +462,24 @@ class SurgicalPatchEngine:
                 "verifier_reason": diag.reason,
                 "input_packet_path": input_packet_path,
                 "bad_output_excerpt": (diag.excerpt or str(_get_at_path(initial_payload, diag.field_path)))[:1000],
-                "tokens_wasted": tokens_spent,
+                "tokens_wasted": t1_alloc[idx],
             }
             if self.mistake_ledger is not None:
                 recorded_events.append(self.mistake_ledger.record(ev_dict))
             else:
                 recorded_events.append(MistakeEvent.model_validate(ev_dict))
 
-        for rep in repeat_events_raw:
-            rep["rescued_by_harness"] = rescued
-            if self.mistake_ledger is not None:
-                recorded_events.append(self.mistake_ledger.record(rep))
-            else:
-                recorded_events.append(MistakeEvent.model_validate(rep))
+        for att_num in sorted(repeat_events_by_attempt):
+            reps = repeat_events_by_attempt[att_num]
+            next_tok = attempt_tokens.get(att_num + 1, 0)
+            rep_alloc = _split_tokens(next_tok, len(reps))
+            for idx, rep in enumerate(reps):
+                rep["rescued_by_harness"] = rescued
+                rep["tokens_wasted"] = rep_alloc[idx]
+                if self.mistake_ledger is not None:
+                    recorded_events.append(self.mistake_ledger.record(rep))
+                else:
+                    recorded_events.append(MistakeEvent.model_validate(rep))
 
         return PatchRepairResult(
             success=rescued,
@@ -439,4 +490,7 @@ class SurgicalPatchEngine:
             remaining_diagnostics=current_diags,
             recorded_events=recorded_events,
             escalate_human=not rescued,
+            input_tokens=input_tokens_spent,
+            output_tokens=output_tokens_spent,
+            total_tokens=tokens_spent,
         )

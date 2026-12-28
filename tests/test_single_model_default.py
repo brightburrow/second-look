@@ -745,7 +745,7 @@ def test_end_to_end_single_model_local_folder_stages_0_to_7_sealed_deliverables(
         "agy_cli",
         (ModelFamily.GEMINI, ModelFamily.CLAUDE),
         [
-            _stage4_soc_payload("clinic_note_md"),
+            _stage4_soc_payload("doc_001_clinic_note"),
             _empty_stage4_payload(),
             _empty_stage4_payload(),
             _empty_stage4_payload(),

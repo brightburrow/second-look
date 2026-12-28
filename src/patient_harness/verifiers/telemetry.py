@@ -202,8 +202,12 @@ def compute_attribution_metrics(
     per_model: dict[str, dict[str, Any]] = {}
     arms: list[dict[str, Any]] = []
 
-    for model_slug in sorted(events_by_model):
-        m_events = events_by_model[model_slug]
+    all_model_slugs = set(events_by_model.keys())
+    if runs_by_model is not None:
+        all_model_slugs.update(runs_by_model.keys())
+
+    for model_slug in sorted(all_model_slugs):
+        m_events = events_by_model.get(model_slug, [])
         m_runs = (
             runs_by_model[model_slug]
             if runs_by_model is not None and model_slug in runs_by_model

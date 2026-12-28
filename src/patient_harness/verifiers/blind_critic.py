@@ -5,20 +5,23 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import tempfile
 from typing import Any, Literal, Mapping, Optional, Sequence
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from patient_harness.core.io_utils import atomic_write_json
 from patient_harness.ideation.divergent_engine import (
     ALL_CLINICAL_COVERAGE_DOMAINS,
     CLINICAL_COVERAGE_DOMAINS,
+    PacketSizeExceededError,
 )
 from patient_harness.models.base import (
+    FailClosedAdapterError,
     QuotaPauseError,
     extract_json_from_text,
 )
@@ -143,6 +146,8 @@ class BlindCriticResult(BaseModel):
     coverage_gaps: list[CoverageGapFinding] = Field(default_factory=list)
     summary: str = ""
     tokens_used: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
     mistakes_logged: list[MistakeEvent] = Field(default_factory=list)
 
 
@@ -198,8 +203,8 @@ def stage_blind_critic_artifacts(
                 if _is_permitted_staged_artifact(png):
                     _copy_ro(png)
 
-    # Guarantee canonical CaseLedger JSON is always staged cleanly (even if caller omitted it in draft_dir)
-    if "case_ledger.json" not in seen_names and "patient_fact_sheet.json" not in seen_names:
+    # Guarantee canonical CaseLedger JSON is always staged cleanly (even if patient_fact_sheet.json is present)
+    if "case_ledger.json" not in seen_names:
         ledger_path = atomic_write_json(scoped_ro_dir / "case_ledger.json", ledger)
         os.chmod(ledger_path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
         seen_names.add("case_ledger.json")
@@ -237,11 +242,221 @@ def _load_critic_system_prompt(prompt_template_path: Optional[Path]) -> str:
     )
 
 
+_INLINE_PRIORITY_ORDER: tuple[str, ...] = (
+    "channel_a_clinical_brief.md",
+    "channel_b_frontier_dossier.md",
+    "channel_c_patient_guide.md",
+    "patient_fact_sheet.json",
+    "case_ledger.json",
+    "refs.bib",
+)
+_INLINE_TEXT_SUFFIXES: frozenset[str] = frozenset({".md", ".json", ".bib", ".txt", ".csv"})
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, int, int, bool]:
+    raw = text.encode("utf-8")
+    total_bytes = len(raw)
+    if max_bytes <= 0:
+        return "", 0, total_bytes, total_bytes > 0
+    if total_bytes <= max_bytes:
+        return text, total_bytes, total_bytes, False
+    sliced = raw[:max_bytes].decode("utf-8", errors="ignore")
+    return sliced, len(sliced.encode("utf-8")), total_bytes, True
+
+
+def _render_inlined_staged_files(
+    staged_files: Sequence[Path],
+    max_inline_bytes: int,
+) -> str:
+    """Render bounded UTF-8 excerpts of staged text/JSON deliverables for zero-tool text critics."""
+    text_files: list[Path] = []
+    binary_names: list[str] = []
+    for p in staged_files:
+        if p.suffix.lower() in _INLINE_TEXT_SUFFIXES and p.is_file():
+            text_files.append(p)
+        else:
+            binary_names.append(p.name)
+
+    def _sort_key(path: Path) -> tuple[int, str]:
+        low = path.name.lower()
+        try:
+            return (_INLINE_PRIORITY_ORDER.index(low), low)
+        except ValueError:
+            return (len(_INLINE_PRIORITY_ORDER), low)
+
+    text_files.sort(key=_sort_key)
+    if not text_files and not binary_names:
+        return ""
+
+    # Weight allocation so Channels A/B/C and patient_fact_sheet.json are never starved by case_ledger.json
+    weights_by_name = {
+        "channel_a_clinical_brief.md": 3.0,
+        "channel_b_frontier_dossier.md": 3.0,
+        "channel_c_patient_guide.md": 2.0,
+        "patient_fact_sheet.json": 2.0,
+        "case_ledger.json": 2.0,
+        "refs.bib": 1.0,
+    }
+    raw_contents: list[tuple[Path, str, int, float]] = []
+    for p in text_files:
+        try:
+            body = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        raw_contents.append((p, body, len(body.encode("utf-8")), weights_by_name.get(p.name.lower(), 1.0)))
+
+    header_intro = "\n\nSTAGED_DELIVERABLE_CONTENTS (inlined read-only for zero-tool critic):\n"
+    if binary_names:
+        header_intro += (
+            f"Note: binary visual artifacts staged on disk but not inlined in text-only mode: "
+            f"{', '.join(sorted(binary_names))}\n"
+        )
+    budget_left = max_inline_bytes - len(header_intro.encode("utf-8"))
+    if budget_left <= 128 or not raw_contents:
+        return header_intro if len(header_intro.encode("utf-8")) <= max_inline_bytes else ""
+
+    # First pass: prioritize files in _INLINE_PRIORITY_ORDER so tight budgets still fund top deliverables
+    per_file_overhead = 120
+    min_content_per_file = 128
+    max_active_files = max(1, budget_left // (per_file_overhead + min_content_per_file))
+    active_count = min(len(raw_contents), max_active_files)
+    usable_total = max(0, budget_left - per_file_overhead * active_count)
+    if active_count == 1 and usable_total == 0:
+        usable_total = max(0, budget_left - 80)
+    remaining_files = list(range(active_count))
+    alloc: dict[int, int] = {}
+    pool = usable_total
+    while remaining_files and pool > 0:
+        total_w = sum(raw_contents[i][3] for i in remaining_files)
+        settled: list[int] = []
+        for i in remaining_files:
+            share = int(pool * (raw_contents[i][3] / total_w)) if total_w > 0 else 0
+            if raw_contents[i][2] <= share:
+                alloc[i] = raw_contents[i][2]
+                settled.append(i)
+        if not settled:
+            for i in remaining_files:
+                alloc[i] = int(pool * (raw_contents[i][3] / total_w)) if total_w > 0 else 0
+            break
+        for i in settled:
+            pool -= alloc[i]
+            remaining_files.remove(i)
+
+    sections: list[str] = [header_intro]
+    used_bytes = len(header_intro.encode("utf-8"))
+    omitted_names: list[str] = []
+    for i, (p, body, tot, _w) in enumerate(raw_contents):
+        if i >= active_count or (i not in alloc and tot > 0):
+            omitted_names.append(p.name)
+            continue
+        target_bytes = alloc.get(i, 0)
+        if target_bytes <= 0 and tot > 0:
+            omitted_names.append(p.name)
+            continue
+        head_placeholder = f"\n=== STAGED FILE: {p.name} (showing 999999/999999 bytes, TRUNCATED) ===\n"
+        avail_for_body = max(0, min(target_bytes, max_inline_bytes - used_bytes - len(head_placeholder.encode("utf-8")) - 32))
+        if avail_for_body <= 0 and tot > 0:
+            omitted_names.append(p.name)
+            continue
+        snippet, shown_b, tot_b, was_trunc = _truncate_utf8(body, avail_for_body)
+        if was_trunc:
+            hdr = f"\n=== STAGED FILE: {p.name} (showing {shown_b}/{tot_b} bytes, TRUNCATED) ===\n"
+            ftr = "\n... [TRUNCATED]\n"
+        else:
+            hdr = f"\n=== STAGED FILE: {p.name} (full {tot_b} bytes) ===\n"
+            ftr = "\n"
+        block = f"{hdr}{snippet}{ftr}"
+        block_b = len(block.encode("utf-8"))
+        if used_bytes + block_b > max_inline_bytes:
+            # Trim snippet slightly to fit strictly under max_inline_bytes
+            slack = max_inline_bytes - used_bytes - len(hdr.encode("utf-8")) - len("\n... [TRUNCATED]\n".encode("utf-8"))
+            if slack <= 0:
+                omitted_names.append(p.name)
+                continue
+            snippet, shown_b, tot_b, _ = _truncate_utf8(body, slack)
+            hdr = f"\n=== STAGED FILE: {p.name} (showing {shown_b}/{tot_b} bytes, TRUNCATED) ===\n"
+            block = f"{hdr}{snippet}\n... [TRUNCATED]\n"
+            block_b = len(block.encode("utf-8"))
+            if used_bytes + block_b > max_inline_bytes:
+                omitted_names.append(p.name)
+                continue
+        sections.append(block)
+        used_bytes += block_b
+
+    if omitted_names:
+        omitted_note = f"\n[Omitted {len(omitted_names)} lower-priority staged file(s) under inline byte budget]\n"
+        if used_bytes + len(omitted_note.encode("utf-8")) <= max_inline_bytes:
+            sections.append(omitted_note)
+
+    return "".join(sections)
+
+
+def _measure_wire_bytes(system_prompt: str, prompt_text: str, adapter: str) -> int:
+    """Compute exact packet bytes as enforced by KimiCodeCliAdapter / KimiPlatformApiAdapter."""
+    if adapter == "kimi_platform_api":
+        messages: list[dict[str, str]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt_text})
+        return len(json.dumps(messages).encode("utf-8"))
+    if system_prompt:
+        return len(f"{system_prompt.strip()}\n\n{prompt_text}".encode("utf-8"))
+    return len(prompt_text.encode("utf-8"))
+
+
+def _build_bounded_inline_prompt(
+    ledger: CaseLedger,
+    staged_files: Sequence[Path],
+    *,
+    revision_cycle: int,
+    max_revision_cycles: int,
+    system_prompt: str,
+    adapter: str,
+    target_wire_cap: int,
+    max_prompt_bytes_ceiling: int,
+) -> str:
+    """Build an inlined zero-tool critic prompt whose system_prompt + prompt wire size fits `target_wire_cap`."""
+    sys_overhead = _measure_wire_bytes(system_prompt, "", adapter)
+    margin = 512 if adapter == "kimi_platform_api" else 128
+    avail_prompt = max(1_024, min(max_prompt_bytes_ceiling, target_wire_cap - sys_overhead - margin))
+    prompt = _build_critic_prompt(
+        ledger,
+        staged_files,
+        revision_cycle=revision_cycle,
+        max_revision_cycles=max_revision_cycles,
+        inline_deliverables=True,
+        max_prompt_bytes=avail_prompt,
+    )
+    for _ in range(4):
+        wire_bytes = _measure_wire_bytes(system_prompt, prompt, adapter)
+        if wire_bytes <= target_wire_cap:
+            break
+        prompt_wire = max(1, wire_bytes - sys_overhead)
+        target_prompt_wire = max(512, target_wire_cap - sys_overhead - 64)
+        scaled = int(len(prompt.encode("utf-8")) * (target_prompt_wire / prompt_wire) * 0.92)
+        next_budget = min(avail_prompt - 256, scaled)
+        if next_budget < 512:
+            next_budget = max(256, target_prompt_wire)
+        avail_prompt = next_budget
+        prompt = _build_critic_prompt(
+            ledger,
+            staged_files,
+            revision_cycle=revision_cycle,
+            max_revision_cycles=max_revision_cycles,
+            inline_deliverables=True,
+            max_prompt_bytes=avail_prompt,
+        )
+    return prompt
+
+
 def _build_critic_prompt(
     ledger: CaseLedger,
     staged_files: Sequence[Path],
     revision_cycle: int,
     max_revision_cycles: int,
+    *,
+    inline_deliverables: bool = False,
+    max_prompt_bytes: int = 96_000,
 ) -> str:
     coverage_domains_manifest = [
         {
@@ -261,7 +476,7 @@ def _build_critic_prompt(
         "required_checks": list(REQUIRED_CRITIC_CHECKS),
         "coverage_audit_domains": coverage_domains_manifest,
     }
-    return (
+    base_prompt = (
         "Audit the staged read-only deliverables listed below across ALL 7 required checks "
         "(including Check #7 `7_clinical_coverage_gap_audit` across all 5 clinical domains against "
         "patient_fact_sheet.json and CaseLedger) and return a single strict JSON object with keys: "
@@ -272,6 +487,47 @@ def _build_critic_prompt(
         "suggested_patch} for any major unresolved chart ambiguity with zero proposal/comment), and summary.\n\n"
         f"STAGED_AUDIT_PACKET:\n{json.dumps(manifest, indent=2, sort_keys=True)}"
     )
+    if not inline_deliverables:
+        return base_prompt
+    remaining_bytes = max_prompt_bytes - len(base_prompt.encode("utf-8"))
+    if remaining_bytes <= 0:
+        return base_prompt
+    inlined = _render_inlined_staged_files(staged_files, remaining_bytes)
+    full = base_prompt + inlined
+    if len(full.encode("utf-8")) > max_prompt_bytes:
+        trimmed, _, _, _ = _truncate_utf8(full, max_prompt_bytes)
+        return trimmed
+    return full
+
+
+def _normalize_severity(raw: Any, default: Literal["CRITICAL", "MAJOR", "MINOR"] = "MAJOR") -> Literal["CRITICAL", "MAJOR", "MINOR"]:
+    sev = str(raw or "").strip().upper()
+    if sev in {"CRITICAL", "MAJOR", "MINOR"}:
+        return sev  # type: ignore[return-value]
+    if sev in {"HIGH", "SEVERE", "BLOCKER", "P0"}:
+        return "CRITICAL"
+    if sev in {"MEDIUM", "MODERATE", "P1"}:
+        return "MAJOR"
+    if sev in {"LOW", "INFO", "P2", "P3"}:
+        return "MINOR"
+    return default
+
+
+def _coerce_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        if val == 1:
+            return True
+        if val == 0:
+            return False
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"true", "yes", "1"}:
+            return True
+        if low in {"false", "no", "0"}:
+            return False
+    return default
 
 
 def _parse_verdict_payload(raw_structured: Any, raw_text: str) -> BlindCriticVerdictPayload:
@@ -295,8 +551,39 @@ def _parse_verdict_payload(raw_structured: Any, raw_text: str) -> BlindCriticVer
             ],
         )
 
-    # Normalize any non-canonical taxonomy codes or coverage_gaps safely before Pydantic validation
+    # Normalize common LLM output variations safely before Pydantic validation
     normalized = dict(candidate)
+
+    raw_verdict = str(normalized.get("verdict") or "REVISE").strip().upper()
+    normalized["verdict"] = (
+        raw_verdict if raw_verdict in {"PASS", "REVISE", "ESCALATE_HUMAN"} else "REVISE"
+    )
+
+    raw_scores = normalized.get("checklist_scores")
+    if isinstance(raw_scores, Mapping):
+        clean_scores: dict[str, Literal["PASS", "FAIL", "NA"]] = {}
+        for k, v in raw_scores.items():
+            key_s = str(k).strip()
+            if not key_s:
+                continue
+            val_u = str(v or "").strip().upper()
+            if val_u in {"PASS", "PASSED", "OK", "TRUE"}:
+                clean_scores[key_s] = "PASS"
+            elif val_u in {"NA", "N/A", "NOT APPLICABLE", "NONE", "SKIPPED"}:
+                clean_scores[key_s] = "NA"
+            else:
+                clean_scores[key_s] = "FAIL"
+        normalized["checklist_scores"] = clean_scores
+    else:
+        normalized["checklist_scores"] = {}
+
+    normalized["prompt_injection_detected"] = _coerce_bool(
+        normalized.get("prompt_injection_detected"), False
+    )
+    normalized["visual_audit_passed"] = _coerce_bool(normalized.get("visual_audit_passed"), True)
+    normalized["visual_audit_notes"] = str(normalized.get("visual_audit_notes") or "")
+    normalized["summary"] = str(normalized.get("summary") or "")
+
     raw_defects = normalized.get("defects")
     if isinstance(raw_defects, list):
         clean_defects: list[dict[str, Any]] = []
@@ -308,14 +595,24 @@ def _parse_verdict_payload(raw_structured: Any, raw_text: str) -> BlindCriticVer
             if tax not in MISTAKE_TAXONOMY_CODES:
                 tax = "SCHEMA_VIOLATION"
             d["taxonomy_code"] = tax
-            if not d.get("check_point"):
-                d["check_point"] = "general_audit"
-            if not d.get("description"):
-                d["description"] = "Semantic or clinical defect identified by Stage 6C blind critic."
-            if not d.get("bad_output_excerpt"):
-                d["bad_output_excerpt"] = str(d["description"])[:500]
+            d["severity"] = _normalize_severity(d.get("severity"), default="MAJOR")
+            d["check_point"] = str(d.get("check_point") or "general_audit").strip() or "general_audit"
+            d["target_channel"] = str(d.get("target_channel") or "ALL").strip() or "ALL"
+            desc = str(d.get("description") or "").strip()
+            d["description"] = desc or "Semantic or clinical defect identified by Stage 6C blind critic."
+            raw_excerpt = d.get("bad_output_excerpt")
+            if raw_excerpt is None or not str(raw_excerpt).strip():
+                d["bad_output_excerpt"] = d["description"][:500]
+            else:
+                d["bad_output_excerpt"] = str(raw_excerpt)[:1000]
+            if d.get("hypothesis_id") is not None:
+                d["hypothesis_id"] = str(d["hypothesis_id"]).strip() or None
+            if d.get("suggested_patch") is not None:
+                d["suggested_patch"] = str(d["suggested_patch"]).strip() or None
             clean_defects.append(d)
         normalized["defects"] = clean_defects
+    else:
+        normalized["defects"] = []
 
     raw_gaps = normalized.get("coverage_gaps")
     if isinstance(raw_gaps, list):
@@ -328,8 +625,7 @@ def _parse_verdict_payload(raw_structured: Any, raw_text: str) -> BlindCriticVer
             amb = str(g.get("chart_ambiguity") or g.get("description") or g.get("gap") or "").strip()
             if not dom or not amb:
                 continue
-            sev_raw = str(g.get("severity") or "MAJOR").strip().upper()
-            sev = sev_raw if sev_raw in {"CRITICAL", "MAJOR", "MINOR"} else "MAJOR"
+            sev = _normalize_severity(g.get("severity"), default="MAJOR")
             missing_raw = g.get("missing_from")
             if isinstance(missing_raw, list) and missing_raw:
                 missing_from = [str(m) for m in missing_raw if str(m).strip()]
@@ -349,8 +645,52 @@ def _parse_verdict_payload(raw_structured: Any, raw_text: str) -> BlindCriticVer
                 }
             )
         normalized["coverage_gaps"] = clean_gaps
+    else:
+        normalized["coverage_gaps"] = []
 
-    return BlindCriticVerdictPayload.model_validate(normalized)
+    try:
+        return BlindCriticVerdictPayload.model_validate(normalized)
+    except ValidationError as exc:
+        return BlindCriticVerdictPayload(
+            verdict="REVISE",
+            visual_audit_passed=False,
+            summary=f"Stage 6C blind critic payload failed schema validation: {exc}",
+            defects=[
+                CriticDefect(
+                    check_point="6_visual_png_pdf_and_non_directive_tone_audit",
+                    taxonomy_code="SCHEMA_VIOLATION",
+                    severity="CRITICAL",
+                    target_channel="ALL",
+                    description=f"Blind critic JSON failed validation: {exc}",
+                    bad_output_excerpt=(raw_text or str(exc))[:500],
+                )
+            ],
+        )
+
+
+def _lookup_family_binding_in_router(
+    router: Optional[ModelRouter],
+    family: ModelFamily,
+) -> Optional[tuple[str, MistakeAdapter]]:
+    if router is None:
+        return None
+    roles = getattr(router, "roles", None)
+    if not isinstance(roles, Mapping):
+        return None
+    valid_adapters = {"agy_cli", "kimi_code_cli", "kimi_platform_api", "deterministic_code"}
+    # Prefer Stage 4 ideation role for this family, then any matching role
+    fallback: Optional[tuple[str, MistakeAdapter]] = None
+    for role_name, binding in roles.items():
+        if getattr(binding, "family", None) != family:
+            continue
+        ad_raw = str(getattr(binding, "adapter", "agy_cli"))
+        ad: MistakeAdapter = ad_raw if ad_raw in valid_adapters else "agy_cli"  # type: ignore[assignment]
+        pair = (str(binding.model_slug), ad)
+        if "stage4" in str(role_name).lower() or str(getattr(binding, "stage", "")).lower().startswith("stage4"):
+            return pair
+        if fallback is None:
+            fallback = pair
+    return fallback
 
 
 def _resolve_offending_model(
@@ -360,6 +700,7 @@ def _resolve_offending_model(
     critic_model_slug: str,
     critic_adapter: str,
     *,
+    router: Optional[ModelRouter] = None,
     single_model_binding: Optional[RoleBinding] = None,
 ) -> tuple[str, str, MistakeAdapter]:
     """Attribute a Stage 6C semantic defect to the proposing model family when identifiable."""
@@ -372,23 +713,26 @@ def _resolve_offending_model(
         )
         return single_model_binding.family.value, single_model_binding.model_slug, sm_adapter
 
-    if defect.hypothesis_id:
-        for hyp in ledger.actionable_hypotheses:
-            if hyp.hypothesis_id == defect.hypothesis_id and hyp.proposing_model_families:
-                fam = hyp.proposing_model_families[0]
-                if fam == ModelFamily.KIMI:
-                    return fam.value, "kimi-code/k3.1-pro", "kimi_code_cli"
-                if fam == ModelFamily.GEMINI:
-                    return fam.value, "gemini-4-neon-xhigh", "agy_cli"
-                return fam.value, critic_model_slug, "agy_cli"
-
-    proposers = sorted(_collect_proposing_families(ledger), key=lambda f: f.value)
-    if proposers:
-        fam = proposers[0]
+    def _for_family(fam: ModelFamily) -> tuple[str, str, MistakeAdapter]:
+        found = _lookup_family_binding_in_router(router, fam)
+        if found is not None:
+            return fam.value, found[0], found[1]
         if fam == ModelFamily.KIMI:
             return fam.value, "kimi-code/k3.1-pro", "kimi_code_cli"
         if fam == ModelFamily.GEMINI:
             return fam.value, "gemini-4-neon-xhigh", "agy_cli"
+        if fam == ModelFamily.CLAUDE:
+            return fam.value, "claude-opus-5-5-high", "agy_cli"
+        return fam.value, critic_model_slug, "agy_cli"
+
+    if defect.hypothesis_id:
+        for hyp in ledger.actionable_hypotheses:
+            if hyp.hypothesis_id == defect.hypothesis_id and hyp.proposing_model_families:
+                return _for_family(hyp.proposing_model_families[0])
+
+    proposers = sorted(_collect_proposing_families(ledger), key=lambda f: f.value)
+    if proposers:
+        return _for_family(proposers[0])
 
     adapter_val: MistakeAdapter = (
         critic_adapter  # type: ignore[assignment]
@@ -488,18 +832,34 @@ def run_blind_critic(
         staged_names = [p.name for p in staged_paths]
 
         system_prompt = _load_critic_system_prompt(prompt_template_path)
-        prompt = _build_critic_prompt(
-            ledger,
-            staged_paths,
-            revision_cycle=revision_cycle,
-            max_revision_cycles=max_revision_cycles,
-        )
+        needs_inline = critic_binding.adapter != "agy_cli"
+        if needs_inline:
+            initial_ceiling = 84_000 if critic_binding.adapter == "kimi_platform_api" else 96_000
+            initial_wire_cap = max(int(getattr(router, "max_packet_bytes", 20_480)), 120_000) - 1_024
+            prompt = _build_bounded_inline_prompt(
+                ledger,
+                staged_paths,
+                revision_cycle=revision_cycle,
+                max_revision_cycles=max_revision_cycles,
+                system_prompt=system_prompt,
+                adapter=critic_binding.adapter,
+                target_wire_cap=initial_wire_cap,
+                max_prompt_bytes_ceiling=initial_ceiling,
+            )
+        else:
+            prompt = _build_critic_prompt(
+                ledger,
+                staged_paths,
+                revision_cycle=revision_cycle,
+                max_revision_cycles=max_revision_cycles,
+                inline_deliverables=False,
+                max_prompt_bytes=96_000,
+            )
 
-        # Invoke blind critic in fresh context (conversation_id=None) with read-only staged artifacts
-        try:
+        def _invoke_critic(prompt_text: str):
             if allow_same_family:
-                response = router.run_stage6c_blind_critic(
-                    prompt,
+                return router.run_stage6c_blind_critic(
+                    prompt_text,
                     proposing_families=effective_proposers,
                     scoped_ro_files=staged_paths,
                     system_prompt=system_prompt,
@@ -509,16 +869,47 @@ def run_blind_critic(
                     allow_same_family=True,
                     single_model_binding=single_model_binding or critic_binding,
                 )
-            else:
-                response = router.run_stage6c_blind_critic(
-                    prompt,
-                    proposing_families=effective_proposers,
-                    scoped_ro_files=staged_paths,
-                    system_prompt=system_prompt,
-                    json_schema=BlindCriticVerdictPayload.model_json_schema(),
-                    timeout_s=timeout_s,
-                    requested_critic_family=critic_binding.family,
+            return router.run_stage6c_blind_critic(
+                prompt_text,
+                proposing_families=effective_proposers,
+                scoped_ro_files=staged_paths,
+                system_prompt=system_prompt,
+                json_schema=BlindCriticVerdictPayload.model_json_schema(),
+                timeout_s=timeout_s,
+                requested_critic_family=critic_binding.family,
+            )
+
+        # Invoke blind critic in fresh context (conversation_id=None) with read-only staged artifacts
+        try:
+            response = _invoke_critic(prompt)
+        except (PacketSizeExceededError, FailClosedAdapterError) as exc:
+            is_cap_err = isinstance(exc, PacketSizeExceededError) or (
+                isinstance(exc, FailClosedAdapterError)
+                and (
+                    getattr(exc, "reason_code", "") == "packet_cap_exceeded"
+                    or "packet" in str(exc).lower()
+                    and "cap" in str(exc).lower()
                 )
+            )
+            if not (needs_inline and is_cap_err):
+                raise
+            # Respect stricter router packet caps (e.g. 20 KB) including system_prompt + JSON escaping overhead
+            router_cap = int(getattr(router, "max_packet_bytes", 20_480))
+            cap_match = re.search(r"packet\s+cap\s+(\d+)", str(exc), re.IGNORECASE)
+            if cap_match:
+                router_cap = min(router_cap, int(cap_match.group(1)))
+            tight_wire_cap = max(2_048, router_cap - 64)
+            prompt = _build_bounded_inline_prompt(
+                ledger,
+                staged_paths,
+                revision_cycle=revision_cycle,
+                max_revision_cycles=max_revision_cycles,
+                system_prompt=system_prompt,
+                adapter=critic_binding.adapter,
+                target_wire_cap=tight_wire_cap,
+                max_prompt_bytes_ceiling=tight_wire_cap,
+            )
+            response = _invoke_critic(prompt)
         except QuotaPauseError:
             # no_downgrade_pause: propagate cleanly without switching or downgrading models
             raise
@@ -587,8 +978,10 @@ def run_blind_critic(
         if actionable_gaps and CHECK_7_COVERAGE_GAP_AUDIT not in checklist_scores:
             checklist_scores[CHECK_7_COVERAGE_GAP_AUDIT] = "FAIL"
 
-        # Fail closed: never allow PASS when prompt injection, visual failure, CRITICAL defects, or Check #7 gaps exist
+        # Fail closed: never allow PASS when prompt injection, visual failure, CRITICAL defects,
+        # Check #7 gaps, or ANY checklist_scores FAIL exist
         verdict = payload.verdict
+        any_checklist_failed = any(v == "FAIL" for v in checklist_scores.values())
         check7_failed = (
             bool(actionable_gaps)
             or checklist_scores.get(CHECK_7_COVERAGE_GAP_AUDIT) == "FAIL"
@@ -597,6 +990,7 @@ def run_blind_critic(
             payload.prompt_injection_detected
             or not payload.visual_audit_passed
             or check7_failed
+            or any_checklist_failed
             or any(d.severity == "CRITICAL" for d in defects)
             or (verdict == "PASS" and len(defects) > 0)
         )
@@ -609,6 +1003,8 @@ def run_blind_critic(
 
         # Log EVERY detected defect to MistakeLedger with detector="STAGE6C_BLIND_CRITIC"
         mistakes_logged: list[MistakeEvent] = []
+        input_tokens = int(response.usage.input_tokens)
+        output_tokens = int(response.usage.output_tokens)
         total_tokens = int(response.usage.total_tokens)
         per_defect_tokens = total_tokens // max(len(defects), 1) if defects else 0
 
@@ -619,6 +1015,7 @@ def run_blind_critic(
                 critic_binding.family,
                 critic_binding.model_slug,
                 critic_binding.adapter,
+                router=router,
                 single_model_binding=single_model_binding if allow_same_family else None,
             )
             ev_dict: dict[str, Any] = {
@@ -661,6 +1058,8 @@ def run_blind_critic(
             coverage_gaps=coverage_gaps,
             summary=payload.summary,
             tokens_used=total_tokens,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
             mistakes_logged=mistakes_logged,
         )
     finally:

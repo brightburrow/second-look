@@ -9,7 +9,9 @@ from pathlib import Path
 import re
 import threading
 from typing import Any, Mapping, Optional, Sequence
+from urllib.parse import quote
 
+from patient_harness.core.log_redactor import get_runtime_secrets
 from patient_harness.schemas.contracts import (
     MISTAKE_DETECTOR_CODES,
     MISTAKE_TAXONOMY_CODES,
@@ -22,20 +24,55 @@ _SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-kimi-[A-Za-z0-9_-]{4,}\b"), "[REDACTED_TOKEN]"),
     (re.compile(r"\bsk-ant-[A-Za-z0-9_-]{4,}\b"), "[REDACTED_TOKEN]"),
     (re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{8,}\b"), "[REDACTED_TOKEN]"),
-    (re.compile(r"\bAIzaSy[A-Za-z0-9_-]{8,}\b"), "[REDACTED_TOKEN]"),
-    (re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{8,}\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\b(?:AIza[0-9A-Za-z_-]{20,}|AIzaSy[A-Za-z0-9_-]{8,})\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{10,})\b"), "[REDACTED_TOKEN]"),
     (re.compile(r"\bhf_[A-Za-z0-9]{8,}\b"), "[REDACTED_TOKEN]"),
-    (re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [REDACTED_TOKEN]"),
+    (
+        re.compile(
+            r"(?i)\bBearer\s+(?!\[REDACTED(?:_[A-Za-z0-9_]+|:[A-Za-z0-9_]+)?\])[A-Za-z0-9._~+/=-]{8,}"
+        ),
+        "Bearer [REDACTED_TOKEN]",
+    ),
+    (
+        re.compile(
+            r"(?i)(?<![(\w])(api_key|apikey)="
+            r"(?!self\.|None\b|True\b|False\b|\[REDACTED(?:_[A-Za-z0-9_]+|:[A-Za-z0-9_]+)?\])"
+            r"[^&\s\"',)]+"
+        ),
+        r"\1=[REDACTED_TOKEN]",
+    ),
+    (
+        re.compile(
+            r"(?i)([\"']?\b(?:FDA|ALPHAGENOME|ALPHA_GENOME|NCBI|OPENALEX|MOONSHOT|TRIANGLE|KIMI|ANTHROPIC|OPENAI)_API_KEY\b[\"']?"
+            r"\s*[:=]\s*[\"']?)(?!\[REDACTED(?:_[A-Za-z0-9_]+|:[A-Za-z0-9_]+)?\])"
+            r"[A-Za-z0-9._~+/=-]{4,}([\"']?)"
+        ),
+        r"\1[REDACTED_TOKEN]\2",
+    ),
+    (
+        re.compile(
+            r"(?i)([\"']?\b(?:x-goog-api-key|x-api-key|x-page-code)\b[\"']?"
+            r"\s*[:=]\s*[\"']?)(?!\[REDACTED(?:_[A-Za-z0-9_]+|:[A-Za-z0-9_]+)?\])"
+            r"[A-Za-z0-9._~+/=-]{4,}([\"']?)"
+        ),
+        r"\1[REDACTED_TOKEN]\2",
+    ),
     (re.compile(r"(?:/Users|/home)/[A-Za-z0-9._-]+(?:/[^\s\"'`,;)}\]]*)?"), "[REDACTED_PATH]"),
     (re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"']+(?:\\[^\s\"'`,;)}\]]*)?"), "[REDACTED_PATH]"),
 )
 
 
 def redact_secrets_and_paths(text: str) -> str:
-    """Redact credential tokens and local home paths from ``text``."""
+    """Redact credential tokens, registered runtime secrets, and local home paths from ``text``."""
     redacted = text
     for pattern, replacement in _SECRET_REDACTION_PATTERNS:
         redacted = pattern.sub(replacement, redacted)
+    for secret in get_runtime_secrets():
+        if secret and secret in redacted:
+            redacted = redacted.replace(secret, "[REDACTED_TOKEN]")
+        encoded = quote(secret, safe="") if secret else ""
+        if encoded and len(encoded) >= 6 and encoded != secret and encoded in redacted:
+            redacted = redacted.replace(encoded, "[REDACTED_TOKEN]")
     return redacted
 
 
@@ -64,17 +101,48 @@ def sanitize_json_payload(obj: Any) -> Any:
     return obj
 
 
-def sanitize_mistake_event(event: MistakeEvent | Mapping[str, Any]) -> MistakeEvent:
-    """Return a validated ``MistakeEvent`` with sanitized excerpt (<=1000 chars) and reason."""
+def _sanitize_packet_path(
+    raw_path: Optional[str],
+    *,
+    workspace_root: Optional[Path] = None,
+) -> Optional[str]:
+    """Relativize workspace-local paths and redact local home paths / secrets in ``input_packet_path``."""
+    if raw_path is None:
+        return None
+    cleaned = str(raw_path).strip()
+    if not cleaned:
+        return None
+    if workspace_root is not None:
+        try:
+            resolved_root = workspace_root.resolve()
+            resolved_p = Path(cleaned).resolve()
+            if resolved_p.is_relative_to(resolved_root):
+                rel = resolved_p.relative_to(resolved_root).as_posix()
+                return redact_secrets_and_paths(rel)
+        except OSError:
+            pass
+    return redact_secrets_and_paths(cleaned)
+
+
+def sanitize_mistake_event(
+    event: MistakeEvent | Mapping[str, Any],
+    *,
+    workspace_root: Optional[Path] = None,
+) -> MistakeEvent:
+    """Return a validated ``MistakeEvent`` with sanitized excerpt (<=1000 chars), reason, and packet path."""
     if isinstance(event, MistakeEvent):
         sanitized_excerpt = sanitize_excerpt(event.bad_output_excerpt, max_length=1000)
         sanitized_reason = redact_secrets_and_paths(event.verifier_reason)
         if not sanitized_reason.strip():
             sanitized_reason = "Unspecified verifier failure"
+        sanitized_packet_path = _sanitize_packet_path(
+            event.input_packet_path, workspace_root=workspace_root
+        )
         updated = event.model_copy(
             update={
                 "bad_output_excerpt": sanitized_excerpt,
                 "verifier_reason": sanitized_reason,
+                "input_packet_path": sanitized_packet_path,
             }
         )
         return MistakeEvent.model_validate(updated.model_dump())
@@ -85,6 +153,10 @@ def sanitize_mistake_event(event: MistakeEvent | Mapping[str, Any]) -> MistakeEv
     if "verifier_reason" in raw and raw["verifier_reason"] is not None:
         cleaned_reason = redact_secrets_and_paths(str(raw["verifier_reason"]))
         raw["verifier_reason"] = cleaned_reason if cleaned_reason.strip() else "Unspecified verifier failure"
+    if "input_packet_path" in raw and raw["input_packet_path"] is not None:
+        raw["input_packet_path"] = _sanitize_packet_path(
+            str(raw["input_packet_path"]), workspace_root=workspace_root
+        )
     return MistakeEvent.model_validate(raw)
 
 
@@ -161,7 +233,7 @@ class MistakeLedger:
         write_workspace_telemetry: bool = True,
     ) -> MistakeEvent:
         """Sanitize, validate, and durably append ``event`` to case and workspace JSONL ledgers."""
-        sanitized = sanitize_mistake_event(event)
+        sanitized = sanitize_mistake_event(event, workspace_root=self.workspace_root)
         serialized = sanitized.model_dump_json()
 
         case_path = self.case_ledger_path(sanitized.case_id)
@@ -415,12 +487,30 @@ def _taxonomy_to_kind(taxonomy_code: str) -> str:
     return "protocol_schema"
 
 
+def _resolve_existing_packet_path(
+    raw_path: Optional[str],
+    base_dirs: Sequence[Path] = (),
+) -> Optional[Path]:
+    if not raw_path or "[REDACTED_PATH]" in raw_path:
+        return None
+    p = Path(raw_path)
+    if p.is_file():
+        return p
+    if not p.is_absolute():
+        for base in base_dirs:
+            cand = base / p
+            if cand.is_file():
+                return cand
+    return None
+
+
 def export_vf_fixture(
     event: MistakeEvent,
     output_dir: str | Path,
     *,
     reference_reply: str = "",
     gold: Optional[dict[str, Any]] = None,
+    base_dirs: Sequence[Path] = (),
 ) -> Path:
     """Export an ``exportable_as_vf_fixture=True`` ``MistakeEvent`` as a self-contained
     ``PatientOncologyTaskData``-compatible JSON fixture for Phase 2 ``verifiers.v1`` Tasksets.
@@ -430,6 +520,7 @@ def export_vf_fixture(
             f"MistakeEvent '{event.event_id}' has exportable_as_vf_fixture=False and cannot be exported"
         )
 
+    raw_packet_path = event.input_packet_path
     sanitized_ev = sanitize_mistake_event(event)
     payload: dict[str, Any] = {
         "case_id": sanitized_ev.case_id,
@@ -439,21 +530,26 @@ def export_vf_fixture(
     }
     source_text = ""
 
-    if sanitized_ev.input_packet_path:
-        packet_path = Path(sanitized_ev.input_packet_path)
-        if packet_path.is_file():
-            raw_text = packet_path.read_text(encoding="utf-8")
-            try:
-                parsed_packet = json.loads(raw_text)
-                sanitized_packet = sanitize_json_payload(parsed_packet)
-                if isinstance(sanitized_packet, dict):
-                    payload["input_packet"] = sanitized_packet
-                else:
-                    payload["input_packet"] = {"data": sanitized_packet}
-                source_text = json.dumps(sanitized_packet, indent=2, sort_keys=True)
-            except json.JSONDecodeError:
-                source_text = redact_secrets_and_paths(raw_text)
-                payload["input_packet_text"] = source_text
+    out_dir_resolved = Path(output_dir).resolve()
+    effective_bases = tuple(
+        dict.fromkeys([*base_dirs, out_dir_resolved, *list(out_dir_resolved.parents)[:4]])
+    )
+    packet_path = _resolve_existing_packet_path(raw_packet_path, effective_bases)
+    if packet_path is None:
+        packet_path = _resolve_existing_packet_path(sanitized_ev.input_packet_path, effective_bases)
+    if packet_path is not None:
+        raw_text = packet_path.read_text(encoding="utf-8")
+        try:
+            parsed_packet = json.loads(raw_text)
+            sanitized_packet = sanitize_json_payload(parsed_packet)
+            if isinstance(sanitized_packet, dict):
+                payload["input_packet"] = sanitized_packet
+            else:
+                payload["input_packet"] = {"data": sanitized_packet}
+            source_text = json.dumps(sanitized_packet, indent=2, sort_keys=True)
+        except json.JSONDecodeError:
+            source_text = redact_secrets_and_paths(raw_text)
+            payload["input_packet_text"] = source_text
 
     fixture_id = (
         f"vf_{_slugify_fixture_part(sanitized_ev.case_id)}_"
@@ -516,6 +612,8 @@ def export_vf_fixture_by_id(
     gold: Optional[dict[str, Any]] = None,
 ) -> Path:
     """Lookup ``event_id`` inside ``ledger_path`` and export it as a ``verifiers.v1`` JSON fixture."""
+    resolved_ledger = _resolve_ledger_file(ledger_path).resolve()
+    search_bases = tuple(dict.fromkeys([resolved_ledger.parent, *list(resolved_ledger.parents)[:3]]))
     events = load_mistakes(ledger_path)
     for ev in events:
         if ev.event_id == event_id:
@@ -524,5 +622,6 @@ def export_vf_fixture_by_id(
                 output_dir,
                 reference_reply=reference_reply,
                 gold=gold,
+                base_dirs=search_bases,
             )
     raise KeyError(f"MistakeEvent '{event_id}' not found in {ledger_path}")

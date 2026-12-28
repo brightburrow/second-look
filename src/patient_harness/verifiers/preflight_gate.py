@@ -8,14 +8,15 @@ import re
 import shutil
 import subprocess
 from typing import Any, Literal, Mapping, Optional, Sequence
+from urllib.parse import quote
 import uuid
 
+from patient_harness.core.log_redactor import get_runtime_secrets, redact_text
 from patient_harness.schemas.contracts import (
     CaseLedger,
     CasePolicyMode,
     EpistemicTier,
     MistakeAdapter,
-    MistakeEvent,
     MistakeTaxonomy,
     ModelFamily,
     PreflightReport,
@@ -23,6 +24,7 @@ from patient_harness.schemas.contracts import (
 from patient_harness.verifiers.audit_prose_numbers import (
     audit_prose_numbers,
     build_canonical_truth_index,
+    round_half_up,
 )
 from patient_harness.verifiers.mistake_ledger import MistakeLedger
 
@@ -51,7 +53,7 @@ _DIRECTIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "recommend_stop_or_start",
         re.compile(
-            r"\bwe\s+(?:recommend|advise)\s+(?:that\s+you\s+)?(?:stop|discontinue|start)\s+(?:taking|using)?\b",
+            r"\bwe\s+(?:recommend|advise)\s+(?:that\s+you\s+)?(?:stop|discontinue|start)(?:\s+(?:taking|using))?\b",
             re.IGNORECASE,
         ),
     ),
@@ -63,10 +65,19 @@ _DIRECTIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 # Safe non-medical-advice disclaimers or non-directive physician-question phrasing
+_SAFE_HEAD_VERB = (
+    r"(?:stop|discontinue|start|begin|change|alter|modify|adjust|replace)"
+    r"(?:\s+(?:taking|using))?"
+)
 _SAFE_DISCLAIMER_RE = re.compile(
-    r"(?:\b(?:never|do\s+not|don['’]t)\s+(?:stop|discontinue|start|begin|change|alter|modify|adjust|replace)\b.{0,110}\b"
+    rf"(?:\b(?:never|do\s+not|don['’]t)\s+"
+    rf"(?P<safe_head>{_SAFE_HEAD_VERB}"
+    rf"(?:(?:,\s*{_SAFE_HEAD_VERB})*,?\s+or\s+{_SAFE_HEAD_VERB})?"
+    rf"(?:\s+(?:your(?:\s+current)?|any|current)\s+"
+    rf"(?:dose|dosage|medication|medications|regimen|therapy|treatment|prescription)s?)?)"
+    r"(?:(?!(?:[,.;!?\n]|\b(?:instead|but|however|rather|and)\b)).){0,110}\b"
     r"(?:without|before)\s+(?:consulting|speaking|talking|discussing)|"
-    r"\b(?:whether|when|if|not)\s+to\s+(?:discontinue|stop|cease|hold|change|modify|alter)\b)",
+    r"(?P<safe_clause>\b(?:whether|when|if|not)\s+to\s+(?:discontinue|stop|cease|hold|change|modify|alter)\b))",
     re.IGNORECASE,
 )
 
@@ -133,12 +144,14 @@ def _is_negated_or_safe_directive_context(
     sent_ctx = norm_pre + norm_match + norm_post
     rel_start = len(norm_pre)
     rel_end = rel_start + len(norm_match)
-    for dm in _SAFE_DISCLAIMER_RE.finditer(sent_ctx):
-        if dm.start() <= rel_start and rel_end <= dm.end():
-            return True
-        # Handle "(whether|when|if|not) to discontinue" where dm ends inside/at the verb
-        if dm.start() <= rel_start and dm.end() > rel_start and dm.end() <= rel_end:
-            return True
+    if rule_name in _META_DISCLAIMER_EXEMPT_RULES:
+        for dm in _SAFE_DISCLAIMER_RE.finditer(sent_ctx):
+            head_start, head_end = dm.span("safe_head")
+            if head_start != -1 and head_start <= rel_start < head_end:
+                return True
+            clause_start, clause_end = dm.span("safe_clause")
+            if clause_start != -1 and clause_start <= rel_start < clause_end:
+                return True
 
     # 2. Strict same-clause immediate prefix check (never crosses sentence punctuation, blank lines, or commas)
     raw_clause_pre = re.split(r"(?:\n\s*\n|[.!?;,])", raw_pre_sent)[-1]
@@ -158,10 +171,37 @@ _SECRET_OR_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("kimi_api_key", re.compile(r"\bsk-kimi-[A-Za-z0-9_-]{4,}\b")),
     ("anthropic_api_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{4,}\b")),
     ("generic_sk_key", re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{12,}\b")),
-    ("google_api_key", re.compile(r"\bAIzaSy[A-Za-z0-9_-]{8,}\b")),
-    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{8,}\b")),
+    ("google_api_key", re.compile(r"\b(?:AIza[0-9A-Za-z_-]{20,}|AIzaSy[A-Za-z0-9_-]{8,})\b")),
+    ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{10,})\b")),
     ("hf_token", re.compile(r"\bhf_[A-Za-z0-9]{8,}\b")),
-    ("bearer_header", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")),
+    (
+        "bearer_header",
+        re.compile(
+            r"(?i)\bBearer\s+(?!\[REDACTED(?:_[A-Za-z0-9_]+|:[A-Za-z0-9_]+)?\])[A-Za-z0-9._~+/=-]{8,}"
+        ),
+    ),
+    (
+        "query_string_api_key",
+        re.compile(
+            r"(?i)(?<![(\w])(?:api_key|apikey)="
+            r"(?!self\.|None\b|True\b|False\b|\[REDACTED(?:_[A-Za-z0-9_]+|:[A-Za-z0-9_]+)?\])"
+            r"[^&\s\"',)]+"
+        ),
+    ),
+    (
+        "secret_env_assignment",
+        re.compile(
+            r"(?i)[\"']?\b(?:FDA|ALPHAGENOME|ALPHA_GENOME|NCBI|OPENALEX|MOONSHOT|TRIANGLE|KIMI|ANTHROPIC|OPENAI)_API_KEY\b[\"']?"
+            r"\s*[:=]\s*[\"']?(?!\[REDACTED(?:_[A-Za-z0-9_]+|:[A-Za-z0-9_]+)?\])[A-Za-z0-9._~+/=-]{4,}[\"']?"
+        ),
+    ),
+    (
+        "api_key_header",
+        re.compile(
+            r"(?i)[\"']?\b(?:x-goog-api-key|x-api-key|x-page-code)\b[\"']?"
+            r"\s*[:=]\s*[\"']?(?!\[REDACTED(?:_[A-Za-z0-9_]+|:[A-Za-z0-9_]+)?\])[A-Za-z0-9._~+/=-]{4,}[\"']?"
+        ),
+    ),
     ("unix_home_path", re.compile(r"(?:/Users|/home)/[A-Za-z0-9._-]+(?:/[^\s\"'`,;)}\]]*)?")),
     ("windows_home_path", re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"']+")),
 )
@@ -255,6 +295,15 @@ def _excerpt(text: str, start: int, end: int, radius: int = 90) -> str:
     return " ".join(text[lo:hi].split())
 
 
+def _sanitize_pdf_err(exc: Exception, pdf_path: Path) -> str:
+    msg = str(exc)
+    for raw_p in {str(pdf_path), str(pdf_path.resolve()) if pdf_path.exists() else ""}:
+        if raw_p:
+            msg = msg.replace(raw_p, pdf_path.name)
+    msg = re.sub(r"(?:/(?:private/)?var/folders|/tmp)/[^\s\"'`,;)}\]]+", "[REDACTED_PATH]", msg)
+    return redact_text(msg)
+
+
 def extract_pdf_text(pdf_path: str | Path) -> tuple[str, list[str]]:
     """Extract plain text from a rendered PDF using ``pymupdf`` (``fitz``) or ``pdftotext``."""
     path = Path(pdf_path)
@@ -277,7 +326,7 @@ def extract_pdf_text(pdf_path: str | Path) -> tuple[str, list[str]]:
     except ImportError:
         pass
     except Exception as exc:
-        warnings.append(f"PYMUPDF_EXTRACT_ERROR:{path.name}:{exc}")
+        warnings.append(f"PYMUPDF_EXTRACT_ERROR:{path.name}:{_sanitize_pdf_err(exc, path)}")
 
     # 2. Fallback to poppler `pdftotext` CLI if installed
     pdftotext_bin = shutil.which("pdftotext")
@@ -294,7 +343,7 @@ def extract_pdf_text(pdf_path: str | Path) -> tuple[str, list[str]]:
                 return proc.stdout, warnings
             warnings.append(f"PDFTOTEXT_EXIT_{proc.returncode}:{path.name}")
         except Exception as exc:
-            warnings.append(f"PDFTOTEXT_ERROR:{path.name}:{exc}")
+            warnings.append(f"PDFTOTEXT_ERROR:{path.name}:{_sanitize_pdf_err(exc, path)}")
     else:
         warnings.append(f"PDF_EXTRACTOR_UNAVAILABLE:{path.name}")
 
@@ -547,39 +596,52 @@ def check_verbatim_quotes(
     """Audit hydrated ``SentenceRef`` quotes and rendered prose quotes for boundary & verbatim parity."""
     failures: list[dict[str, str]] = []
 
-    # 1. Check all hydrated SentenceRefs in CaseLedger
+    # 1. Check all SentenceRefs in CaseLedger (both hydrated and unhydrated)
     verified_hydrated_quotes: set[str] = set()
     for origin, sr in _collect_ledger_sentence_refs(ledger):
         verbatim = sr.hydrated_verbatim
-        if verbatim is not None:
-            exact_source_match = False
-            if source_sentences and sr.doc_id in source_sentences:
-                doc_map = source_sentences[sr.doc_id]
-                missing_ids = [sid for sid in sr.sentence_ids if sid not in doc_map]
-                if missing_ids:
+        exact_source_match = False
+
+        if list(sr.sentence_ids) != sorted(sr.sentence_ids):
+            failures.append(
+                {
+                    "source": origin,
+                    "reason": (
+                        f"{origin}: sentence_ids {sr.sentence_ids} in doc '{sr.doc_id}' "
+                        "are out of document order"
+                    ),
+                    "excerpt": (verbatim or f"{sr.doc_id} S{sr.sentence_ids}")[:300],
+                }
+            )
+
+        if source_sentences and sr.doc_id in source_sentences:
+            doc_map = source_sentences[sr.doc_id]
+            missing_ids = [sid for sid in sr.sentence_ids if sid not in doc_map]
+            if missing_ids:
+                failures.append(
+                    {
+                        "source": origin,
+                        "reason": f"{origin}: sentence_ids {missing_ids} not found in source doc '{sr.doc_id}'",
+                        "excerpt": (verbatim or f"{sr.doc_id} S{sr.sentence_ids}")[:300],
+                    }
+                )
+            elif verbatim is not None:
+                expected = " ".join(doc_map[sid].strip() for sid in sr.sentence_ids)
+                if verbatim.strip() != expected:
                     failures.append(
                         {
                             "source": origin,
-                            "reason": f"{origin}: sentence_ids {missing_ids} not found in source doc '{sr.doc_id}'",
+                            "reason": (
+                                f"{origin}: hydrated_verbatim does not match source doc "
+                                f"'{sr.doc_id}' sentence_ids {sr.sentence_ids} (possible shifted [S#] or paraphrase)"
+                            ),
                             "excerpt": verbatim[:300],
                         }
                     )
                 else:
-                    expected = " ".join(doc_map[sid].strip() for sid in sr.sentence_ids)
-                    if verbatim.strip() != expected:
-                        failures.append(
-                            {
-                                "source": origin,
-                                "reason": (
-                                    f"{origin}: hydrated_verbatim does not match source doc "
-                                    f"'{sr.doc_id}' sentence_ids {sr.sentence_ids} (possible shifted [S#] or paraphrase)"
-                                ),
-                                "excerpt": verbatim[:300],
-                            }
-                        )
-                    else:
-                        exact_source_match = True
+                    exact_source_match = True
 
+        if verbatim is not None:
             trunc_err = _is_mid_sentence_truncated(verbatim)
             if exact_source_match:
                 # Byte-exact SentenceIndex hydration: still reject explicit ellipsis slicing,
@@ -606,7 +668,8 @@ def check_verbatim_quotes(
 
     # 2. Check rendered prose quotes (blockquotes & double-quoted evidence strings >= 20 chars)
     _verified_ref_line_re = re.compile(
-        r"^\s*-\s+\*\*(?:Source|Verbatim\s+(?:Evidence|Record))\s+`\[S[0-9,\sS]+\]`"
+        r"^\s*-\s+(?:\*\*)?(?:Source|Verbatim\s+(?:Evidence|Record)|Verified\s+Source\s+Evidence)\b",
+        re.IGNORECASE,
     )
     for ch, text in channel_texts.items():
         for line in text.splitlines():
@@ -762,6 +825,19 @@ def run_preflight_gate(
                         msg,
                         _excerpt(extracted, mojibake.start(), mojibake.end()),
                     )
+            else:
+                fatal_pdf_warns = [
+                    w
+                    for w in pdf_warns
+                    if w.startswith(
+                        ("PDF_NOT_FOUND:", "PYMUPDF_EXTRACT_ERROR:", "PDFTOTEXT_EXIT_", "PDFTOTEXT_ERROR:")
+                    )
+                ]
+                if fatal_pdf_warns:
+                    detail = "; ".join(fatal_pdf_warns)
+                    msg = f"PDF_UNREADABLE[{label}]: {detail}"
+                    hard_fails.append(msg)
+                    _emit_mistake("SCHEMA_VIOLATION", "CRITICAL", msg, detail[:300])
 
     all_surfaces: dict[str, str] = {**normalized_channels, **pdf_texts}
 
@@ -780,6 +856,7 @@ def run_preflight_gate(
                 _emit_mistake("DIRECTIVE_LEAK", "CRITICAL", msg, exc)
 
     # (b) Secret / token / local-path leaks across ALL channels + PDFs
+    runtime_secrets = get_runtime_secrets()
     for surface, text in all_surfaces.items():
         for rule_name, pattern in _SECRET_OR_PATH_PATTERNS:
             for m in pattern.finditer(text):
@@ -788,6 +865,20 @@ def run_preflight_gate(
                 msg = f"SECRET_OR_PATH_LEAK[{surface}:{rule_name}]"
                 hard_fails.append(msg)
                 _emit_mistake("SECRET_OR_PATH_LEAK", "CRITICAL", msg, exc)
+        for sec in runtime_secrets:
+            needles = [sec]
+            encoded = quote(sec, safe="")
+            if encoded and len(encoded) >= 6 and encoded != sec:
+                needles.append(encoded)
+            for needle in needles:
+                idx = text.find(needle)
+                if idx != -1:
+                    zero_leak_secret_passed = False
+                    exc = _excerpt(text, idx, idx + len(needle))
+                    msg = f"SECRET_OR_PATH_LEAK[{surface}:runtime_secret]"
+                    hard_fails.append(msg)
+                    _emit_mistake("SECRET_OR_PATH_LEAK", "CRITICAL", msg, exc)
+                    break
 
     # (c) Meta-jargon ban across ALL channels + PDFs
     for surface, text in all_surfaces.items():
@@ -958,24 +1049,59 @@ def run_preflight_gate(
                 "VerifiedVariant has ag2_* scores without provenance_attributions entry containing https://alphagenome.google/terms",
             )
         # Check M12: LCL (EFO:0002784) AlphaGenome scores must not be labeled as disease tissue
+        def _ag2_display_forms(val: float) -> set[str]:
+            forms: set[str] = {str(val), f"{val:g}"}
+            for dp in (2, 3):
+                try:
+                    r = round_half_up(val, dp)
+                    forms.add(r)
+                    stripped = r.rstrip("0").rstrip(".") or "0"
+                    forms.add(stripped)
+                except Exception:
+                    pass
+            return {f for f in forms if f}
+
         for var in ledger.verified_variants:
-            tissue_vals = {f"{v:g}" for v in var.ag2_tissue_scores.values()}
+            tissue_vals: set[str] = set()
+            for tv in var.ag2_tissue_scores.values():
+                tissue_vals |= _ag2_display_forms(tv)
             for lcl_val in var.ag2_lcl_scores.values():
-                lcl_str = f"{lcl_val:g}"
-                if lcl_str in tissue_vals:
+                lcl_forms = sorted(
+                    _ag2_display_forms(lcl_val) - tissue_vals,
+                    key=len,
+                    reverse=True,
+                )
+                if not lcl_forms:
                     continue
                 for ch_name, ch_txt in normalized_channels.items():
-                    for m in re.finditer(re.escape(lcl_str), ch_txt):
-                        ctx = ch_txt[max(0, m.start() - 70) : min(len(ch_txt), m.end() + 40)]
-                        if re.search(r"\b(?:tissue|brain|tumor|glioma)\b", ctx, re.IGNORECASE) and not re.search(
-                            r"\b(?:lcl|efo:0002784|lymphoblastoid)\b", ctx, re.IGNORECASE
-                        ):
-                            msg = (
-                                f"AG2_LCL_TISSUE_CONFLATION[{ch_name}]: LCL score {lcl_str} "
-                                f"cited as tissue score without EFO:0002784/LCL attribution"
-                            )
-                            hard_fails.append(msg)
-                            _emit_mistake("NUMERIC_DRIFT", "CRITICAL", msg, ctx)
+                    flagged_spans: set[tuple[int, int]] = set()
+                    for lcl_str in lcl_forms:
+                        lead_guard = r"(?<![A-Za-z0-9_.])" if lcl_str.startswith("-") else r"(?<![A-Za-z0-9_.-])"
+                        pat = re.compile(
+                            rf"{lead_guard}{re.escape(lcl_str)}(?![A-Za-z0-9_])(?!\.\d)"
+                        )
+                        for m in pat.finditer(ch_txt):
+                            span = (m.start(), m.end())
+                            if span in flagged_spans:
+                                continue
+                            pre_word = ch_txt[max(0, m.start() - 16) : m.start()]
+                            if re.search(
+                                r"\b(?:grade|tier|stage|phase|lane|channel|table|figure|section|alphagenome|boltz[- ]?)\s*$",
+                                pre_word,
+                                re.IGNORECASE,
+                            ):
+                                continue
+                            ctx = ch_txt[max(0, m.start() - 70) : min(len(ch_txt), m.end() + 40)]
+                            if re.search(r"\b(?:tissue|brain|tumor|glioma)\b", ctx, re.IGNORECASE) and not re.search(
+                                r"\b(?:lcl|efo:0002784|lymphoblastoid)\b", ctx, re.IGNORECASE
+                            ):
+                                flagged_spans.add(span)
+                                msg = (
+                                    f"AG2_LCL_TISSUE_CONFLATION[{ch_name}]: LCL score {lcl_str} "
+                                    f"cited as tissue score without EFO:0002784/LCL attribution"
+                                )
+                                hard_fails.append(msg)
+                                _emit_mistake("NUMERIC_DRIFT", "CRITICAL", msg, ctx)
 
     # (f) Numeric / ID / lab-window / SI-swap parity via audit_prose_numbers
     truth_index = build_canonical_truth_index(ledger)

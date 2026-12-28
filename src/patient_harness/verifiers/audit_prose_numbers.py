@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
-from typing import Any, Literal, Mapping, Optional
+from typing import Literal, Mapping, Optional
 
 from patient_harness.ingest.lab_normalizer import (
     DEFAULT_LAB_SYNONYMS,
@@ -64,23 +64,43 @@ _STRUCTURAL_TOKEN_RES: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:AlphaGenome\s+2|Boltz-2|NetMHCIIpan-4\.1|ChEMBL\s+35|ACMG\s+SF\s+v3\.2|"
         r"GRCh37|GRCh38|GTEx\s+v(?:8|10)|ENCODE\s+SCREEN\s+v3|LitVar\s+2|"
-        r"1p/19q|2-HG|0-ATP|Day-1|N-of-1|Phase\s+[1-4](?:/[1-4])?|"
-        r"Grade\s+[1-4](?:\s*[–-]\s*[1-4])?|Tier\s*[1-4](?:\s*[–-]\s*[1-4])?|"
-        r"Stage\s+\d+[A-Z]?(?:\s*[–-]\s*\d?[A-Z])?|Lane\s+\d+|Domain\s+\d+|"
+        r"1p/19q|2-HG|0-ATP|Day-1|N-of-1|Phase[\s-]+[1-4](?:/[1-4])?|"
+        r"Grade[\s-]+[1-4](?:\s*[–-]\s*[1-4])?|Tier[\s-]*[1-4](?:\s*[–-]\s*[1-4])?|"
+        r"Stage[\s-]+\d+[A-Z]?(?:\s*[–-]\s*\d?[A-Z])?|Lane[\s-]+\d+|Domain[\s-]+\d+|"
         r"Proposal\s+#?\d+|Hypothesis\s+#?\d+|Comment\s+#?\d+|"
         r"Table\s+\d+(?:\.\d+)*|Figure\s+\d+(?:\.\d+)*|Section\s+\d+(?:\.\d+)*|"
         r"Part\s+\d+|Step\s+\d+|Turn\s+\d+|"
         r"Channel\s+[A-C]|Suite\s+\d+[A-Z]?|"
-        r"v\d+(?:\.\d+)+|IDH1\s*#\d+|#\d+|CD4\+|CD8\+)\b",
+        r"v\d+(?:\.\d+)+|IDH1\s*#\d+|#\d+|CD4\+|CD8\+)(?![\d%])(?!\.\d)\b",
         re.IGNORECASE,
     ),
-    # Alphanumeric gene/allele/band/tier identifiers (e.g. TP53, IDH1, CYP2B6, 9p, UGT1A1, R132C)
-    re.compile(r"\b[A-Za-z][A-Za-z0-9_/-]*\d[A-Za-z0-9_+*/-]*\b"),
+    # Multi-segment kebab-case technical slugs/IDs (e.g. oversized-413-table-json, synthetic-case-01)
+    # Requires >= 2 hyphens so single-hyphen lab pairs like ALT-999, Hb-99.9, and VAF-88% are NOT masked.
+    re.compile(r"\b[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+){2,}(?![\d%])(?!\.\d)\b"),
+    # Genuine hyphenated biomedical markers / cytokines / drugs / investigational codes / checkpoints / block ranges
+    re.compile(
+        r"\b(?:PD-L?[12]|Ki-?67|CA-?(?:125|19-9|15-3|27-29)|IL-\d{1,2}|HER-?[23](?:/\d+)?|BRCA-?[12](?:/\d+)?|"
+        r"IDH-?[12](?:/\d+)?|COVID-?19|SARS-CoV-?2|Ig[AGME]-?\d|CD-?[48]\+?|B7-H\d|T-?DM1|T-?DXd|"
+        r"5-?FU|5-?ALA|MGMT-?\d|HLA-[A-Z0-9]+-[A-Z0-9]+|C\d+-C\d+|"
+        r"(?:mRNA|BNT|AMG|DS|MRTX|AZD|RMC|BAY|GSK|BMS|MK|PF|LY|RO|TAK|ABBV|JNJ|GDC|INCB|BGB|LOXO|ARV|NVL|AlphaFold)-\d+[A-Za-z0-9]*)"
+        r"(?![\d%])(?!\.\d)\b",
+        re.IGNORECASE,
+    ),
+    # Alphanumeric gene/allele/paralog/band/tier identifiers (e.g. TP53, IDH1/2, BRCA1/2, CDK4/6, CYP3A4/5, FGFR1/2/3, R132C)
+    # Intentionally excludes hyphen before digits so lab-value pairs like Hb-99.9, ALT-999,
+    # and VAF-88% are NOT masked away.
+    re.compile(r"\b[A-Za-z][A-Za-z0-9_]*\d[A-Za-z0-9_+*]*(?:/\d+)*(?![\d%])(?!\.\d)\b"),
     re.compile(r"\b\d+[pq]\b"),
 )
 
 _NUMBER_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_.])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(%?)(?![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_.])"
+    r"(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:[eE][+-]?\d+)?|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+    r"(%?)"
+    r"(?!\.\d)"
+    r"(?=(?:[xX]\b|[fF][oO][lL][dD]\b|(?:m|u|µ|μ|n|p|f|k)?(?:g|mol|M|L|l|m|s|Gy|Da|bp|b)\b|"
+    r"mcg\b|kg\b|dL\b|IU\b|U\b|mEq\b|hrs?\b|mins?\b|secs?\b|days?\b|wks?\b|mos?\b|yrs?\b)|"
+    r"(?![A-Za-z0-9_]))"
 )
 _RANGE_RE = re.compile(
     r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?)\s*(?:[–—-]|\bto\b)\s*(\d+(?:\.\d+)?)(?![A-Za-z0-9_])",
@@ -93,11 +113,17 @@ _FULL_YEAR_QUALIFIER_RE = re.compile(
     re.IGNORECASE,
 )
 _SUBWINDOW_QUALIFIER_RE = re.compile(
-    r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|jun(?:e)?|jul(?:y)?|"
     r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|"
     r"q[1-4]|partial[\s-]?year|sub[\s-]?window|recent|on[\s-]?treatment|pre[\s-]?treatment|"
-    r"post[\s-]?restart|aug[\s–-]+dec|all[\s-]?time|overall)\b",
+    r"post[\s-]?restart|aug[\s–-]+dec|all[\s-]?time)\b",
     re.IGNORECASE,
+)
+# Case-sensitive month "May" in explicit calendar/window context (never matches English modal verb "may")
+_MAY_MONTH_SUBWINDOW_RE = re.compile(
+    r"(?:\bMay\s+(?:\d{1,2}\b|(?:19|20)\d{2}\b|[–—-]|to\b|through\b|"
+    r"draw|draws|lab|labs|panel|result|results|window|period|sub[\s-]?window)\b|"
+    r"(?:\b(?:in|during|through|to|Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?)\s+|[–—-]\s*)May\b)"
 )
 
 # Leading-anchored check for genuine numeric raw lab strings (excludes narrative notes like "normal at 7", "TP53 mutation")
@@ -245,8 +271,17 @@ def round_half_up(value: float | int | str | Decimal, places: int) -> str:
 
 
 def _normalize_decimal_str(token: str) -> str:
-    """Strip commas and normalize ``-0`` -> ``0`` while preserving explicit decimal places."""
+    """Strip commas and normalize scientific notation and ``-0`` -> ``0`` while preserving explicit decimals."""
     cleaned = token.replace(",", "").strip()
+    if "e" in cleaned or "E" in cleaned:
+        try:
+            dec = Decimal(cleaned)
+            fixed = format(dec.normalize(), "f")
+            if "." in fixed:
+                fixed = fixed.rstrip("0").rstrip(".") or "0"
+            cleaned = fixed
+        except InvalidOperation:
+            pass
     if cleaned in {"-0", "-0.0", "-0.00", "-0.000"}:
         return cleaned.lstrip("-")
     return cleaned
@@ -1012,9 +1047,13 @@ def _audit_lab_date_windows(
             full_ctx = f"{pre_with_owner} {post_tight}"
             subwin_ctx = f"{pre_with_owner} {post_tight} {post_paren}"
 
-            has_local_subwindow = bool(_SUBWINDOW_QUALIFIER_RE.search(subwin_ctx)) or any(
-                re.search(rf"\b{re.escape(tok)}\b", subwin_ctx, re.IGNORECASE)
-                for tok in sub_tokens
+            has_local_subwindow = (
+                bool(_SUBWINDOW_QUALIFIER_RE.search(subwin_ctx))
+                or bool(_MAY_MONTH_SUBWINDOW_RE.search(subwin_ctx))
+                or any(
+                    re.search(rf"\b{re.escape(tok)}\b", subwin_ctx, re.IGNORECASE)
+                    for tok in sub_tokens
+                )
             )
             explicit_full_year = bool(_FULL_YEAR_QUALIFIER_RE.search(full_ctx))
 
@@ -1141,7 +1180,7 @@ def _audit_lab_date_windows(
                         ),
                     )
                 )
-            elif matched_sub_key is None and (explicit_full_year or not has_local_subwindow):
+            elif matched_sub_key is None:
                 findings.append(
                     ProseNumericFinding(
                         category="DATE_WINDOW_ERROR",
@@ -1153,6 +1192,11 @@ def _audit_lab_date_windows(
                             f"Lab range {low_str}-{high_str} for {audit.canonical_name} in {year} "
                             f"does not match canonical {year} window "
                             f"{full_stats.min_val:g}-{full_stats.max_val:g}"
+                            + (
+                                " or any canonical sub-window"
+                                if has_local_subwindow and not explicit_full_year
+                                else ""
+                            )
                         ),
                     )
                 )
@@ -1229,6 +1273,7 @@ def _audit_immunomonitoring_si_swaps(
 
     # 1. Inspect Markdown tables with CD4+ / CD8+ columns
     lines = prose.splitlines()
+    header_seen = False
     cd4_col: Optional[int] = None
     cd8_col: Optional[int] = None
     subset_col: Optional[int] = None
@@ -1236,32 +1281,40 @@ def _audit_immunomonitoring_si_swaps(
     for line in lines:
         stripped = line.strip()
         if not (stripped.startswith("|") and stripped.endswith("|")):
+            header_seen = False
             cd4_col = cd8_col = subset_col = si_col = None
             continue
         cells = [c.strip() for c in stripped.strip("|").split("|")]
         if all(re.fullmatch(r":?-{2,}:?", c.replace(" ", "")) for c in cells if c):
             continue
         lower_cells = [c.lower() for c in cells]
-        if any("cd4" in c or "cd8" in c or "stimulation" in c or re.search(r"\bsi\b", c) for c in lower_cells):
-            if any("peptide" in c or "target" in c or "antigen" in c or "subset" in c for c in lower_cells):
-                cd4_col = next((i for i, c in enumerate(lower_cells) if "cd4" in c), None)
-                cd8_col = next((i for i, c in enumerate(lower_cells) if "cd8" in c), None)
-                subset_col = next((i for i, c in enumerate(lower_cells) if "subset" in c or "t-cell" in c or "t cell" in c), None)
-                si_col = next(
-                    (
-                        i
-                        for i, c in enumerate(lower_cells)
-                        if ("stimulation" in c or re.search(r"\bsi\b", c))
-                        and i not in {cd4_col, cd8_col}
-                    ),
-                    None,
-                )
-                continue
+        if not header_seen:
+            header_seen = True
+            if any("cd4" in c or "cd8" in c or "stimulation" in c or re.search(r"\bsi\b", c) for c in lower_cells):
+                if any("peptide" in c or "target" in c or "antigen" in c or "subset" in c for c in lower_cells):
+                    cd4_col = next((i for i, c in enumerate(lower_cells) if "cd4" in c), None)
+                    cd8_col = next((i for i, c in enumerate(lower_cells) if "cd8" in c), None)
+                    subset_col = next(
+                        (i for i, c in enumerate(lower_cells) if "subset" in c or "t-cell" in c or "t cell" in c),
+                        None,
+                    )
+                    si_col = next(
+                        (
+                            i
+                            for i, c in enumerate(lower_cells)
+                            if ("stimulation" in c or re.search(r"\bsi\b", c))
+                            and i not in {cd4_col, cd8_col}
+                        ),
+                        None,
+                    )
+                    continue
 
         # Data row inside a table
         row_upper = " ".join(cells).upper()
         matched_peptides = [
-            pep for pep in immune_map if re.search(rf"\b{re.escape(pep)}\b", row_upper)
+            pep
+            for pep in immune_map
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(pep)}(?![A-Za-z0-9_])", row_upper)
         ]
         if len(matched_peptides) != 1:
             continue
@@ -1286,11 +1339,11 @@ def _audit_immunomonitoring_si_swaps(
     # 2. Inspect inline prose clauses (e.g. "IDH1 CD4+ SI 2.4", "IDH1 (CD4+/CD8+ SI: 2.4/3.1)")
     clauses = re.split(r"(?<=[.!?\n;])\s+", prose)
     slash_pair_re = re.compile(
-        r"CD4\+?\s*/\s*CD8\+?\s*(?:SI|stimulation\s+index)?\s*[:=]?\s*(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)",
+        r"(CD[48]\+?)\s*/\s*(CD[48]\+?)\s*(?:SI|stimulation\s+index)?\s*[:=]?\s*(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)",
         re.IGNORECASE,
     )
     single_subset_re = re.compile(
-        r"(CD4\+|CD8\+)\s*(?:T-?cell\s+)?(?:SI|stimulation\s+index)?\s*(?:of|was|is|=|:)?\s*(\d+(?:\.\d+)?)",
+        r"(CD4\+|CD8\+)\s*(?:T-?cell\s+)?(?:(?:SI|stimulation\s+index)\s*(?:of|was|is|=|:)?|[:=]\s*(?:SI\s*)?)\s*(\d+(?:\.\d+)?)",
         re.IGNORECASE,
     )
     for clause in clauses:
@@ -1301,7 +1354,7 @@ def _audit_immunomonitoring_si_swaps(
         # Find positions of all known peptides in this clause
         pep_hits: list[tuple[int, int, str]] = []
         for pep in immune_map:
-            for pm in re.finditer(rf"\b{re.escape(pep)}\b", clause, re.IGNORECASE):
+            for pm in re.finditer(rf"(?<![A-Za-z0-9_]){re.escape(pep)}(?![A-Za-z0-9_])", clause, re.IGNORECASE):
                 pep_hits.append((pm.start(), pm.end(), pep))
         if not pep_hits:
             continue
@@ -1311,12 +1364,16 @@ def _audit_immunomonitoring_si_swaps(
             seg_end = pep_hits[idx + 1][0] if idx + 1 < len(pep_hits) else len(clause)
             segment = clause[p_start:seg_end]
 
-            # Handle "CD4+/CD8+ SI: 2.4/3.1"
+            # Handle both "CD4+/CD8+ SI: 2.4/3.1" and "CD8+/CD4+ SI: 3.1/2.4"
             slash_matched_spans: list[tuple[int, int]] = []
             for sm in slash_pair_re.finditer(segment):
+                first_sub = "CD4+" if sm.group(1).upper().startswith("CD4") else "CD8+"
+                second_sub = "CD4+" if sm.group(2).upper().startswith("CD4") else "CD8+"
+                if first_sub == second_sub:
+                    continue
                 slash_matched_spans.append((sm.start(), sm.end()))
-                _check_binding(pep, "CD4+", sm.group(1), segment)
-                _check_binding(pep, "CD8+", sm.group(2), segment)
+                _check_binding(pep, first_sub, sm.group(3), segment)
+                _check_binding(pep, second_sub, sm.group(4), segment)
 
             # Handle "CD4+ SI 2.4" / "CD8+ SI = 3.1"
             for sm in single_subset_re.finditer(segment):
@@ -1400,7 +1457,14 @@ def audit_prose_numbers(
     findings.extend(_audit_immunomonitoring_si_swaps(prose, index, channel))
 
     # 6. Standalone numeric & percentage membership (with ROUND_HALF_UP drift diagnosis)
-    masked = _mask_non_measurement_tokens(prose)
+    prose_for_num_mask = prose
+    if ledger.case_id and len(ledger.case_id) >= 3:
+        prose_for_num_mask = re.sub(
+            rf"(?<![A-Za-z0-9_]){re.escape(ledger.case_id)}(?![A-Za-z0-9_])",
+            _blank_span,
+            prose_for_num_mask,
+        )
+    masked = _mask_non_measurement_tokens(prose_for_num_mask)
     checked_numbers_count = 0
     for m in _NUMBER_TOKEN_RE.finditer(masked):
         raw_num, pct_sign = m.group(1), m.group(2)
