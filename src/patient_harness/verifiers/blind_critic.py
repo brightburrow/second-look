@@ -22,7 +22,7 @@ from patient_harness.models.base import (
     QuotaPauseError,
     extract_json_from_text,
 )
-from patient_harness.models.router import ModelRouter
+from patient_harness.models.router import ModelRouter, RoleBinding
 from patient_harness.schemas.contracts import (
     CaseLedger,
     MISTAKE_TAXONOMY_CODES,
@@ -359,8 +359,19 @@ def _resolve_offending_model(
     critic_family: ModelFamily,
     critic_model_slug: str,
     critic_adapter: str,
+    *,
+    single_model_binding: Optional[RoleBinding] = None,
 ) -> tuple[str, str, MistakeAdapter]:
     """Attribute a Stage 6C semantic defect to the proposing model family when identifiable."""
+    if single_model_binding is not None:
+        sm_adapter: MistakeAdapter = (
+            single_model_binding.adapter  # type: ignore[assignment]
+            if single_model_binding.adapter
+            in {"agy_cli", "kimi_code_cli", "kimi_platform_api", "deterministic_code"}
+            else "agy_cli"
+        )
+        return single_model_binding.family.value, single_model_binding.model_slug, sm_adapter
+
     if defect.hypothesis_id:
         for hyp in ledger.actionable_hypotheses:
             if hyp.hypothesis_id == defect.hypothesis_id and hyp.proposing_model_families:
@@ -396,13 +407,18 @@ def run_blind_critic(
     revision_cycle: int = 1,
     max_revision_cycles: int = MAX_CRITIC_REVISION_CYCLES,
     requested_critic_family: Optional[ModelFamily | str] = None,
+    allow_same_family: bool = False,
+    single_model_binding: Optional[RoleBinding] = None,
     prompt_template_path: Optional[Path] = None,
     timeout_s: float = 300.0,
 ) -> BlindCriticResult:
-    """Execute Stage 6C fresh-context, strictly disjoint 3rd-family blind critic, visual audit & Check #7 coverage audit.
+    """Execute Stage 6C fresh-context blind critic, visual audit & Check #7 coverage audit.
 
     Enforces:
-      - `critic_family not in proposing_model_families` (raises ValueError on self-grading).
+      - By default (`allow_same_family=False`): `critic_family not in proposing_model_families`
+        (raises ValueError on self-grading).
+      - When `allow_same_family=True`: runs the exact same read-only staged-artifacts 7-Point
+        fresh-context review (`conversation_id=None`, zero writer CoT) using the single model.
       - Strictly isolated read-only staging of Draft Channels A/B/C, PNGs, PDFs, patient_fact_sheet.json,
         and CaseLedger JSON with ZERO writer chain-of-thought or scratch leakage.
       - Structured 7-Point Failure & Coverage-Gap Hunt (6 commission-error checks + Check #7
@@ -418,19 +434,33 @@ def run_blind_critic(
         raise ValueError(f"max_revision_cycles must be >= 1, got {max_revision_cycles}")
 
     proposing_families = _collect_proposing_families(ledger)
-    # Default proposers for true zero-survivor runs (0 hypotheses) remain Gemini + Kimi so Claude is critic.
-    effective_proposers = proposing_families if proposing_families else {ModelFamily.GEMINI, ModelFamily.KIMI}
-
-    # Unconditionally enforce strict disjoint 3rd-family critic selection (raises ValueError on self-grading!)
-    critic_binding = router.select_blind_critic(
-        effective_proposers,
-        requested_critic_family=requested_critic_family,
-    )
-    if critic_binding.family in proposing_families:
-        raise ValueError(
-            f"Self-grading violation: critic family '{critic_binding.family.value}' "
-            f"is in proposing_model_families ({sorted(f.value for f in proposing_families)})"
+    if allow_same_family:
+        if proposing_families:
+            effective_proposers = proposing_families
+        elif single_model_binding is not None:
+            effective_proposers = {single_model_binding.family}
+        else:
+            default_sm = getattr(router, "single_model_default", None)
+            effective_proposers = {default_sm.family} if default_sm is not None else {ModelFamily.GEMINI}
+        critic_binding = router.select_blind_critic(
+            effective_proposers,
+            requested_critic_family=requested_critic_family,
+            allow_same_family=True,
+            single_model_binding=single_model_binding,
         )
+    else:
+        # Default proposers for true zero-survivor runs (0 hypotheses) remain Gemini + Kimi so Claude is critic.
+        effective_proposers = proposing_families if proposing_families else {ModelFamily.GEMINI, ModelFamily.KIMI}
+        # Unconditionally enforce strict disjoint 3rd-family critic selection (raises ValueError on self-grading!)
+        critic_binding = router.select_blind_critic(
+            effective_proposers,
+            requested_critic_family=requested_critic_family,
+        )
+        if critic_binding.family in proposing_families:
+            raise ValueError(
+                f"Self-grading violation: critic family '{critic_binding.family.value}' "
+                f"is in proposing_model_families ({sorted(f.value for f in proposing_families)})"
+            )
 
     critic_assignment: dict[str, ModelFamily] = {
         hyp.hypothesis_id: critic_binding.family for hyp in ledger.actionable_hypotheses
@@ -465,23 +495,36 @@ def run_blind_critic(
             max_revision_cycles=max_revision_cycles,
         )
 
-        # Invoke strictly disjoint critic in fresh context (conversation_id=None) with Profile B read-only files
+        # Invoke blind critic in fresh context (conversation_id=None) with read-only staged artifacts
         try:
-            response = router.run_stage6c_blind_critic(
-                prompt,
-                proposing_families=effective_proposers,
-                scoped_ro_files=staged_paths,
-                system_prompt=system_prompt,
-                json_schema=BlindCriticVerdictPayload.model_json_schema(),
-                timeout_s=timeout_s,
-                requested_critic_family=critic_binding.family,
-            )
+            if allow_same_family:
+                response = router.run_stage6c_blind_critic(
+                    prompt,
+                    proposing_families=effective_proposers,
+                    scoped_ro_files=staged_paths,
+                    system_prompt=system_prompt,
+                    json_schema=BlindCriticVerdictPayload.model_json_schema(),
+                    timeout_s=timeout_s,
+                    requested_critic_family=critic_binding.family,
+                    allow_same_family=True,
+                    single_model_binding=single_model_binding or critic_binding,
+                )
+            else:
+                response = router.run_stage6c_blind_critic(
+                    prompt,
+                    proposing_families=effective_proposers,
+                    scoped_ro_files=staged_paths,
+                    system_prompt=system_prompt,
+                    json_schema=BlindCriticVerdictPayload.model_json_schema(),
+                    timeout_s=timeout_s,
+                    requested_critic_family=critic_binding.family,
+                )
         except QuotaPauseError:
             # no_downgrade_pause: propagate cleanly without switching or downgrading models
             raise
 
-        # Double-check runtime response model_family also remained strictly disjoint
-        if response.model_family in proposing_families:
+        # Double-check runtime response model_family remained strictly disjoint in disjoint_family mode
+        if not allow_same_family and response.model_family in proposing_families:
             raise ValueError(
                 f"Runtime self-grading violation: response family '{response.model_family.value}' "
                 f"overlaps proposing_model_families ({sorted(f.value for f in proposing_families)})"
@@ -576,6 +619,7 @@ def run_blind_critic(
                 critic_binding.family,
                 critic_binding.model_slug,
                 critic_binding.adapter,
+                single_model_binding=single_model_binding if allow_same_family else None,
             )
             ev_dict: dict[str, Any] = {
                 "event_id": f"6c_{uuid.uuid4().hex[:12]}",

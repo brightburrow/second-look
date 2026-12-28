@@ -651,7 +651,8 @@ class PreflightReport(BaseModel):
     triangle_dry_run_passed: Optional[bool] = None
     cleanroom_max_rel_diff: Optional[float] = Field(default=None, ge=0.0)
     blind_critic_family: Optional[ModelFamily] = None
-    critic_assignment: dict[str, ModelFamily] = Field(default_factory=dict)  # hypothesis_id -> disjoint critic family
+    critic_mode: Literal["disjoint_family", "single_model_fresh_context"] = "disjoint_family"
+    critic_assignment: dict[str, ModelFamily] = Field(default_factory=dict)  # hypothesis_id -> critic family
     blind_critic_verdict: Optional[Literal["PASS", "REVISE"]] = None
     passed: bool
 
@@ -751,7 +752,10 @@ class CaseLedger(BaseModel):
                     raise ValueError(
                         f"Missing blind critic family assignment for hypothesis {hyp.hypothesis_id}"
                     )
-                if critic_fam in hyp.proposing_model_families:
+                if (
+                    self.preflight_report.critic_mode == "disjoint_family"
+                    and critic_fam in hyp.proposing_model_families
+                ):
                     raise ValueError(
                         f"Self-grading violation: critic '{critic_fam.value}' proposed {hyp.hypothesis_id} "
                         f"({[f.value for f in hyp.proposing_model_families]})"

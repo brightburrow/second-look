@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "patient-frontier-harness"
 version = "0.1.0"
-description = "Multi-LLM patient oncology multi-omic and frontier-treatment analysis harness"
+description = "Oncology multi-omic analysis, frontier treatment exploration, and clinical verification harness"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"

@@ -676,6 +676,7 @@ def run_preflight_gate(
     blind_critic_family: Optional[ModelFamily] = None,
     blind_critic_verdict: Optional[Literal["PASS", "REVISE"]] = None,
     critic_assignment: Optional[dict[str, ModelFamily]] = None,
+    critic_mode: Literal["disjoint_family", "single_model_fresh_context"] = "disjoint_family",
     triangle_dry_run_passed: Optional[bool] = None,
     citation_doi_title_checks_passed: bool = True,
 ) -> PreflightReport:
@@ -1038,6 +1039,7 @@ def run_preflight_gate(
         alphagenome_terms_compliant=alphagenome_terms_compliant,
         triangle_dry_run_passed=resolved_triangle_dry_run,
         blind_critic_family=blind_critic_family,
+        critic_mode=critic_mode,
         critic_assignment=dict(critic_assignment or {}),
         blind_critic_verdict=blind_critic_verdict,
         passed=final_passed,

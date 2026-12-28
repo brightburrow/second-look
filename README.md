@@ -78,12 +78,9 @@ For safety, `join.txt` loading only reads listed links and files — **it never 
 1. **Reads your records.** It loads your folder of files (PDFs, lab CSVs/TSVs, clinic notes, genetic/VCF reports, FHIR/JSON exports, or ZIP archives), a public website URL, or a `join.txt` file.
 2. **Checks the data before trusting it.** Plain computer code — not AI — looks for common problems: the same blood test reported under different names by different labs, lab results that disagree between facilities, readings likely caused by sample handling, and genetic findings that are known false alarms.
 3. **Looks up current evidence.** It searches public medical databases (listed [below](#where-the-evidence-comes-from)) for recent studies, clinical trial details, FDA drug labels, and genetic variant information.
-4. **Runs a structured AI review.** Rather than an open-ended chat between bots, the tool follows a fixed review pipeline that can use **up to three AI models in separate proposer, skeptic, and blind-reviewer roles** when you have those tools installed:
-   - a **proposer** looks for missed tests, trials, and safety checks,
-   - a **skeptic** challenges weak, risky, or duplicate ideas, and
-   - a **blind reviewer** inspects the finished draft without seeing how it was made, looking for errors or gaps.
-   *Be aware upfront:* using all three roles requires access to those providers; our best benchmark scores so far came from a single model (`Gemini Neon`) paired with our research tools, and the full 3-model pipeline is newer and still being tuned live.
-5. **Verifies every quote and number automatically.** Before anything is finalized, plain code checks that each quoted sentence really appears in its source, each number matches the patient's records, and the writing never tells the patient to stop or change a treatment. **If these checks fail, the program stops rather than produce an unreliable report.**
+4. **Runs a structured single-model AI review.** **One AI model** of your choice — Gemini, Claude, or Kimi (default: `gemini-4-neon-xhigh`) — reviews your verified records and live database evidence across 5 clinical areas: imaging response, pathology and molecular classification, active treatment safety, biomarker-to-trial readiness, and germline/medication safety. It proposes concrete questions and tests while actively flagging and ruling out likely lab, genomic, and trial traps.
+5. **Verifies every quote and number automatically.** Plain code checks that each quoted sentence really appears in its source, each number matches the patient's records, and the writing never tells the patient to stop or change a treatment. **If these checks fail, the program stops rather than produce an unreliable report.**
+6. **Reviews the finished draft in a clean, fresh session.** Before finalizing, the model inspects the finished draft in a brand-new session (without seeing its earlier working notes) to catch mistakes, unsupported claims, or missed clinical gaps.
 
 ### What you get
 
@@ -110,7 +107,7 @@ It also produces charts of lab trends over time and a citation list.
 
 - **By default, local folders stay in `PRIVATE_CASE` mode and all results are saved only on your own computer.** Nothing is published or shared publicly.
 - **`--ingest-only` runs 100% locally on your computer** with zero AI calls, so you can inspect what the tool read from your files before sending anything to an AI provider.
-- **When you run a full AI review, the program sends case information to AI services run by outside companies** (currently Google's Gemini, Anthropic's Claude via Google's Antigravity tool, and Moonshot AI's Kimi). Their own privacy terms apply. Only use records you are comfortable sharing with these services — ideally your own records or data you have permission to use.
+- **When you run a full AI review, the program sends case information to the AI provider for the single model you choose** (for example, Google for Gemini, Anthropic for Claude via `agy`, or Moonshot AI for Kimi). Their own privacy terms apply. Only use records you are comfortable sharing with that provider — ideally your own records or data you have permission to use.
 - Searches of medical databases (PubMed, ClinicalTrials.gov, etc.) send search terms such as gene or drug names, not full records.
 - API keys are stored in a private file on your computer with restricted permissions and are never printed or logged. See [SECURITY.md](SECURITY.md).
 
@@ -118,17 +115,16 @@ It also produces charts of lab trends over time and a citation list.
 
 ## How well does it work?
 
-We test it the way you would test a student: give it a real case where experts have already worked out the important findings, and see how many it finds — and how often it makes mistakes. Each test case has **5 key findings** to discover and **8 "traps"** (misleading data that would lead to a harmful or useless suggestion if taken at face value).
+The tool runs **one AI model paired with live research tools**, and we test it the way you would test a student: give it a case where experts have already worked out the important findings, and see how many it finds — and how often it makes mistakes. Each test case has **5 key findings** to discover and **8 "traps"** (misleading data that would lead to a harmful or useless suggestion if taken at face value).
 
-| Test case | Best setup so far | Key findings discovered | Traps avoided | Notes |
+| Test case | Setup | Key findings discovered | Traps avoided | Notes |
 |---|---|---|---|---|
-| **Real patient case** (brain tumor, shared publicly with permission) | Gemini Neon with research tools | 5 of 5 | 8 of 8 | Same model without research tools scored far lower — access to current databases matters a lot |
-| **Synthetic case** (pancreatic cancer, fictional patient built for testing) | Gemini Neon with research tools | 5 of 5 | 7 of 8 | Recommended one trial it should have excluded based on the trial's fine-print eligibility rules |
+| **Real patient case** (brain tumor, shared publicly with permission) | Single model (`Gemini Neon`) with research tools | 5 of 5 | 8 of 8 | Same model without research tools scored far lower — access to current databases matters a lot |
+| **Synthetic case** (pancreatic cancer, fictional patient built for testing) | Single model (`Gemini Neon`) with research tools | 5 of 5 | 7 of 8 | Recommended one trial it should have excluded based on the trial's fine-print eligibility rules |
 
 What we've learned so far:
 
-- **Research tools make a big difference.** Models that can look up current studies, trial rules, and the patient's raw data find far more useful ideas than models working from memory.
-- **Single model vs. 3-model pipeline:** Our highest benchmark scores so far came from a single model (`Gemini Neon`) paired with our research tools. The full 3-model pipeline (separate proposer, skeptic, and blind-reviewer roles) is newer, requires access to those providers, and is still being tuned live.
+- **Research tools make a big difference.** A single model that can look up current studies, trial rules, and the patient's raw data finds far more useful ideas than a model working from memory.
 - **Mistakes still happen.** Missing fine print in clinical trial eligibility rules is a recurring weakness. This is exactly why every output must be reviewed by the patient's care team.
 
 The test cases and grading tools are in [`benchmarks/`](benchmarks/).
@@ -160,7 +156,7 @@ All sources are public, read-only, and queried live:
 
 - A Mac or Linux computer with **Python 3.11 or newer**
 - **Your records** in a folder on your computer (PDFs, lab CSVs/TSVs, notes, genetic reports/VCFs, FHIR/JSON exports, or a ZIP — zero YAML needed), a public website URL, or a `join.txt` file
-- Access to at least one supported AI tool for full reviews: the **Antigravity CLI** (`agy`, provides Gemini and Claude) and/or the **Kimi Code CLI** (`kimi`). *(Using all three proposer, skeptic, and blind-reviewer roles requires access to those providers. Local `--ingest-only` checks need no AI tools at all.)*
+- **One** supported AI CLI for full reviews: either the **Antigravity CLI** (`agy`, provides Gemini and Claude) **or** the **Kimi Code CLI** (`kimi`). *(Local `--ingest-only` checks need no AI CLI at all.)*
 - Free API keys for **NCBI** (PubMed/ClinVar), **openFDA**, and **OpenAlex** (recommended; some sources work without keys)
 
 **1. Install**
@@ -205,6 +201,10 @@ Where to get keys: [NCBI](https://account.ncbi.nlm.nih.gov/settings/) · [openFD
 .venv/bin/harness run ~/Downloads/my-records --ingest-only
 .venv/bin/harness run ~/Downloads/my-records --question "What tests or trials should I ask my care team about?" --live-bio-pull
 
+# Pick a different single model if you prefer (default is gemini-4-neon-xhigh)
+.venv/bin/harness run ~/Downloads/my-records --model claude-opus-5-5-high --live-bio-pull
+.venv/bin/harness run ~/Downloads/my-records --model kimi-code/k3.1-pro --live-bio-pull
+
 # Option 2: A public website URL (strictly read-only GET)
 .venv/bin/harness run https://www.trianglehealth.com/opendata/your-case --live-bio-pull
 
@@ -223,7 +223,7 @@ Reports are written to `runs/<case-id>/` on your computer. Use `harness status -
 
 | Command | What it does |
 |---|---|
-| `harness run` | Run the pipeline on a local folder, website URL, `join.txt`, or case YAML (`harness run <source>`, or `--folder`, `--url`, `--join-txt`, `--question`, `--case-id`, `--policy`, `--page-code`, `--ingest-only`, `--case`, `--offline-bundle`, `--live-bio-pull`, `--resume`, `--dry-run-triangle`) |
+| `harness run` | Run the pipeline on a local folder, website URL, `join.txt`, or case YAML using one AI model by default (`harness run <source>`, or `--folder`, `--url`, `--join-txt`, `--question`, `--model`, `--case-id`, `--policy`, `--page-code`, `--ingest-only`, `--case`, `--offline-bundle`, `--live-bio-pull`, `--resume`, `--dry-run-triangle`; experimental `--multi-model`) |
 | `harness init` | Create a case workspace (`--policy PRIVATE_CASE` default, or `OPEN_BOARD_CASE` for public research boards; `--compute local\|colab\|gcp-batch`) |
 | `harness status` | Show progress of a run |
 | `harness keys` | Manage stored API keys (`init`, `set`, `status`, `test`); never prints key values |
@@ -241,7 +241,7 @@ Reports are written to `runs/<case-id>/` on your computer. Use `harness status -
 
 - **Code owns the facts, models own the reasoning.** All patient data, lab values, and verification results live in a structured, validated record (`CaseLedger`). Models propose; deterministic code checks.
 - **Universal Stage 1 loader:** auto-detects local folders/ZIPs/single files (PDFs, CSV/TSV labs & meds, FHIR R4 Bundles, Triangle JSONs, VCFs, `question.txt`), public website URLs (strictly read-only `GET`, SSRF-guarded), or local/remote `join.txt` manifests (commands ignored as inert text).
-- **Pipeline stages:** ingest → lab and genomic data checks → live evidence lookup → structured ideation (proposer and skeptic roles across Gemini and Kimi when installed) → reconciliation and safety gates → draft reports → automated number/quote/safety checks → independent blind review (Claude) → final sealed output.
+- **Pipeline stages:** ingest → lab and genomic data checks → live evidence lookup → single-model 5-domain structured review & trap audit (default `gemini-4-neon-xhigh`, or any model via `--model`) → reconciliation and safety gates → draft reports → automated number/quote/safety checks → fresh-context draft review (same model in a clean session with zero earlier notes) → final sealed output.
 - **Fail-closed design:** if automated checks fail after limited repair attempts, the run stops instead of producing output.
 - **No silent model downgrades:** if an AI service runs out of quota, the run pauses rather than switching to a weaker model.
 - **Mistake tracking:** every caught error is logged by type (e.g., misquoted source, wrong date range, trusting a lab artifact) and by model, so weaknesses can be measured and improved.

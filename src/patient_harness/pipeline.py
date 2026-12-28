@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import threading
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 from urllib.parse import urlparse
 import uuid
 
@@ -89,6 +89,7 @@ from patient_harness.ideation.divergent_engine import (
     IdeationLane,
     RawModelProposal,
     build_family_system_prompt,
+    build_single_model_system_prompt,
 )
 from patient_harness.ideation.reconciler import (
     normalize_board_comment_sentences,
@@ -125,7 +126,7 @@ from patient_harness.models.base import (
     QuotaPauseError,
     TokenUsage,
 )
-from patient_harness.models.router import ModelRouter
+from patient_harness.models.router import ModelRouter, RoleBinding
 from patient_harness.schemas.contracts import (
     AttritionStep,
     CaseLedger,
@@ -353,8 +354,10 @@ class _OfflineReplayAdapter:
             # Check per-lane Stage 4 ideation replay responses first when lane name appears in prompt
             if stage_low.startswith("stage4") or "stage4" in stage_low or "ideat" in stage_low:
                 for lane_name, fam_map in self._lane_responses.items():
-                    if lane_name in request.prompt and family.value in fam_map:
-                        entry = fam_map[family.value]
+                    if lane_name in request.prompt and (
+                        family.value in fam_map or "single_model" in fam_map
+                    ):
+                        entry = fam_map[family.value] if family.value in fam_map else fam_map["single_model"]
                         if isinstance(entry, list):
                             if entry:
                                 found, payload = True, entry.pop(0)
@@ -4092,10 +4095,19 @@ def _build_lane_tailored_stage4_inputs(
 
         # Compute exact remaining byte headroom so sys_prompt + user_prompt + serialized_packet NEVER exceed engine.max_packet_bytes!
         use_tools = bool(engine.tool_assisted and engine.scoped_ro_files)
-        max_sys_bytes = max(
-            len(build_family_system_prompt(lane, ModelFamily.GEMINI, tool_assisted=use_tools, harness_bin=engine.harness_bin).encode("utf-8")),
-            len(build_family_system_prompt(lane, ModelFamily.KIMI, tool_assisted=use_tools, harness_bin=engine.harness_bin).encode("utf-8")),
-        )
+        if getattr(engine, "single_model", False):
+            max_sys_bytes = len(
+                build_single_model_system_prompt(
+                    lane,
+                    tool_assisted=use_tools,
+                    harness_bin=engine.harness_bin,
+                ).encode("utf-8")
+            )
+        else:
+            max_sys_bytes = max(
+                len(build_family_system_prompt(lane, ModelFamily.GEMINI, tool_assisted=use_tools, harness_bin=engine.harness_bin).encode("utf-8")),
+                len(build_family_system_prompt(lane, ModelFamily.KIMI, tool_assisted=use_tools, harness_bin=engine.harness_bin).encode("utf-8")),
+            )
         wrapper_overhead = 950  # user prompt wrapper + safety margin
         target_packet_budget = max(4_000, engine.max_packet_bytes - max_sys_bytes - wrapper_overhead)
         min_evidence_reserve = 7_500 if is_expanded_budget else 2_400
@@ -4360,8 +4372,10 @@ def _run_default_stage4_ideation(
     *,
     model_timeout_s: float = 900.0,
     run_dir: Optional[Path] = None,
+    single_model: bool = False,
+    single_model_binding: Optional[RoleBinding] = None,
 ) -> CaseLedger:
-    """Real Stage 4 parallel divergent ideation (DivergentIdeationEngine) + Union/Hard-Veto reconciler."""
+    """Real Stage 4 ideation (single-model by default or multi-family) + Union/Hard-Veto reconciler."""
     all_proposals: list[RawModelProposal] = []
     extra_ruled_out: list[dict[str, str]] = []
     all_vetoes: list[ArtifactVetoEntry | Mapping[str, Any]] = []
@@ -4403,6 +4417,8 @@ def _run_default_stage4_ideation(
             scoped_ro_files=scoped_ro_files,
             tool_assisted_adapters=tool_adapters,
             harness_bin=resolved_harness_bin,
+            single_model=single_model,
+            single_model_binding=single_model_binding,
         )
         stage4_packet_cap = engine.max_packet_bytes
         lane_doc_ids_map: Optional[dict[IdeationLane, list[str]]] = None
@@ -4561,6 +4577,12 @@ def _run_default_stage4_ideation(
     # Record structured Stage 4 telemetry (redacted, zero secrets)
     if lane_outputs or reconciled is not None:
         ctx.stage4_telemetry = {
+            "execution_mode": "single_model" if single_model else "multi_model",
+            **(
+                {"primary_model": single_model_binding.model_slug}
+                if single_model_binding is not None
+                else {}
+            ),
             "lanes_executed": list(lane_outputs.keys()),
             "tool_assisted_stage4": stage4_tools_active,
             "max_packet_bytes": stage4_packet_cap,
@@ -4570,10 +4592,17 @@ def _run_default_stage4_ideation(
                     "proposing_families": [f.value for f in out.proposing_families],
                     "asymmetric_roles": out.asymmetric_roles,
                     "proposals_count": len(out.proposals),
-                    "proposals_by_family": {
-                        fam: sum(1 for p in out.proposals if p.proposing_family.value == fam)
-                        for fam in ("gemini", "kimi")
-                    },
+                    "proposals_by_family": (
+                        {
+                            fam.value: sum(1 for p in out.proposals if p.proposing_family == fam)
+                            for fam in out.proposing_families
+                        }
+                        if single_model
+                        else {
+                            fam: sum(1 for p in out.proposals if p.proposing_family.value == fam)
+                            for fam in ("gemini", "kimi")
+                        }
+                    ),
                     "rejected_proposals": out.rejected_proposals,
                     "vetoes_count": len(out.artifact_and_trap_veto_list),
                     "vetoes": [v.model_dump(mode="json") for v in out.artifact_and_trap_veto_list],
@@ -5102,6 +5131,7 @@ def _attempt_surgical_patch_repair(
     bundle: Mapping[str, Any],
     mistake_ledger: MistakeLedger,
     timeout_s: float = 900.0,
+    single_model_binding: Optional[RoleBinding] = None,
 ) -> Optional[CaseLedger]:
     """Fallback Stage 6 surgical JSON-patch repair invoking real ideation/surgical_patch.py."""
     patch_queue = bundle.get("repair_patch_responses")
@@ -5173,6 +5203,7 @@ def _attempt_surgical_patch_repair(
             validator_fn=_validator,
             router=router,
             role_name="stage4_gemini",
+            binding=single_model_binding,
             enforce_allowed_paths=False,
             timeout_s=timeout_s,
         )
@@ -5556,6 +5587,7 @@ def run_pipeline(
     live_bio_pull: bool = False,
     live_fetcher: Optional[Any] = None,
     model_slug_override: Optional[str] = None,
+    single_model: Optional[bool] = None,
     model_timeout_s: float = 900.0,
     tool_assisted_stage4: bool = False,
     scoped_dataset_dir: Optional[Path | str] = None,
@@ -5689,7 +5721,11 @@ def run_pipeline(
         case_id=case_id,
         runs_dir=runs_root,
     )
+    use_single_model: bool = (
+        bool(single_model) if single_model is not None else bool(has_universal_input)
+    )
     resolved_router: Optional[ModelRouter] = None
+    single_model_binding: Optional[RoleBinding] = None
     if not ingest_only:
         resolved_router = router or _resolve_router(
             case_cfg,
@@ -5697,8 +5733,19 @@ def run_pipeline(
             models_config_path=models_config_path,
             repo_root=inferred_repo_root,
         )
-        if model_slug_override:
+        if use_single_model:
+            single_model_binding = resolved_router.resolve_single_model_binding(model_slug_override)
+        elif model_slug_override:
             _apply_model_slug_override(resolved_router, model_slug_override)
+
+    if single_model_binding is not None:
+        primary_model_slug = single_model_binding.model_slug
+    elif model_slug_override and model_slug_override.strip():
+        primary_model_slug = model_slug_override.strip()
+    elif resolved_router is not None:
+        primary_model_slug = resolved_router.roles["stage4_gemini"].model_slug
+    else:
+        primary_model_slug = "gemini-4-neon-xhigh"
 
     state_mgr = RunStateManager(run_dir)
     ctx = _PipelineRuntimeContext(
@@ -5747,6 +5794,8 @@ def run_pipeline(
                 metadata={
                     "case_config_name": cfg_name,
                     "source_kind": universal_res.source_kind if universal_res is not None else "case_yaml",
+                    "execution_mode": "single_model" if use_single_model else "multi_model",
+                    "primary_model": primary_model_slug,
                     "ingest_only": bool(ingest_only),
                     "offline_mode": offline_bundle_path is not None,
                     "dry_run_triangle": bool(dry_run_triangle or policy_mode == CasePolicyMode.OPEN_BOARD_CASE),
@@ -5988,6 +6037,8 @@ def run_pipeline(
                         mistake_ledger,
                         model_timeout_s=model_timeout_s,
                         run_dir=run_dir,
+                        single_model=use_single_model,
+                        single_model_binding=single_model_binding,
                     )
             except QuotaPauseError as exc:
                 return _handle_quota_pause(
@@ -6143,6 +6194,7 @@ def run_pipeline(
                                 bundle=bundle,
                                 mistake_ledger=mistake_ledger,
                                 timeout_s=model_timeout_s,
+                                single_model_binding=single_model_binding,
                             )
                         if repaired is not None:
                             ledger = repaired
@@ -6182,7 +6234,7 @@ def run_pipeline(
                     reason="Phase 1 MVP: Stage 6B blind clean-room recomputation deferred to Phase 2 v1",
                 )
 
-            # Stage 6C: Fresh-Context Strictly Disjoint 3rd-Family Blind Critic
+            # Stage 6C: Fresh-Context Blind Critic (single-model fresh-context or disjoint 3rd family)
             if not _stage_already_done(state, "stage6c_blind_critic") or revision_cycle > 1:
                 state = state_mgr.start_stage("stage6c_blind_critic")
                 try:
@@ -6193,6 +6245,8 @@ def run_pipeline(
                         ledger_writer=mistake_ledger,
                         revision_cycle=revision_cycle,
                         max_revision_cycles=max_revision_cycles,
+                        allow_same_family=use_single_model,
+                        single_model_binding=single_model_binding,
                         timeout_s=model_timeout_s,
                     )
                     ctx.tokens_in += int(critic_result.tokens_used)
@@ -6268,6 +6322,7 @@ def run_pipeline(
                                 bundle=bundle,
                                 mistake_ledger=mistake_ledger,
                                 timeout_s=model_timeout_s,
+                                single_model_binding=single_model_binding,
                             )
                         if repaired is not None:
                             ledger = repaired
@@ -6328,6 +6383,9 @@ def run_pipeline(
                     )
 
                 # Stage 6C PASSED -> build final verified PreflightReport & attach to CaseLedger
+                resolved_critic_mode: Literal["disjoint_family", "single_model_fresh_context"] = (
+                    "single_model_fresh_context" if use_single_model else "disjoint_family"
+                )
                 preflight_report = run_preflight_gate(
                     ledger,
                     draft_bundle.channel_texts,
@@ -6340,6 +6398,7 @@ def run_pipeline(
                     blind_critic_family=critic_result.critic_family,
                     blind_critic_verdict="PASS",
                     critic_assignment=critic_result.critic_assignment,
+                    critic_mode=resolved_critic_mode,
                     triangle_dry_run_passed=dry_run_passed,
                     turn=revision_cycle,
                 )
@@ -6347,11 +6406,16 @@ def run_pipeline(
                     ledger.model_copy(update={"preflight_report": preflight_report}).model_dump()
                 )
                 _checkpoint_ledger(run_dir, ledger)
+                critic_label = (
+                    f"fresh-context single-model {critic_result.critic_model_slug}"
+                    if use_single_model
+                    else f"disjoint family {critic_result.critic_family.value}"
+                )
                 state = state_mgr.complete_stage(
                     "stage6c_blind_critic",
                     exit_code=0,
                     message=(
-                        f"Stage 6C PASS by disjoint family {critic_result.critic_family.value} "
+                        f"Stage 6C PASS by {critic_label} "
                         f"(coverage_gaps={len(critic_result.coverage_gaps)})"
                     ),
                 )

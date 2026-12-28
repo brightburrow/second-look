@@ -417,6 +417,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 2
 
     ingest_only = bool(getattr(args, "ingest_only", False))
+    use_single_model = not bool(getattr(args, "multi_model", False))
+    model_arg = getattr(args, "model", None)
     try:
         result = run_pipeline(
             case_arg,
@@ -435,6 +437,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             models_config_path=args.models_config,
             resume=bool(args.resume),
             live_bio_pull=bool(getattr(args, "live_bio_pull", False)),
+            model_slug_override=model_arg,
+            single_model=use_single_model,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         msg = redact_text(str(exc))
@@ -1748,7 +1752,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_export.set_defaults(func=_cmd_export_vf_fixture)
 
-    p_run = sub.add_parser("run", help="Run the oncology harness on a local folder, website URL, join.txt, or case YAML")
+    p_run = sub.add_parser(
+        "run",
+        help="Run the oncology harness using a single AI model by default (on a local folder, website URL, join.txt, or case YAML)",
+        description=(
+            "Run Patient Frontier Harness on a local folder, public website URL, join.txt, or case YAML. "
+            "Runs in single-model mode by default (default model: gemini-4-neon-xhigh; override with --model)."
+        ),
+    )
     p_run.add_argument(
         "source",
         nargs="?",
@@ -1774,6 +1785,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--question",
         default=None,
         help="Patient question to focus the review (overrides question.txt or case default)",
+    )
+    p_run.add_argument(
+        "--model",
+        default=None,
+        help=(
+            "Single AI model slug for this run (default: gemini-4-neon-xhigh; "
+            "accepts any single Gemini, Claude, or Kimi model such as "
+            "claude-opus-5-5-high or kimi-code/k3.1-pro)"
+        ),
+    )
+    p_run.add_argument(
+        "--multi-model",
+        action="store_true",
+        default=False,
+        help="Experimental: run multiple model families instead of the default single-model mode",
     )
     p_run.add_argument(
         "--case-id",

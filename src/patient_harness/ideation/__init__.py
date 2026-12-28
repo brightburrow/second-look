@@ -9,6 +9,8 @@ from patient_harness.ideation.divergent_engine import (
     LaneIdeationOutput,
     PacketSizeExceededError,
     RawModelProposal,
+    build_family_system_prompt,
+    build_single_model_system_prompt,
     canonicalize_contract_lane,
 )
 from patient_harness.ideation.reconciler import (
@@ -42,6 +44,8 @@ __all__ = [
     "ReconciliationResult",
     "SurgicalPatchEngine",
     "apply_json_patches",
+    "build_family_system_prompt",
+    "build_single_model_system_prompt",
     "build_surgical_repair_prompt",
     "canonicalize_contract_lane",
     "canonicalize_entity_key",

@@ -10,7 +10,7 @@ import uuid
 from pydantic import BaseModel, ConfigDict, Field
 
 from patient_harness.models.base import extract_json_from_text
-from patient_harness.models.router import DEFAULT_MAX_PACKET_BYTES, ModelRouter
+from patient_harness.models.router import DEFAULT_MAX_PACKET_BYTES, ModelRouter, RoleBinding
 from patient_harness.schemas.contracts import (
     MistakeAdapter,
     MistakeDetector,
@@ -282,6 +282,7 @@ class SurgicalPatchEngine:
         ] = None,
         router: Optional[ModelRouter] = None,
         role_name: str = "stage4_gemini",
+        binding: Optional[RoleBinding] = None,
         model_family: ModelFamily | str = ModelFamily.GEMINI,
         model_slug: str = "gemini-4-neon-xhigh",
         adapter: MistakeAdapter = "agy_cli",
@@ -308,7 +309,16 @@ class SurgicalPatchEngine:
         tokens_spent = 0
         current_diags = turn1_diagnostics
         attempts_used = 0
-        fam_str = model_family.value if isinstance(model_family, ModelFamily) else str(model_family)
+        if binding is not None:
+            fam_str = binding.family.value
+            model_slug = binding.model_slug
+            adapter = (
+                binding.adapter
+                if binding.adapter in {"agy_cli", "kimi_code_cli", "kimi_platform_api", "deterministic_code"}
+                else adapter
+            )  # type: ignore[assignment]
+        else:
+            fam_str = model_family.value if isinstance(model_family, ModelFamily) else str(model_family)
 
         for attempt in range(1, self.max_attempts + 1):
             attempts_used = attempt
@@ -319,7 +329,14 @@ class SurgicalPatchEngine:
             else:
                 assert router is not None
                 prompt = build_surgical_repair_prompt(current, current_diags)
-                resp = router.invoke_role(role_name, prompt, timeout_s=timeout_s)
+                if binding is not None:
+                    resp = router.invoke_binding(
+                        binding.model_copy(update={"stage": "stage6_repair", "allow_python_exec": False}),
+                        prompt,
+                        timeout_s=timeout_s,
+                    )
+                else:
+                    resp = router.invoke_role(role_name, prompt, timeout_s=timeout_s)
                 tokens_spent += resp.usage.total_tokens
                 parsed = resp.structured_output or extract_json_from_text(resp.text) or {}
                 raw_patches = parsed.get("patches", []) if isinstance(parsed, Mapping) else []

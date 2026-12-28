@@ -3,6 +3,14 @@
 
 schema_version: "2.0.0"
 
+default_mode: "single_model"
+single_model_default:
+  adapter: "agy_cli"
+  model: "gemini-4-neon-xhigh"
+  model_family: "gemini"
+  profile: "PURE_TEXT_ZERO_TOOL"
+  on_quota_exhausted: "no_downgrade_pause"
+
 quota_policy:
   on_quota_exhausted: "no_downgrade_pause"
   on_auth_or_risk_error: "fail_closed"

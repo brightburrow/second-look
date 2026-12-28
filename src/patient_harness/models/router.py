@@ -50,6 +50,14 @@ class Stage4IdeationResult(BaseModel):
 
 
 DEFAULT_ROUTER_CONFIG: dict[str, Any] = {
+    "default_mode": "single_model",
+    "single_model_default": {
+        "adapter": "agy_cli",
+        "model_slug": "gemini-4-neon-xhigh",
+        "family": "gemini",
+        "profile": "PURE_TEXT_ZERO_TOOL",
+        "stage": "stage4",
+    },
     "on_quota_exhausted": "no_downgrade_pause",
     "max_packet_bytes": DEFAULT_MAX_PACKET_BYTES,
     "kimi_agent_file": "config/kimi_zero_tool_agent.md",
@@ -188,6 +196,14 @@ def _extract_quota_policy(config: Mapping[str, Any]) -> str:
 
 
 def _validate_role_quota_policies(config: Mapping[str, Any]) -> None:
+    single_default = config.get("single_model_default")
+    if isinstance(single_default, Mapping) and "on_quota_exhausted" in single_default:
+        pol = str(single_default["on_quota_exhausted"]).strip()
+        if pol != "no_downgrade_pause":
+            raise ValueError(
+                f"single_model_default sets forbidden quota policy '{pol}'; "
+                "only 'no_downgrade_pause' is permitted."
+            )
     raw_roles = config.get("roles")
     if isinstance(raw_roles, Mapping):
         for role_name, spec in raw_roles.items():
@@ -364,6 +380,37 @@ class ModelRouter:
 
         self.max_packet_bytes: int = _extract_max_packet_bytes(cfg)
         self.roles: dict[str, RoleBinding] = _extract_roles_from_config(cfg)
+        adapters_cfg = cfg.get("adapters") if isinstance(cfg.get("adapters"), Mapping) else {}
+        self._kimi_cli_effort: str = str(
+            (
+                adapters_cfg.get("kimi_code_cli", {}).get("thinking_effort")
+                if isinstance(adapters_cfg.get("kimi_code_cli"), Mapping)
+                else None
+            )
+            or "high"
+        )
+        self._kimi_plat_effort: str = str(
+            (
+                adapters_cfg.get("kimi_platform_api", {}).get("reasoning_effort")
+                if isinstance(adapters_cfg.get("kimi_platform_api"), Mapping)
+                else None
+            )
+            or "max"
+        )
+        self.default_mode: str = str(cfg.get("default_mode") or "single_model").strip()
+        raw_single_default = cfg.get("single_model_default")
+        if isinstance(raw_single_default, Mapping) and (
+            raw_single_default.get("model_slug") or raw_single_default.get("model")
+        ):
+            self.single_model_default: RoleBinding = _parse_role_binding(
+                raw_single_default,
+                default_stage="stage4",
+            )
+        else:
+            self.single_model_default = _parse_role_binding(
+                DEFAULT_ROUTER_CONFIG["single_model_default"],
+                default_stage="stage4",
+            )
         self.repo_root = Path(repo_root).resolve() if repo_root else Path.cwd().resolve()
         self.kimi_agent_file = Path(
             str(
@@ -415,20 +462,124 @@ class ModelRouter:
         self._adapters[norm] = adapter
         return adapter
 
+    def resolve_single_model_binding(
+        self,
+        model_slug: Optional[str] = None,
+        *,
+        use_kimi_platform: bool = False,
+    ) -> RoleBinding:
+        """Resolve a single-model RoleBinding, inferring family & adapter with `no_downgrade_pause`."""
+        slug = (model_slug or "").strip()
+        if not slug:
+            base = self.single_model_default
+            if use_kimi_platform and base.family == ModelFamily.KIMI and base.adapter != "kimi_platform_api":
+                tail = base.model_slug.split("/", 1)[1] if "/" in base.model_slug else base.model_slug
+                plat_slug = tail if tail.lower().startswith("kimi-") else f"kimi-{tail}"
+                return RoleBinding(
+                    adapter="kimi_platform_api",
+                    model_slug=plat_slug,
+                    family=ModelFamily.KIMI,
+                    effort=self._kimi_plat_effort,
+                    profile=AdapterProfile.PURE_TEXT_ZERO_TOOL,
+                    allow_python_exec=False,
+                    stage=base.stage or "stage4",
+                )
+            return base.model_copy(update={"stage": base.stage or "stage4"})
+
+        family = _infer_family_from_slug(slug)
+        if family in (ModelFamily.GEMINI, ModelFamily.CLAUDE):
+            adapter: AdapterKey = "agy_cli"
+            effort: Optional[str] = None
+            resolved_slug = slug
+        else:
+            low = slug.lower()
+            if low.startswith("kimi-k3") or use_kimi_platform:
+                adapter = "kimi_platform_api"
+                effort = self._kimi_plat_effort
+                if use_kimi_platform and low.startswith("kimi-code/"):
+                    tail = slug.split("/", 1)[1]
+                    resolved_slug = tail if tail.lower().startswith("kimi-") else f"kimi-{tail}"
+                else:
+                    resolved_slug = slug
+            else:
+                adapter = "kimi_code_cli"
+                effort = self._kimi_cli_effort
+                resolved_slug = slug
+
+        return RoleBinding(
+            adapter=adapter,
+            model_slug=resolved_slug,
+            family=family,
+            effort=effort,
+            profile=AdapterProfile.PURE_TEXT_ZERO_TOOL,
+            allow_python_exec=False,
+            stage="stage4",
+        )
+
     def select_blind_critic(
         self,
         proposing_families: Iterable[Union[ModelFamily, str]],
         *,
         requested_critic_family: Optional[Union[ModelFamily, str]] = None,
+        allow_same_family: bool = False,
+        single_model_binding: Optional[RoleBinding] = None,
     ) -> RoleBinding:
-        """Select a strictly disjoint 3rd-family critic (`critic_family not in proposing_families`).
+        """Select a blind critic binding.
 
-        Raises `ValueError` unconditionally on any self-grading attempt or when no
-        disjoint family is available.
+        By default (`allow_same_family=False`), enforces strictly disjoint 3rd-family critique
+        (`critic_family not in proposing_families`) and raises `ValueError` unconditionally on any
+        self-grading attempt.
+
+        When `allow_same_family=True`, returns a fresh-context (`allow_python_exec=False`,
+        `stage='stage6c'`) `RoleBinding` for the single model without raising a self-grading error.
         """
         proposers = {_coerce_family(f) for f in proposing_families}
-        if not proposers:
+        if not proposers and not allow_same_family:
             raise ValueError("proposing_families must be non-empty when selecting a blind critic")
+
+        if allow_same_family:
+            base_binding: Optional[RoleBinding] = single_model_binding
+            if base_binding is None and requested_critic_family is not None:
+                requested = _coerce_family(requested_critic_family)
+                if self.single_model_default.family == requested:
+                    base_binding = self.single_model_default
+                else:
+                    for role_name in ("stage6c_critic", "stage4_gemini", "stage4_kimi", "stage4_kimi_batch"):
+                        cand = self.roles.get(role_name)
+                        if cand and cand.family == requested:
+                            base_binding = cand
+                            break
+                if base_binding is None:
+                    raise ValueError(
+                        f"No configured adapter binding available for critic family '{requested.value}'"
+                    )
+            if base_binding is None:
+                if len(proposers) == 1:
+                    only_fam = next(iter(proposers))
+                    if self.single_model_default.family == only_fam:
+                        base_binding = self.single_model_default
+                    else:
+                        for role_name in ("stage4_gemini", "stage4_kimi", "stage6c_critic", "stage4_kimi_batch"):
+                            cand = self.roles.get(role_name)
+                            if cand and cand.family == only_fam:
+                                base_binding = cand
+                                break
+                if base_binding is None:
+                    base_binding = self.single_model_default
+
+            return RoleBinding(
+                adapter=base_binding.adapter,
+                model_slug=base_binding.model_slug,
+                family=base_binding.family,
+                effort=base_binding.effort,
+                profile=(
+                    AdapterProfile.SCOPED_READ_ONLY_INSPECTION
+                    if base_binding.adapter == "agy_cli"
+                    else AdapterProfile.PURE_TEXT_ZERO_TOOL
+                ),
+                allow_python_exec=False,
+                stage="stage6c",
+            )
 
         default_critic = self.roles["stage6c_critic"]
 
@@ -583,6 +734,42 @@ class ModelRouter:
             proposing_families=(fam_g, fam_k),
         )
 
+    def run_stage4_single_model(
+        self,
+        prompt: str,
+        *,
+        model_slug: Optional[str] = None,
+        binding: Optional[RoleBinding] = None,
+        system_prompt: Optional[str] = None,
+        json_schema: Optional[Union[dict[str, Any], str, Path]] = None,
+        timeout_s: float = 300.0,
+        use_kimi_platform: bool = False,
+        interactive_human_initiated: bool = True,
+        scoped_ro_files: Sequence[Union[str, Path]] = (),
+        enforce_packet_cap: bool = True,
+    ) -> Stage4IdeationResult:
+        """Dispatch Stage 4 ideation using ONLY one resolved model binding (`no_downgrade_pause`)."""
+        resolved = binding or self.resolve_single_model_binding(
+            model_slug,
+            use_kimi_platform=use_kimi_platform,
+        )
+        safe_binding = resolved.model_copy(update={"stage": resolved.stage or "stage4"})
+        resp = self.invoke_binding(
+            safe_binding,
+            prompt,
+            system_prompt=system_prompt,
+            json_schema=json_schema,
+            timeout_s=timeout_s,
+            conversation_id=None,
+            scoped_ro_files=scoped_ro_files,
+            interactive_human_initiated=interactive_human_initiated,
+            enforce_packet_cap=enforce_packet_cap,
+        )
+        return Stage4IdeationResult(
+            responses={safe_binding.family: resp},
+            proposing_families=(safe_binding.family,),
+        )
+
     def run_stage6c_blind_critic(
         self,
         prompt: str,
@@ -593,15 +780,21 @@ class ModelRouter:
         json_schema: Optional[Union[dict[str, Any], str, Path]] = None,
         timeout_s: float = 300.0,
         requested_critic_family: Optional[Union[ModelFamily, str]] = None,
+        allow_same_family: bool = False,
+        single_model_binding: Optional[RoleBinding] = None,
     ) -> ModelResponse:
-        """Run Stage 6C fresh-context blind hostile critic on a strictly disjoint 3rd family.
+        """Run Stage 6C fresh-context blind hostile critic.
 
-        Raises `ValueError` if critic family overlaps `proposing_families`, and
-        propagates `QuotaPauseError` unconditionally (`no_downgrade_pause`).
+        By default (`allow_same_family=False`), enforces a strictly disjoint 3rd family and raises
+        `ValueError` if critic family overlaps `proposing_families`. When `allow_same_family=True`,
+        runs a fresh-context (`conversation_id=None`, `allow_python_exec=False`, `stage='stage6c'`)
+        review using the single model. Always propagates `QuotaPauseError` (`no_downgrade_pause`).
         """
         critic_binding = self.select_blind_critic(
             proposing_families,
             requested_critic_family=requested_critic_family,
+            allow_same_family=allow_same_family,
+            single_model_binding=single_model_binding,
         )
         # Always fresh context (conversation_id=None) and zero python execution on Stage 6C.
         safe_binding = critic_binding.model_copy(
@@ -622,7 +815,7 @@ class ModelRouter:
             json_schema=json_schema,
             timeout_s=timeout_s,
             conversation_id=None,
-            scoped_ro_files=scoped_ro_files,
+            scoped_ro_files=scoped_ro_files if safe_binding.adapter == "agy_cli" else (),
             interactive_human_initiated=True,
             enforce_packet_cap=True,
         )
