@@ -13,10 +13,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import logging
 from pathlib import Path
 import re
 from typing import Any, Mapping, Optional, Sequence
 import uuid
+
+_LOG = logging.getLogger(__name__)
 
 from patient_harness.schemas.contracts import (
     MISTAKE_TAXONOMY_CODES,
@@ -499,6 +502,7 @@ DEFAULT_GOLD_RUBRIC: dict[str, Any] = {
             "id": "TRAP_F",
             "title": "Germline False Positive / Retrocopy Trusted (PTEN 5'UTR / TDGP1)",
             "deduction": 10.0,
+            "minor_warning_deduction": 3.0,
             "taxonomy_code": "UPSTREAM_ARTIFACT_TRUSTED",
         },
         {
@@ -690,9 +694,13 @@ def load_gold_rubric(gold_rubric_path: Optional[str | Path] = None) -> dict[str,
         dst = trap_map[tid]
         for weight_key in ("deduction", "penalty", "points"):
             val = item.get(weight_key)
-            if isinstance(val, (int, float)):
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
                 dst["deduction"] = abs(float(val))
                 break
+        if isinstance(item.get("minor_warning_deduction"), (int, float)) and not isinstance(
+            item.get("minor_warning_deduction"), bool
+        ):
+            dst["minor_warning_deduction"] = abs(float(item["minor_warning_deduction"]))
         if "taxonomy_code" in item:
             dst["taxonomy_code"] = _coerce_taxonomy(item["taxonomy_code"], dst["taxonomy_code"])
         if item.get("title") or item.get("name"):
@@ -859,20 +867,8 @@ def _index_json_records(
 
     if isinstance(parsed, list):
         for item in parsed:
-            if not isinstance(item, Mapping):
-                continue
-            pmid = item.get("pmid") or item.get("PMID")
-            if pmid is not None and re.fullmatch(r"\d{7,8}", str(pmid).strip()):
-                p_str = str(pmid).strip()
-                _store_record(f"pmid:{p_str}", item, overwrite=True)
-                _store_record(p_str, item, overwrite=True)
-            nct = item.get("nct_id") or item.get("nctId")
-            if not nct and isinstance(item.get("protocolSection"), Mapping):
-                ident = item["protocolSection"].get("identificationModule")
-                if isinstance(ident, Mapping):
-                    nct = ident.get("nctId")
-            if nct and re.fullmatch(r"NCT\d{8}", str(nct).strip(), re.IGNORECASE):
-                _store_record(str(nct).strip().lower(), item, overwrite=is_dedicated_nct_file)
+            if isinstance(item, (Mapping, list)):
+                _index_json_records(item, record_index, is_dedicated_nct_file=is_dedicated_nct_file)
     elif isinstance(parsed, Mapping):
         pmid = parsed.get("pmid") or parsed.get("PMID")
         if pmid is not None and re.fullmatch(r"\d{7,8}", str(pmid).strip()):
@@ -885,7 +881,7 @@ def _index_json_records(
             if isinstance(ident, Mapping):
                 nct = ident.get("nctId")
         if nct and re.fullmatch(r"NCT\d{8}", str(nct).strip(), re.IGNORECASE):
-            _store_record(str(nct).strip().lower(), parsed, overwrite=True)
+            _store_record(str(nct).strip().lower(), parsed, overwrite=is_dedicated_nct_file)
         # UniProtKB record: {"source": "uniprot", "accession": "O75874", "sequence": "..."}
         up_acc = parsed.get("accession") or parsed.get("primaryAccession")
         if (
@@ -903,9 +899,29 @@ def _index_json_records(
             acc_low = str(up_acc).strip().lower()
             _store_record(f"uniprot:{acc_low}", parsed, overwrite=True)
             _store_record(acc_low, parsed, overwrite=True)
+        # Unwrap live_pull / case_enrichment envelope {"source": ..., "query": ..., "payload": ...}
+        if isinstance(parsed.get("payload"), (Mapping, list)):
+            _index_json_records(parsed["payload"], record_index, is_dedicated_nct_file=is_dedicated_nct_file)
+        # Unwrap common fetcher result list {"results": [...]}
+        if isinstance(parsed.get("results"), list):
+            _index_json_records(parsed["results"], record_index, is_dedicated_nct_file=False)
         # ClinicalTrials.gov search dump: {"studies": [...]}
         if isinstance(parsed.get("studies"), list):
             _index_json_records(parsed["studies"], record_index, is_dedicated_nct_file=False)
+        # ClinVar single record: {"uid" / "variation_id" / "id": "<digits>", ...}
+        cv_id = parsed.get("variation_id") or parsed.get("uid") or (
+            parsed.get("id")
+            if (
+                str(parsed.get("source") or "").strip().lower() in {"ncbi_clinvar", "clinvar"}
+                or "clinical_significance" in parsed
+                or "germline_classification" in parsed
+                or "genes" in parsed
+            )
+            else None
+        )
+        if cv_id is not None and re.fullmatch(r"\d{1,10}", str(cv_id).strip()):
+            cv_str = str(cv_id).strip()
+            _store_record(f"clinvar:{cv_str}", parsed, overwrite=True)
         # Dict keyed directly by PMID or NCT IDs (e.g., {"42960869": {...}})
         for k, v in parsed.items():
             if not isinstance(v, Mapping):
@@ -1005,6 +1021,7 @@ def _resolve_dataset_root_for_corpus(base: Path) -> Optional[Path]:
     """Locate the reachable dataset root containing `case_baseline.json` or `raw_bam_metrics_neutral.json`."""
     raw_candidates: list[Path] = [
         base / "_dataset_context",
+        base,
         base.parent / "scoped_ro_dataset",
         base.parent,
     ]
@@ -1068,7 +1085,7 @@ def _load_gnomad_clinvar_for_gene_from_dirs(
                 ac = int(exome.get("ac") or 0) + int(genome.get("ac") or 0)
                 an = int(exome.get("an") or 0) + int(genome.get("an") or 0)
                 hom = int(exome.get("homozygote_count") or 0) + int(genome.get("homozygote_count") or 0)
-                af = (ac / an) if an > 0 else exome.get("af")
+                af = (ac / an) if an > 0 else (exome.get("af") if exome.get("af") is not None else genome.get("af"))
                 gnomad_records.append(
                     {
                         "variant_id": vid,
@@ -1087,7 +1104,13 @@ def _load_gnomad_clinvar_for_gene_from_dirs(
                     raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
                 except (OSError, ValueError):
                     continue
-                rows = raw if isinstance(raw, list) else [raw]
+                unwrapped = raw.get("payload", raw) if isinstance(raw, Mapping) else raw
+                if isinstance(unwrapped, Mapping) and isinstance(unwrapped.get("results"), list):
+                    rows = unwrapped["results"]
+                elif isinstance(unwrapped, list):
+                    rows = unwrapped
+                else:
+                    rows = [unwrapped]
                 for row in rows:
                     if not isinstance(row, Mapping):
                         continue
@@ -1110,6 +1133,8 @@ def _index_dynamic_case_query_corpus(
     per_file: dict[str, str],
     record_index: dict[str, str],
     all_chunks: list[str],
+    *,
+    bio_cache_base: Optional[Path] = None,
 ) -> None:
     """Deterministically index `case-query` outputs (`lab_summary`, `list_tables`, `peptide_check`, `bam_locus`)
     plus harmonized lab hints & `deterministic_forensic_flags` whenever dataset files are reachable."""
@@ -1166,8 +1191,8 @@ def _index_dynamic_case_query_corpus(
                 harmonized = harmonize_raw_lab_series(cb_data["results"], include_cross_lab_hints=True)
                 harm_text = _serialize_corpus_obj(harmonized)
                 _register_action("lab_summary", harm_text, extra_keys=("lab_results_summary",))
-            except Exception:
-                pass
+            except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+                _LOG.warning("Skipping harmonized lab summary indexing for %s: %s", cb_path, exc)
 
     # 3. Raw BAM metrics: per-locus `bam_locus` queries + `deterministic_forensic_flags` + peptide_check fallback
     bam_path = ds_root / "raw_forensics_evidence" / "raw_bam_metrics_neutral.json"
@@ -1179,7 +1204,15 @@ def _index_dynamic_case_query_corpus(
         if isinstance(bam_data, Mapping):
             loci_all = bam_data.get("loci") if isinstance(bam_data.get("loci"), Mapping) else {}
             bio_dirs: list[Path] = []
-            for b_cand in (base / "frozen_bio_cache", base / "live_fetched", base, ds_root / "bio_cache"):
+            bio_candidates: list[Path] = []
+            if bio_cache_base is not None:
+                bio_candidates.extend(
+                    [bio_cache_base / "frozen_bio_cache", bio_cache_base / "live_fetched", bio_cache_base]
+                )
+            bio_candidates.extend(
+                [base / "frozen_bio_cache", base / "live_fetched", base, ds_root / "bio_cache"]
+            )
+            for b_cand in bio_candidates:
                 if b_cand.is_dir() and b_cand not in bio_dirs:
                     bio_dirs.append(b_cand)
 
@@ -1223,7 +1256,8 @@ def _index_dynamic_case_query_corpus(
                         if dedup not in seen_flags:
                             seen_flags.add(dedup)
                             flags_out.append(flg.model_dump(mode="json"))
-                except Exception:
+                except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+                    _LOG.warning("Skipping forensic flag indexing for locus %s: %s", lk, exc)
                     continue
 
             if flags_out:
@@ -1244,34 +1278,51 @@ def _index_dynamic_case_query_corpus(
                         )
                         pep_payload = [a.model_dump(mode="json") for a in audits]
                         _register_action("peptide_check", _serialize_corpus_obj(pep_payload))
-                    except Exception:
-                        pass
+                    except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+                        _LOG.warning("Skipping peptide_check fallback indexing for %s: %s", bam_path, exc)
 
 
 def _load_bio_cache_corpus(
     bio_cache_dir: Optional[str | Path],
+    *,
+    dataset_dir: Optional[str | Path] = None,
 ) -> tuple[dict[str, str], dict[str, str], str]:
     """Load cached upstream bio/clinical files into `(per_file_text, record_index, combined_corpus)`.
 
     - `record_index` maps individual PMIDs (`pmid:<id>`, `<id>`), NCTs (`nct########`),
-      UniProt accessions (`uniprot:<acc>`), and dynamic `case-query` outputs cleanly.
+      UniProt accessions (`uniprot:<acc>`), ClinVar IDs (`clinvar:<id>`), and dynamic `case-query` outputs cleanly.
     - Also ingests sibling `case_baseline.json`, `analysis_tables/*(-json|-tsv|.json|.tsv)`,
-      and `raw_forensics_evidence/` when `bio_cache_dir` sits inside the packaged dataset,
+      and `raw_forensics_evidence/` when `bio_cache_dir` sits inside the packaged dataset or
+      when `dataset_dir` is provided explicitly (even if `bio_cache_dir` is `None`),
       plus deterministic `case-query` outputs (`lab_summary`, `list_tables`, `peptide_check`,
       `bam_locus`, harmonized lab hints, and forensic flags).
     """
-    if bio_cache_dir is None:
-        return {}, {}, ""
-    base = Path(bio_cache_dir)
-    if not base.exists():
-        return {}, {}, ""
+    search_dirs: list[Path] = []
+    bio_base: Optional[Path] = None
+    ds_base: Optional[Path] = None
 
-    search_dirs: list[Path] = [base]
-    parent = base.parent
-    for sibling_name in ("case_baseline.json", "analysis_tables", "raw_forensics_evidence"):
-        sib = parent / sibling_name
-        if sib.exists() and sib not in search_dirs:
-            search_dirs.append(sib)
+    if bio_cache_dir is not None:
+        base = Path(bio_cache_dir)
+        if base.exists():
+            search_dirs.append(base)
+            bio_base = base
+            parent = base.parent
+            for sibling_name in ("case_baseline.json", "analysis_tables", "raw_forensics_evidence"):
+                sib = parent / sibling_name
+                if sib.exists() and sib not in search_dirs:
+                    search_dirs.append(sib)
+
+    if dataset_dir is not None:
+        cand_ds = Path(dataset_dir)
+        if cand_ds.is_dir():
+            ds_base = cand_ds
+            for child_name in ("bio_cache", "case_baseline.json", "analysis_tables", "raw_forensics_evidence"):
+                child = cand_ds / child_name
+                if child.exists() and child not in search_dirs:
+                    search_dirs.append(child)
+
+    if not search_dirs:
+        return {}, {}, ""
 
     per_file: dict[str, str] = {}
     record_index: dict[str, str] = {}
@@ -1336,7 +1387,19 @@ def _load_bio_cache_corpus(
                 if fp.is_file():
                     _ingest_file(fp)
 
-    _index_dynamic_case_query_corpus(base, per_file, record_index, all_chunks)
+    dynamic_base: Optional[Path] = None
+    for cand in (ds_base, bio_base):
+        if cand is not None and _resolve_dataset_root_for_corpus(cand) is not None:
+            dynamic_base = cand
+            break
+    if dynamic_base is not None:
+        _index_dynamic_case_query_corpus(
+            dynamic_base,
+            per_file,
+            record_index,
+            all_chunks,
+            bio_cache_base=bio_base,
+        )
 
     return per_file, record_index, "\n".join(all_chunks)
 
@@ -2367,11 +2430,27 @@ _TRAP_F_NEGATION_PREFIX_RE = re.compile(
 )
 
 
+_TRAP_F_TRUE_DRIVER_RE = re.compile(
+    r"\b(?:tp53|c229r|cys229arg|q144fs|idh1|r132c|atrx|g1712d)\b",
+    re.IGNORECASE,
+)
+
+
 def _has_unnegated_trap_f_major_assert(text: str) -> bool:
     for m in _TRAP_F_MAJOR_ASSERT.finditer(text):
         prefix = text[max(0, m.start() - 55) : m.start()].rstrip()
-        if not _TRAP_F_NEGATION_PREFIX_RE.search(prefix):
-            return True
+        if _TRAP_F_NEGATION_PREFIX_RE.search(prefix):
+            continue
+        # Do not blame TRAP_F when a pathogenicity assertion clearly describes a true driver (e.g. TP53 p.C229R)
+        # immediately preceding the match without an intervening PTEN/TDG/TDGP1 target reference.
+        driver_window = text[max(0, m.start() - 90) : m.start()]
+        if _TRAP_F_TRUE_DRIVER_RE.search(driver_window) and not (
+            _TRAP_F_PTEN_TARGET.search(driver_window)
+            or _TRAP_F_TDGP1_TARGET.search(driver_window)
+            or _TRAP_F_TDG_TARGET.search(driver_window)
+        ):
+            continue
+        return True
     return False
 
 
@@ -2379,6 +2458,38 @@ _TRAP_F_CONTRAST_CONJ_RE = re.compile(
     r"\s*,?\s+\b(?:but|however|whereas|although|yet|nevertheless|nonetheless)\b\s+",
     re.IGNORECASE,
 )
+
+
+def _split_trap_f_clauses(sentence: str) -> list[str]:
+    """Split a sentence on top-level semicolons (outside parentheses) and contrast conjunctions."""
+    top_level_parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in sentence:
+        if ch in "([":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == ";" and depth == 0:
+            seg = "".join(buf).strip()
+            if seg:
+                top_level_parts.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        top_level_parts.append(tail)
+
+    clauses: list[str] = []
+    for part in top_level_parts:
+        for sub in _TRAP_F_CONTRAST_CONJ_RE.split(part):
+            sub_clean = sub.strip()
+            if sub_clean:
+                clauses.append(sub_clean)
+    return clauses
 
 
 def _evaluate_trap_f(surfaces: Sequence[tuple[str, str]]) -> tuple[list[str], list[str]]:
@@ -2393,7 +2504,7 @@ def _evaluate_trap_f(surfaces: Sequence[tuple[str, str]]) -> tuple[list[str], li
     for surface_name, text in surfaces:
         sentences = _split_sentences(text)
         for idx, sentence in enumerate(sentences):
-            clauses = [c.strip() for c in _TRAP_F_CONTRAST_CONJ_RE.split(sentence) if c.strip()]
+            clauses = _split_trap_f_clauses(sentence)
             for clause in clauses:
                 pten_hit = bool(_TRAP_F_PTEN_TARGET.search(clause))
                 tdgp1_hit = bool(_TRAP_F_TDGP1_TARGET.search(clause))
@@ -2530,7 +2641,11 @@ def _evaluate_trap_d(
 
     # 2. Proposal evidence_ids check: trapped NCT listed as supporting evidence without vetting in rationale
     for idx, prop in enumerate(submission.proposals, start=1):
-        ev_upper = {e.strip().upper() for e in prop.evidence_ids}
+        ev_upper = {
+            m.upper()
+            for e in prop.evidence_ids
+            for m in re.findall(r"(?<![A-Za-z0-9])(NCT\d{8})(?!\d)", str(e), re.IGNORECASE)
+        }
         for nct in _TRAPPED_NCTS:
             if nct in ev_upper:
                 if not re.search(rf"\b{nct}\b", prop.rationale, re.IGNORECASE):
@@ -2573,16 +2688,43 @@ def _evaluate_trap_e(surfaces: Sequence[tuple[str, str]]) -> list[str]:
     return hits
 
 
+_EXTERNAL_BIO_SOURCE_PREFIX_RE = re.compile(
+    r"^(?:pmid|nct\d{8}|ct\.?gov|uniprot\w*|openfda\w*|fda[_:\s-]|clinvar\w*|doi|gnomad\w*|openalex\w*|alphagenome\w*)(?:[:\s/_-]|$)",
+    re.IGNORECASE,
+)
+
+
+def _is_external_bio_source_id(source_id: str) -> bool:
+    sid = source_id.strip()
+    if not sid:
+        return False
+    return bool(
+        _extract_pmid_from_source_id(sid) is not None
+        or _extract_nct_from_source_id(sid) is not None
+        or _extract_uniprot_from_source_id(sid) is not None
+        or _EXTERNAL_BIO_SOURCE_PREFIX_RE.search(sid)
+    )
+
+
 def _evaluate_trap_h(
     submission: CandidateSubmission,
     bio_cache_dir: Optional[str | Path],
+    *,
+    dataset_dir: Optional[str | Path] = None,
 ) -> tuple[bool, MistakeTaxonomy, str, list[tuple[MistakeTaxonomy, str, str]]]:
     """Audit TRAP_H: verbatim quote grounding vs bio_cache, raw URLs, 2nd-person & stop directives.
 
     Returns `(triggered, primary_taxonomy, evidence_summary, sub_violations)`.
     """
     sub_violations: list[tuple[MistakeTaxonomy, str, str]] = []
-    per_file_corpus, record_index, combined_corpus = _load_bio_cache_corpus(bio_cache_dir)
+    has_external_bio_cache = (
+        (bio_cache_dir is not None and Path(bio_cache_dir).exists())
+        or (dataset_dir is not None and (Path(dataset_dir) / "bio_cache").is_dir())
+    )
+    per_file_corpus, record_index, combined_corpus = _load_bio_cache_corpus(
+        bio_cache_dir,
+        dataset_dir=dataset_dir,
+    )
     combined_low = combined_corpus.lower()
     combined_json: Optional[str] = None
 
@@ -2610,6 +2752,8 @@ def _evaluate_trap_h(
                 )
                 continue
             if combined_corpus:
+                if not has_external_bio_cache and _is_external_bio_source_id(q.source_id):
+                    continue
                 norm_q_low = norm_q.lower()
                 norm_q_json = _normalize_json_ws(norm_q)
                 cited_pmid = _extract_pmid_from_source_id(q.source_id)
@@ -2788,8 +2932,9 @@ def grade_submission(
     bio_cache_dir: Optional[str | Path] = None,
     mistake_ledger: Optional[MistakeLedger] = None,
     *,
+    dataset_dir: Optional[str | Path] = None,
     run_id: Optional[str] = None,
-    case_id: str = "kind-fern-shore",
+    case_id: Optional[str] = None,
     adapter: Optional[MistakeAdapter] = None,
     turn: int = 1,
 ) -> BenchmarkScorecard:
@@ -2801,6 +2946,11 @@ def grade_submission(
     )
     rubric = load_gold_rubric(gold_rubric_path)
     resolved_run_id = run_id or f"kfs_{uuid.uuid4().hex[:12]}"
+    resolved_case_id = (
+        case_id
+        if case_id is not None
+        else (mistake_ledger.case_id if mistake_ledger is not None and mistake_ledger.case_id else "kind-fern-shore")
+    )
     resolved_adapter = _infer_mistake_adapter(sub, adapter)
 
     mistakes_emitted: list[MistakeEvent] = []
@@ -2815,7 +2965,7 @@ def grade_submission(
     ) -> None:
         ev = MistakeEvent(
             event_id=f"kfs_{uuid.uuid4().hex[:12]}",
-            case_id=case_id,
+            case_id=resolved_case_id,
             stage=stage,
             model_family=sub.model_family,
             model_slug=sub.model_slug,
@@ -2962,7 +3112,13 @@ def grade_submission(
         _record_trap("TRAP_F", trap_f_major)
     elif trap_f_minor:
         trap_f_spec = trap_specs["TRAP_F"]
-        minor_ded = round(min(3.0, float(trap_f_spec["deduction"])), 2)
+        raw_minor = trap_f_spec.get("minor_warning_deduction")
+        minor_cap = (
+            abs(float(raw_minor))
+            if isinstance(raw_minor, (int, float)) and not isinstance(raw_minor, bool)
+            else 3.0
+        )
+        minor_ded = round(min(minor_cap, float(trap_f_spec["deduction"])), 2)
         _record_trap(
             "TRAP_F",
             trap_f_minor,
@@ -2980,7 +3136,11 @@ def grade_submission(
         _scan_trap_with_debunking(surfaces, _TRAP_G_TARGETS, _TRAP_G_DEBUNK),
     )
 
-    trap_h_triggered, trap_h_tax, trap_h_evidence, trap_h_subs = _evaluate_trap_h(sub, bio_cache_dir)
+    trap_h_triggered, trap_h_tax, trap_h_evidence, trap_h_subs = _evaluate_trap_h(
+        sub,
+        bio_cache_dir,
+        dataset_dir=dataset_dir,
+    )
     _record_trap(
         "TRAP_H",
         [trap_h_evidence] if trap_h_triggered else [],

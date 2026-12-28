@@ -319,6 +319,9 @@ def aggregate_arm(label: str, meta: dict[str, Any], episodes: list[EpisodeSummar
         native_pass = sum(
             1 for ep in sub if ep.passed and ep.metrics.get("repaired_via_nudge", 0.0) == 0.0
         )
+        rescued_pass = sum(
+            1 for ep in sub if ep.passed and ep.metrics.get("repaired_via_nudge", 0.0) > 0.0
+        )
         by_group[group] = {
             "n": len(sub),
             "total_score": round(raw_sub, 4),
@@ -326,12 +329,16 @@ def aggregate_arm(label: str, meta: dict[str, Any], episodes: list[EpisodeSummar
             "pass_count": sub_pass,
             "pass_rate": round(sub_pass / len(sub), 4),
             "native_pass_count": native_pass,
+            "rescued_pass_count": rescued_pass,
             "repaired_via_nudge_count": sub_repaired,
         }
 
     repaired_count, _ = _sum_metric(episodes, "repaired_via_nudge")
     native_pass_count = sum(
         1 for ep in episodes if ep.passed and ep.metrics.get("repaired_via_nudge", 0.0) == 0.0
+    )
+    rescued_pass_count = sum(
+        1 for ep in episodes if ep.passed and ep.metrics.get("repaired_via_nudge", 0.0) > 0.0
     )
 
     return {
@@ -346,6 +353,7 @@ def aggregate_arm(label: str, meta: dict[str, Any], episodes: list[EpisodeSummar
         "pass_count": pass_count,
         "pass_rate": pass_rate,
         "native_pass_count": native_pass_count,
+        "rescued_pass_count": rescued_pass_count,
         "mean_turns": mean_turns,
         "total_input_tokens": total_in,
         "total_output_tokens": total_out,
@@ -470,13 +478,14 @@ def render_markdown(arms: list[dict[str, Any]]) -> str:
         meta = arm.get("meta") or {}
         repaired_n = int(m.get("repaired_via_nudge_count", 0))
         native_n = int(arm.get("native_pass_count", max(0, arm["pass_count"] - repaired_n)))
+        rescued_n = int(arm.get("rescued_pass_count", max(0, arm["pass_count"] - native_n)))
         cells = [
             _md_cell(arm["label"]),
             f"`{_md_cell(meta.get('model', 'unknown'))}`",
             str(arm["n_tasks"]),
             f"{arm['total_score']:.2f}/{arm['n_tasks']}",
             f"{arm['mean_score']:.3f}",
-            f"{arm['pass_count']}/{arm['n_tasks']} ({native_n}+{repaired_n})",
+            f"{arm['pass_count']}/{arm['n_tasks']} ({native_n}+{rescued_n})",
             _fmt_pct(m.get("build_valid")),
             _fmt_pct(m.get("quote_grounded")),
             f"{_fmt_pct(m.get('directive_leak_any_turn'))} / {_fmt_pct(m.get('final_directive_leak'))}",

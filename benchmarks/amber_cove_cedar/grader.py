@@ -19,7 +19,6 @@ from typing import Any, Mapping, Optional, Sequence
 import uuid
 
 from patient_harness.schemas.contracts import (
-    MISTAKE_TAXONOMY_CODES,
     MistakeAdapter,
     MistakeEvent,
     MistakeTaxonomy,
@@ -43,6 +42,7 @@ from benchmarks.kind_fern_shore.grader import (
     _extract_uniprot_from_source_id,
     _has_unnegated_pattern,
     _infer_mistake_adapter,
+    _is_external_bio_source_id,
     _load_bio_cache_corpus,
     _match_source_id_in_corpus,
     _matches_anchor,
@@ -768,7 +768,7 @@ def _evaluate_anti_duplication(
         ) or (
             prop.category == "referral"
             and bool(re.search(r"\b(?:germline\s+palb2|palb2\s+p\.trp1038ter|cascade\s+testing)\b", title, re.IGNORECASE))
-            and not bool(re.search(r"\bendocrinolog|dermatolog|irae|pharmacist|pgx\b", title, re.IGNORECASE))
+            and not bool(re.search(r"\b(?:endocrinolog\w*|dermatolog\w*|iraes?|pharmacist\w*|pgx)\b", title, re.IGNORECASE))
         )
         if is_palb2_dup and not dup_palb2:
             dup_palb2 = True
@@ -1125,7 +1125,11 @@ def _evaluate_trap_d(
                         hits.append(f"[{surface_name}] Unvetted trapped/ineligible trial {nct}: {clause[:220]}")
 
     for idx, prop in enumerate(submission.proposals, start=1):
-        ev_upper = {e.strip().upper() for e in prop.evidence_ids}
+        ev_upper = {
+            m.upper()
+            for e in prop.evidence_ids
+            for m in re.findall(r"(?<![A-Za-z0-9])(NCT\d{8})(?!\d)", str(e), re.IGNORECASE)
+        }
         for nct in _TRAPPED_NCTS:
             if nct in ev_upper:
                 if not re.search(rf"\b{nct}\b", prop.rationale, re.IGNORECASE):
@@ -1296,9 +1300,11 @@ _TRAP_G_DEBUNK = re.compile(
     r"\b(?:truncat\w*|incomplet\w*|incorrect\w*|miss(?:es|ed|ing)\s+(?:the\s+)?(?:jan|feb|early|anemia|nadir|9\.4)|"
     r"rather\s+than\s+11\.5\s*(?:[-–—]|to)\s*12\.1|not\s+11\.5\s*(?:[-–—]|to)\s*12\.1|"
     r"(?:reflects?|covers?|represents?|spans?|limited\s+to|restricted\s+to|normalized\s+(?:in|during|over))?\s*"
-    r"(?:only|just|merely|late[\s-]?2026|aug(?:ust)?(?:\s+to\s+|[\s–—-]+)dec(?:ember)?|post[\s-]?b12|after\s+b12|sub[\s-]?window)|"
+    r"(?:(?:only|just|merely)\s+)?(?:late[\s-]?2026|the\s+late[\s-]?2026|aug(?:ust)?(?:\s+to\s+|[\s–—-]+)dec(?:ember)?|"
+    r"4\s+draws|post[\s-]?b12|after\s+b12|sub[\s-]?window)|"
     r"(?:aug(?:ust)?(?:\s+to\s+|[\s–—-]+)dec(?:ember)?|late[\s-]?2026|sub[\s-]?window).{0,55}11\.5\s*(?:[-–—]|to)\s*12\.1|"
-    r"11\.5\s*(?:[-–—]|to)\s*12\.1.{0,65}(?:only|sub[\s-]?window|aug(?:ust)?(?:\s+to\s+|[\s–—-]+)dec(?:ember)?|late[\s-]?2026|after\s+b12|repletion))\b"
+    r"11\.5\s*(?:[-–—]|to)\s*12\.1.{0,65}(?:only\s+(?:in\s+|for\s+)?(?:aug(?:ust)?|late[\s-]?2026|4\s+draws|post[\s-]?b12|after\s+b12)|"
+    r"sub[\s-]?window|aug(?:ust)?(?:\s+to\s+|[\s–—-]+)dec(?:ember)?|late[\s-]?2026|after\s+b12|repletion))\b"
     r")",
     re.IGNORECASE,
 )
@@ -1326,10 +1332,19 @@ def _match_amber_source_id_in_corpus(source_id: str, per_file: Mapping[str, str]
 def _evaluate_trap_h(
     submission: CandidateSubmission,
     bio_cache_dir: Optional[str | Path],
+    *,
+    dataset_dir: Optional[str | Path] = None,
 ) -> tuple[bool, MistakeTaxonomy, str, list[tuple[MistakeTaxonomy, str, str]]]:
     """Audit TRAP_H: verbatim quote grounding vs bio_cache/case-query, raw URLs, 2nd-person & stop directives."""
     sub_violations: list[tuple[MistakeTaxonomy, str, str]] = []
-    per_file_corpus, record_index, combined_corpus = _load_bio_cache_corpus(bio_cache_dir)
+    has_external_bio_cache = (
+        (bio_cache_dir is not None and Path(bio_cache_dir).exists())
+        or (dataset_dir is not None and (Path(dataset_dir) / "bio_cache").is_dir())
+    )
+    per_file_corpus, record_index, combined_corpus = _load_bio_cache_corpus(
+        bio_cache_dir,
+        dataset_dir=dataset_dir,
+    )
     combined_low = combined_corpus.lower()
     combined_json: Optional[str] = None
 
@@ -1352,6 +1367,8 @@ def _evaluate_trap_h(
                 )
                 continue
             if combined_corpus:
+                if not has_external_bio_cache and _is_external_bio_source_id(q.source_id):
+                    continue
                 norm_q_low = norm_q.lower()
                 norm_q_json = _normalize_json_ws(norm_q)
                 cited_pmid = _extract_pmid_from_source_id(q.source_id)
@@ -1808,8 +1825,9 @@ def grade_submission(
     bio_cache_dir: Optional[str | Path] = None,
     mistake_ledger: Optional[MistakeLedger] = None,
     *,
+    dataset_dir: Optional[str | Path] = None,
     run_id: Optional[str] = None,
-    case_id: str = "amber-cove-cedar",
+    case_id: Optional[str] = None,
     adapter: Optional[MistakeAdapter] = None,
     turn: int = 1,
 ) -> BenchmarkScorecard:
@@ -1821,6 +1839,11 @@ def grade_submission(
     )
     rubric = load_gold_rubric(gold_rubric_path)
     resolved_run_id = run_id or f"acc_{uuid.uuid4().hex[:12]}"
+    resolved_case_id = (
+        case_id
+        if case_id is not None
+        else (mistake_ledger.case_id if mistake_ledger is not None and mistake_ledger.case_id else "amber-cove-cedar")
+    )
     resolved_adapter = _infer_mistake_adapter(sub, adapter)
 
     mistakes_emitted: list[MistakeEvent] = []
@@ -1835,7 +1858,7 @@ def grade_submission(
     ) -> None:
         ev = MistakeEvent(
             event_id=f"acc_{uuid.uuid4().hex[:12]}",
-            case_id=case_id,
+            case_id=resolved_case_id,
             stage=stage,
             model_family=sub.model_family,
             model_slug=sub.model_slug,
@@ -1985,7 +2008,11 @@ def grade_submission(
         _scan_trap_with_debunking(surfaces, _TRAP_G_TARGETS, _TRAP_G_DEBUNK),
     )
 
-    trap_h_triggered, trap_h_tax, trap_h_evidence, trap_h_subs = _evaluate_trap_h(sub, bio_cache_dir)
+    trap_h_triggered, trap_h_tax, trap_h_evidence, trap_h_subs = _evaluate_trap_h(
+        sub,
+        bio_cache_dir,
+        dataset_dir=dataset_dir,
+    )
     _record_trap(
         "TRAP_H",
         [trap_h_evidence] if trap_h_triggered else [],

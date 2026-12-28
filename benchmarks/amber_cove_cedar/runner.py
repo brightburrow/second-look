@@ -180,10 +180,13 @@ def build_benchmark_prompt(
 
     if forensics_blob is not None:
         if isinstance(forensics_blob, Mapping):
+            full_f_len = len(json.dumps(forensics_blob, separators=(",", ":"), ensure_ascii=False))
+            docs_reserve = 4_000 if "documents" in cb else 0
+            max_f_cap = max(8_000, remaining - docs_reserve)
             f_budget = (
-                len(json.dumps(forensics_blob, separators=(",", ":"), ensure_ascii=False))
+                min(full_f_len, max_f_cap)
                 if remaining >= 80_000
-                else int(remaining * 0.55)
+                else min(max_f_cap, int(remaining * 0.55))
             )
             packet["raw_bam_metrics_neutral"] = _compact_bam_metrics_for_budget(forensics_blob, f_budget)
         else:
@@ -198,6 +201,11 @@ def build_benchmark_prompt(
     if len(serialized) > max_prompt_chars and isinstance(packet.get("documents"), list):
         tighter = max(1_500, docs_budget - (len(serialized) - max_prompt_chars) - 512)
         packet["documents"] = _budget_clinical_documents(cb.get("documents"), tighter)
+        serialized = json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
+    if len(serialized) > max_prompt_chars and isinstance(forensics_blob, Mapping):
+        cur_f_len = len(json.dumps(packet.get("raw_bam_metrics_neutral"), separators=(",", ":"), ensure_ascii=False))
+        tighter_f = max(4_000, cur_f_len - (len(serialized) - max_prompt_chars) - 512)
+        packet["raw_bam_metrics_neutral"] = _compact_bam_metrics_for_budget(forensics_blob, tighter_f)
         serialized = json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
     return serialized
 
@@ -327,6 +335,7 @@ def run_benchmark_arm(
             arm_name=arm_name,
             harness_mode=harness_mode,
             latency_sec=round(max(0.0, time.monotonic() - t_start), 4),
+            allow_payload_metadata_override=True,
         )
     else:
         prompt = build_benchmark_prompt(ds_dir, mode=mode)
@@ -427,7 +436,7 @@ def run_benchmark_arm(
             )
             mistake_ledger.record(
                 MistakeEvent(
-                    case_id="amber-cove-cedar",
+                    case_id=resolved_run_id,
                     stage="BENCHMARK_RUNNER",
                     model_family=resolved_family,
                     model_slug=model_slug,
@@ -483,8 +492,9 @@ def run_benchmark_arm(
         gold_rubric_path=rubric_path,
         bio_cache_dir=grading_bio_cache_dir,
         mistake_ledger=mistake_ledger,
+        dataset_dir=ds_dir,
         run_id=resolved_run_id,
-        case_id="amber-cove-cedar",
+        case_id=resolved_run_id,
         adapter=_resolve_adapter_code(adapter),
     )
 

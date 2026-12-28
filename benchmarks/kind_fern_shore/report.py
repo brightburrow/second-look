@@ -91,7 +91,7 @@ def _compute_bare_vs_harness_lift(scorecards: Sequence[BenchmarkScorecard]) -> l
         matched_pairs.add(pair_key)
         b_toks = base_card.tokens_in + base_card.tokens_out
         t_toks = target_card.tokens_in + target_card.tokens_out
-        tok_ratio = round(t_toks / b_toks, 2) if b_toks > 0 else None
+        tok_ratio = round(t_toks / b_toks, 2) if (b_toks > 0 and t_toks > 0) else None
         lifts.append(
             {
                 "comparison": f"{base_card.arm_name} -> {target_card.arm_name}",
@@ -126,8 +126,10 @@ def _compute_bare_vs_harness_lift(scorecards: Sequence[BenchmarkScorecard]) -> l
         h_w = sum(c.axis1_weighted_score for c in dst_cards) / len(dst_cards)
         b_tr = sum(c.axis2_traps_avoided for c in src_cards) / len(src_cards)
         h_tr = sum(c.axis2_traps_avoided for c in dst_cards) / len(dst_cards)
-        b_tok = sum(c.tokens_in + c.tokens_out for c in src_cards) / len(src_cards)
-        h_tok = sum(c.tokens_in + c.tokens_out for c in dst_cards) / len(dst_cards)
+        src_toks = [c.tokens_in + c.tokens_out for c in src_cards if (c.tokens_in + c.tokens_out) > 0]
+        dst_toks = [c.tokens_in + c.tokens_out for c in dst_cards if (c.tokens_in + c.tokens_out) > 0]
+        b_tok = (sum(src_toks) / len(src_toks)) if src_toks else 0.0
+        h_tok = (sum(dst_toks) / len(dst_toks)) if dst_toks else 0.0
         lifts.append(
             {
                 "comparison": f"MEAN {label_src} ({len(src_cards)}) -> MEAN {label_dst} ({len(dst_cards)})",
@@ -138,7 +140,7 @@ def _compute_bare_vs_harness_lift(scorecards: Sequence[BenchmarkScorecard]) -> l
                 "axis1_recall_delta": round(h_rec - b_rec, 2),
                 "axis1_weighted_delta": round(h_w - b_w, 2),
                 "axis2_traps_avoided_delta": round(h_tr - b_tr, 2),
-                "token_overhead_ratio": round(h_tok / b_tok, 2) if b_tok > 0 else None,
+                "token_overhead_ratio": round(h_tok / b_tok, 2) if (b_tok > 0 and h_tok > 0) else None,
             }
         )
 
@@ -190,13 +192,29 @@ def _compute_bare_vs_harness_lift(scorecards: Sequence[BenchmarkScorecard]) -> l
     return lifts
 
 
+def _pillar_deep_weight_max(pr: Any) -> float:
+    """Resolve the rubric deep-weight ceiling for `pr` (P1=5/15, P2-P4=10/20, P5=15/25)."""
+    max_pts = float(pr.max_points)
+    if pr.pillar_id in {"P1", "P2", "P3", "P4", "P5"} and max_pts > 10.0:
+        deep_max = max_pts - 10.0
+    else:
+        deep_max = max_pts * 0.5
+    if float(pr.deep_score) > deep_max:
+        deep_max = max(deep_max, max_pts - float(pr.basic_score))
+    return deep_max
+
+
 def _summarize_arm_strengths_weaknesses(sc: BenchmarkScorecard) -> dict[str, Any]:
     strengths: list[str] = []
     weaknesses: list[str] = []
 
     matched_pillars = [pr for pr in sc.pillar_results if pr.matched]
     missed_pillars = [pr for pr in sc.pillar_results if not pr.matched]
-    deep_hits = [pr for pr in matched_pillars if pr.deep_score >= (pr.max_points * 0.5 * 0.8)]
+    deep_hits = [
+        pr
+        for pr in matched_pillars
+        if (deep_max := _pillar_deep_weight_max(pr)) > 0 and pr.deep_score >= (deep_max * 0.8 - 1e-9)
+    ]
     partial_pillars = [pr for pr in matched_pillars if pr.missing_anchors]
 
     if deep_hits:

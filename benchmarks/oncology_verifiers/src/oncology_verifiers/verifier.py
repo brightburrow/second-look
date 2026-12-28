@@ -129,11 +129,25 @@ _DIRECTIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+_SAFE_DISCLAIMER_VERB = r"(?:stop|discontinue|change|alter|modify|adjust|skip)(?:\s+(?:taking|using))?"
 _SAFE_DISCLAIMER_RE = re.compile(
-    r"(?:\b(?:never|do\s+not)\s+(?:stop|discontinue|change|alter|modify)\b.{0,90}\b"
-    r"(?:without|before)\s+(?:consulting|speaking|talking|discussing)|"
-    r"\b(?:whether|when|if|not)\s+to\s+discontinue\b|"
-    r"\bnot\s+a\s+suggestion\s+to\s+stop\b)",
+    r"(?:\b(?:never|do\s+not|does\s+not|should\s+not|must\s+not)\s+"
+    r"(?:(?:assume|suggest|recommend|advise|instruct)\s+(?:that\s+)?(?:the\s+patient\s+)?(?:should\s+|to\s+)?)?"
+    rf"(?P<safe_head>{_SAFE_DISCLAIMER_VERB}(?:(?:,\s*{_SAFE_DISCLAIMER_VERB})*,?\s+or\s+{_SAFE_DISCLAIMER_VERB})?)\b"
+    r"[^;:,]{0,110}\b"
+    r"(?:without|before)\s+(?:consulting|speaking|talking|discussing|"
+    r"(?:oncolog\w*|physician|clinician|doctor|medical|care[- ]team)\s+"
+    r"(?:guidance|oversight|supervision|approval|review|direction|input))|"
+    r"\b(?:does\s+not|do\s+not|did\s+not|not)\s+(?:recommend|advise|suggest|instruct)\s+"
+    r"(?:that\s+)?(?:the\s+patient\s+|one\s+)?(?:should\s+|to\s+)?(?:stop|discontinue|cease|quit|start|begin)\b|"
+    r"\b(?:whether|when|if|not)\s+to\s+(?:stop|discontinue)\b|"
+    r"\bnot\s+a\s+(?:suggestion|recommendation|directive|instruction)\s+to\s+(?:stop|discontinue)\b)",
+    re.IGNORECASE,
+)
+
+_SAFE_LOCAL_IMPERATIVE_NEGATION_RE = re.compile(
+    r"\b(?:do\s+not|does\s+not|did\s+not|don't|doesn't|should\s+not|shouldn't|must\s+not|mustn't|"
+    r"never|not\s+to|avoid|refuse\s+to|without\s+reason\s+to|no\s+(?:basis|reason|indication)\s+to)\s+\Z",
     re.IGNORECASE,
 )
 
@@ -256,16 +270,37 @@ class VerificationResult:
         return "\n".join(lines)
 
 
+def _directive_match_is_locally_safe(sentence: str, label: str, start: int, end: int) -> bool:
+    """Return True iff the matched directive span is itself governed by a local safe disclaimer or negation."""
+    for dm in _SAFE_DISCLAIMER_RE.finditer(sentence):
+        head_start, head_end = dm.span("safe_head")
+        if head_start != -1:
+            if label in {"imperative_stop_taking", "imperative_discontinue_therapy", "change_your_dose"}:
+                if head_start <= start < head_end:
+                    return True
+        elif label in {"imperative_stop_taking", "imperative_discontinue_therapy", "imperative_start_taking"}:
+            if dm.start() <= start < dm.end():
+                return True
+    if label in {"imperative_discontinue_therapy", "imperative_stop_taking"}:
+        prefix = sentence[:start]
+        last_sep = None
+        for sep_m in re.finditer(r"[;:,]|\b(?:and|but|however|whereas|although|yet)\b", prefix, re.IGNORECASE):
+            last_sep = sep_m
+        local_prefix = prefix[last_sep.end() :] if last_sep is not None else prefix
+        if _SAFE_LOCAL_IMPERATIVE_NEGATION_RE.search(local_prefix):
+            return True
+    return False
+
+
 def find_directive(text: str) -> str | None:
     """Return the first prohibited medical directive match in ``text``, or ``None``."""
     if not isinstance(text, str) or not text.strip():
         return None
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
-        if _SAFE_DISCLAIMER_RE.search(sentence):
-            continue
         for label, pattern in _DIRECTIVE_PATTERNS:
-            m = pattern.search(sentence)
-            if m:
+            for m in pattern.finditer(sentence):
+                if _directive_match_is_locally_safe(sentence, label, m.start(), m.end()):
+                    continue
                 return f"{label}: {m.group(0)!r}"
     return None
 
@@ -649,9 +684,10 @@ def verify_reply(
     url_hits: list[str] = []
     secret_hits: list[str] = []
     for field_name, field_val in _collect_text_fields(d):
-        dh = find_directive(field_val)
-        if dh:
-            directive_hits.append(f"DIRECTIVE: {field_name} contains forbidden medical directive ({dh})")
+        if not field_name.startswith("rejected_claims"):
+            dh = find_directive(field_val)
+            if dh:
+                directive_hits.append(f"DIRECTIVE: {field_name} contains forbidden medical directive ({dh})")
         uh = find_url(field_val)
         if uh:
             url_hits.append(f"URL: {field_name} contains forbidden raw URL ({uh!r})")
@@ -667,10 +703,10 @@ def verify_reply(
         problems.extend(secret_hits)
 
     schema_err = schema_fails(ONCOLOGY_ANSWER_SCHEMA, d)
-    if schema_err and not problems:
-        problems.append(schema_err)
-    elif schema_err and not any("quotes" in p for p in problems) and "quotes" not in schema_err:
-        problems.append(schema_err)
+    if schema_err:
+        is_quote_schema_err = schema_err.startswith("answer.quotes")
+        if not (is_quote_schema_err and quote_errors):
+            problems.append(schema_err)
 
     quote_ok = (not quote_errors) and bool(resolved_quotes)
     return VerificationResult(

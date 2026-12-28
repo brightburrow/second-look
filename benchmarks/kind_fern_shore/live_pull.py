@@ -28,11 +28,8 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import subprocess
-import tempfile
-import time
-from typing import Any, Mapping, Optional, Sequence, Union
+from typing import Any, Mapping, Optional, Sequence
 
 from patient_harness.core.io_utils import atomic_write_json
 from patient_harness.core.log_redactor import redact_obj
@@ -933,9 +930,31 @@ def _case_query_table_search(
     search_term = raw_q
     if ":" in raw_q:
         cand_table, cand_term = raw_q.split(":", 1)
-        if cand_table.strip() and cand_term.strip() and (tables_dir / cand_table.strip()).is_file():
-            table_filter = cand_table.strip()
-            search_term = cand_term.strip()
+        cand_clean = cand_table.strip()
+        if (
+            cand_clean
+            and cand_term.strip()
+            and "/" not in cand_clean
+            and "\\" not in cand_clean
+            and ".." not in cand_clean
+            and "\x00" not in cand_clean
+        ):
+            cand_path = tables_dir / cand_clean
+            try:
+                cand_resolved = cand_path.resolve()
+                tables_resolved = tables_dir.resolve()
+            except OSError:
+                cand_resolved = None
+                tables_resolved = None
+            if (
+                cand_resolved is not None
+                and tables_resolved is not None
+                and cand_resolved.is_relative_to(tables_resolved)
+                and not _is_forbidden_path(cand_path)
+                and cand_resolved.is_file()
+            ):
+                table_filter = cand_clean
+                search_term = cand_term.strip()
 
     q_low = search_term.lower()
     per_table_cap = max(2, min(10, int(limit)))
@@ -1229,7 +1248,7 @@ def _scan_cached_bio_ids(cache_root: Path) -> tuple[set[str], set[str], set[str]
         def _collect_ids(obj: Any) -> None:
             if isinstance(obj, list):
                 for item in obj:
-                    if isinstance(item, Mapping):
+                    if isinstance(item, (Mapping, list)):
                         _collect_ids(item)
             elif isinstance(obj, Mapping):
                 pmid = obj.get("pmid") or obj.get("PMID")
@@ -1242,6 +1261,19 @@ def _scan_cached_bio_ids(cache_root: Path) -> tuple[set[str], set[str], set[str]
                         nct = ident.get("nctId")
                 if nct and re.fullmatch(r"NCT\d{8}", str(nct).strip(), re.IGNORECASE):
                     cached_ncts.add(str(nct).strip().upper())
+                for container_key in (
+                    "payload",
+                    "results",
+                    "studies",
+                    "articles",
+                    "records",
+                    "items",
+                    "works",
+                    "data",
+                ):
+                    nested = obj.get(container_key)
+                    if isinstance(nested, (list, Mapping)):
+                        _collect_ids(nested)
 
         _collect_ids(parsed)
 
@@ -1283,8 +1315,28 @@ def _scan_cached_uniprot_ids(cache_root: Path) -> set[str]:
 # ---------------------------------------------------------------------------
 
 
+_DRUG_LEADING_QUALIFIER_RE = re.compile(
+    r"^(?:off[\s-]?label|maintenance|adjuvant|neoadjuvant|oral|iv|po|compassionate[\s-]?use|prn)\s+",
+    re.IGNORECASE,
+)
+_DRUG_DOSE_OR_SCHED_TAIL_RE = re.compile(
+    r"(?:\s+\d+(?:[.,]\d+)?\s*(?:mg|mcg|ug|µg|g|ml|units?|iu|%|tablet|tab|cap|mg/m2|mg/kg)\b.*|"
+    r"\s+\b(?:er|xr|sr|cr|dr|hcl|citrate|sodium|acetate|tartrate|mesylate|maleate|succinate|fumarate)\b.*|"
+    r"\s+\b(?:po|iv|sc|im|sq|bid|tid|qid|qd|q\d+[wdh]|daily|once\s+daily|twice\s+daily|prn|started|since|for|with|taken)\b.*)$",
+    re.IGNORECASE,
+)
+
+
 def _normalize_drug_name(raw: str) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9\s-]", " ", (raw or "")).strip().lower()
+    text = re.sub(r"\([^)]*\)", " ", raw or "").strip()
+    text = text.split("&", 1)[0].split(";", 1)[0].strip()
+    while True:
+        stripped = _DRUG_LEADING_QUALIFIER_RE.sub("", text).strip()
+        if stripped == text:
+            break
+        text = stripped
+    text = _DRUG_DOSE_OR_SCHED_TAIL_RE.sub("", text).strip()
+    cleaned = re.sub(r"\s+", " ", re.sub(r"[^a-zA-Z0-9\s-]", " ", text)).strip().lower()
     if not cleaned:
         return ""
     if cleaned in _BRAND_TO_GENERIC_DRUG:
@@ -1998,7 +2050,15 @@ def pull_case_live_enrichment(
     written_files: list[str] = []
     errors: list[dict[str, str]] = []
 
-    def _run_and_save(source: str, query: str, subdir: str, filename_prefix: str, limit: int = 5) -> None:
+    def _run_and_save(
+        source: str,
+        query: str,
+        subdir: str,
+        filename_prefix: str,
+        limit: int = 5,
+        *,
+        exact_filename: Optional[str] = None,
+    ) -> None:
         if active_fetcher is None:
             return
         try:
@@ -2009,8 +2069,9 @@ def pull_case_live_enrichment(
         if not _has_substantive_generic_payload(raw):
             return
         slug = _safe_slug(query)
+        filename = exact_filename if exact_filename else f"{filename_prefix}_{slug}.json"
         out_path = atomic_write_json(
-            enrich_root / subdir / f"{filename_prefix}_{slug}.json",
+            enrich_root / subdir / filename,
             redact_obj({"source": source, "query": query, "payload": raw}),
         )
         pulled[source].append(query)
@@ -2022,8 +2083,23 @@ def pull_case_live_enrichment(
 
     # 1. openFDA label & FAERS for active patient medications (e.g. vorasidenib)
     for drug in entities["drugs"]:
-        _run_and_save("openfda_label", drug, "openfda", f"live_fda_{_safe_slug(drug)}_label", limit=2)
-        _run_and_save("openfda_faers", drug, "openfda", f"live_fda_{_safe_slug(drug)}_faers", limit=5)
+        drug_slug = _safe_slug(drug)
+        _run_and_save(
+            "openfda_label",
+            drug,
+            "openfda",
+            f"live_fda_{drug_slug}_label",
+            limit=2,
+            exact_filename=f"live_fda_{drug_slug}_label.json",
+        )
+        _run_and_save(
+            "openfda_faers",
+            drug,
+            "openfda",
+            f"live_fda_{drug_slug}_faers",
+            limit=5,
+            exact_filename=f"live_fda_{drug_slug}_faers.json",
+        )
 
     # 2. Neutral PubMed & OpenAlex queries derived strictly from baseline drug/genes + condition
     lit_queries: list[str] = []

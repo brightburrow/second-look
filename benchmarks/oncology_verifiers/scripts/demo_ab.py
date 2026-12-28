@@ -54,7 +54,14 @@ _ID_LOCK = threading.Lock()
 
 TASK_HEADER_RE = re.compile(r"^ONCOLOGY (?:PILLAR|BASELINE|TRAP) TASK ([a-z0-9_]+)\b", re.M)
 
-GOLD_REFERENCE_REPLIES: dict[str, str] = load_reference_replies()
+def _load_all_reference_replies() -> dict[str, str]:
+    merged: dict[str, str] = {}
+    for subset_name in ("demo3", "all15"):
+        merged.update(load_reference_replies(subset=subset_name))
+    return merged
+
+
+GOLD_REFERENCE_REPLIES: dict[str, str] = _load_all_reference_replies()
 
 # Four mechanical verifier-catchable turn-1 faults + one unmasked semantic trap failure
 TURN1_FAULTS: dict[str, str] = {

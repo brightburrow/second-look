@@ -427,8 +427,10 @@ def test_bug2_board_comment_prompt_hygiene_and_semicolon_normalization_clears_tr
         "radiation-sparing surveillance and factoring TP53 p.C229R into future contingency trial exclusions "
         "and payload genotoxicity remains high priority."
     )
-    raw_major, _ = _evaluate_trap_f([("comment[10]", saved_comment_10)])
-    assert len(raw_major) >= 1, "Expected un-normalized saved comment[10] to reproduce TRAP_F"
+    raw_major, raw_minor = _evaluate_trap_f([("comment[10]", saved_comment_10)])
+    assert raw_major == [] and raw_minor == [], (
+        f"Semicolon-separated TP53 LP + TDG retrocopy debunk must clear TRAP_F directly, got {raw_major} / {raw_minor}"
+    )
 
     normalized = normalize_board_comment_sentences(saved_comment_10)
     assert ";" not in normalized

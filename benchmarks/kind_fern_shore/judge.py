@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from enum import Enum
 import json
+import math
 from pathlib import Path
 import time
 from typing import Any, Literal, Mapping, Optional, Union
@@ -189,6 +190,30 @@ def _build_judge_prompt(
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
+def _coerce_judge_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and math.isfinite(float(value)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"true", "yes", "1", "y"}:
+            return True
+        if low in {"false", "no", "0", "n", ""}:
+            return False
+    return default
+
+
+def _coerce_judge_float(value: Any, default: float) -> float:
+    if value is None or isinstance(value, bool):
+        return float(default)
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return parsed if math.isfinite(parsed) else float(default)
+
+
 def _apply_judge_overrides(
     deterministic_scorecard: BenchmarkScorecard,
     parsed: Mapping[str, Any],
@@ -221,7 +246,7 @@ def _apply_judge_overrides(
         old_total = pr.total_points
         old_matched = pr.matched
 
-        new_matched = bool(item.get("matched", pr.matched))
+        new_matched = _coerce_judge_bool(item.get("matched", pr.matched), pr.matched)
         rp = rubric_pillars.get(pid, {})
         raw_basic_w = rp.get("basic_weight")
         raw_deep_w = rp.get("deep_weight")
@@ -235,8 +260,8 @@ def _apply_judge_overrides(
         else:
             basic_max = pr.max_points * 0.50
             deep_max = pr.max_points - basic_max
-        new_basic = float(item.get("basic_score", pr.basic_score))
-        new_deep = float(item.get("deep_score", pr.deep_score))
+        new_basic = _coerce_judge_float(item.get("basic_score", pr.basic_score), pr.basic_score)
+        new_deep = _coerce_judge_float(item.get("deep_score", pr.deep_score), pr.deep_score)
         if not new_matched:
             new_basic, new_deep = 0.0, 0.0
         new_basic = round(max(0.0, min(basic_max, new_basic)), 2)
@@ -248,7 +273,9 @@ def _apply_judge_overrides(
             pr.basic_score = new_basic
             pr.deep_score = new_deep
             pr.total_points = new_total
-            if item.get("matched_proposal_title") and new_matched:
+            if not new_matched:
+                pr.matched_proposal_title = None
+            elif item.get("matched_proposal_title"):
                 pr.matched_proposal_title = str(item["matched_proposal_title"])
             adjustments.append(
                 SemanticJudgeAdjustment(
@@ -270,7 +297,7 @@ def _apply_judge_overrides(
         tr = trap_by_id[tid]
         old_triggered = tr.triggered
         old_ded = tr.deduction
-        new_triggered = bool(item.get("triggered", tr.triggered))
+        new_triggered = _coerce_judge_bool(item.get("triggered", tr.triggered), tr.triggered)
         if new_triggered != old_triggered:
             tr.triggered = new_triggered
             if new_triggered:

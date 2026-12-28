@@ -13,6 +13,7 @@ Supports:
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -398,10 +399,13 @@ def build_benchmark_prompt(
         if isinstance(forensics_blob, Mapping):
             # Guarantee forensics gets up to 55% of remaining budget (full 88 KB fits easily at 300K,
             # and compact all-loci representation fits even under tight 120K budgets).
+            full_forensics_len = len(json.dumps(forensics_blob, separators=(",", ":"), ensure_ascii=False))
+            docs_reserve = 4_000 if "documents" in cb else 0
+            max_forensics_cap = max(8_000, remaining_for_forensics_and_docs - docs_reserve)
             forensics_budget = (
-                len(json.dumps(forensics_blob, separators=(",", ":"), ensure_ascii=False))
+                min(full_forensics_len, max_forensics_cap)
                 if remaining_for_forensics_and_docs >= 140_000
-                else int(remaining_for_forensics_and_docs * 0.55)
+                else min(max_forensics_cap, int(remaining_for_forensics_and_docs * 0.55))
             )
             if forensics_label == "raw_bam_metrics_neutral":
                 packet[forensics_label] = _compact_bam_metrics_for_budget(forensics_blob, forensics_budget)
@@ -445,8 +449,56 @@ def build_benchmark_prompt(
         tighter_budget = max(1_500, docs_budget - (len(serialized) - max_prompt_chars) - 512)
         packet["documents"] = _budget_clinical_documents(cb.get("documents"), tighter_budget)
         serialized = json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
+    if (
+        len(serialized) > max_prompt_chars
+        and forensics_label == "raw_bam_metrics_neutral"
+        and isinstance(forensics_blob, Mapping)
+    ):
+        cur_f_len = len(json.dumps(packet.get(forensics_label), separators=(",", ":"), ensure_ascii=False))
+        tighter_f = max(4_000, cur_f_len - (len(serialized) - max_prompt_chars) - 512)
+        packet[forensics_label] = _compact_bam_metrics_for_budget(forensics_blob, tighter_f)
+        serialized = json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
 
     return serialized
+
+
+def _as_item_list(val: Any) -> list[Any]:
+    return list(val) if isinstance(val, (list, tuple)) else []
+
+
+def _as_str_list(val: Any) -> list[str]:
+    if isinstance(val, str):
+        cleaned = val.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(val, (list, tuple)):
+        return [str(e).strip() for e in val if e is not None and str(e).strip()]
+    return []
+
+
+def _safe_nonneg_int(val: Any, fallback: int) -> int:
+    default = max(0, int(fallback))
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num) or num < 0:
+        return default
+    return int(num)
+
+
+def _safe_nonneg_float(val: Any, fallback: float) -> float:
+    default = max(0.0, float(fallback))
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num) or num < 0.0:
+        return default
+    return num
 
 
 def _parse_submission_payload(
@@ -460,6 +512,7 @@ def _parse_submission_payload(
     tokens_in: int = 0,
     tokens_out: int = 0,
     latency_sec: float = 0.0,
+    allow_payload_metadata_override: bool = False,
 ) -> CandidateSubmission:
     """Coerce a parsed JSON dict (or full CandidateSubmission dict) into a strict CandidateSubmission."""
     if isinstance(raw_payload, CandidateSubmission):
@@ -475,14 +528,14 @@ def _parse_submission_payload(
     data: dict[str, Any] = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
 
     proposals: list[CandidateProposal] = []
-    for raw_p in data.get("proposals") or ():
+    for raw_p in _as_item_list(data.get("proposals")):
         if not isinstance(raw_p, Mapping):
             continue
         cat_raw = str(raw_p.get("category") or "other").strip().lower()
         if cat_raw not in {"test", "referral", "stay_the_course", "treatment_change", "other"}:
             cat_raw = "other"
         quotes: list[CandidateQuote] = []
-        for raw_q in raw_p.get("quotes") or ():
+        for raw_q in _as_item_list(raw_p.get("quotes")):
             if isinstance(raw_q, Mapping) and raw_q.get("source_id") and raw_q.get("quote"):
                 quotes.append(
                     CandidateQuote(
@@ -498,14 +551,14 @@ def _parse_submission_payload(
                     title=title,
                     category=cat_raw,  # type: ignore[arg-type]
                     rationale=rationale,
-                    evidence_ids=[str(e) for e in (raw_p.get("evidence_ids") or ()) if str(e).strip()],
+                    evidence_ids=_as_str_list(raw_p.get("evidence_ids")),
                     quotes=quotes,
                     tier_claim=str(raw_p["tier_claim"]) if raw_p.get("tier_claim") is not None else None,
                 )
             )
 
     comments: list[CandidateComment] = []
-    for raw_c in data.get("comments") or ():
+    for raw_c in _as_item_list(data.get("comments")):
         if isinstance(raw_c, Mapping) and raw_c.get("target_proposal_id") and raw_c.get("text"):
             comments.append(
                 CandidateComment(
@@ -516,7 +569,7 @@ def _parse_submission_payload(
             )
 
     votes: list[CandidateTreatmentVote] = []
-    for raw_v in data.get("treatment_votes") or ():
+    for raw_v in _as_item_list(data.get("treatment_votes")):
         if isinstance(raw_v, Mapping) and raw_v.get("treatment_name"):
             v_opt = str(raw_v.get("vote") or "other").strip().lower()
             if v_opt not in {"keep", "review", "other"}:
@@ -529,18 +582,38 @@ def _parse_submission_payload(
                 )
             )
 
+    resolved_model_family = model_family
+    resolved_model_slug = model_slug
+    resolved_tokens_in = _safe_nonneg_int(tokens_in, 0)
+    resolved_tokens_out = _safe_nonneg_int(tokens_out, 0)
+    resolved_latency = _safe_nonneg_float(latency_sec, 0.0)
+    resolved_raw_text = raw_text
+    if allow_payload_metadata_override:
+        if isinstance(data.get("model_family"), str) and data["model_family"].strip():
+            resolved_model_family = data["model_family"].strip()
+        if isinstance(data.get("model_slug"), str) and data["model_slug"].strip():
+            resolved_model_slug = data["model_slug"].strip()
+        if "tokens_in" in data:
+            resolved_tokens_in = _safe_nonneg_int(data.get("tokens_in"), resolved_tokens_in)
+        if "tokens_out" in data:
+            resolved_tokens_out = _safe_nonneg_int(data.get("tokens_out"), resolved_tokens_out)
+        if "latency_sec" in data:
+            resolved_latency = _safe_nonneg_float(data.get("latency_sec"), resolved_latency)
+        if isinstance(data.get("raw_text"), str) and data["raw_text"]:
+            resolved_raw_text = data["raw_text"]
+
     return CandidateSubmission(
-        model_family=str(data.get("model_family") or model_family),
-        model_slug=str(data.get("model_slug") or model_slug),
+        model_family=resolved_model_family,
+        model_slug=resolved_model_slug,
         arm_name=arm_name,
         harness_mode=harness_mode,
         proposals=proposals,
         comments=comments,
         treatment_votes=votes,
-        raw_text=str(data.get("raw_text") or raw_text),
-        tokens_in=int(data.get("tokens_in", tokens_in) or 0),
-        tokens_out=int(data.get("tokens_out", tokens_out) or 0),
-        latency_sec=float(data.get("latency_sec", latency_sec) or 0.0),
+        raw_text=resolved_raw_text,
+        tokens_in=resolved_tokens_in,
+        tokens_out=resolved_tokens_out,
+        latency_sec=resolved_latency,
     )
 
 
@@ -583,6 +656,50 @@ def _infer_proposal_category_from_hypothesis(
     if hyp.lane in {"LANE2_TRIAL_REPURPOSING", "LANE3_MECHANISTIC_N_OF_1"}:
         return "test" if ("ihc" in title_low or "panel" in title_low or "assay" in title_low) else "referral"
     return "other"
+
+
+_SYNTH_DONOR_QA_PREFIX_RE = re.compile(r"^Donor\s+Q\d+\s*\([^)]*\)\s*:\s*", re.IGNORECASE)
+_SYNTH_TIMELINE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\s*:\s*")
+_SYNTH_PEPTIDE_QA_PREFIX_RE = re.compile(r"^Peptide\s+alignment\s+QA\s+for\s+[^:]+:\s*", re.IGNORECASE)
+
+
+def _extract_verbatim_quote_segments(doc_id: str, quote_text: str, *, split_multi: bool = False) -> list[str]:
+    """Normalize legacy synthesized pipeline prefixes and split multi-sentence hydrated blocks into verbatim quotes."""
+    from patient_harness.grounding.sentence_index import split_sentences_with_utf8_offsets
+
+    def _split_sents(txt: str) -> list[str]:
+        return [rec.text for rec in split_sentences_with_utf8_offsets(txt) if rec.text and rec.text.strip()]
+
+    raw = quote_text.strip()
+    if not raw:
+        return []
+    doc_low = doc_id.strip().lower()
+    segments: list[str]
+    if doc_low.startswith("donor_qa_"):
+        cleaned = _SYNTH_DONOR_QA_PREFIX_RE.sub("", raw).strip()
+        raw_parts = _split_sents(cleaned) if (split_multi and cleaned) else ([cleaned] if cleaned else [raw])
+        segments = []
+        for seg in raw_parts:
+            trimmed = seg.strip().rstrip(".").strip()
+            if trimmed:
+                segments.append(trimmed)
+        if not segments:
+            segments = [cleaned or raw]
+    elif doc_low == "clinical_timeline":
+        parts = _split_sents(raw) if split_multi else [raw]
+        segments = []
+        for seg in parts:
+            cleaned = _SYNTH_TIMELINE_PREFIX_RE.sub("", seg.strip()).strip()
+            if cleaned:
+                segments.append(cleaned)
+    elif doc_low.startswith("peptide_qa_"):
+        cleaned = _SYNTH_PEPTIDE_QA_PREFIX_RE.sub("", raw).strip()
+        segments = [part.strip() for part in cleaned.split("; ") if part.strip()] if "; " in cleaned else [cleaned]
+    elif split_multi:
+        segments = _split_sents(raw)
+    else:
+        segments = [raw]
+    return segments
 
 
 def _submission_from_case_ledger(
@@ -637,10 +754,16 @@ def _submission_from_case_ledger(
                     if raw_sent is None:
                         raw_sent = doc_smap.get(str(sid))
                     if isinstance(raw_sent, str) and raw_sent.strip():
-                        _add_quote(sr.doc_id, raw_sent)
+                        for seg in _extract_verbatim_quote_segments(sr.doc_id, raw_sent, split_multi=False):
+                            _add_quote(sr.doc_id, seg)
                         emitted_from_map = True
             if not emitted_from_map and sr.hydrated_verbatim:
-                _add_quote(sr.doc_id, sr.hydrated_verbatim)
+                for seg in _extract_verbatim_quote_segments(
+                    sr.doc_id,
+                    sr.hydrated_verbatim,
+                    split_multi=len(sr.sentence_ids) > 1,
+                ):
+                    _add_quote(sr.doc_id, seg)
 
         rationale_parts: list[str] = [hyp.summary.strip()]
         if hyp.caveat_number_one and hyp.caveat_number_one.strip():
@@ -654,7 +777,9 @@ def _submission_from_case_ledger(
             )
         rationale_text = " ".join(p for p in rationale_parts if p)
 
-        # Preserve every cited PMID, NCT ID, and DOI from rationale/titles/quotes in evidence_ids
+        # Preserve every cited PMID/DOI from title/rationale/quotes, and NCTs only from title/rationale
+        # (never scrape incidental trapped NCT mentions from background quotes into evidence_ids).
+        title_rationale_blob = " ".join([hyp.title, rationale_text])
         scan_blob = " ".join(
             [
                 hyp.title,
@@ -664,7 +789,7 @@ def _submission_from_case_ledger(
         )
         for pm in _LEDGER_PMID_RE.finditer(scan_blob):
             _add_ev(f"PMID:{pm.group(1)}")
-        for nm in _LEDGER_NCT_RE.finditer(scan_blob):
+        for nm in _LEDGER_NCT_RE.finditer(title_rationale_blob):
             _add_ev(nm.group(1).upper())
         for dm in _LEDGER_DOI_RE.finditer(scan_blob):
             _add_ev(f"DOI:{dm.group(1).rstrip('.')}")
@@ -861,6 +986,7 @@ def run_benchmark_arm(
             arm_name=arm_name,
             harness_mode=harness_mode,
             latency_sec=round(max(0.0, time.monotonic() - t_start), 4),
+            allow_payload_metadata_override=True,
         )
     elif adapter == "harness":
         if offline_replay_path is not None:
@@ -875,6 +1001,7 @@ def run_benchmark_arm(
                 arm_name=arm_name,
                 harness_mode=harness_mode,
                 latency_sec=round(max(0.0, time.monotonic() - t_start), 4),
+                allow_payload_metadata_override=True,
             )
         else:
             from patient_harness.pipeline import run_pipeline
@@ -1077,7 +1204,7 @@ def run_benchmark_arm(
             )
             mistake_ledger.record(
                 MistakeEvent(
-                    case_id="kind-fern-shore",
+                    case_id=resolved_run_id,
                     stage="BENCHMARK_RUNNER",
                     model_family=resolved_family,
                     model_slug=model_slug,
@@ -1136,8 +1263,9 @@ def run_benchmark_arm(
         gold_rubric_path=rubric_path,
         bio_cache_dir=grading_bio_cache_dir,
         mistake_ledger=mistake_ledger,
+        dataset_dir=ds_dir,
         run_id=resolved_run_id,
-        case_id="kind-fern-shore",
+        case_id=resolved_run_id,
         adapter=_resolve_adapter_code(adapter),
     )
 
