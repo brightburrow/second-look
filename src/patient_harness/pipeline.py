@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -5183,15 +5185,413 @@ def _run_default_stage5a_pharmacology(
     return _default_stage5a_pharmacology_filter(updated_ledger)
 
 
+_IMMUTABLE_CASE_LEDGER_TOP_LEVEL_FIELDS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "case_id",
+        "policy_mode",
+        "compute_backend",
+        "patient_question",
+        "coverage_manifest",
+        "patient_safety_profile",
+        "medications",
+        "imaging_and_pathology_findings",
+        "lab_audits",
+        "verified_variants",
+        "transcriptome_targets",
+        "immunomonitoring_assays",
+        "trial_cards",
+        "ruled_out",
+        "attrition_funnel",
+        "disagreement_map",
+        "provenance_attributions",
+        "mistakes",
+        "preflight_report",
+    }
+)
+_EDITABLE_CASE_LEDGER_TOP_LEVEL_FIELDS: frozenset[str] = frozenset(
+    {"actionable_hypotheses", "triage_decisions"}
+)
+_IMMUTABLE_HYPOTHESIS_FIELDS: frozenset[str] = frozenset(
+    {
+        "hypothesis_id",
+        "lane",
+        "epistemic_tier",
+        "access_tier",
+        "evidence_stratum",
+        "proposing_model_families",
+        "consensus_status",
+        "pharmacology_gate",
+    }
+)
+_EDITABLE_HYPOTHESIS_FIELDS: frozenset[str] = frozenset(
+    {
+        "title",
+        "summary",
+        "caveat_number_one",
+        "day1_falsification",
+    }
+)
+_SUBSET_ONLY_HYPOTHESIS_FIELDS: frozenset[str] = frozenset(
+    {
+        "trial_cards",
+        "sentence_refs",
+    }
+)
+_ALL_KNOWN_HYPOTHESIS_FIELDS: frozenset[str] = (
+    _IMMUTABLE_HYPOTHESIS_FIELDS
+    | _EDITABLE_HYPOTHESIS_FIELDS
+    | _SUBSET_ONLY_HYPOTHESIS_FIELDS
+    | {"target_channel"}
+)
+_DAY1_FALSIFICATION_FIELDS: frozenset[str] = frozenset(
+    {"assay_or_test", "turnaround_days", "sample_source", "numeric_kill_switch"}
+)
+_VALID_TARGET_CHANNELS: frozenset[str] = frozenset(
+    {"CHANNEL_A_CLINICAL", "CHANNEL_B_FRONTIER_QUARANTINE"}
+)
+_IMMUTABLE_TRIAGE_FIELDS: frozenset[str] = frozenset(
+    {"finding_id", "evidence_tier", "overlaps_proposal_id"}
+)
+_ALL_KNOWN_TRIAGE_FIELDS: frozenset[str] = _IMMUTABLE_TRIAGE_FIELDS | {
+    "disposition",
+    "rationale",
+}
+_VALID_TRIAGE_DISPOSITIONS: frozenset[str] = frozenset(
+    {"NEW_PROPOSAL", "ADDITIVE_COMMENT", "CORRECTION_REPLY", "ARCHIVE_ONLY"}
+)
+
+
+def _strict_json_equal(a: Any, b: Any) -> bool:
+    """Type-aware deep JSON equality rejecting bool/int coercion (True == 1) and NaN/Inf."""
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        if set(a.keys()) != set(b.keys()):
+            return False
+        return all(_strict_json_equal(a[k], b[k]) for k in a)
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, float):
+        if not (math.isfinite(a) and math.isfinite(b)):
+            return False
+        return a == b
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_json_equal(x, y) for x, y in zip(a, b))
+    return bool(a == b)
+
+
+def _canonical_json_fingerprint(obj: Any) -> tuple[bool, str]:
+    """Deterministic canonical JSON fingerprint (strict allow_nan=False) for multiset subset checks."""
+    try:
+        return True, json.dumps(
+            obj,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        return False, str(exc)
+
+
+def validate_case_ledger_repair_immutability(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+) -> list[str]:
+    """Enforce strict patient-record and governance immutability across surgical repair patches.
+
+    Returns a list of violation descriptions; an empty list means `after` obeys all immutability rules.
+    """
+    violations: list[str] = []
+    if not isinstance(before, Mapping) or not isinstance(after, Mapping):
+        return ["CaseLedger payload before and after surgical repair must be mappings"]
+
+    before_keys = set(before.keys())
+    after_keys = set(after.keys())
+    added_top = sorted(after_keys - before_keys)
+    removed_top = sorted(before_keys - after_keys)
+    if added_top:
+        violations.append(f"Disallowed top-level CaseLedger key(s) added: {added_top}")
+    if removed_top:
+        violations.append(f"Immutable top-level CaseLedger key(s) removed: {removed_top}")
+
+    for key in sorted(before_keys & after_keys):
+        if key in _IMMUTABLE_CASE_LEDGER_TOP_LEVEL_FIELDS or key not in _EDITABLE_CASE_LEDGER_TOP_LEVEL_FIELDS:
+            if not _strict_json_equal(before[key], after[key]):
+                violations.append(f"Immutable top-level CaseLedger field '{key}' was modified")
+
+    # Validate actionable_hypotheses
+    if "actionable_hypotheses" in before or "actionable_hypotheses" in after:
+        before_hyps = before.get("actionable_hypotheses")
+        after_hyps = after.get("actionable_hypotheses")
+        if not isinstance(before_hyps, list) or not isinstance(after_hyps, list):
+            violations.append("'actionable_hypotheses' must remain a list")
+        else:
+            before_by_id: dict[str, Mapping[str, Any]] = {}
+            before_valid = True
+            for b_idx, b_hyp in enumerate(before_hyps):
+                if not isinstance(b_hyp, Mapping):
+                    violations.append(f"Baseline actionable_hypotheses[{b_idx}] is not a mapping")
+                    before_valid = False
+                    continue
+                b_hid = b_hyp.get("hypothesis_id")
+                if not isinstance(b_hid, str) or not b_hid.strip():
+                    violations.append(f"Baseline actionable_hypotheses[{b_idx}] missing valid hypothesis_id")
+                    before_valid = False
+                    continue
+                if b_hid in before_by_id:
+                    violations.append(f"Baseline actionable_hypotheses contains duplicate hypothesis_id '{b_hid}'")
+                    before_valid = False
+                    continue
+                before_by_id[b_hid] = b_hyp
+
+            if before_valid:
+                seen_after_ids: set[str] = set()
+                for a_idx, a_hyp in enumerate(after_hyps):
+                    if not isinstance(a_hyp, Mapping):
+                        violations.append(f"actionable_hypotheses[{a_idx}] must be a mapping")
+                        continue
+                    hid = a_hyp.get("hypothesis_id")
+                    if not isinstance(hid, str) or not hid.strip():
+                        violations.append(f"actionable_hypotheses[{a_idx}] missing valid string hypothesis_id")
+                        continue
+                    if hid in seen_after_ids:
+                        violations.append(f"Duplicate hypothesis_id '{hid}' in actionable_hypotheses")
+                        continue
+                    seen_after_ids.add(hid)
+                    if hid not in before_by_id:
+                        violations.append(
+                            f"Newly invented hypothesis_id '{hid}' is forbidden during surgical repair"
+                        )
+                        continue
+                    b_hyp = before_by_id[hid]
+
+                    unknown_keys = sorted(set(a_hyp.keys()) - _ALL_KNOWN_HYPOTHESIS_FIELDS)
+                    if unknown_keys:
+                        violations.append(
+                            f"Unknown field(s) {unknown_keys} added to hypothesis '{hid}'"
+                        )
+
+                    for imm_field in sorted(_IMMUTABLE_HYPOTHESIS_FIELDS):
+                        in_b = imm_field in b_hyp
+                        in_a = imm_field in a_hyp
+                        if in_b != in_a:
+                            violations.append(
+                                f"Immutable hypothesis field '{imm_field}' presence changed on '{hid}'"
+                            )
+                        elif in_b and not _strict_json_equal(b_hyp[imm_field], a_hyp[imm_field]):
+                            violations.append(
+                                f"Immutable hypothesis field '{imm_field}' was modified on '{hid}'"
+                            )
+
+                    b_ch = b_hyp.get("target_channel")
+                    a_ch = a_hyp.get("target_channel")
+                    if not isinstance(a_ch, str) or a_ch not in _VALID_TARGET_CHANNELS:
+                        violations.append(
+                            f"Invalid target_channel {a_ch!r} on hypothesis '{hid}'"
+                        )
+                    elif a_ch != b_ch and not (
+                        b_ch == "CHANNEL_A_CLINICAL" and a_ch == "CHANNEL_B_FRONTIER_QUARANTINE"
+                    ):
+                        violations.append(
+                            f"Forbidden target_channel transition {b_ch!r} -> {a_ch!r} on hypothesis '{hid}'"
+                        )
+
+                    # trial_cards: strict removal-only multiset subset (no editing, fabricating, or duplicating)
+                    b_tc = b_hyp.get("trial_cards", [])
+                    if "trial_cards" in b_hyp and "trial_cards" not in a_hyp:
+                        violations.append(f"Field 'trial_cards' was removed on hypothesis '{hid}'")
+                    else:
+                        a_tc = a_hyp.get("trial_cards", [])
+                        if not isinstance(b_tc, list) or not isinstance(a_tc, list):
+                            violations.append(f"'trial_cards' must remain a list on hypothesis '{hid}'")
+                        else:
+                            b_tc_counts: Counter[str] = Counter()
+                            tc_ok = True
+                            for item in b_tc:
+                                ok_fp, fp = _canonical_json_fingerprint(item)
+                                if not isinstance(item, Mapping) or not ok_fp:
+                                    tc_ok = False
+                                    violations.append(f"Invalid baseline trial_card on hypothesis '{hid}'")
+                                    break
+                                b_tc_counts[fp] += 1
+                            a_tc_counts: Counter[str] = Counter()
+                            if tc_ok:
+                                for item in a_tc:
+                                    ok_fp, fp = _canonical_json_fingerprint(item)
+                                    if not isinstance(item, Mapping) or not ok_fp:
+                                        tc_ok = False
+                                        violations.append(
+                                            f"Invalid or non-serializable trial_card on hypothesis '{hid}'"
+                                        )
+                                        break
+                                    a_tc_counts[fp] += 1
+                            if tc_ok:
+                                for fp, cnt in a_tc_counts.items():
+                                    if cnt > b_tc_counts.get(fp, 0):
+                                        violations.append(
+                                            f"trial_cards on hypothesis '{hid}' contains edited, fabricated, or duplicated entry"
+                                        )
+                                        break
+
+                    # sentence_refs: strict non-empty removal-only multiset subset
+                    b_sr = b_hyp.get("sentence_refs")
+                    if "sentence_refs" not in a_hyp:
+                        violations.append(f"Field 'sentence_refs' was removed on hypothesis '{hid}'")
+                    else:
+                        a_sr = a_hyp.get("sentence_refs")
+                        if not isinstance(b_sr, list) or not isinstance(a_sr, list):
+                            violations.append(f"'sentence_refs' must remain a list on hypothesis '{hid}'")
+                        elif len(b_sr) > 0 and len(a_sr) == 0:
+                            violations.append(
+                                f"'sentence_refs' cannot be emptied on hypothesis '{hid}'"
+                            )
+                        else:
+                            b_sr_counts: Counter[str] = Counter()
+                            sr_ok = True
+                            for item in b_sr:
+                                ok_fp, fp = _canonical_json_fingerprint(item)
+                                if not isinstance(item, Mapping) or not ok_fp:
+                                    sr_ok = False
+                                    violations.append(f"Invalid baseline sentence_ref on hypothesis '{hid}'")
+                                    break
+                                b_sr_counts[fp] += 1
+                            a_sr_counts: Counter[str] = Counter()
+                            if sr_ok:
+                                for item in a_sr:
+                                    ok_fp, fp = _canonical_json_fingerprint(item)
+                                    if not isinstance(item, Mapping) or not ok_fp:
+                                        sr_ok = False
+                                        violations.append(
+                                            f"Invalid or non-serializable sentence_ref on hypothesis '{hid}'"
+                                        )
+                                        break
+                                    a_sr_counts[fp] += 1
+                            if sr_ok:
+                                for fp, cnt in a_sr_counts.items():
+                                    if cnt > b_sr_counts.get(fp, 0):
+                                        violations.append(
+                                            f"sentence_refs on hypothesis '{hid}' contains mutated, fabricated, or duplicated entry"
+                                        )
+                                        break
+                                b_has_trusted = any(
+                                    isinstance(item, Mapping)
+                                    and item.get("provenance") != "THIRD_PARTY_AGENT_COMMENT"
+                                    for item in b_sr
+                                )
+                                a_has_trusted = any(
+                                    isinstance(item, Mapping)
+                                    and item.get("provenance") != "THIRD_PARTY_AGENT_COMMENT"
+                                    for item in a_sr
+                                )
+                                if b_has_trusted and not a_has_trusted:
+                                    violations.append(
+                                        f"'sentence_refs' on hypothesis '{hid}' cannot drop all trusted references leaving only THIRD_PARTY_AGENT_COMMENT"
+                                    )
+
+                    # Editable text fields must remain strings
+                    for txt_field in ("title", "summary", "caveat_number_one"):
+                        if txt_field not in a_hyp or not isinstance(a_hyp[txt_field], str):
+                            violations.append(
+                                f"Editable text field '{txt_field}' must remain a string on hypothesis '{hid}'"
+                            )
+
+                    # day1_falsification key cannot be deleted when present in baseline;
+                    # value must be None or a strict finite-valued mapping with known fields & exact types
+                    if "day1_falsification" in b_hyp and "day1_falsification" not in a_hyp:
+                        violations.append(
+                            f"Field 'day1_falsification' key was removed on hypothesis '{hid}' (use replace instead)"
+                        )
+                    elif "day1_falsification" in a_hyp and a_hyp["day1_falsification"] is not None:
+                        d1 = a_hyp["day1_falsification"]
+                        if not isinstance(d1, Mapping):
+                            violations.append(
+                                f"'day1_falsification' must be null or a mapping on hypothesis '{hid}'"
+                            )
+                        else:
+                            extra_d1 = sorted(set(d1.keys()) - _DAY1_FALSIFICATION_FIELDS)
+                            if extra_d1:
+                                violations.append(
+                                    f"Unknown field(s) {extra_d1} in day1_falsification on hypothesis '{hid}'"
+                                )
+                            if "turnaround_days" in d1 and (
+                                type(d1["turnaround_days"]) is not int or d1["turnaround_days"] < 1
+                            ):
+                                violations.append(
+                                    f"'day1_falsification.turnaround_days' must be a positive int (not bool/str/float) on hypothesis '{hid}'"
+                                )
+                            for d1_str_field in ("assay_or_test", "sample_source", "numeric_kill_switch"):
+                                if d1_str_field in d1 and not isinstance(d1[d1_str_field], str):
+                                    violations.append(
+                                        f"'day1_falsification.{d1_str_field}' must be a string on hypothesis '{hid}'"
+                                    )
+                            ok_d1, err_d1 = _canonical_json_fingerprint(d1)
+                            if not ok_d1:
+                                violations.append(
+                                    f"Invalid day1_falsification value on hypothesis '{hid}': {err_d1}"
+                                )
+
+    # Validate triage_decisions
+    if "triage_decisions" in before or "triage_decisions" in after:
+        before_td = before.get("triage_decisions")
+        after_td = after.get("triage_decisions")
+        if not isinstance(before_td, list) or not isinstance(after_td, list):
+            violations.append("'triage_decisions' must remain a list")
+        elif len(after_td) != len(before_td):
+            violations.append(
+                f"'triage_decisions' length changed ({len(before_td)} -> {len(after_td)})"
+            )
+        else:
+            for idx, (b_td, a_td) in enumerate(zip(before_td, after_td)):
+                if not isinstance(b_td, Mapping) or not isinstance(a_td, Mapping):
+                    violations.append(f"triage_decisions[{idx}] must remain a mapping")
+                    continue
+                extra_td = sorted(set(a_td.keys()) - _ALL_KNOWN_TRIAGE_FIELDS)
+                if extra_td:
+                    violations.append(
+                        f"Unknown field(s) {extra_td} in triage_decisions[{idx}]"
+                    )
+                for imm_field in sorted(_IMMUTABLE_TRIAGE_FIELDS):
+                    in_b = imm_field in b_td
+                    in_a = imm_field in a_td
+                    if in_b != in_a:
+                        violations.append(
+                            f"Immutable triage_decisions[{idx}] field '{imm_field}' presence changed"
+                        )
+                    elif in_b and not _strict_json_equal(b_td[imm_field], a_td[imm_field]):
+                        violations.append(
+                            f"Immutable triage_decisions[{idx}] field '{imm_field}' was modified"
+                        )
+                b_disp = b_td.get("disposition")
+                a_disp = a_td.get("disposition")
+                if not isinstance(a_disp, str) or a_disp not in _VALID_TRIAGE_DISPOSITIONS:
+                    violations.append(
+                        f"Invalid triage_decisions[{idx}] disposition {a_disp!r}"
+                    )
+                elif a_disp != b_disp and a_disp != "ARCHIVE_ONLY":
+                    violations.append(
+                        f"Forbidden triage_decisions[{idx}] disposition transition {b_disp!r} -> {a_disp!r}"
+                    )
+                if "rationale" not in a_td or not isinstance(a_td["rationale"], str):
+                    violations.append(
+                        f"triage_decisions[{idx}] rationale must remain a string"
+                    )
+
+    return violations
+
+
 def _classify_repair_diagnostic(reason: str) -> tuple[str, MistakeTaxonomy]:
-    """Infer accurate MistakeTaxonomy and target CaseLedger pointer from a Stage 6A/6C failure string."""
+    """Infer accurate MistakeTaxonomy and safe editable CaseLedger pointer from a Stage 6A/6C failure string.
+
+    Strictly targets ONLY editable sections ('/actionable_hypotheses' or '/triage_decisions');
+    NEVER returns immutable patient-record paths such as '/lab_audits' or '/trial_cards'.
+    """
     up = str(reason or "").upper()
     if "DIRECTIVE_LEAK" in up:
         return "/actionable_hypotheses", "DIRECTIVE_LEAK"
     if "SECRET_OR_PATH_LEAK" in up:
         return "/actionable_hypotheses", "SECRET_OR_PATH_LEAK"
     if "DATE_WINDOW_ERROR" in up:
-        return "/lab_audits", "DATE_WINDOW_ERROR"
+        return "/actionable_hypotheses", "DATE_WINDOW_ERROR"
     if "QUOTE_CHECK_FAIL" in up or "QUOTE_HALLUCINATION" in up:
         return "/actionable_hypotheses", "QUOTE_HALLUCINATION"
     if "PROMPT_INJECTION" in up:
@@ -5201,11 +5601,13 @@ def _classify_repair_diagnostic(reason: str) -> tuple[str, MistakeTaxonomy]:
     if "PK_UNBOUND" in up or "REJECT_PK_EXPOSURE" in up:
         return "/actionable_hypotheses", "PK_UNBOUND_OVERCLAIM"
     if "TRIAL_EXCLUSION" in up or "INACTIVE_TRIAL" in up:
-        return "/trial_cards", "TRIAL_EXCLUSION_MISS"
+        return "/actionable_hypotheses", "TRIAL_EXCLUSION_MISS"
     if "QUARANTINE" in up or "SOC_OVERCLAIM" in up:
         return "/actionable_hypotheses", "SOC_OVERCLAIM"
     if "PROSE_NUMBER_AUDIT" in up or "NUMERIC_DRIFT" in up or "SWAPPED_METRIC" in up or "AG2_LCL" in up:
         return "/actionable_hypotheses", "NUMERIC_DRIFT"
+    if "TRIANGLE_" in up or "TRIAGE" in up or "BOARD_COMMENT" in up:
+        return "/triage_decisions", "SCHEMA_VIOLATION"
     return "/actionable_hypotheses", "SCHEMA_VIOLATION"
 
 
@@ -5253,36 +5655,77 @@ def _attempt_surgical_patch_repair(
 
     initial_json = ledger.model_dump(mode="json")
     checked = {"count": 0}
+    fallback_field_path = diagnostics[0].field_path if diagnostics else "/actionable_hypotheses"
+    if fallback_field_path not in {"/actionable_hypotheses", "/triage_decisions"}:
+        fallback_field_path = "/actionable_hypotheses"
 
     def _validator(payload: dict[str, Any]) -> list[PatchDiagnostic]:
-        # First pass reports the triggering diagnostics; post-patch pass validates CaseLedger integrity
-        # and rejects no-op patches that leave the failing payload unchanged.
+        # First pass reports the triggering diagnostics; post-patch pass validates immutability,
+        # CaseLedger integrity, and rejects no-op patches that leave the failing payload unchanged.
         if checked["count"] == 0:
             checked["count"] += 1
             return diagnostics
-        if payload == initial_json:
+        if _strict_json_equal(payload, initial_json):
             return [
                 PatchDiagnostic(
-                    field_path="/",
+                    field_path=fallback_field_path,
                     taxonomy_code="SCHEMA_VIOLATION",
                     severity="MAJOR",
                     reason="Surgical patch produced no effective change to CaseLedger.",
                     excerpt="no-op patch rejected",
                 )
             ]
+        immut_violations = validate_case_ledger_repair_immutability(initial_json, payload)
+        if immut_violations:
+            return [
+                PatchDiagnostic(
+                    field_path=fallback_field_path,
+                    taxonomy_code="SCHEMA_VIOLATION",
+                    severity="CRITICAL",
+                    reason="Surgical patch immutability violation: " + "; ".join(immut_violations),
+                    excerpt="; ".join(immut_violations)[:300],
+                )
+            ]
         try:
-            CaseLedger.model_validate(payload)
-            return []
+            validated_candidate = CaseLedger.model_validate(payload)
         except Exception as exc:
             return [
                 PatchDiagnostic(
-                    field_path="/",
+                    field_path=fallback_field_path,
                     taxonomy_code="SCHEMA_VIOLATION",
                     severity="CRITICAL",
                     reason=str(exc),
                     excerpt=str(exc)[:300],
                 )
             ]
+        normalized_candidate = validated_candidate.model_dump(mode="json")
+        if _strict_json_equal(normalized_candidate, initial_json):
+            return [
+                PatchDiagnostic(
+                    field_path=fallback_field_path,
+                    taxonomy_code="SCHEMA_VIOLATION",
+                    severity="MAJOR",
+                    reason="Surgical patch produced no effective change to CaseLedger after schema normalization.",
+                    excerpt="no-op normalized patch rejected",
+                )
+            ]
+        norm_immut_violations = validate_case_ledger_repair_immutability(
+            initial_json, normalized_candidate
+        )
+        if norm_immut_violations:
+            return [
+                PatchDiagnostic(
+                    field_path=fallback_field_path,
+                    taxonomy_code="SCHEMA_VIOLATION",
+                    severity="CRITICAL",
+                    reason=(
+                        "Surgical patch normalized immutability violation: "
+                        + "; ".join(norm_immut_violations)
+                    ),
+                    excerpt="; ".join(norm_immut_violations)[:300],
+                )
+            ]
+        return []
 
     engine = SurgicalPatchEngine(mistake_ledger=mistake_ledger, max_attempts=1)
     if isinstance(patch_queue, list) and patch_queue:
@@ -5295,7 +5738,8 @@ def _attempt_surgical_patch_repair(
             initial_payload=initial_json,
             validator_fn=_validator,
             patch_provider=lambda _p, _d, _a: ops_list,
-            enforce_allowed_paths=False,
+            enforce_allowed_paths=True,
+            post_patch_validator=validate_case_ledger_repair_immutability,
         )
     else:
         res = engine.repair_payload(
@@ -5307,7 +5751,8 @@ def _attempt_surgical_patch_repair(
             router=router,
             role_name="stage4_gemini",
             binding=single_model_binding,
-            enforce_allowed_paths=False,
+            enforce_allowed_paths=True,
+            post_patch_validator=validate_case_ledger_repair_immutability,
             timeout_s=timeout_s,
         )
 
@@ -5315,8 +5760,60 @@ def _attempt_surgical_patch_repair(
         ctx.tokens_in += int(res.input_tokens)
         ctx.tokens_out += int(res.output_tokens)
 
-    if res.success and res.patches_applied and res.final_payload != initial_json:
-        return CaseLedger.model_validate(res.final_payload)
+    if res.success and res.patches_applied and not _strict_json_equal(res.final_payload, initial_json):
+        final_violations = validate_case_ledger_repair_immutability(initial_json, res.final_payload)
+        validated_final: Optional[CaseLedger] = None
+        if not final_violations:
+            try:
+                validated_final = CaseLedger.model_validate(res.final_payload)
+            except Exception as exc:
+                final_violations = [f"Final CaseLedger validation failed: {exc}"]
+        if not final_violations and validated_final is not None:
+            normalized_final = validated_final.model_dump(mode="json")
+            if _strict_json_equal(normalized_final, initial_json):
+                return None
+            final_violations = validate_case_ledger_repair_immutability(
+                initial_json, normalized_final
+            )
+        if final_violations:
+            valid_adapters = {"agy_cli", "kimi_code_cli", "kimi_platform_api", "deterministic_code"}
+            mistake_ledger.record(
+                {
+                    "event_id": f"immut_{uuid.uuid4().hex[:12]}",
+                    "case_id": ledger.case_id,
+                    "stage": stage,
+                    "model_family": (
+                        single_model_binding.family.value
+                        if single_model_binding is not None
+                        else ModelFamily.GEMINI.value
+                    ),
+                    "model_slug": (
+                        single_model_binding.model_slug
+                        if single_model_binding is not None
+                        else "deterministic_guard"
+                    ),
+                    "adapter": (
+                        single_model_binding.adapter
+                        if single_model_binding is not None
+                        and single_model_binding.adapter in valid_adapters
+                        else "deterministic_code"
+                    ),
+                    "turn": 1,
+                    "detector": detector,
+                    "taxonomy_code": "SCHEMA_VIOLATION",
+                    "severity": "CRITICAL",
+                    "rescued_by_harness": False,
+                    "verifier_reason": (
+                        "Blocked surgical repair immutability violation: "
+                        + "; ".join(final_violations)
+                    ),
+                    "bad_output_excerpt": "; ".join(final_violations)[:1000],
+                    "tokens_wasted": 0,
+                }
+            )
+            return None
+        assert validated_final is not None
+        return validated_final
     return None
 
 

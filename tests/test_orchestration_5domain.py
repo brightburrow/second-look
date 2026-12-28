@@ -1241,8 +1241,8 @@ def test_pipeline_major2_stage6c_check7_coverage_gaps_preserved_past_5_defects_a
                 "patches": [
                     {
                         "op": "replace",
-                        "path": "/patient_question",
-                        "value": f"{ledger.patient_question} (vaccine safety reviewed)",
+                        "path": "/actionable_hypotheses/0/caveat_number_one",
+                        "value": f"{ledger.actionable_hypotheses[0].caveat_number_one} (vaccine hypersensitivity safety reviewed)",
                     }
                 ]
             }

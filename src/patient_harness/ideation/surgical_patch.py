@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 import uuid
 
@@ -23,6 +24,14 @@ from patient_harness.verifiers.mistake_ledger import MistakeLedger
 
 class PatchApplicationError(ValueError):
     """Raised when a surgical JSON patch targets a disallowed or invalid path."""
+
+
+class PatchImmutabilityError(PatchApplicationError):
+    """Raised when a surgical JSON patch violates allowed_paths or immutability invariants."""
+
+
+_INVALID_TILDE_ESCAPE_RE = re.compile(r"~(?![01])")
+_RFC6901_ARRAY_INDEX_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 
 
 class JsonPatchOp(BaseModel):
@@ -66,16 +75,50 @@ class PatchRepairResult(BaseModel):
 
 
 def _parse_path_tokens(path: str) -> list[str]:
+    if not isinstance(path, str):
+        raise PatchApplicationError(f"JSON patch path must be a string, got {type(path).__name__}")
     raw = path.strip()
     if not raw:
         raise PatchApplicationError("Empty JSON patch path")
-    if raw.startswith("/"):
-        return [
-            tok.replace("~1", "/").replace("~0", "~")
-            for tok in raw.lstrip("/").split("/")
-            if tok != ""
-        ]
-    return [tok for tok in raw.split(".") if tok != ""]
+    if path != raw:
+        raise PatchApplicationError(
+            f"JSON patch path must not contain leading or trailing whitespace: {path!r}"
+        )
+    if any(ord(ch) < 32 for ch in path):
+        raise PatchApplicationError(f"Control characters are forbidden in JSON patch path: {path!r}")
+    if path == "/":
+        raise PatchImmutabilityError("Root wildcard path '/' is forbidden")
+    if path.startswith("/"):
+        segments = path[1:].split("/")
+        if any(seg == "" for seg in segments):
+            raise PatchImmutabilityError(
+                f"Malformed JSON pointer with empty segment: {path!r}"
+            )
+        tokens: list[str] = []
+        for seg in segments:
+            if _INVALID_TILDE_ESCAPE_RE.search(seg):
+                raise PatchApplicationError(
+                    f"Invalid RFC-6901 tilde escape sequence in JSON patch path: {path!r}"
+                )
+            tok = seg.replace("~1", "/").replace("~0", "~")
+            if not tok or tok in {".", ".."}:
+                raise PatchImmutabilityError(
+                    f"Disallowed path traversal or empty segment {tok!r} in {path!r}"
+                )
+            tokens.append(tok)
+        return tokens
+    if "/" in path:
+        raise PatchApplicationError(
+            f"Slash-delimited JSON pointer must start with '/': {path!r}"
+        )
+    if "~" in path:
+        raise PatchApplicationError(
+            f"RFC-6901 escape '~' requires a leading '/' JSON pointer: {path!r}"
+        )
+    segments = path.split(".")
+    if any(seg == "" or seg in {".", ".."} for seg in segments):
+        raise PatchImmutabilityError(f"Malformed dot-delimited patch path: {path!r}")
+    return segments
 
 
 def _normalize_pointer(path: str) -> str:
@@ -84,12 +127,15 @@ def _normalize_pointer(path: str) -> str:
 
 
 def _get_at_path(obj: Any, path: str) -> Any:
-    tokens = _parse_path_tokens(path)
+    try:
+        tokens = _parse_path_tokens(path)
+    except PatchApplicationError:
+        return None
     cur = obj
     for tok in tokens:
         if isinstance(cur, dict) and tok in cur:
             cur = cur[tok]
-        elif isinstance(cur, list) and tok.isdigit() and int(tok) < len(cur):
+        elif isinstance(cur, list) and _RFC6901_ARRAY_INDEX_RE.match(tok) and int(tok) < len(cur):
             cur = cur[int(tok)]
         else:
             return None
@@ -101,16 +147,43 @@ def apply_json_patches(
     patches: Sequence[JsonPatchOp | Mapping[str, Any]],
     *,
     allowed_paths: Optional[Sequence[str]] = None,
+    post_patch_validator: Optional[Callable[[dict[str, Any], dict[str, Any]], Sequence[str]]] = None,
 ) -> dict[str, Any]:
     """Apply minimal JSON-patch operations to a deep copy of `target_obj`.
 
     If `allowed_paths` is supplied, every patch path MUST match or descend from an allowed failing
-    field path (preventing models from silently rewriting unrelated verified fields).
+    field path (preventing models from silently rewriting unrelated verified fields). Root wildcard
+    `"/"` entries in `allowed_paths` are strictly rejected. If `post_patch_validator` is supplied,
+    it is invoked with `(before_copy, after_copy)` and any returned violation strings abort the
+    patch with `PatchImmutabilityError` without mutating the caller's object.
     """
-    working: dict[str, Any] = copy.deepcopy(dict(target_obj))
-    norm_allowed: Optional[set[str]] = (
-        {_normalize_pointer(p) for p in allowed_paths} if allowed_paths is not None else None
-    )
+    allowed_token_tuples: Optional[list[tuple[str, ...]]] = None
+    norm_allowed: Optional[set[str]] = None
+    if allowed_paths is not None:
+        allowed_token_tuples = []
+        norm_allowed = set()
+        for raw_allowed in allowed_paths:
+            if isinstance(raw_allowed, str) and raw_allowed.strip() in {"", "/"}:
+                raise PatchImmutabilityError(
+                    f"Root wildcard or empty path {raw_allowed!r} is forbidden in allowed_paths"
+                )
+            try:
+                allowed_toks = tuple(_parse_path_tokens(raw_allowed))
+            except PatchApplicationError as exc:
+                raise PatchImmutabilityError(
+                    f"Invalid allowed_paths entry {raw_allowed!r}: {exc}"
+                ) from exc
+            if not allowed_toks:
+                raise PatchImmutabilityError(
+                    f"Root wildcard path {raw_allowed!r} is forbidden in allowed_paths"
+                )
+            allowed_token_tuples.append(allowed_toks)
+            norm_allowed.add(
+                "/" + "/".join(t.replace("~", "~0").replace("/", "~1") for t in allowed_toks)
+            )
+
+    baseline: dict[str, Any] = copy.deepcopy(dict(target_obj))
+    working: dict[str, Any] = copy.deepcopy(baseline)
 
     for raw_patch in patches:
         patch = (
@@ -118,20 +191,20 @@ def apply_json_patches(
             if isinstance(raw_patch, JsonPatchOp)
             else JsonPatchOp.model_validate(raw_patch)
         )
-        norm_path = _normalize_pointer(patch.path)
-        if norm_allowed is not None:
-            permitted = any(
-                norm_path == allowed or norm_path.startswith(allowed + "/")
-                for allowed in norm_allowed
-            )
-            if not permitted:
-                raise PatchApplicationError(
-                    f"Surgical patch path {patch.path!r} is outside failing allowed_paths {sorted(norm_allowed)}"
-                )
-
         tokens = _parse_path_tokens(patch.path)
         if not tokens:
-            raise PatchApplicationError(f"Cannot patch root path {patch.path!r}")
+            raise PatchImmutabilityError(f"Cannot patch root path {patch.path!r}")
+        if allowed_token_tuples is not None:
+            tok_tuple = tuple(tokens)
+            permitted = any(
+                len(tok_tuple) >= len(allowed_toks)
+                and tok_tuple[: len(allowed_toks)] == allowed_toks
+                for allowed_toks in allowed_token_tuples
+            )
+            if not permitted:
+                raise PatchImmutabilityError(
+                    f"Surgical patch path {patch.path!r} is outside failing allowed_paths {sorted(norm_allowed or set())}"
+                )
 
         parent: Any = working
         for tok in tokens[:-1]:
@@ -143,8 +216,8 @@ def apply_json_patches(
                         raise PatchApplicationError(f"Path segment {tok!r} not found in {patch.path!r}")
                 parent = parent[tok]
             elif isinstance(parent, list):
-                if not tok.isdigit():
-                    raise PatchApplicationError(f"List index must be integer, got {tok!r} in {patch.path!r}")
+                if not _RFC6901_ARRAY_INDEX_RE.match(tok):
+                    raise PatchApplicationError(f"List index must be canonical non-negative integer, got {tok!r} in {patch.path!r}")
                 idx = int(tok)
                 if not (0 <= idx < len(parent)):
                     raise PatchApplicationError(f"List index {idx} out of range in {patch.path!r}")
@@ -168,8 +241,8 @@ def apply_json_patches(
             if patch.op == "add" and leaf == "-":
                 parent.append(copy.deepcopy(patch.value))
             else:
-                if not leaf.isdigit():
-                    raise PatchApplicationError(f"List leaf index must be integer or '-', got {leaf!r}")
+                if not _RFC6901_ARRAY_INDEX_RE.match(leaf):
+                    raise PatchApplicationError(f"List leaf index must be canonical integer or '-', got {leaf!r}")
                 idx = int(leaf)
                 if patch.op == "replace":
                     if not (0 <= idx < len(parent)):
@@ -185,6 +258,17 @@ def apply_json_patches(
                     parent.pop(idx)
         else:
             raise PatchApplicationError(f"Target parent for {patch.path!r} is not a container")
+
+    if post_patch_validator is not None:
+        violations = [
+            str(v)
+            for v in post_patch_validator(copy.deepcopy(baseline), copy.deepcopy(working))
+            if str(v).strip()
+        ]
+        if violations:
+            raise PatchImmutabilityError(
+                "Surgical patch rejected by immutability validator: " + "; ".join(violations)
+            )
 
     return working
 
@@ -240,7 +324,13 @@ def build_surgical_repair_prompt(
     payload = {
         "instruction": (
             "Return ONLY a JSON object {\"patches\": [{\"op\": \"replace|add|remove\", \"path\": \"/...\", \"value\": ...}]} "
-            "fixing ONLY the listed failing field_paths. Do not modify any other fields."
+            "fixing ONLY the listed failing field_paths. Do not modify any other fields. "
+            "Deterministic patient-record and governance fields (patient_safety_profile, lab_audits, "
+            "verified_variants, medications, imaging_and_pathology_findings, trial_cards, "
+            "pharmacology_gate, sentence_refs text/provenance, epistemic_tier, access_tier, "
+            "evidence_stratum, lane, proposing_model_families, consensus_status, policy_mode, "
+            "preflight_report, ruled_out, mistakes) are strictly immutable and patches modifying "
+            "them will be rejected."
         ),
         "failing_fields": failing_slice,
     }
@@ -294,17 +384,19 @@ class SurgicalPatchEngine:
         adapter: MistakeAdapter = "agy_cli",
         input_packet_path: Optional[str] = None,
         enforce_allowed_paths: bool = True,
+        post_patch_validator: Optional[Callable[[dict[str, Any], dict[str, Any]], Sequence[str]]] = None,
         timeout_s: float = 300.0,
     ) -> PatchRepairResult:
         """Run surgical JSON-patch repair up to `max_attempts` while logging turn-1 MistakeEvents."""
-        current = copy.deepcopy(dict(initial_payload))
-        turn1_diagnostics = list(validator_fn(current))
+        initial_baseline = copy.deepcopy(dict(initial_payload))
+        current = copy.deepcopy(initial_baseline)
+        turn1_diagnostics = list(validator_fn(copy.deepcopy(current)))
         if not turn1_diagnostics:
             return PatchRepairResult(
                 success=True,
                 rescued_by_harness=False,
                 attempts_used=0,
-                final_payload=current,
+                final_payload=copy.deepcopy(current),
             )
 
         if patch_provider is None and router is None:
@@ -345,10 +437,10 @@ class SurgicalPatchEngine:
             this_attempt_tokens = 0
 
             if patch_provider is not None:
-                raw_patches = list(patch_provider(current, current_diags, attempt))
+                raw_patches = list(patch_provider(copy.deepcopy(current), list(current_diags), attempt))
             else:
                 assert router is not None
-                prompt = build_surgical_repair_prompt(current, current_diags)
+                prompt = build_surgical_repair_prompt(copy.deepcopy(current), current_diags)
                 if resolved_binding is not None and hasattr(router, "invoke_binding"):
                     safe_binding = (
                         resolved_binding.model_copy(
@@ -382,9 +474,40 @@ class SurgicalPatchEngine:
                     raise PatchApplicationError(
                         "Surgical patch response contained zero patch operations (empty or unparseable JSON)"
                     )
-                current = apply_json_patches(current, parsed_ops, allowed_paths=allowed)
+
+                def _guarded_post_validator(
+                    step_before: dict[str, Any], candidate: dict[str, Any]
+                ) -> Sequence[str]:
+                    assert post_patch_validator is not None
+                    step_violations = [
+                        str(v)
+                        for v in post_patch_validator(
+                            copy.deepcopy(step_before), copy.deepcopy(candidate)
+                        )
+                        if str(v).strip()
+                    ]
+                    if step_violations:
+                        return step_violations
+                    return [
+                        str(v)
+                        for v in post_patch_validator(
+                            copy.deepcopy(initial_baseline), copy.deepcopy(candidate)
+                        )
+                        if str(v).strip()
+                    ]
+
+                candidate_state = apply_json_patches(
+                    current,
+                    parsed_ops,
+                    allowed_paths=allowed,
+                    post_patch_validator=_guarded_post_validator if post_patch_validator is not None else None,
+                )
+                current = candidate_state
                 applied_all.extend(parsed_ops)
             except Exception as exc:
+                ev_severity: Literal["CRITICAL", "MAJOR", "MINOR"] = (
+                    "CRITICAL" if isinstance(exc, PatchImmutabilityError) else "MAJOR"
+                )
                 repeat_events_by_attempt.setdefault(attempt, []).append(
                     {
                         "event_id": f"sp_{uuid.uuid4().hex[:12]}",
@@ -396,7 +519,7 @@ class SurgicalPatchEngine:
                         "turn": attempt + 1,
                         "detector": detector,
                         "taxonomy_code": "SCHEMA_VIOLATION",
-                        "severity": "MAJOR",
+                        "severity": ev_severity,
                         "rescued_by_harness": False,
                         "verifier_reason": f"Surgical patch attempt {attempt} failed to apply: {exc}",
                         "input_packet_path": input_packet_path,
@@ -406,7 +529,7 @@ class SurgicalPatchEngine:
                 )
                 continue
 
-            current_diags = list(validator_fn(current))
+            current_diags = list(validator_fn(copy.deepcopy(current)))
             if not current_diags:
                 break
 
@@ -461,7 +584,7 @@ class SurgicalPatchEngine:
                 "rescued_by_harness": rescued,
                 "verifier_reason": diag.reason,
                 "input_packet_path": input_packet_path,
-                "bad_output_excerpt": (diag.excerpt or str(_get_at_path(initial_payload, diag.field_path)))[:1000],
+                "bad_output_excerpt": (diag.excerpt or str(_get_at_path(initial_baseline, diag.field_path)))[:1000],
                 "tokens_wasted": t1_alloc[idx],
             }
             if self.mistake_ledger is not None:
@@ -485,7 +608,7 @@ class SurgicalPatchEngine:
             success=rescued,
             rescued_by_harness=rescued,
             attempts_used=attempts_used,
-            final_payload=current,
+            final_payload=copy.deepcopy(current),
             patches_applied=applied_all,
             remaining_diagnostics=current_diags,
             recorded_events=recorded_events,

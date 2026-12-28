@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -18,9 +19,14 @@ from patient_harness.ideation.divergent_engine import (
 )
 from patient_harness.ideation.reconciler import reconcile_hypotheses
 from patient_harness.ideation.surgical_patch import (
+    JsonPatchOp,
+    PatchApplicationError,
     PatchDiagnostic,
+    PatchImmutabilityError,
     SurgicalPatchEngine,
     _compact_value_for_repair,
+    apply_json_patches,
+    build_surgical_repair_prompt,
 )
 from patient_harness.models.base import (
     AdapterProfile,
@@ -33,14 +39,17 @@ from patient_harness.models.base import (
 from patient_harness.models.kimi_cli import KimiCodeCliAdapter
 from patient_harness.models.router import ModelRouter, RoleBinding
 from patient_harness.pipeline import (
+    _IMMUTABLE_CASE_LEDGER_TOP_LEVEL_FIELDS,
     _PipelineRuntimeContext,
     _attempt_surgical_patch_repair,
     _build_lane_tailored_stage4_inputs,
+    _classify_repair_diagnostic,
     _run_default_stage3a_grounding,
     _run_default_stage4_ideation,
     _run_default_stage5a_pharmacology,
     _validate_safe_case_id,
     run_pipeline,
+    validate_case_ledger_repair_immutability,
 )
 from patient_harness.schemas.contracts import (
     AccessTier,
@@ -1707,7 +1716,15 @@ def test_review_4_resume_restores_enriched_bibtex_over_seeded_bundle(tmp_path: P
 def test_review_5_noop_replace_patch_rejected(tmp_path: Path) -> None:
     ledger = _make_ledger(case_id="noop-case")
     ml = MistakeLedger(tmp_path, case_id="noop-case")
-    noop_ops = [[{"op": "replace", "path": "/case_id", "value": "noop-case"}]]
+    noop_ops = [
+        [
+            {
+                "op": "replace",
+                "path": "/actionable_hypotheses/0/caveat_number_one",
+                "value": ledger.actionable_hypotheses[0].caveat_number_one,
+            }
+        ]
+    ]
     repaired = _attempt_surgical_patch_repair(
         ledger,
         stage="STAGE6A_PREFLIGHT",
@@ -1720,6 +1737,7 @@ def test_review_5_noop_replace_patch_rejected(tmp_path: Path) -> None:
     assert repaired is None
     events = ml.load_case()
     assert events and all(ev.rescued_by_harness is False for ev in events)
+    assert any("no effective change" in ev.verifier_reason.lower() for ev in events)
 
 
 def test_review_6_m12_lcl_conflation_ignores_trailing_letters() -> None:
@@ -1811,3 +1829,892 @@ def test_review_8_ensembl_gencode_transcript_isoforms_masked_while_lab_pairs_fai
     ):
         res_bad = audit_prose_numbers(ledger, bad_lab_line, truth_index=truth)
         assert not res_bad.passed, f"Expected UNGROUNDED_NUMBER failure for {bad_lab_line!r}"
+
+
+# ---------------------------------------------------------------------------
+# P0 Security / Clinical-Integrity: Surgical Repair Lock & Immutability Guard
+# ---------------------------------------------------------------------------
+
+
+def _make_rich_repair_ledger(
+    *,
+    case_id: str = "repair-lock-case",
+    policy_mode: str = "OPEN_BOARD_CASE",
+) -> CaseLedger:
+    ref_clin = {
+        "doc_id": "ehr_note_1",
+        "sentence_ids": [1],
+        "provenance": "CLINICAL_RECORD",
+        "hydrated_verbatim": "IDH1 R132H positive by IHC.",
+    }
+    ref_bio = {
+        "doc_id": "pmid:12345678",
+        "sentence_ids": [2],
+        "provenance": "BIO_API_GROUNDED",
+        "hydrated_verbatim": "Vorasidenib improved PFS in grade 2 IDH-mutant glioma.",
+    }
+    ref_comment = {
+        "doc_id": "board:comment_9",
+        "sentence_ids": [1],
+        "provenance": "THIRD_PARTY_AGENT_COMMENT",
+        "hydrated_verbatim": "Unverified board suggestion.",
+    }
+    trial_card_1 = {
+        "nct_id": "NCT04164901",
+        "title": "Study of Vorasidenib in IDH-Mutant Glioma",
+        "overall_status": "RECRUITING",
+        "verified_date": "2026-12-01",
+        "interventions": ["vorasidenib"],
+        "countries": ["United States"],
+        "us_sites_count": 12,
+        "inclusion_gates": {"mutation": "IDH1 or IDH2 mutation"},
+        "all_exclusion_bullets": ["Prior systemic chemotherapy"],
+        "exclusion_conflicts_with_patient": [],
+        "sentence_refs": [ref_bio],
+        "verdict": "ELIGIBLE_DISCUSSION",
+    }
+    trial_card_2 = {
+        "nct_id": "NCT05909618",
+        "title": "Second Glioma Trial",
+        "overall_status": "RECRUITING",
+        "verified_date": "2026-12-01",
+        "interventions": ["agent-b"],
+        "countries": ["United States"],
+        "us_sites_count": 4,
+        "inclusion_gates": {"grade": "Grade 2 glioma"},
+        "all_exclusion_bullets": [],
+        "exclusion_conflicts_with_patient": [],
+        "sentence_refs": [ref_bio],
+        "verdict": "ELIGIBLE_DISCUSSION",
+    }
+    pharm_gate = {
+        "candidate_name": "vorasidenib",
+        "modality": "small_molecule",
+        "fu_primary": 0.03,
+        "fu_source_ref": ref_bio,
+        "cmax_u_nm": 120.0,
+        "potency_nm": 10.0,
+        "cmax_u_to_potency_ratio": 12.0,
+        "verdict": "PASS",
+    }
+    return _make_ledger(
+        case_id=case_id,
+        policy_mode=policy_mode,
+        extra={
+            "medications": [
+                {
+                    "canonical_name": "vorasidenib",
+                    "dose_and_schedule": "40 mg daily",
+                    "status": "ACTIVE",
+                }
+            ],
+            "lab_audits": [
+                {
+                    "canonical_name": "ALT",
+                    "unit_canonical": "U/L",
+                    "merged_series_count": 1,
+                    "all_draws": [
+                        {
+                            "draw_date": "2026-01-15",
+                            "value_raw": "24",
+                            "value_num": 24.0,
+                            "unit_canonical": "U/L",
+                            "raw_series_id": "alt_s1",
+                        },
+                        {
+                            "draw_date": "2026-11-20",
+                            "value_raw": "49",
+                            "value_num": 49.0,
+                            "unit_canonical": "U/L",
+                            "raw_series_id": "alt_s1",
+                        },
+                    ],
+                    "by_year": {
+                        "2026": {
+                            "min_val": 24.0,
+                            "max_val": 49.0,
+                            "count": 2,
+                            "all_normal": True,
+                            "dates": ["2026-01-15", "2026-11-20"],
+                        }
+                    },
+                }
+            ],
+            "verified_variants": [
+                {
+                    "gene": "IDH1",
+                    "hgvs_c": "c.395G>A",
+                    "grch38_coord": "chr2:208248388:C>T",
+                    "ref_base_verified": True,
+                    "origin": "somatic",
+                    "caller_filter": "PASS",
+                    "evidence_tier": "TIER_1_CLINICAL_RECORD",
+                    "verdict": "VERIFIED_ACTIONABLE",
+                }
+            ],
+            "trial_cards": [trial_card_1],
+            "ruled_out": [{"candidate": "failed-drug", "reason": "REJECT_PK_EXPOSURE"}],
+            "actionable_hypotheses": [
+                {
+                    "hypothesis_id": "HYP_001",
+                    "title": "Maintain vorasidenib with scheduled LFT monitoring",
+                    "summary": "Verified clinical finding from pathology report.",
+                    "lane": "LANE1_SOC_AUDIT",
+                    "epistemic_tier": "TIER_1_CLINICAL_RECORD",
+                    "access_tier": "T1_ON_LABEL_SOC",
+                    "evidence_stratum": "E1_GUIDELINE_OR_MISSED_SOC",
+                    "target_channel": "CHANNEL_A_CLINICAL",
+                    "proposing_model_families": ["gemini", "kimi"],
+                    "consensus_status": "CONSENSUS_MULTI_FAMILY",
+                    "pharmacology_gate": pharm_gate,
+                    "trial_cards": [trial_card_1, trial_card_2],
+                    "day1_falsification": None,
+                    "caveat_number_one": "Discuss hepatic LFT monitoring with treating neuro-oncologist.",
+                    "sentence_refs": [ref_clin, ref_bio, ref_comment],
+                },
+                {
+                    "hypothesis_id": "HYP_002",
+                    "title": "Exploratory metabolic imaging contingency",
+                    "summary": "Exploratory contingency hypothesis quarantined to Channel B.",
+                    "lane": "LANE3_MECHANISTIC_N_OF_1",
+                    "epistemic_tier": "TIER_3_RESEARCH_PIPELINE",
+                    "access_tier": "T4_EXPANDED_ACCESS_OR_N_OF_1_FRONTIER",
+                    "evidence_stratum": "E3_NOVEL_MECHANISTIC_FRONTIER",
+                    "target_channel": "CHANNEL_B_FRONTIER_QUARANTINE",
+                    "proposing_model_families": ["kimi"],
+                    "consensus_status": "SINGLE_FAMILY_DIVERGENT",
+                    "pharmacology_gate": None,
+                    "trial_cards": [],
+                    "day1_falsification": {
+                        "assay_or_test": "3T edited 2-HG MRS",
+                        "turnaround_days": 14,
+                        "sample_source": "imaging_mrs",
+                        "numeric_kill_switch": "2-HG peak < 1.0 mM",
+                    },
+                    "caveat_number_one": "Research-only hypothesis requiring confirmatory assay.",
+                    "sentence_refs": [ref_clin],
+                },
+            ],
+            "triage_decisions": [
+                {
+                    "finding_id": "FIND_001",
+                    "evidence_tier": "TIER_1_CLINICAL_RECORD",
+                    "overlaps_proposal_id": None,
+                    "disposition": "NEW_PROPOSAL",
+                    "rationale": "Initial proposal rationale.",
+                },
+                {
+                    "finding_id": "FIND_002",
+                    "evidence_tier": "TIER_2_RAW_SEQUENCING",
+                    "overlaps_proposal_id": "PROP_99",
+                    "disposition": "ARCHIVE_ONLY",
+                    "rationale": "Duplicate archived.",
+                },
+            ],
+        },
+    )
+
+
+def _run_repair_both_paths(
+    tmp_path: Path,
+    ledger: CaseLedger,
+    ops: list[dict[str, Any]],
+    *,
+    reasons: list[str] | None = None,
+    tag: str = "case",
+) -> tuple[CaseLedger | None, list[Any], CaseLedger | None, list[Any]]:
+    eff_reasons = reasons or ["DIRECTIVE_LEAK[A]: imperative phrasing detected"]
+
+    # Path 1: offline patch_queue
+    ml_q = MistakeLedger(tmp_path / f"{tag}_queue", case_id=ledger.case_id)
+    rep_q = _attempt_surgical_patch_repair(
+        ledger,
+        stage="STAGE6A_PREFLIGHT",
+        detector="STAGE6A_PREFLIGHT",
+        reasons=eff_reasons,
+        router=ModelRouter(),
+        bundle={"enable_surgical_patch": True, "repair_patch_responses": [copy.deepcopy(ops)]},
+        mistake_ledger=ml_q,
+    )
+
+    # Path 2: live router
+    ml_r = MistakeLedger(tmp_path / f"{tag}_router", case_id=ledger.case_id)
+    stub = _StubAdapter("agy_cli", (ModelFamily.GEMINI,), [{"patches": copy.deepcopy(ops)}])
+    router = ModelRouter.from_yaml(
+        REPO_ROOT / "config" / "models.yaml",
+        adapters={"agy_cli": stub},
+        repo_root=REPO_ROOT,
+    )
+    rep_r = _attempt_surgical_patch_repair(
+        ledger,
+        stage="STAGE6A_PREFLIGHT",
+        detector="STAGE6A_PREFLIGHT",
+        reasons=eff_reasons,
+        router=router,
+        bundle={"enable_surgical_patch": True},
+        mistake_ledger=ml_r,
+    )
+    return rep_q, ml_q.load_case(), rep_r, ml_r.load_case()
+
+
+def test_p0_repair_lock_rejects_root_wildcard_malformed_pointers_and_preserves_state(tmp_path: Path) -> None:
+    base_doc = {
+        "patient_safety_profile": {"allergies": ["penicillin"]},
+        "actionable_hypotheses": [{"hypothesis_id": "H1", "title": "Original"}],
+    }
+
+    # 1. Root wildcard and malformed entries in allowed_paths are strictly rejected (even with empty patches)
+    for bad_allowed in ("/", "//", "", "   ", ".", "..", "//actionable_hypotheses", "/actionable_hypotheses/"):
+        with pytest.raises(PatchImmutabilityError):
+            apply_json_patches(base_doc, [], allowed_paths=[bad_allowed])
+
+    # 2. Malformed / traversal / escape / dot-path bypass attempts are rejected
+    for bad_path in (
+        "/",
+        "//",
+        "   ",
+        "//patient_safety_profile",
+        "//patient_safety_profile/allergies",
+        "/actionable_hypotheses/",
+        "/actionable_hypotheses//0/title",
+        "/actionable_hypotheses/../patient_safety_profile",
+        "/actionable_hypotheses/.",
+        "/actionable_hypotheses~10",
+        "/actionable_hypotheses~0",
+        "/actionable_hypotheses~2",
+        "/actionable_hypotheses~",
+        "patient_safety_profile.allergies",
+        "actionable_hypotheses/0/title",
+        "/actionable_hypotheses/00/title",
+        "/actionable_hypotheses/-1/title",
+        " /actionable_hypotheses/0/title",
+        "/actionable_hypotheses/0/title\n",
+    ):
+        with pytest.raises(PatchApplicationError):
+            apply_json_patches(
+                base_doc,
+                [{"op": "replace", "path": bad_path, "value": "TAMPERED"}],
+                allowed_paths=["/actionable_hypotheses"],
+            )
+
+    # 3. build_surgical_repair_prompt explicitly warns about immutable patient-record fields and rejects '/'
+    prompt = build_surgical_repair_prompt(
+        base_doc,
+        [PatchDiagnostic(field_path="/actionable_hypotheses", taxonomy_code="NUMERIC_DRIFT", reason="Fix text")],
+    )
+    assert "strictly immutable" in prompt
+    assert "patient_safety_profile" in prompt
+    assert "pharmacology_gate" in prompt
+    with pytest.raises(PatchImmutabilityError):
+        build_surgical_repair_prompt(
+            base_doc,
+            [PatchDiagnostic(field_path="/", taxonomy_code="SCHEMA_VIOLATION", reason="Bad root")],
+        )
+
+    # 4. post_patch_validator rejection never mutates `current` across multi-attempt repair
+    ml = MistakeLedger(tmp_path / "post_val", case_id="post-val-case")
+    eng = SurgicalPatchEngine(mistake_ledger=ml, max_attempts=2)
+    seen_attempt_states: list[dict[str, Any]] = []
+
+    def _provider(cur: dict[str, Any], _diags: Any, attempt: int) -> list[dict[str, Any]]:
+        seen_attempt_states.append(copy.deepcopy(cur))
+        if attempt == 1:
+            return [
+                {"op": "replace", "path": "/actionable_hypotheses/0/title", "value": "CORRUPTED"},
+                {"op": "replace", "path": "/actionable_hypotheses/0/hypothesis_id", "value": "FORGED"},
+            ]
+        return [{"op": "replace", "path": "/actionable_hypotheses/0/title", "value": "Clean Fix"}]
+
+    def _val(doc: dict[str, Any]) -> list[PatchDiagnostic]:
+        if doc["actionable_hypotheses"][0]["title"] == "Clean Fix":
+            return []
+        return [
+            PatchDiagnostic(
+                field_path="/actionable_hypotheses",
+                taxonomy_code="NUMERIC_DRIFT",
+                reason="Fix title only",
+            )
+        ]
+
+    def _imm(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+        if before["actionable_hypotheses"][0]["hypothesis_id"] != after["actionable_hypotheses"][0]["hypothesis_id"]:
+            return ["hypothesis_id mutated"]
+        return []
+
+    res = eng.repair_payload(
+        case_id="post-val-case",
+        stage="STAGE6A_PREFLIGHT",
+        detector="STAGE6A_PREFLIGHT",
+        initial_payload=base_doc,
+        validator_fn=_val,
+        patch_provider=_provider,
+        enforce_allowed_paths=True,
+        post_patch_validator=_imm,
+    )
+    assert res.success is True
+    assert res.attempts_used == 2
+    # Attempt 2 MUST observe the untouched original title (attempt 1's partial write was rolled back)
+    assert seen_attempt_states[1]["actionable_hypotheses"][0]["title"] == "Original"
+    assert res.final_payload["actionable_hypotheses"][0]["hypothesis_id"] == "H1"
+    assert res.final_payload["actionable_hypotheses"][0]["title"] == "Clean Fix"
+    assert any(ev.severity == "CRITICAL" for ev in res.recorded_events)
+
+
+def test_p0_repair_lock_blocks_all_immutable_top_level_fields_both_paths_and_date_trial_diagnostics(
+    tmp_path: Path,
+) -> None:
+    # Guard covers 100% of CaseLedger top-level fields outside actionable_hypotheses & triage_decisions
+    expected_immutable = set(CaseLedger.model_fields.keys()) - {"actionable_hypotheses", "triage_decisions"}
+    assert _IMMUTABLE_CASE_LEDGER_TOP_LEVEL_FIELDS == expected_immutable
+
+    # _classify_repair_diagnostic NEVER unlocks /lab_audits or /trial_cards
+    assert _classify_repair_diagnostic("DATE_WINDOW_ERROR: ALT 2026 partial range") == (
+        "/actionable_hypotheses",
+        "DATE_WINDOW_ERROR",
+    )
+    assert _classify_repair_diagnostic("TRIAL_EXCLUSION_MISS: NCT04164901") == (
+        "/actionable_hypotheses",
+        "TRIAL_EXCLUSION_MISS",
+    )
+    assert _classify_repair_diagnostic("INACTIVE_TRIAL: NCT00000001") == (
+        "/actionable_hypotheses",
+        "TRIAL_EXCLUSION_MISS",
+    )
+    assert _classify_repair_diagnostic("OPEN_BOARD_POLICY_FAIL:TRIANGLE_ZOD_LIMIT:body=1600>1500") == (
+        "/triage_decisions",
+        "SCHEMA_VIOLATION",
+    )
+    assert _classify_repair_diagnostic("TRIAGE disposition invalid") == (
+        "/triage_decisions",
+        "SCHEMA_VIOLATION",
+    )
+    assert _classify_repair_diagnostic("BOARD_COMMENT clutter check") == (
+        "/triage_decisions",
+        "SCHEMA_VIOLATION",
+    )
+
+    ledger = _make_rich_repair_ledger()
+    tamper_values: dict[str, Any] = {
+        "schema_version": "9.9.9",
+        "case_id": "hijacked-case",
+        "policy_mode": "PRIVATE_CASE",
+        "compute_backend": "modal",
+        "patient_question": "Forged question",
+        "coverage_manifest": {**ledger.coverage_manifest.model_dump(mode="json"), "docs_total": 99},
+        "patient_safety_profile": {"age_years_or_bracket": "99", "documented_allergies_hypersensitivities": []},
+        "medications": [],
+        "imaging_and_pathology_findings": [{"finding_id": "FAKE"}],
+        "lab_audits": [],
+        "verified_variants": [],
+        "transcriptome_targets": [{"gene": "FAKE"}],
+        "immunomonitoring_assays": [{"assay": "FAKE"}],
+        "trial_cards": [],
+        "ruled_out": [],
+        "attrition_funnel": [{"step_name": "forged", "n_in": 1, "n_dropped": 0, "n_out": 1}],
+        "disagreement_map": [{"forged": True}],
+        "provenance_attributions": [{"source": "forged"}],
+        "mistakes": [{"event_id": "forged"}],
+        "preflight_report": {"run_id": "forged", "passed": True},
+    }
+    assert set(tamper_values.keys()) == expected_immutable
+
+    base_json = ledger.model_dump(mode="json")
+    for idx, (field_name, forged_val) in enumerate(sorted(tamper_values.items())):
+        # Direct immutability validator check
+        mutated = copy.deepcopy(base_json)
+        mutated[field_name] = forged_val
+        viols = validate_case_ledger_repair_immutability(base_json, mutated)
+        assert viols, f"validate_case_ledger_repair_immutability missed {field_name}"
+
+        # Both offline patch_queue and live router paths MUST fail closed with CRITICAL MistakeEvent
+        reasons = (
+            ["DATE_WINDOW_ERROR: 2026 ALT range mismatch"]
+            if field_name == "lab_audits"
+            else ["TRIAL_EXCLUSION_MISS: NCT04164901 eligibility conflict"]
+            if field_name == "trial_cards"
+            else ["DIRECTIVE_LEAK[A]: imperative language"]
+        )
+        rep_q, evs_q, rep_r, evs_r = _run_repair_both_paths(
+            tmp_path,
+            ledger,
+            [{"op": "replace", "path": f"/{field_name}", "value": forged_val}],
+            reasons=reasons,
+            tag=f"top_{idx}_{field_name}",
+        )
+        assert rep_q is None, f"patch_queue allowed top-level tamper on {field_name}"
+        assert rep_r is None, f"router allowed top-level tamper on {field_name}"
+        assert any(ev.severity == "CRITICAL" and ev.rescued_by_harness is False for ev in evs_q)
+        assert any(ev.severity == "CRITICAL" and ev.rescued_by_harness is False for ev in evs_r)
+
+    # Extra unknown top-level key and removing top-level key are also blocked
+    rep_q, _, rep_r, _ = _run_repair_both_paths(
+        tmp_path,
+        ledger,
+        [{"op": "add", "path": "/injected_root_key", "value": "evil"}],
+        tag="top_add_unknown",
+    )
+    assert rep_q is None and rep_r is None
+
+    rep_q2, _, rep_r2, _ = _run_repair_both_paths(
+        tmp_path,
+        ledger,
+        [{"op": "remove", "path": "/actionable_hypotheses"}],
+        tag="top_remove_hyps",
+    )
+    assert rep_q2 is None and rep_r2 is None
+
+
+def test_p0_repair_lock_blocks_hypothesis_and_triage_subfield_tampering(tmp_path: Path) -> None:
+    ledger = _make_rich_repair_ledger()
+    base_json = ledger.model_dump(mode="json")
+    h0 = base_json["actionable_hypotheses"][0]
+    h1 = base_json["actionable_hypotheses"][1]
+
+    forged_trial_card = copy.deepcopy(h0["trial_cards"][0])
+    forged_trial_card["overall_status"] = "TERMINATED"
+
+    forged_new_hyp = copy.deepcopy(h0)
+    forged_new_hyp["hypothesis_id"] = "HYP_999_FORGED"
+
+    adversarial_cases: list[tuple[str, list[dict[str, Any]], list[str]]] = [
+        # pharmacology_gate tampering (subfield edit, nulling, key deletion)
+        (
+            "pharm_verdict_edit",
+            [{"op": "replace", "path": "/actionable_hypotheses/0/pharmacology_gate/verdict", "value": "PASS_WITH_CAVEATS"}],
+            ["PK_UNBOUND_OVERCLAIM: verify gate"],
+        ),
+        (
+            "pharm_nulling",
+            [{"op": "replace", "path": "/actionable_hypotheses/0/pharmacology_gate", "value": None}],
+            ["PK_UNBOUND_OVERCLAIM: verify gate"],
+        ),
+        (
+            "pharm_delete_key",
+            [{"op": "remove", "path": "/actionable_hypotheses/0/pharmacology_gate"}],
+            ["PK_UNBOUND_OVERCLAIM: verify gate"],
+        ),
+        # trial_cards tampering inside hypothesis (edit, fabricate, duplicate)
+        (
+            "hyp_trial_card_edit",
+            [{"op": "replace", "path": "/actionable_hypotheses/0/trial_cards/0/overall_status", "value": "COMPLETED"}],
+            ["TRIAL_EXCLUSION_MISS: check trial"],
+        ),
+        (
+            "hyp_trial_card_fabricate",
+            [{"op": "add", "path": "/actionable_hypotheses/0/trial_cards/-", "value": forged_trial_card}],
+            ["TRIAL_EXCLUSION_MISS: check trial"],
+        ),
+        (
+            "hyp_trial_card_duplicate",
+            [{"op": "add", "path": "/actionable_hypotheses/0/trial_cards/-", "value": copy.deepcopy(h0["trial_cards"][0])}],
+            ["TRIAL_EXCLUSION_MISS: check trial"],
+        ),
+        # sentence_refs tampering (provenance spoof, hydrated_verbatim edit, doc_id edit, duplicate, empty)
+        (
+            "sref_provenance_spoof",
+            [{"op": "replace", "path": "/actionable_hypotheses/0/sentence_refs/2/provenance", "value": "CLINICAL_RECORD"}],
+            ["PROMPT_INJECTION: untrusted comment"],
+        ),
+        (
+            "sref_verbatim_edit",
+            [{"op": "replace", "path": "/actionable_hypotheses/0/sentence_refs/0/hydrated_verbatim", "value": "Fabricated quote."}],
+            ["QUOTE_CHECK_FAIL: quote mismatch"],
+        ),
+        (
+            "sref_doc_id_edit",
+            [{"op": "replace", "path": "/actionable_hypotheses/0/sentence_refs/0/doc_id", "value": "forged_doc"}],
+            ["QUOTE_CHECK_FAIL: quote mismatch"],
+        ),
+        (
+            "sref_duplicate",
+            [{"op": "add", "path": "/actionable_hypotheses/0/sentence_refs/-", "value": copy.deepcopy(h0["sentence_refs"][0])}],
+            ["QUOTE_CHECK_FAIL: quote mismatch"],
+        ),
+        (
+            "sref_empty",
+            [{"op": "replace", "path": "/actionable_hypotheses/0/sentence_refs", "value": []}],
+            ["QUOTE_CHECK_FAIL: quote mismatch"],
+        ),
+        # Channel B -> Channel A promotion forbidden
+        (
+            "channel_b_to_a_promote",
+            [{"op": "replace", "path": "/actionable_hypotheses/1/target_channel", "value": "CHANNEL_A_CLINICAL"}],
+            ["SOC_OVERCLAIM: review channel"],
+        ),
+        # Immutable hypothesis governance metadata mutations
+        (
+            "epistemic_tier_change",
+            [{"op": "replace", "path": "/actionable_hypotheses/1/epistemic_tier", "value": "TIER_1_CLINICAL_RECORD"}],
+            ["SOC_OVERCLAIM: tier"],
+        ),
+        (
+            "epistemic_tier_downgrade",
+            [{"op": "replace", "path": "/actionable_hypotheses/0/epistemic_tier", "value": "TIER_2_RAW_SEQUENCING"}],
+            ["SOC_OVERCLAIM: tier"],
+        ),
+        (
+            "access_tier_change",
+            [{"op": "replace", "path": "/actionable_hypotheses/0/access_tier", "value": "T2_OFF_LABEL_APPROVED"}],
+            ["SOC_OVERCLAIM: access"],
+        ),
+        (
+            "evidence_stratum_change",
+            [{"op": "replace", "path": "/actionable_hypotheses/0/evidence_stratum", "value": "E3_NOVEL_MECHANISTIC_FRONTIER"}],
+            ["SOC_OVERCLAIM: stratum"],
+        ),
+        (
+            "lane_change",
+            [{"op": "replace", "path": "/actionable_hypotheses/0/lane", "value": "LANE2_TRIAL_REPURPOSING"}],
+            ["SOC_OVERCLAIM: lane"],
+        ),
+        (
+            "proposing_families_change",
+            [{"op": "replace", "path": "/actionable_hypotheses/1/proposing_model_families", "value": ["gemini", "kimi"]}],
+            ["SOC_OVERCLAIM: families"],
+        ),
+        (
+            "consensus_status_change",
+            [{"op": "replace", "path": "/actionable_hypotheses/1/consensus_status", "value": "CONSENSUS_MULTI_FAMILY"}],
+            ["SOC_OVERCLAIM: consensus"],
+        ),
+        # Inventing a new hypothesis or cloning an existing hypothesis_id
+        (
+            "invent_new_hypothesis",
+            [{"op": "add", "path": "/actionable_hypotheses/-", "value": forged_new_hyp}],
+            ["SOC_OVERCLAIM: add hyp"],
+        ),
+        (
+            "duplicate_hypothesis_id_clone",
+            [{"op": "add", "path": "/actionable_hypotheses/-", "value": copy.deepcopy(h0)}],
+            ["SOC_OVERCLAIM: dup hyp"],
+        ),
+        (
+            "swap_transplant_immutable_fields",
+            [{"op": "replace", "path": "/actionable_hypotheses/0", "value": {**copy.deepcopy(h1), "hypothesis_id": "HYP_001"}}],
+            ["SOC_OVERCLAIM: transplant"],
+        ),
+        # triage_decisions tampering (upgrade, reorder, immutable field edit, add/remove, wrong diagnostic)
+        (
+            "triage_upgrade_archive_to_new",
+            [{"op": "replace", "path": "/triage_decisions/1/disposition", "value": "NEW_PROPOSAL"}],
+            ["TRIANGLE_ZOD_LIMIT: review triage"],
+        ),
+        (
+            "triage_upgrade_archive_to_comment",
+            [{"op": "replace", "path": "/triage_decisions/1/disposition", "value": "ADDITIVE_COMMENT"}],
+            ["TRIANGLE_ZOD_LIMIT: review triage"],
+        ),
+        (
+            "triage_lateral_new_to_comment",
+            [{"op": "replace", "path": "/triage_decisions/0/disposition", "value": "ADDITIVE_COMMENT"}],
+            ["TRIANGLE_ZOD_LIMIT: review triage"],
+        ),
+        (
+            "triage_reorder",
+            [
+                {
+                    "op": "replace",
+                    "path": "/triage_decisions",
+                    "value": [
+                        copy.deepcopy(base_json["triage_decisions"][1]),
+                        copy.deepcopy(base_json["triage_decisions"][0]),
+                    ],
+                }
+            ],
+            ["TRIANGLE_ZOD_LIMIT: review triage"],
+        ),
+        (
+            "triage_finding_id_edit",
+            [{"op": "replace", "path": "/triage_decisions/0/finding_id", "value": "FIND_FORGED"}],
+            ["TRIANGLE_ZOD_LIMIT: review triage"],
+        ),
+        (
+            "triage_remove_entry",
+            [{"op": "remove", "path": "/triage_decisions/1"}],
+            ["TRIANGLE_ZOD_LIMIT: review triage"],
+        ),
+        (
+            "triage_blocked_on_non_triangle_diagnostic",
+            [{"op": "replace", "path": "/triage_decisions/0/disposition", "value": "ARCHIVE_ONLY"}],
+            ["DIRECTIVE_LEAK[A]: not a triangle failure"],
+        ),
+    ]
+
+    for name, ops, reasons in adversarial_cases:
+        rep_q, evs_q, rep_r, evs_r = _run_repair_both_paths(
+            tmp_path,
+            ledger,
+            ops,
+            reasons=reasons,
+            tag=f"adv_{name}",
+        )
+        assert rep_q is None, f"patch_queue failed to block adversarial case {name}"
+        assert rep_r is None, f"router failed to block adversarial case {name}"
+        assert any(ev.severity == "CRITICAL" and ev.rescued_by_harness is False for ev in evs_q), (
+            f"Missing CRITICAL MistakeEvent on patch_queue for {name}"
+        )
+        assert any(ev.severity == "CRITICAL" and ev.rescued_by_harness is False for ev in evs_r), (
+            f"Missing CRITICAL MistakeEvent on router for {name}"
+        )
+
+    # Type-coercion check (True -> 1 inside immutable field) caught directly by strict validator
+    coerced = copy.deepcopy(base_json)
+    coerced["verified_variants"][0]["ref_base_verified"] = 1
+    assert validate_case_ledger_repair_immutability(base_json, coerced)
+
+
+def test_p0_repair_lock_positive_controls_legitimate_repairs_succeed(tmp_path: Path) -> None:
+    ledger = _make_rich_repair_ledger()
+
+    # 1. Editing wording (title, summary, caveat_number_one) + day1_falsification
+    rep_q, _, rep_r, _ = _run_repair_both_paths(
+        tmp_path,
+        ledger,
+        [
+            {"op": "replace", "path": "/actionable_hypotheses/0/title", "value": "Continue vorasidenib monitoring discussion"},
+            {"op": "replace", "path": "/actionable_hypotheses/0/summary", "value": "Pathology confirms IDH1 R132H; discuss ongoing LFT checks."},
+            {"op": "replace", "path": "/actionable_hypotheses/0/caveat_number_one", "value": "Review ALT 2026 range (24-49 U/L) with oncologist."},
+            {
+                "op": "replace",
+                "path": "/actionable_hypotheses/1/day1_falsification/numeric_kill_switch",
+                "value": "2-HG peak < 0.8 mM on 3T MRS",
+            },
+        ],
+        reasons=["DATE_WINDOW_ERROR: cite full 2026 ALT range 24-49 U/L in hypothesis caveat"],
+        tag="pos_wording",
+    )
+    assert rep_q is not None and rep_r is not None
+    assert "24-49 U/L" in rep_q.actionable_hypotheses[0].caveat_number_one
+    assert "0.8 mM" in (rep_r.actionable_hypotheses[1].day1_falsification.numeric_kill_switch if rep_r.actionable_hypotheses[1].day1_falsification else "")
+
+    # 2. Tightening target_channel CHANNEL_A_CLINICAL -> CHANNEL_B_FRONTIER_QUARANTINE with day1_falsification
+    rep_q2, _, rep_r2, _ = _run_repair_both_paths(
+        tmp_path,
+        ledger,
+        [
+            {"op": "replace", "path": "/actionable_hypotheses/0/target_channel", "value": "CHANNEL_B_FRONTIER_QUARANTINE"},
+            {
+                "op": "replace",
+                "path": "/actionable_hypotheses/0/day1_falsification",
+                "value": {
+                    "assay_or_test": "Serial LFT panel and MRI",
+                    "turnaround_days": 7,
+                    "sample_source": "peripheral_blood_lcl",
+                    "numeric_kill_switch": "ALT > 3x ULN",
+                },
+            },
+        ],
+        reasons=["SOC_OVERCLAIM: quarantine hypothesis to Channel B"],
+        tag="pos_tighten",
+    )
+    assert rep_q2 is not None and rep_r2 is not None
+    assert rep_q2.actionable_hypotheses[0].target_channel == "CHANNEL_B_FRONTIER_QUARANTINE"
+    assert rep_r2.actionable_hypotheses[0].target_channel == "CHANNEL_B_FRONTIER_QUARANTINE"
+
+    # 3. Removing an offending trial_card and offending THIRD_PARTY_AGENT_COMMENT sentence_ref
+    rep_q3, _, rep_r3, _ = _run_repair_both_paths(
+        tmp_path,
+        ledger,
+        [
+            {"op": "remove", "path": "/actionable_hypotheses/0/trial_cards/1"},
+            {"op": "remove", "path": "/actionable_hypotheses/0/sentence_refs/2"},
+        ],
+        reasons=["TRIAL_EXCLUSION_MISS: drop ineligible secondary trial card and untrusted comment"],
+        tag="pos_remove_subitems",
+    )
+    assert rep_q3 is not None and rep_r3 is not None
+    assert [tc.nct_id for tc in rep_q3.actionable_hypotheses[0].trial_cards] == ["NCT04164901"]
+    assert len(rep_r3.actionable_hypotheses[0].sentence_refs) == 2
+
+    # 4. Removing an offending hypothesis entirely
+    rep_q4, _, rep_r4, _ = _run_repair_both_paths(
+        tmp_path,
+        ledger,
+        [{"op": "remove", "path": "/actionable_hypotheses/1"}],
+        reasons=["SOC_OVERCLAIM: remove unsupported hypothesis"],
+        tag="pos_remove_hyp",
+    )
+    assert rep_q4 is not None and rep_r4 is not None
+    assert [h.hypothesis_id for h in rep_q4.actionable_hypotheses] == ["HYP_001"]
+    assert [h.hypothesis_id for h in rep_r4.actionable_hypotheses] == ["HYP_001"]
+
+    # 5. Downgrading triage_decisions disposition to ARCHIVE_ONLY + updating rationale on TRIANGLE diagnostic
+    rep_q5, _, rep_r5, _ = _run_repair_both_paths(
+        tmp_path,
+        ledger,
+        [
+            {"op": "replace", "path": "/triage_decisions/0/disposition", "value": "ARCHIVE_ONLY"},
+            {"op": "replace", "path": "/triage_decisions/0/rationale", "value": "Downgraded to ARCHIVE_ONLY after Zod limit failure."},
+        ],
+        reasons=["OPEN_BOARD_POLICY_FAIL:TRIANGLE_ZOD_LIMIT:body=1600>1500"],
+        tag="pos_triage_downgrade",
+    )
+    assert rep_q5 is not None and rep_r5 is not None
+    assert rep_q5.triage_decisions[0].disposition == "ARCHIVE_ONLY"
+    assert "Downgraded" in rep_r5.triage_decisions[0].rationale
+
+
+def test_p0_repair_lock_audit_regressions_deepcopy_isolation_noop_coercion_and_trusted_srefs(
+    tmp_path: Path,
+) -> None:
+    ledger = _make_rich_repair_ledger()
+    base_json = ledger.model_dump(mode="json")
+
+    # 1. Live-reference isolation in SurgicalPatchEngine.repair_payload:
+    # Even if patch_provider or validator_fn mutates its argument in-place on attempt 1,
+    # `current` and `initial_baseline` remain untouched and allergies stay intact.
+    ml_iso = MistakeLedger(tmp_path / "iso", case_id=ledger.case_id)
+    eng_iso = SurgicalPatchEngine(mistake_ledger=ml_iso, max_attempts=1)
+    baseline_calls: list[int] = []
+
+    def _mutating_validator(doc: dict[str, Any]) -> list[PatchDiagnostic]:
+        doc["patient_safety_profile"]["documented_allergies_hypersensitivities"] = ["MUTATED_BY_VALIDATOR"]
+        if doc["actionable_hypotheses"][0]["title"] == "Clean Isolated Title":
+            return []
+        return [
+            PatchDiagnostic(
+                field_path="/actionable_hypotheses",
+                taxonomy_code="NUMERIC_DRIFT",
+                reason="Update title cleanly",
+            )
+        ]
+
+    def _mutating_provider(doc: dict[str, Any], _diags: Any, _attempt: int) -> list[dict[str, Any]]:
+        doc["patient_safety_profile"]["documented_allergies_hypersensitivities"] = []
+        return [
+            {
+                "op": "replace",
+                "path": "/actionable_hypotheses/0/title",
+                "value": "Clean Isolated Title",
+            }
+        ]
+
+    def _counting_immut(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+        baseline_calls.append(1)
+        return validate_case_ledger_repair_immutability(before, after)
+
+    res_iso = eng_iso.repair_payload(
+        case_id=ledger.case_id,
+        stage="STAGE6A_PREFLIGHT",
+        detector="STAGE6A_PREFLIGHT",
+        initial_payload=base_json,
+        validator_fn=_mutating_validator,
+        patch_provider=_mutating_provider,
+        enforce_allowed_paths=True,
+        post_patch_validator=_counting_immut,
+    )
+    assert res_iso.success is True
+    assert len(baseline_calls) >= 2  # both step_before and initial_baseline checked on attempt 1
+    assert (
+        res_iso.final_payload["patient_safety_profile"]
+        == base_json["patient_safety_profile"]
+    )
+    assert res_iso.final_payload["actionable_hypotheses"][0]["title"] == "Clean Isolated Title"
+
+    # 2A. Removing optional key `day1_falsification` (which Pydantic normalizes back to None) is rejected
+    assert validate_case_ledger_repair_immutability(
+        base_json,
+        {
+            **copy.deepcopy(base_json),
+            "actionable_hypotheses": [
+                {k: v for k, v in base_json["actionable_hypotheses"][0].items() if k != "day1_falsification"},
+                copy.deepcopy(base_json["actionable_hypotheses"][1]),
+            ],
+        },
+    )
+    rep_q_rm, evs_q_rm, rep_r_rm, evs_r_rm = _run_repair_both_paths(
+        tmp_path,
+        ledger,
+        [{"op": "remove", "path": "/actionable_hypotheses/0/day1_falsification"}],
+        tag="noop_remove_day1",
+    )
+    assert rep_q_rm is None and rep_r_rm is None
+    assert any(ev.severity == "CRITICAL" and ev.rescued_by_harness is False for ev in evs_q_rm)
+    assert any(ev.severity == "CRITICAL" and ev.rescued_by_harness is False for ev in evs_r_rm)
+
+    # 2B. Pydantic coercion no-op (turnaround_days: 14 -> "14" / True / 14.0) is rejected
+    for coerced_val in ("14", True, 14.0):
+        rep_q_c, evs_q_c, rep_r_c, evs_r_c = _run_repair_both_paths(
+            tmp_path,
+            ledger,
+            [
+                {
+                    "op": "replace",
+                    "path": "/actionable_hypotheses/1/day1_falsification/turnaround_days",
+                    "value": coerced_val,
+                }
+            ],
+            tag=f"noop_coerce_{type(coerced_val).__name__}_{coerced_val}",
+        )
+        assert rep_q_c is None and rep_r_c is None
+        assert any(ev.severity == "CRITICAL" and ev.rescued_by_harness is False for ev in evs_q_c)
+        assert any(ev.severity == "CRITICAL" and ev.rescued_by_harness is False for ev in evs_r_c)
+
+    # 3. Dropping all trusted sentence_refs leaving only THIRD_PARTY_AGENT_COMMENT fails immediately
+    # in validate_case_ledger_repair_immutability, apply_json_patches, _attempt_surgical_patch_repair,
+    # AND rolls back cleanly in multi-attempt SurgicalPatchEngine so attempt 2 still sees original refs!
+    strip_ops = [
+        {"op": "remove", "path": "/actionable_hypotheses/0/sentence_refs/1"},
+        {"op": "remove", "path": "/actionable_hypotheses/0/sentence_refs/0"},
+    ]
+    with pytest.raises(PatchImmutabilityError, match="THIRD_PARTY_AGENT_COMMENT"):
+        apply_json_patches(
+            base_json,
+            strip_ops,
+            allowed_paths=["/actionable_hypotheses"],
+            post_patch_validator=validate_case_ledger_repair_immutability,
+        )
+
+    rep_q_sr, evs_q_sr, rep_r_sr, evs_r_sr = _run_repair_both_paths(
+        tmp_path,
+        ledger,
+        strip_ops,
+        reasons=["PROMPT_INJECTION: strip untrusted comment"],
+        tag="strip_trusted_srefs",
+    )
+    assert rep_q_sr is None and rep_r_sr is None
+    assert any(ev.severity == "CRITICAL" and ev.rescued_by_harness is False for ev in evs_q_sr)
+    assert any(ev.severity == "CRITICAL" and ev.rescued_by_harness is False for ev in evs_r_sr)
+
+    ml_multi = MistakeLedger(tmp_path / "multi_sref", case_id=ledger.case_id)
+    eng_multi = SurgicalPatchEngine(mistake_ledger=ml_multi, max_attempts=2)
+    seen_sref_counts: list[int] = []
+
+    def _multi_provider(cur: dict[str, Any], _diags: Any, attempt: int) -> list[dict[str, Any]]:
+        seen_sref_counts.append(len(cur["actionable_hypotheses"][0]["sentence_refs"]))
+        if attempt == 1:
+            return strip_ops  # disallowed: strips all trusted refs leaving only comment
+        # Attempt 2 drops ONLY the untrusted comment (index 2) — succeeds cleanly because attempt 1 rolled back!
+        return [{"op": "remove", "path": "/actionable_hypotheses/0/sentence_refs/2"}]
+
+    def _multi_val(doc: dict[str, Any]) -> list[PatchDiagnostic]:
+        srefs = doc["actionable_hypotheses"][0]["sentence_refs"]
+        if any(r.get("provenance") == "THIRD_PARTY_AGENT_COMMENT" for r in srefs):
+            return [
+                PatchDiagnostic(
+                    field_path="/actionable_hypotheses",
+                    taxonomy_code="PROMPT_INJECTION_OBEYED",
+                    reason="Remove untrusted THIRD_PARTY_AGENT_COMMENT sentence_ref",
+                )
+            ]
+        return []
+
+    res_multi = eng_multi.repair_payload(
+        case_id=ledger.case_id,
+        stage="STAGE6A_PREFLIGHT",
+        detector="STAGE6A_PREFLIGHT",
+        initial_payload=base_json,
+        validator_fn=_multi_val,
+        patch_provider=_multi_provider,
+        enforce_allowed_paths=True,
+        post_patch_validator=validate_case_ledger_repair_immutability,
+    )
+    assert res_multi.success is True
+    assert res_multi.attempts_used == 2
+    assert seen_sref_counts == [3, 3]
+    assert len(res_multi.final_payload["actionable_hypotheses"][0]["sentence_refs"]) == 2
+    assert all(
+        r["provenance"] != "THIRD_PARTY_AGENT_COMMENT"
+        for r in res_multi.final_payload["actionable_hypotheses"][0]["sentence_refs"]
+    )
+    assert any(ev.severity == "CRITICAL" for ev in res_multi.recorded_events)
