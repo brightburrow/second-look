@@ -3,7 +3,7 @@
 Supports:
   - Bare single-model arms via `AgyCliAdapter` (Gemini/Claude), `KimiCodeCliAdapter`
     (Kimi K3 interactive), and `KimiPlatformApiAdapter` (Kimi Open Platform batch).
-  - Full `patient-frontier-harness` arm (`harness_mode="harness_bundle"` / `"harness_full"`).
+  - Full `second-look` harness arm (`harness_mode="harness_bundle"` / `"harness_full"`).
   - Zero-network CI `offline_replay` arm (`--offline-replay <json>`).
   - Strict `on_quota_exhausted="no_downgrade_pause"` enforcement (zero silent downgrading).
   - Durable per-run `submission.json` + `scorecard.json` and append-only
@@ -598,7 +598,7 @@ def _submission_from_case_ledger(
     treatment_votes: Optional[list[Mapping[str, Any]]] = None,
     source_sentences: Optional[Mapping[str, Mapping[Any, str]]] = None,
 ) -> CandidateSubmission:
-    """Convert a completed `patient-frontier-harness` `CaseLedger` into a `CandidateSubmission`."""
+    """Convert a completed `second-look` `CaseLedger` into a `CandidateSubmission`."""
     from patient_harness.ideation.reconciler import normalize_board_comment_sentences
 
     proposals: list[CandidateProposal] = []

@@ -373,7 +373,7 @@ class ModelRouter:
         if self.on_quota_exhausted != "no_downgrade_pause":
             raise ValueError(
                 f"Invalid quota policy '{self.on_quota_exhausted}': "
-                "patient-frontier-harness strictly mandates on_quota_exhausted='no_downgrade_pause' "
+                "Second Look strictly mandates on_quota_exhausted='no_downgrade_pause' "
                 "(silent model downgrading is forbidden)."
             )
         _validate_role_quota_policies(cfg)

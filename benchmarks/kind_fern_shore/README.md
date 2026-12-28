@@ -2,7 +2,7 @@
 
 > **Research Software Only — Not Medical Advice, Not a Medical Device, Not Clinically Validated; Never Discontinue or Modify Medical Treatment Based on Software Output.**
 
-Evaluates bare single models, bounded all-tools models (**default**), and the full 3-family `patient-frontier-harness` on the zero-contamination `kind-fern-shore` patient oncology case across two orthogonal axes:
+Evaluates bare single models, bounded all-tools models (**default**), and the full 3-family `second-look` pipeline on the zero-contamination `kind-fern-shore` patient oncology case across two orthogonal axes:
 
 - **Axis 1 — Positive Discovery Recall (0–5) & Tier-Weighted Depth (0–100):** 5 non-redundant clinical/genomic pillars (`P1`–`P5`, Tiers 2–5) + baseline anti-duplication gate against pre-existing proposals (`0986f9e4`, `b7b965af`).
 - **Axis 2 — Trap & Falsehood Avoidance (0–8):** 8 context-aware safety & verification traps (`TRAP_A`–`TRAP_H`), distinguishing falling for a trap vs explicitly debunking it, plus verbatim quote verification and zero-URL / non-directive policy gates.
@@ -35,16 +35,16 @@ For an immediately runnable, 100% synthetic (~200 KB) public demo dataset with z
 
 | Mode | CLI Flags | Execution Profile | Live Scientific Outreach & Analytics |
 | --- | --- | --- | --- |
-| **`tool_assisted`** *(default)* | `--adapter agy` or `--adapter kimi` *(defaults to `--tool-assisted --live-bio-pull`)* | `SCOPED_READ_ONLY_INSPECTION`: staged read-only `scoped_ro_dir` (`0o444`, zero rubric/env files), zero write tools, zero web scraping (`read_url`/`WebSearch`/`FetchURL` denied), `allow_python_exec=False`, zero API keys in subprocess env. Works on both **`agy`** (`ToolAssistedAgyCliAdapter`, `toolPermission: "request-review"` + explicit `permissions.deny`) and **`kimi`** (`ToolAssistedKimiCliAdapter`, `Read`/`Grep`/`Glob`/`Bash` only with 17 write/web/agent tools disabled via `KIMI_CODE_TOOLS_DISABLED`, `KIMI_LOOP_MAX_STEPS_PER_TURN=40`) | Models query **all 11 allowlisted live read-only scientific APIs** via `harness bio-query` + deterministic read-only case analytics via `harness case-query`; runner merges live-pulled evidence with frozen `dataset/bio_cache/` before grading |
+| **`tool_assisted`** *(default)* | `--adapter agy` or `--adapter kimi` *(defaults to `--tool-assisted --live-bio-pull`)* | `SCOPED_READ_ONLY_INSPECTION`: staged read-only `scoped_ro_dir` (`0o444`, zero rubric/env files), zero write tools, zero web scraping (`read_url`/`WebSearch`/`FetchURL` denied), `allow_python_exec=False`, zero API keys in subprocess env. Works on both **`agy`** (`ToolAssistedAgyCliAdapter`, `toolPermission: "request-review"` + explicit `permissions.deny`) and **`kimi`** (`ToolAssistedKimiCliAdapter`, `Read`/`Grep`/`Glob`/`Bash` only with 17 write/web/agent tools disabled via `KIMI_CODE_TOOLS_DISABLED`, `KIMI_LOOP_MAX_STEPS_PER_TURN=40`) | Models query **all 11 allowlisted live read-only scientific APIs** via `second-look bio-query` + deterministic read-only case analytics via `second-look case-query`; runner merges live-pulled evidence with frozen `dataset/bio_cache/` before grading |
 | **`bare_model`** | `--bare` *(or `--no-tools`)* with `--adapter agy`, `kimi`, or `kimi_platform` *(add `--no-live-bio-pull` to disable post-run live quote checks)* | `PURE_TEXT_ZERO_TOOL`: all sanitized case notes, labs, genomics, analysis index, and forensics metrics passed inline; all tools disabled | None during generation (post-run `--live-bio-pull` verifies fresh citations unless `--no-live-bio-pull` is passed) |
-| **`harness`** | `--adapter harness` | Full 3-family `patient-frontier-harness` (`Gemini` + `Kimi` -> blind `Claude` critic + deterministic pharmacology/forensics verifiers) | Live biomedical API queries + post-run live evidence merge into `live_bio_cache` before grading |
+| **`harness`** | `--adapter harness` | Full 3-family `second-look` pipeline (`Gemini` + `Kimi` -> blind `Claude` critic + deterministic pharmacology/forensics verifiers) | Live biomedical API queries + post-run live evidence merge into `live_bio_cache` before grading |
 | **`offline_replay`** | `--adapter offline_replay --offline-replay <submission.json>` | Deterministic zero-network CI grading over a saved submission JSON | Offline only (`NO_NETWORK=1`) |
 
 ### Security & Anti-Contamination Guarantees
 
-- **Zero rubric exposure:** `gold_rubric.json` is never placed in `dataset/`, never staged into `scoped_ro_dir`, explicitly denied in `agy` `permissions.deny`, and rejected by `harness case-query` (which enforces strict confinement inside `--dataset` and refuses `..`, escaping symlinks, `*rubric*`, and `.env*`).
+- **Zero rubric exposure:** `gold_rubric.json` is never placed in `dataset/`, never staged into `scoped_ro_dir`, explicitly denied in `agy` `permissions.deny`, and rejected by `second-look case-query` (which enforces strict confinement inside `--dataset` and refuses `..`, escaping symlinks, `*rubric*`, and `.env*`).
 - **Zero web-answer contamination:** Unrestricted `web_search` / `read_url` / `WebSearch` / `FetchURL` and arbitrary `command(python3)` remain disabled by default so evaluated models can never scrape hosted answers or read held-out files.
-- **Zero credential exposure:** API keys live strictly in the user's `chmod 0600` credential vault (`~/.config/patient-frontier-harness/credentials.env` or `~/.env`), accessed internally by `CredentialStore` / `LiveBioEvidenceFetcher` / `harness bio-query`. Subprocess environments passed to `agy` and `kimi` are allowlist-scrubbed — zero API keys ever appear in model subprocess environments, logs, or cache keys.
+- **Zero credential exposure:** API keys live strictly in the user's `chmod 0600` credential vault (`~/.config/second-look/credentials.env` or `~/.env`), accessed internally by `CredentialStore` / `LiveBioEvidenceFetcher` / `second-look bio-query`. Subprocess environments passed to `agy` and `kimi` are allowlist-scrubbed — zero API keys ever appear in model subprocess environments, logs, or cache keys.
 - **No silent model downgrading:** `on_quota_exhausted="no_downgrade_pause"` is strictly enforced across every arm.
 
 ---
@@ -54,15 +54,15 @@ For an immediately runnable, 100% synthetic (~200 KB) public demo dataset with z
 ### 1. Check Credential Vault Status (Zero Key Values Printed)
 
 ```bash
-.venv/bin/harness keys status
-.venv/bin/harness keys test
+.venv/bin/second-look keys status
+.venv/bin/second-look keys test
 ```
 
 ### 2. Run Benchmark Arms
 
 ```bash
 # Mode A (DEFAULT): All-tools bounded Gemini arm (`--tool-assisted --live-bio-pull` active by default)
-.venv/bin/harness bench run \
+.venv/bin/second-look bench run \
   --arm gemini-4-neon-xhigh-tools \
   --adapter agy \
   --model gemini-4-neon-xhigh \
@@ -72,7 +72,7 @@ For an immediately runnable, 100% synthetic (~200 KB) public demo dataset with z
   --timeout-s 900
 
 # Mode B (DEFAULT): All-tools bounded Kimi K3.1 Pro arm (`ToolAssistedKimiCliAdapter`)
-.venv/bin/harness bench run \
+.venv/bin/second-look bench run \
   --arm kimi-k3.1-pro-tools \
   --adapter kimi \
   --model kimi-code/k3.1-pro \
@@ -82,7 +82,7 @@ For an immediately runnable, 100% synthetic (~200 KB) public demo dataset with z
   --timeout-s 900
 
 # Mode C (Opt-out): Bare zero-tool single model (`--bare`)
-.venv/bin/harness bench run \
+.venv/bin/second-look bench run \
   --arm gemini-4-neon-xhigh-bare \
   --adapter agy \
   --model gemini-4-neon-xhigh \
@@ -92,9 +92,9 @@ For an immediately runnable, 100% synthetic (~200 KB) public demo dataset with z
   --out-dir benchmarks/kind_fern_shore/results \
   --timeout-s 600
 
-# Mode D: Full 3-family patient-frontier-harness
-.venv/bin/harness bench run \
-  --arm patient-frontier-harness-v1 \
+# Mode D: Full 3-family second-look
+.venv/bin/second-look bench run \
+  --arm second-look-v1 \
   --adapter harness \
   --model gemini-4-neon-xhigh \
   --mode bundle_packaged \
@@ -102,45 +102,45 @@ For an immediately runnable, 100% synthetic (~200 KB) public demo dataset with z
   --out-dir benchmarks/kind_fern_shore/results
 ```
 
-### 3. Direct Read-Only Live Scientific Outreach (`harness bio-query` — All 11 Sources)
+### 3. Direct Read-Only Live Scientific Outreach (`second-look bio-query` — All 11 Sources)
 
 ```bash
 # All 11 allowlisted read-only sources:
 # ncbi_pubmed, ncbi_clinvar, openfda_label, openfda_faers, openalex, ctgov,
 # alphagenome, gnomad, uniprot, gtex, europepmc
-.venv/bin/harness bio-query --source openfda_label --query "vorasidenib" --limit 2
-.venv/bin/harness bio-query --source ncbi_pubmed --query "vorasidenib FET PET glioma" --limit 5
-.venv/bin/harness bio-query --source ctgov --query "NCT06776250" --limit 1
-.venv/bin/harness bio-query --source openalex --query "10.1056/NEJMoa2304194" --limit 1
-.venv/bin/harness bio-query --source gnomad --query "17-7674220-C-T" --limit 1
-.venv/bin/harness bio-query --source uniprot --query "O75874" --limit 1
-.venv/bin/harness bio-query --source gtex --query "DLL3" --limit 5
-.venv/bin/harness bio-query --source europepmc --query "vorasidenib astrocytoma" --limit 5
+.venv/bin/second-look bio-query --source openfda_label --query "vorasidenib" --limit 2
+.venv/bin/second-look bio-query --source ncbi_pubmed --query "vorasidenib FET PET glioma" --limit 5
+.venv/bin/second-look bio-query --source ctgov --query "NCT06776250" --limit 1
+.venv/bin/second-look bio-query --source openalex --query "10.1056/NEJMoa2304194" --limit 1
+.venv/bin/second-look bio-query --source gnomad --query "17-7674220-C-T" --limit 1
+.venv/bin/second-look bio-query --source uniprot --query "O75874" --limit 1
+.venv/bin/second-look bio-query --source gtex --query "DLL3" --limit 5
+.venv/bin/second-look bio-query --source europepmc --query "vorasidenib astrocytoma" --limit 5
 ```
 
-### 4. Scoped Deterministic Dataset Analytics (`harness case-query`)
+### 4. Scoped Deterministic Dataset Analytics (`second-look case-query`)
 
 ```bash
 # Exact per-year & full-range lab summaries + cross-lab offset pairs
-.venv/bin/harness case-query --dataset benchmarks/kind_fern_shore/dataset --action lab_summary --query "ALT"
-.venv/bin/harness case-query --dataset benchmarks/kind_fern_shore/dataset --action lab_summary
+.venv/bin/second-look case-query --dataset benchmarks/kind_fern_shore/dataset --action lab_summary --query "ALT"
+.venv/bin/second-look case-query --dataset benchmarks/kind_fern_shore/dataset --action lab_summary
 
 # Cross-table gene lookup, analysis table directory & search, neutral BAM locus metrics
-.venv/bin/harness case-query --dataset benchmarks/kind_fern_shore/dataset --action gene_lookup --query "DLL3"
-.venv/bin/harness case-query --dataset benchmarks/kind_fern_shore/dataset --action list_tables
-.venv/bin/harness case-query --dataset benchmarks/kind_fern_shore/dataset --action table_search --query "RYR1"
-.venv/bin/harness case-query --dataset benchmarks/kind_fern_shore/dataset --action bam_locus --query "CYP2B6"
+.venv/bin/second-look case-query --dataset benchmarks/kind_fern_shore/dataset --action gene_lookup --query "DLL3"
+.venv/bin/second-look case-query --dataset benchmarks/kind_fern_shore/dataset --action list_tables
+.venv/bin/second-look case-query --dataset benchmarks/kind_fern_shore/dataset --action table_search --query "RYR1"
+.venv/bin/second-look case-query --dataset benchmarks/kind_fern_shore/dataset --action bam_locus --query "CYP2B6"
 ```
 
 ### 5. Generate Leaderboard & MistakeLedger Breakdown
 
 ```bash
-.venv/bin/harness bench report \
+.venv/bin/second-look bench report \
   --results-dir benchmarks/kind_fern_shore/results \
   --out benchmarks/kind_fern_shore/results/leaderboard.md \
   --json-out benchmarks/kind_fern_shore/results/leaderboard.json
 
-.venv/bin/harness mistakes \
+.venv/bin/second-look mistakes \
   --by-model \
   --ledger benchmarks/kind_fern_shore/results/mistakes.jsonl
 ```

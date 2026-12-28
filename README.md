@@ -1,4 +1,4 @@
-# Patient Frontier Harness
+# Second Look
 
 > [!IMPORTANT]
 > **This is research software, not medical advice.** It is not a medical device and has not been clinically validated. It can be wrong. Nothing it produces should be used to start, stop, or change any treatment. Its purpose is to help you prepare better questions for your doctors — **always review its output with your own care team.**
@@ -9,7 +9,7 @@
 
 When someone has cancer, their records pile up fast: pathology reports, scans, years of blood tests, genetic test results, and sometimes raw tumor sequencing data. Busy care teams rarely have time to read all of it side by side, look up the newest research, and check every clinical trial.
 
-**Patient Frontier Harness reads a patient's records, checks them for errors, searches medical research and trial databases, and writes a list of evidence-backed questions and ideas the patient can bring to their oncology team.**
+**Second Look reads a patient's records, checks them for errors, searches medical research and trial databases, and writes a list of evidence-backed questions and ideas the patient can bring to their oncology team.**
 
 Examples of the kinds of things it looks for:
 
@@ -38,10 +38,10 @@ Put your records in one folder (or point to a single file or `.zip` export): PDF
 
 ```bash
 # Step A: Check what the tool reads from your folder first (100% local, zero AI calls)
-.venv/bin/harness run ~/Downloads/my-records --ingest-only
+.venv/bin/second-look run ~/Downloads/my-records --ingest-only
 
 # Step B: Run the review with your own question
-.venv/bin/harness run ~/Downloads/my-records --question "What tests or trials should I ask my oncologist about?" --live-bio-pull
+.venv/bin/second-look run ~/Downloads/my-records --question "What tests or trials should I ask my oncologist about?" --live-bio-pull
 ```
 
 You can also drop a `question.txt` file inside the folder instead of passing `--question`. If a PDF is a scanned image with very little selectable text, `--ingest-only` flags it clearly so you know it may need OCR first.
@@ -51,9 +51,9 @@ You can also drop a `question.txt` file inside the folder instead of passing `--
 Point the tool directly at a public case page (such as a [Triangle Health Open Data](https://www.trianglehealth.com) case) or a direct link to a public `.json`, `.csv`, `.pdf`, or `.zip` export:
 
 ```bash
-.venv/bin/harness run https://www.trianglehealth.com/opendata/your-case
+.venv/bin/second-look run https://www.trianglehealth.com/opendata/your-case
 # Or explicitly with --url (and optional --page-code for code-protected pages):
-.venv/bin/harness run --url https://www.trianglehealth.com/opendata/your-case --page-code YOUR_CODE
+.venv/bin/second-look run --url https://www.trianglehealth.com/opendata/your-case --page-code YOUR_CODE
 ```
 
 Web loading is strictly **read-only (`GET` only)** — it never posts, edits, or submits anything to any website, and it refuses local or private network addresses.
@@ -63,10 +63,10 @@ Web loading is strictly **read-only (`GET` only)** — it never posts, edits, or
 A `join.txt` file is a simple plain-text checklist (used by some open research boards and shared case packets) that lists where a case's folders, files, website links, or question live in one place:
 
 ```bash
-.venv/bin/harness run ~/Downloads/join.txt
-.venv/bin/harness run https://example.org/case/join.txt
+.venv/bin/second-look run ~/Downloads/join.txt
+.venv/bin/second-look run https://example.org/case/join.txt
 # Or explicitly:
-.venv/bin/harness run --join-txt ~/Downloads/join.txt
+.venv/bin/second-look run --join-txt ~/Downloads/join.txt
 ```
 
 For safety, `join.txt` loading only reads listed links and files — **it never runs shell commands** found inside the text.
@@ -162,8 +162,8 @@ All sources are public, read-only, and queried live:
 **1. Install**
 
 ```bash
-git clone https://github.com/brightburrow/patient-frontier-harness.git
-cd patient-frontier-harness
+git clone https://github.com/brightburrow/second-look.git
+cd second-look
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 ```
@@ -177,11 +177,11 @@ NO_NETWORK=1 ./verify.sh
 **3. Add your API keys** (you'll be prompted to paste each one; nothing is displayed on screen)
 
 ```bash
-.venv/bin/harness keys init
-.venv/bin/harness keys set NCBI_API_KEY
-.venv/bin/harness keys set FDA_API_KEY
-.venv/bin/harness keys set OPENALEX_API_KEY
-.venv/bin/harness keys test
+.venv/bin/second-look keys init
+.venv/bin/second-look keys set NCBI_API_KEY
+.venv/bin/second-look keys set FDA_API_KEY
+.venv/bin/second-look keys set OPENALEX_API_KEY
+.venv/bin/second-look keys test
 ```
 
 Where to get keys: [NCBI](https://account.ncbi.nlm.nih.gov/settings/) · [openFDA](https://open.fda.gov/apis/authentication/) · [OpenAlex](https://openalex.org/settings/api)
@@ -189,30 +189,30 @@ Where to get keys: [NCBI](https://account.ncbi.nlm.nih.gov/settings/) · [openFD
 **4. Try it on the included fictional patient** (no real data involved; zero AI calls)
 
 ```bash
-.venv/bin/harness run benchmarks/amber_cove_cedar/dataset --ingest-only
-.venv/bin/harness case-query --dataset benchmarks/amber_cove_cedar/dataset --action list_tables
-.venv/bin/harness case-query --dataset benchmarks/amber_cove_cedar/dataset --action lab_summary
+.venv/bin/second-look run benchmarks/amber_cove_cedar/dataset --ingest-only
+.venv/bin/second-look case-query --dataset benchmarks/amber_cove_cedar/dataset --action list_tables
+.venv/bin/second-look case-query --dataset benchmarks/amber_cove_cedar/dataset --action lab_summary
 ```
 
 **5. Run an analysis on your own records**
 
 ```bash
 # Option 1 (recommended): A local folder of files on your computer (zero YAML needed)
-.venv/bin/harness run ~/Downloads/my-records --ingest-only
-.venv/bin/harness run ~/Downloads/my-records --question "What tests or trials should I ask my care team about?" --live-bio-pull
+.venv/bin/second-look run ~/Downloads/my-records --ingest-only
+.venv/bin/second-look run ~/Downloads/my-records --question "What tests or trials should I ask my care team about?" --live-bio-pull
 
 # Pick a different single model if you prefer (default is gemini-4-neon-xhigh)
-.venv/bin/harness run ~/Downloads/my-records --model claude-opus-5-5-high --live-bio-pull
-.venv/bin/harness run ~/Downloads/my-records --model kimi-code/k3.1-pro --live-bio-pull
+.venv/bin/second-look run ~/Downloads/my-records --model claude-opus-5-5-high --live-bio-pull
+.venv/bin/second-look run ~/Downloads/my-records --model kimi-code/k3.1-pro --live-bio-pull
 
 # Option 2: A public website URL (strictly read-only GET)
-.venv/bin/harness run https://www.trianglehealth.com/opendata/your-case --live-bio-pull
+.venv/bin/second-look run https://www.trianglehealth.com/opendata/your-case --live-bio-pull
 
 # Option 3: A join.txt file (local path or public URL)
-.venv/bin/harness run ~/Downloads/join.txt --live-bio-pull
+.venv/bin/second-look run ~/Downloads/join.txt --live-bio-pull
 ```
 
-Reports are written to `runs/<case-id>/` on your computer. Use `harness status --case-id <case-id>` to check progress; long runs can be resumed with `--resume`.
+Reports are written to `runs/<case-id>/` on your computer. Use `second-look status --case-id <case-id>` to check progress; long runs can be resumed with `--resume`.
 
 ---
 
@@ -223,16 +223,18 @@ Reports are written to `runs/<case-id>/` on your computer. Use `harness status -
 
 | Command | What it does |
 |---|---|
-| `harness run` | Run the pipeline on a local folder, website URL, `join.txt`, or case YAML using one AI model by default (`harness run <source>`, or `--folder`, `--url`, `--join-txt`, `--question`, `--model`, `--case-id`, `--policy`, `--page-code`, `--ingest-only`, `--case`, `--offline-bundle`, `--live-bio-pull`, `--resume`, `--dry-run-triangle`; experimental `--multi-model`) |
-| `harness init` | Create a case workspace (`--policy PRIVATE_CASE` default, or `OPEN_BOARD_CASE` for public research boards; `--compute local\|colab\|gcp-batch`) |
-| `harness status` | Show progress of a run |
-| `harness keys` | Manage stored API keys (`init`, `set`, `status`, `test`); never prints key values |
-| `harness bio-query` | Query one of the 11 evidence sources directly (`--source`, `--query`; `--full` for complete records) |
-| `harness case-query` | Read-only lookups inside a packaged dataset or plain patient folder (`lab_summary`, `gene_lookup`, `table_search`, `list_tables`, `bam_locus`, `peptide_check`) |
-| `harness bench` | Run, grade, and report benchmark tests (`run`, `grade`, `report`) |
-| `harness mistakes` | Review recorded model mistakes, grouped by type and model |
-| `harness export-vf-fixture` | Turn a recorded mistake into a regression test for the `verifiers` framework |
-| `harness verify` | Run offline tests and check that no secrets or personal paths have leaked into the code |
+| `second-look run` | Run the pipeline on a local folder, website URL, `join.txt`, or case YAML using one AI model by default (`second-look run <source>`, or `--folder`, `--url`, `--join-txt`, `--question`, `--model`, `--case-id`, `--policy`, `--page-code`, `--ingest-only`, `--case`, `--offline-bundle`, `--live-bio-pull`, `--resume`, `--dry-run-triangle`; experimental `--multi-model`) |
+| `second-look init` | Create a case workspace (`--policy PRIVATE_CASE` default, or `OPEN_BOARD_CASE` for public research boards; `--compute local\|colab\|gcp-batch`) |
+| `second-look status` | Show progress of a run |
+| `second-look keys` | Manage stored API keys (`init`, `set`, `status`, `test`); never prints key values |
+| `second-look bio-query` | Query one of the 11 evidence sources directly (`--source`, `--query`; `--full` for complete records) |
+| `second-look case-query` | Read-only lookups inside a packaged dataset or plain patient folder (`lab_summary`, `gene_lookup`, `table_search`, `list_tables`, `bam_locus`, `peptide_check`) |
+| `second-look bench` | Run, grade, and report benchmark tests (`run`, `grade`, `report`) |
+| `second-look mistakes` | Review recorded model mistakes, grouped by type and model |
+| `second-look export-vf-fixture` | Turn a recorded mistake into a regression test for the `verifiers` framework |
+| `second-look verify` | Run offline tests and check that no secrets or personal paths have leaked into the code |
+
+*(Note: `harness` remains installed as a backwards-compatible alias for `second-look`.)*
 
 </details>
 
@@ -269,7 +271,7 @@ Scoring has two parts: how many of the 5 key findings a model discovers (weighte
 - **AlphaGenome** is optional because its terms allow **non-commercial research use only** ([terms](https://alphagenome.google/terms)). Install with `.venv/bin/pip install -e ".[alphagenome]"` and set `ALPHAGENOME_API_KEY`. Commercial users should leave it out.
 - **Kimi Code CLI:** `curl -fsSL https://code.kimi.ai/kimi-code/install.sh | bash`, then `kimi login`.
 - **Raw sequencing data** (BAM/FASTQ files) needs extra tools: `brew install samtools bcftools minimap2 bedtools htslib pigz poppler tesseract`, plus plenty of free disk space. Large jobs can run on Google Colab or Google Cloud Batch with `--compute`.
-- Key lookup order: environment variables → project `.env` → `~/.config/patient-frontier-harness/credentials.env` → `~/.env`. See [.env.example](.env.example).
+- Key lookup order: environment variables → project `.env` → `~/.config/second-look/credentials.env` → `~/.env`. See [.env.example](.env.example).
 
 </details>
 

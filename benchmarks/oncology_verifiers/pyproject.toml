@@ -10,7 +10,7 @@ readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
 authors = [
-  { name = "Patient Frontier Harness Contributors" },
+  { name = "Second Look Contributors" },
 ]
 keywords = ["verifiers", "prime-intellect", "agentic-rl", "oncology", "precision-medicine", "evaluation"]
 # ``verifiers.v1`` first ships in 0.5.3.dev*; bare ``verifiers`` resolves to 0.5.2 (no v1).

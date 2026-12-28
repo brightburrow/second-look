@@ -1,4 +1,4 @@
-"""Command-line interface for Patient Frontier Harness."""
+"""Command-line interface for Second Look."""
 
 from __future__ import annotations
 
@@ -298,21 +298,21 @@ def _cmd_export_vf_fixture(args: argparse.Namespace) -> int:
 
 
 def _print_run_no_source_help() -> None:
-    """Print a warm, plain-English usage hint when `harness run` is invoked without a source."""
+    """Print a warm, plain-English usage hint when `second-look run` is invoked without a source."""
     print(
-        "Please point `harness run` at your medical records. There are 3 ways to load a case:\n"
+        "Please point `second-look run` at your medical records. There are 3 ways to load a case:\n"
         "\n"
         "  1. A local folder of files (recommended — zero YAML needed):\n"
-        "       harness run ~/Downloads/my-records --ingest-only\n"
-        "       harness run ~/Downloads/my-records --question \"What tests or trials should I ask about?\"\n"
+        "       second-look run ~/Downloads/my-records --ingest-only\n"
+        "       second-look run ~/Downloads/my-records --question \"What tests or trials should I ask about?\"\n"
         "\n"
         "  2. A public website address (URL, strictly read-only GET):\n"
-        "       harness run https://www.trianglehealth.com/opendata/your-case\n"
-        "       harness run --url https://www.trianglehealth.com/opendata/your-case --page-code YOUR_CODE\n"
+        "       second-look run https://www.trianglehealth.com/opendata/your-case\n"
+        "       second-look run --url https://www.trianglehealth.com/opendata/your-case --page-code YOUR_CODE\n"
         "\n"
         "  3. A join.txt file (local path or public URL):\n"
-        "       harness run ~/Downloads/join.txt\n"
-        "       harness run https://example.org/case/join.txt\n"
+        "       second-look run ~/Downloads/join.txt\n"
+        "       second-look run https://example.org/case/join.txt\n"
         "\n"
         "Tip: Add --ingest-only first to see what files, PDFs, labs, and medications were read\n"
         "locally without calling any AI models. (Advanced: --case path/to/case.yaml also works.)",
@@ -611,7 +611,7 @@ def _cmd_bench_grade(args: argparse.Namespace) -> int:
     try:
         grader_mod = _import_benchmark_module(
             "benchmarks.kind_fern_shore.grader",
-            feature="harness bench grade",
+            feature="second-look bench grade",
         )
     except ImportError as exc:
         print(f"ImportError: {exc}", file=sys.stderr)
@@ -1527,7 +1527,7 @@ def _cmd_case_query(args: argparse.Namespace) -> int:
     try:
         live_pull_mod = _import_benchmark_module(
             "benchmarks.kind_fern_shore.live_pull",
-            feature="harness case-query",
+            feature="second-look case-query",
         )
     except ImportError as exc:
         print(f"ImportError: {exc}", file=sys.stderr)
@@ -1604,7 +1604,7 @@ def _cmd_bench_run(args: argparse.Namespace) -> int:
     try:
         runner_mod = _import_benchmark_module(
             "benchmarks.kind_fern_shore.runner",
-            feature="harness bench run",
+            feature="second-look bench run",
         )
     except ImportError as exc:
         print(f"ImportError: {exc}", file=sys.stderr)
@@ -1659,7 +1659,7 @@ def _cmd_bench_report(args: argparse.Namespace) -> int:
     try:
         report_mod = _import_benchmark_module(
             "benchmarks.kind_fern_shore.report",
-            feature="harness bench report",
+            feature="second-look bench report",
         )
     except ImportError as exc:
         print(f"ImportError: {exc}", file=sys.stderr)
@@ -1680,8 +1680,8 @@ def _cmd_bench_report(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="harness",
-        description="Patient Frontier Harness CLI",
+        prog="second-look",
+        description="Second Look CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1720,7 +1720,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument(
         "--cases-dir",
         default=None,
-        help="Explicit cases directory override (for backward compatibility with harness init --cases-dir)",
+        help="Explicit cases directory override (for backward compatibility with second-look init --cases-dir)",
     )
     p_status.add_argument("--json", action="store_true", help="Emit JSON output")
     p_status.set_defaults(func=_cmd_status)
@@ -1754,9 +1754,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser(
         "run",
-        help="Run the oncology harness using a single AI model by default (on a local folder, website URL, join.txt, or case YAML)",
+        help="Run Second Look using a single AI model by default (on a local folder, website URL, join.txt, or case YAML)",
         description=(
-            "Run Patient Frontier Harness on a local folder, public website URL, join.txt, or case YAML. "
+            "Run Second Look on a local folder, public website URL, join.txt, or case YAML. "
             "Runs in single-model mode by default (default model: gemini-4-neon-xhigh; override with --model)."
         ),
     )
@@ -1863,7 +1863,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_k_status.add_argument("--json", action="store_true", help="Emit JSON status list")
     p_k_status.set_defaults(func=_cmd_keys_status)
 
-    p_k_init = keys_sub.add_parser("init", help="Create ~/.config/patient-frontier-harness/credentials.env (chmod 0600)")
+    p_k_init = keys_sub.add_parser("init", help="Create ~/.config/second-look/credentials.env (chmod 0600)")
     p_k_init.add_argument("--path", default=None, help="Optional custom vault file path")
     p_k_init.set_defaults(func=_cmd_keys_init)
 
@@ -2005,7 +2005,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--tool-assisted",
         action="store_true",
         dest="tool_assisted",
-        help="Enable bounded all-tools read-only mode using `harness bio-query` and `harness case-query` (enabled by default)",
+        help="Enable bounded all-tools read-only mode using `second-look bio-query` and `second-look case-query` (enabled by default)",
     )
     p_b_run.add_argument(
         "--bare",

@@ -109,7 +109,7 @@ _SENSITIVE_HEADER_KEYS: frozenset[str] = frozenset(
     {"authorization", "x-goog-api-key", "x-api-key", "api-key", "set-cookie", "cookie"}
 )
 
-DEFAULT_USER_AGENT = "patient-frontier-harness/2.0.0 (read-only biomedical grounding)"
+DEFAULT_USER_AGENT = "second-look/2.0.0 (read-only biomedical grounding)"
 
 
 class BioApiError(RuntimeError):

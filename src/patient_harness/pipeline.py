@@ -1,4 +1,4 @@
-"""Unified Stage 0 -> 7D-dry-run resumable pipeline orchestrator for Patient Frontier Harness."""
+"""Unified Stage 0 -> 7D-dry-run resumable pipeline orchestrator for Second Look."""
 
 from __future__ import annotations
 

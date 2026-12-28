@@ -675,7 +675,7 @@ def _safe_http_get(
         )
 
     base_headers: dict[str, str] = {
-        "User-Agent": "patient-frontier-harness/0.1 (GET-only; universal-ingest)",
+        "User-Agent": "second-look/0.1 (GET-only; universal-ingest)",
     }
     if headers:
         for k, v in headers.items():

@@ -516,6 +516,7 @@ def test_tool_assisted_settings_and_scoped_ro_dir_exclude_rubric_and_writes(tmp_
     assert "read_url(*)" in deny_rules
     assert "execute_url(*)" in deny_rules
     assert "mcp(*)" in deny_rules
+    assert f"read_file({(fake_home / '.config' / 'second-look').resolve()})" in deny_rules
     assert f"read_file({(fake_home / '.config' / 'patient-frontier-harness').resolve()})" in deny_rules
     assert f"read_file({(fake_home / '.env').resolve()})" in deny_rules
     assert f"read_file({(fake_repo / '.env').resolve()})" in deny_rules

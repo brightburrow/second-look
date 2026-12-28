@@ -41,9 +41,12 @@ from patient_harness.bio_apis import (
 )
 from patient_harness.cli import build_parser, main as cli_main
 from patient_harness.core.credentials import (
+    DEFAULT_VAULT_PATH,
     KNOWN_CREDENTIALS,
     CredentialStore,
+    default_user_vault_path,
     init_vault,
+    legacy_user_vault_path,
     set_key,
 )
 from patient_harness.core.log_redactor import (
@@ -75,7 +78,7 @@ def _make_isolated_store(
     home_env_text: str | None = None,
 ) -> CredentialStore:
     project_env = tmp_path / "project" / ".env"
-    vault_path = tmp_path / "config" / "patient-frontier-harness" / "credentials.env"
+    vault_path = tmp_path / "config" / "second-look" / "credentials.env"
     home_env = tmp_path / "home" / ".env"
 
     if project_env_text is not None:
@@ -157,7 +160,7 @@ def test_credential_store_layered_precedence_and_empty_fallthrough(tmp_path: Pat
 
 
 def test_init_vault_and_set_key_permissions_idempotence_and_dedup(tmp_path: Path) -> None:
-    vault = tmp_path / "cfg" / "patient-frontier-harness" / "credentials.env"
+    vault = tmp_path / "cfg" / "second-look" / "credentials.env"
 
     created = init_vault(vault)
     assert created == vault
@@ -188,6 +191,76 @@ def test_init_vault_and_set_key_permissions_idempotence_and_dedup(tmp_path: Path
         set_key("lowercase_bad", "FAKE_VALUE_12345", path=vault)
     with pytest.raises(ValueError):
         set_key("FDA_API_KEY", "line1\nline2", path=vault)
+
+
+def test_legacy_vault_fallback_precedence_and_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify ~/.config/second-look/credentials.env is primary and legacy vault falls back before ~/.env."""
+    assert DEFAULT_VAULT_PATH.as_posix().endswith("/.config/second-look/credentials.env")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(work_dir)
+    for k in KNOWN_CREDENTIALS:
+        monkeypatch.delenv(k, raising=False)
+
+    primary_vault = default_user_vault_path()
+    legacy_vault = legacy_user_vault_path()
+    home_env = tmp_path / ".env"
+    assert primary_vault == tmp_path / ".config" / "second-look" / "credentials.env"
+    assert legacy_vault == tmp_path / ".config" / "patient-frontier-harness" / "credentials.env"
+
+    # Populate legacy vault and ~/.env first (no primary vault yet)
+    legacy_vault.parent.mkdir(parents=True, exist_ok=True)
+    legacy_vault.write_text(
+        "FDA_API_KEY=FAKE_LEGACY_FDA_1001\nNCBI_API_KEY=FAKE_LEGACY_NCBI_1002\n",
+        encoding="utf-8",
+    )
+    os.chmod(legacy_vault, 0o600)
+    home_env.write_text(
+        "NCBI_API_KEY=FAKE_HOME_NCBI_1002\nOPENALEX_API_KEY=FAKE_HOME_OA_1003\n",
+        encoding="utf-8",
+    )
+    os.chmod(home_env, 0o600)
+
+    store = CredentialStore()
+    # Legacy vault is automatically read and takes precedence over ~/.env
+    assert store.get_key("FDA_API_KEY") == "FAKE_LEGACY_FDA_1001"
+    assert store.get_key("NCBI_API_KEY") == "FAKE_LEGACY_NCBI_1002"
+    assert store.get_key("OPENALEX_API_KEY") == "FAKE_HOME_OA_1003"
+    # Legacy secret is automatically registered with the global redactor
+    assert "FAKE_LEGACY_FDA_1001" not in redact_text("leaked=FAKE_LEGACY_FDA_1001")
+
+    # CLI `keys status --json` surfaces the legacy fallback source without leaking raw values
+    rc = cli_main(["keys", "status", "--json"])
+    assert rc == 0
+    raw_out = capsys.readouterr().out
+    assert "FAKE_LEGACY_FDA_1001" not in raw_out
+    rows = {r["name"]: r for r in json.loads(raw_out)}
+    assert rows["FDA_API_KEY"]["present"] is True
+    assert rows["FDA_API_KEY"]["source"] == "~/.config/patient-frontier-harness/credentials.env"
+    assert rows["OPENALEX_API_KEY"]["source"] == "~/.env"
+
+    # Saving a key via set_key() writes to the primary second-look vault and overrides legacy
+    set_key("FDA_API_KEY", "FAKE_PRIMARY_FDA_2001")
+    assert primary_vault.is_file()
+    assert store.get_key("FDA_API_KEY") == "FAKE_PRIMARY_FDA_2001"
+    # Unmigrated key in legacy vault still resolves seamlessly
+    assert store.get_key("NCBI_API_KEY") == "FAKE_LEGACY_NCBI_1002"
+    rows_after = {s.name: s for s in store.key_status()}
+    assert rows_after["FDA_API_KEY"].source == "~/.config/second-look/credentials.env"
+    assert rows_after["NCBI_API_KEY"].source == "~/.config/patient-frontier-harness/credentials.env"
+
+    # Even when invoked directly from $HOME, ~/.env must not shadow either user vault
+    monkeypatch.chdir(tmp_path)
+    home_cwd_store = CredentialStore()
+    assert home_cwd_store.get_key("FDA_API_KEY") == "FAKE_PRIMARY_FDA_2001"
+    assert home_cwd_store.get_key("NCBI_API_KEY") == "FAKE_LEGACY_NCBI_1002"
+    assert home_cwd_store.get_key("OPENALEX_API_KEY") == "FAKE_HOME_OA_1003"
 
 
 # ---------------------------------------------------------------------------
@@ -1003,7 +1076,7 @@ def test_live_bio_evidence_fetcher_and_cli_commands(
         rc_set = cli_main(["keys", "set", "FDA_API_KEY"])
     assert rc_set == 0
     out_set = capsys.readouterr().out
-    assert "Saved FDA_API_KEY to ~/.config/patient-frontier-harness/credentials.env (chmod 0600)." in out_set
+    assert "Saved FDA_API_KEY to ~/.config/second-look/credentials.env (chmod 0600)." in out_set
     assert syn_fda not in out_set
 
     rc_status = cli_main(["keys", "status"])
@@ -1011,7 +1084,7 @@ def test_live_bio_evidence_fetcher_and_cli_commands(
     out_status = capsys.readouterr().out
     assert "FDA_API_KEY" in out_status
     assert "FOUND" in out_status
-    assert "~/.config/patient-frontier-harness/credentials.env" in out_status
+    assert "~/.config/second-look/credentials.env" in out_status
     assert syn_fda not in out_status
 
     rc_status_json = cli_main(["keys", "status", "--json"])
@@ -1021,7 +1094,7 @@ def test_live_bio_evidence_fetcher_and_cli_commands(
     status_rows = json.loads(status_json_text)
     fda_row = next(r for r in status_rows if r["name"] == "FDA_API_KEY")
     assert fda_row["present"] is True
-    assert fda_row["source"] == "~/.config/patient-frontier-harness/credentials.env"
+    assert fda_row["source"] == "~/.config/second-look/credentials.env"
 
     # 2. `harness keys test` under NO_NETWORK=1 skips cleanly with exit code 0
     rc_test = cli_main(["keys", "test", "--json"])

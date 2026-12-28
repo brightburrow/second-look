@@ -1,10 +1,11 @@
-"""Layered, chmod-0600 safe user CredentialStore for Patient Frontier Harness.
+"""Layered, chmod-0600 safe user CredentialStore for Second Look.
 
 Lookup precedence (highest -> lowest):
   1. ``os.environ``
   2. Project-local ``.env`` (gitignored)
-  3. Dedicated user vault ``~/.config/patient-frontier-harness/credentials.env`` (dir 0700, file 0600)
-  4. ``~/.env`` (Antigravity standard genomics convention)
+  3. Dedicated user vault ``~/.config/second-look/credentials.env`` (dir 0700, file 0600)
+  4. Legacy read-fallback vault ``~/.config/patient-frontier-harness/credentials.env`` (dir 0700, file 0600)
+  5. ``~/.env`` (Antigravity standard genomics convention)
 
 SECURITY INVARIANT:
   - Raw API key values are NEVER printed, logged, or placed in KeyStatus objects.
@@ -22,8 +23,11 @@ from typing import Mapping, Optional, Sequence
 
 from patient_harness.core.io_utils import atomic_write_text
 
-USER_VAULT_REL_PATH = Path(".config") / "patient-frontier-harness" / "credentials.env"
-USER_VAULT_PATH: Path = Path.home() / USER_VAULT_REL_PATH
+USER_VAULT_REL_PATH = Path(".config") / "second-look" / "credentials.env"
+LEGACY_USER_VAULT_REL_PATH = Path(".config") / "patient-frontier-harness" / "credentials.env"
+DEFAULT_VAULT_PATH: Path = Path.home() / USER_VAULT_REL_PATH
+USER_VAULT_PATH: Path = DEFAULT_VAULT_PATH
+LEGACY_USER_VAULT_PATH: Path = Path.home() / LEGACY_USER_VAULT_REL_PATH
 USER_HOME_ENV_PATH: Path = Path.home() / ".env"
 
 _VALID_KEY_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,127}$")
@@ -115,8 +119,8 @@ KNOWN_CREDENTIALS: dict[str, CredentialSpec] = {
 }
 
 _VAULT_HEADER = (
-    "# Patient Frontier Harness — User Credential Vault (chmod 0600)\n"
-    "# Managed via `harness keys init` and `harness keys set <KEY_NAME>`.\n"
+    "# Second Look — User Credential Vault (chmod 0600)\n"
+    "# Managed via `second-look keys init` and `second-look keys set <KEY_NAME>`.\n"
     "# NEVER commit this file or copy raw API keys into repositories, logs, or tests.\n"
 )
 
@@ -124,6 +128,11 @@ _VAULT_HEADER = (
 def default_user_vault_path() -> Path:
     """Resolve the default user vault path dynamically from the active HOME directory."""
     return Path.home() / USER_VAULT_REL_PATH
+
+
+def legacy_user_vault_path() -> Path:
+    """Resolve the legacy pre-rename user vault path dynamically from the active HOME directory."""
+    return Path.home() / LEGACY_USER_VAULT_REL_PATH
 
 
 def default_home_env_path() -> Path:
@@ -279,6 +288,7 @@ class CredentialStore:
         *,
         project_env_path: Optional[Path | str] = None,
         vault_path: Optional[Path | str] = None,
+        legacy_vault_path: Optional[Path | str] = None,
         home_env_path: Optional[Path | str] = None,
         environ: Optional[Mapping[str, str]] = None,
         auto_register_redactor: bool = True,
@@ -291,6 +301,13 @@ class CredentialStore:
         self._vault_path = (
             Path(vault_path).expanduser() if vault_path is not None else default_user_vault_path()
         )
+        if legacy_vault_path is not None:
+            self._legacy_vault_path: Optional[Path] = Path(legacy_vault_path).expanduser()
+        elif vault_path is None:
+            self._legacy_vault_path = legacy_user_vault_path()
+        else:
+            # Explicit custom vault_path isolates callers/tests from host legacy vault files.
+            self._legacy_vault_path = None
         self._home_env_path = (
             Path(home_env_path).expanduser()
             if home_env_path is not None
@@ -308,6 +325,10 @@ class CredentialStore:
         return self._vault_path
 
     @property
+    def legacy_vault_path(self) -> Optional[Path]:
+        return self._legacy_vault_path
+
+    @property
     def home_env_path(self) -> Path:
         return self._home_env_path
 
@@ -315,21 +336,38 @@ class CredentialStore:
         return self._environ if self._environ is not None else os.environ
 
     def _layers(self) -> list[tuple[str, Mapping[str, str]]]:
-        return [
+        layers: list[tuple[str, Mapping[str, str]]] = [
             ("os.environ", self._active_environ()),
-            (
-                format_source_display(self._project_env_path, project_root=self._project_env_path.parent),
-                parse_env_file(self._project_env_path),
-            ),
+        ]
+        # Only include project-local `.env` ahead of user vaults when it is distinct
+        # from `~/.env` (so running from `$HOME` does not let `~/.env` shadow vaults).
+        if self._project_env_path.resolve() != self._home_env_path.resolve():
+            layers.append(
+                (
+                    format_source_display(self._project_env_path, project_root=self._project_env_path.parent),
+                    parse_env_file(self._project_env_path),
+                )
+            )
+        layers.append(
             (
                 format_source_display(self._vault_path),
                 parse_env_file(self._vault_path),
-            ),
+            )
+        )
+        if self._legacy_vault_path is not None and self._legacy_vault_path != self._vault_path:
+            layers.append(
+                (
+                    format_source_display(self._legacy_vault_path),
+                    parse_env_file(self._legacy_vault_path),
+                )
+            )
+        layers.append(
             (
                 format_source_display(self._home_env_path),
                 parse_env_file(self._home_env_path),
-            ),
-        ]
+            )
+        )
+        return layers
 
     def _candidate_names(self, name: str) -> tuple[str, ...]:
         clean = name.strip()
@@ -424,15 +462,20 @@ def get_default_credential_store() -> CredentialStore:
 __all__ = [
     "CredentialSpec",
     "CredentialStore",
+    "DEFAULT_VAULT_PATH",
     "KNOWN_CREDENTIALS",
     "KeyStatus",
+    "LEGACY_USER_VAULT_PATH",
+    "LEGACY_USER_VAULT_REL_PATH",
     "USER_HOME_ENV_PATH",
     "USER_VAULT_PATH",
+    "USER_VAULT_REL_PATH",
     "default_home_env_path",
     "default_user_vault_path",
     "format_source_display",
     "get_default_credential_store",
     "init_vault",
+    "legacy_user_vault_path",
     "parse_env_file",
     "set_key",
 ]

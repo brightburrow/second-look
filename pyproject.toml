@@ -3,9 +3,9 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "patient-frontier-harness"
+name = "second-look"
 version = "0.1.0"
-description = "Oncology multi-omic analysis, frontier treatment exploration, and clinical verification harness"
+description = "Second Look: oncology multi-omic analysis, frontier treatment exploration, and clinical verification"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
@@ -64,12 +64,13 @@ all = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/brightburrow/patient-frontier-harness"
-Repository = "https://github.com/brightburrow/patient-frontier-harness"
-Issues = "https://github.com/brightburrow/patient-frontier-harness/issues"
-Security = "https://github.com/brightburrow/patient-frontier-harness/blob/main/SECURITY.md"
+Homepage = "https://github.com/brightburrow/second-look"
+Repository = "https://github.com/brightburrow/second-look"
+Issues = "https://github.com/brightburrow/second-look/issues"
+Security = "https://github.com/brightburrow/second-look/blob/main/SECURITY.md"
 
 [project.scripts]
+second-look = "patient_harness.cli:main"
 harness = "patient_harness.cli:main"
 
 [tool.hatch.build.targets.wheel]

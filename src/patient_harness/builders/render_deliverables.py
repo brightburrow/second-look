@@ -151,7 +151,7 @@ def render_markdown_to_pdf(
     markdown_text: str,
     pdf_path: Path | str,
     *,
-    title: str = "Patient Frontier Harness Report",
+    title: str = "Second Look Report",
     figure_paths: Sequence[Path | str] = (),
 ) -> Path:
     """Compile Markdown + optional 300-DPI PNG figures into a deterministic ReportLab PDF (invariant=1)."""
@@ -305,7 +305,7 @@ def render_markdown_to_pdf(
             topMargin=0.6 * inch,
             bottomMargin=0.6 * inch,
             title=_pdf_safe_text(title),
-            author="Patient Frontier Harness",
+            author="Second Look",
             invariant=1,
         )
         doc.build(story)
@@ -461,7 +461,7 @@ def build_default_bibtex(ledger: CaseLedger) -> str:
         entries.append(
             f"@misc{{case_{re.sub(r'[^a-z0-9]+', '_', ledger.case_id.lower())},\n"
             f"  title = {{Canonical CaseLedger Snapshot for {ledger.case_id}}},\n"
-            f"  author = {{Patient Frontier Harness}},\n"
+            f"  author = {{Second Look}},\n"
             f"  year = {{{ledger.coverage_manifest.captured_at_utc.year}}}\n"
             f"}}"
         )

@@ -1,7 +1,7 @@
 """Generic bounded read-only tool-assisted CLI adapters and scoped dataset staging helpers.
 
 Provides case-agnostic, read-only execution sandboxing for CLI-backed LLM adapters:
-  - `resolve_harness_bin`: locates the local `harness` CLI binary without touching secrets.
+  - `resolve_harness_bin`: locates the local `second-look` (or legacy `harness`) CLI binary without touching secrets.
   - `stage_sanitized_scoped_ro_dir`: stages allowlisted dataset entries as read-only
     (`0o444`) real files, strictly rejecting any rubric or `.env`/credential artifacts.
   - `build_tool_assisted_agy_settings`: constructs an airtight `AgyCliAdapter` `--settings`
@@ -144,13 +144,17 @@ def _make_tree_writable(root: Path) -> None:
 
 
 def resolve_harness_bin(repo_root: Optional[Path] = None) -> str:
-    """Resolve the local `harness` CLI binary path without touching any secrets."""
+    """Resolve the local `second-look` (or legacy `harness`) CLI binary path without touching any secrets."""
     root = repo_root or _default_repo_root()
-    venv_bin = root / ".venv" / "bin" / "harness"
-    if venv_bin.is_file() and os.access(venv_bin, os.X_OK):
-        return str(venv_bin.resolve())
-    found = shutil.which("harness")
-    return found or "harness"
+    for cmd in ("second-look", "harness"):
+        venv_bin = root / ".venv" / "bin" / cmd
+        if venv_bin.is_file() and os.access(venv_bin, os.X_OK):
+            return str(venv_bin.resolve())
+    for cmd in ("second-look", "harness"):
+        found = shutil.which(cmd)
+        if found:
+            return found
+    return "second-look"
 
 
 def _copy_sanitized_tree(src: Path, dst: Path) -> int:
@@ -250,9 +254,10 @@ def build_tool_assisted_agy_settings(
         `command(<harness_bin> case-query)` (plus optional `command(python3)` if
         `allow_python_exec=True`) are auto-approved.
       - Arbitrary shell commands (e.g. `cat /tmp/...`), `write_file(*)`, `read_url(*)`,
-        `execute_url(*)`, `mcp(*)`, credential vaults (`~/.config/patient-frontier-harness`,
-        `~/.env`, `<repo>/.env`), held-out rubric files, and the host repo tree (whenever
-        `scoped_ro_dir` is outside `repo_root`) are strictly DENIED.
+        `execute_url(*)`, `mcp(*)`, credential vaults (`~/.config/second-look`,
+        legacy `~/.config/patient-frontier-harness`, `~/.env`, `<repo>/.env`), held-out
+        rubric files, and the host repo tree (whenever `scoped_ro_dir` is outside
+        `repo_root`) are strictly DENIED.
     """
     raw_dir = str(scoped_ro_dir or "").strip()
     if not raw_dir:
@@ -296,6 +301,7 @@ def build_tool_assisted_agy_settings(
         if rule not in deny_rules:
             deny_rules.append(rule)
 
+    _add_deny_read(resolved_home / ".config" / "second-look")
     _add_deny_read(resolved_home / ".config" / "patient-frontier-harness")
     _add_deny_read(resolved_home / ".env")
     _add_deny_read(resolved_repo / ".env")

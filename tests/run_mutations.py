@@ -1,4 +1,4 @@
-"""Negative-Control Mutation Suite (M01-M11 [MVP] + M12 [v1]) for Patient Frontier Harness.
+"""Negative-Control Mutation Suite (M01-M11 [MVP] + M12 [v1]) for Second Look.
 
 Starts from a passing golden `kind-fern-shore` bundle, verifies the unmodified baseline PASSES,
 and mutates it across ALL 11 [MVP] negative controls (plus M12 AG2 LCL/terms check), asserting
@@ -1007,7 +1007,7 @@ def main() -> int:
     mvp_rejected = sum(1 for o in mvp if o.rejected)
     total_rejected = sum(1 for o in outcomes if o.rejected)
 
-    print("Patient Frontier Harness — Negative-Control Mutation Suite")
+    print("Second Look — Negative-Control Mutation Suite")
     print("=" * 78)
     for o in outcomes:
         status = "REJECTED (OK)" if o.rejected else "SILENT PASS (FAIL)"

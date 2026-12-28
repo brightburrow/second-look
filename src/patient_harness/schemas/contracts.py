@@ -1,4 +1,4 @@
-"""Hardened Pydantic v2 data contracts for Patient Frontier Harness (CaseLedger v2.0.0)."""
+"""Hardened Pydantic v2 data contracts for Second Look (CaseLedger v2.0.0)."""
 
 from __future__ import annotations
 

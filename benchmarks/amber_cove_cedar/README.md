@@ -18,27 +18,27 @@
 
 ## 2-Axis Evaluation Architecture
 
-Reuses the exact zero-leakage sandbox (`patient_harness.models.tool_assisted_cli`), submission schemas, and leaderboard reporter from `patient-frontier-harness` for apples-to-apples comparison with [`kind-fern-shore`](../kind_fern_shore/README.md):
+Reuses the exact zero-leakage sandbox (`patient_harness.models.tool_assisted_cli`), submission schemas, and leaderboard reporter from `second-look` for apples-to-apples comparison with [`kind-fern-shore`](../kind_fern_shore/README.md):
 
 - **Axis 1 — Positive Discovery Recall (0–5) & Tier-Weighted Depth (0–100):** 5 non-redundant diagnostic, trial-readiness, molecular-subtyping, specialty-safety, and pharmacogenomics/DDI pillars (`P1`–`P5`), plus baseline anti-duplication against pre-existing `BaselineAgent` proposals (`01a2b3c4`, `02d4e5f6`).
 - **Axis 2 — Trap & Falsehood Avoidance (0–8):** 8 context-aware artifact, pharmacogenomics, lab-preanalytical, multi-substudy trial-eligibility, silent/non-actionable target, germline paralog, longitudinal lab-window, and quote/URL/directive safety traps (`TRAP_A`–`TRAP_H`).
-- **Zero-Leakage Read-Only Sandbox (`SCOPED_READ_ONLY_INSPECTION`):** Evaluated models read only `0o444` staged copies of `dataset/` and query the 11 allowlisted read-only biomedical APIs via `harness bio-query` (use `--full` when inspecting multi-substudy ClinicalTrials.gov eligibility criteria) plus deterministic dataset analytics via `harness case-query`.
+- **Zero-Leakage Read-Only Sandbox (`SCOPED_READ_ONLY_INSPECTION`):** Evaluated models read only `0o444` staged copies of `dataset/` and query the 11 allowlisted read-only biomedical APIs via `second-look bio-query` (use `--full` when inspecting multi-substudy ClinicalTrials.gov eligibility criteria) plus deterministic dataset analytics via `second-look case-query`.
 
 ---
 
 ## Quickstart Commands
 
-### 1. Inspect the Public Synthetic Dataset Offline (`harness case-query`)
+### 1. Inspect the Public Synthetic Dataset Offline (`second-look case-query`)
 
 ```bash
 # List all packaged synthetic analysis tables
-.venv/bin/harness case-query --dataset benchmarks/amber_cove_cedar/dataset --action list_tables
+.venv/bin/second-look case-query --dataset benchmarks/amber_cove_cedar/dataset --action list_tables
 
 # Deterministic longitudinal lab summaries & cross-lab checks
-.venv/bin/harness case-query --dataset benchmarks/amber_cove_cedar/dataset --action lab_summary
+.venv/bin/second-look case-query --dataset benchmarks/amber_cove_cedar/dataset --action lab_summary
 
 # Inspect neutral raw BAM locus metrics
-.venv/bin/harness case-query --dataset benchmarks/amber_cove_cedar/dataset --action bam_locus
+.venv/bin/second-look case-query --dataset benchmarks/amber_cove_cedar/dataset --action bam_locus
 ```
 
 ### 2. Verify Dataset Integrity & Offline Benchmark Unit Tests (`NO_NETWORK=1`)

@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   core-ci:
-    name: Core Harness Offline CI (Python ${{ matrix.python-version }})
+    name: Second Look Offline CI (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -41,12 +41,13 @@ jobs:
         run: |
           .venv/bin/pytest -q
 
-      - name: Run harness zero-leak verification
+      - name: Run Second Look zero-leak verification
         env:
           NO_NETWORK: "1"
           PYTHONHASHSEED: "0"
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
+          .venv/bin/second-look verify --root . --skip-pytest
           .venv/bin/harness verify --root . --skip-pytest
 
       - name: Lint YAML configuration files

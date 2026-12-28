@@ -273,7 +273,7 @@ class TriangleReadOnlyClient:
 
         headers: dict[str, str] = {
             "Accept": "application/json",
-            "User-Agent": "patient-frontier-harness/0.1 (GET-only)",
+            "User-Agent": "second-look/0.1 (GET-only)",
         }
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
