@@ -140,6 +140,75 @@ _ALLERGY_TOKEN_STOPWORDS: frozenset[str] = frozenset(
 )
 
 
+_SAFETY_NEGATION_RE = re.compile(
+    r"(?:^|\b)(?:no|not|without|denies|denied|negative\s+for|absent|ruled\s+out|resolved|"
+    r"none(?:\s+of)?|free\s+of|no\s+history\s+of|no\s+evidence\s+of|never)\b",
+    re.IGNORECASE,
+)
+
+_SHORT_GENERIC_WORDS: frozenset[str] = frozenset(
+    {
+        "no",
+        "or",
+        "in",
+        "to",
+        "of",
+        "on",
+        "at",
+        "by",
+        "mg",
+        "iv",
+        "po",
+        "sc",
+        "im",
+        "qd",
+        "bid",
+        "tid",
+        "prn",
+        "yes",
+        "all",
+        "for",
+        "and",
+        "the",
+        "not",
+        "low",
+        "new",
+        "per",
+        "via",
+        "day",
+        "use",
+        "pre",
+        "sub",
+    }
+)
+
+
+def _has_unnegated_match(text: str, pattern: str | re.Pattern[str]) -> bool:
+    """Return True only if `pattern` matches in `text` without clause-local negation."""
+    raw = text or ""
+    rx = re.compile(pattern, re.IGNORECASE) if isinstance(pattern, str) else pattern
+    for match in rx.finditer(raw):
+        prefix = raw[max(0, match.start() - 60) : match.start()]
+        clause = re.split(
+            r"[.;\n,]|(?:\b(?:but|however|although|except)\b)",
+            prefix,
+            flags=re.IGNORECASE,
+        )[-1]
+        suffix = raw[match.end() : min(len(raw), match.end() + 25)]
+        post_clause = re.split(r"[.;\n,]", suffix)[0]
+        neg_before = bool(_SAFETY_NEGATION_RE.search(clause))
+        neg_after = bool(
+            re.match(
+                r"^\s*(?::\s*)?(?:none|absent|negative|denied|ruled\s+out|resolved|no)\b",
+                post_clause,
+                re.IGNORECASE,
+            )
+        )
+        if not neg_before and not neg_after:
+            return True
+    return False
+
+
 def _has_documented_elevated_alt(hepatic_text: str, *, threshold_u_l: float = 120.0) -> bool:
     """Return True when hepatic history documents an ALT >= threshold_u_l (default 120 U/L, ~3x ULN)."""
     for match in _ALT_NUMERIC_RE.finditer(hepatic_text or ""):
@@ -253,7 +322,12 @@ def compute_unbound_from_total_um(
 ) -> tuple[float, float]:
     """Convert total concentration in `uM` + conservative `fu` -> `(total_nM, unbound_nM)`."""
     fu_val = _validate_fu(fu)
-    if isinstance(total_conc_um, bool) or total_conc_um < 0.0 or math.isnan(total_conc_um):
+    if (
+        isinstance(total_conc_um, bool)
+        or not isinstance(total_conc_um, (int, float))
+        or not math.isfinite(float(total_conc_um))
+        or float(total_conc_um) < 0.0
+    ):
         raise ValueError(f"total_conc_um must be finite and >= 0, got {total_conc_um!r}")
     total_nm = float(total_conc_um) * 1000.0
     return total_nm, total_nm * fu_val
@@ -270,22 +344,27 @@ def compute_cheng_prusoff_atp_shift(
     Default physiological bounds `[ATP] = 1.0–3.0 mM` (`1000–3000 uM`) and `Km = 20–50 uM`
     yield the canonical **`21.0x–151.0x`** shift range (e.g., `Kd = 3.4 nM` -> `71.4–513.4 nM`).
     """
-    if kd_nm <= 0.0 or math.isnan(kd_nm) or math.isinf(kd_nm):
+    if (
+        isinstance(kd_nm, bool)
+        or not isinstance(kd_nm, (int, float))
+        or not math.isfinite(float(kd_nm))
+        or float(kd_nm) <= 0.0
+    ):
         raise ValueError(f"kd_nm must be finite and > 0, got {kd_nm!r}")
     atp_lo, atp_hi = float(atp_mm_range[0]), float(atp_mm_range[1])
     km_lo, km_hi = float(km_um_range[0]), float(km_um_range[1])
-    if atp_lo <= 0 or atp_hi < atp_lo:
+    if not (math.isfinite(atp_lo) and math.isfinite(atp_hi)) or atp_lo <= 0 or atp_hi < atp_lo:
         raise ValueError(f"Invalid atp_mm_range={atp_mm_range!r}")
-    if km_lo <= 0 or km_hi < km_lo:
+    if not (math.isfinite(km_lo) and math.isfinite(km_hi)) or km_lo <= 0 or km_hi < km_lo:
         raise ValueError(f"Invalid km_um_range={km_um_range!r}")
 
     # Min shift uses lowest [ATP] and highest Km; max shift uses highest [ATP] and lowest Km
     shift_min = 1.0 + (atp_lo * 1000.0) / km_hi
     shift_max = 1.0 + (atp_hi * 1000.0) / km_lo
-    ic50_min = round(kd_nm * shift_min, 4)
-    ic50_max = round(kd_nm * shift_max, 4)
+    ic50_min = round(float(kd_nm) * shift_min, 4)
+    ic50_max = round(float(kd_nm) * shift_max, 4)
     return ChengPrusoffResult(
-        kd_nm=kd_nm,
+        kd_nm=float(kd_nm),
         atp_mm_range=(atp_lo, atp_hi),
         km_um_range=(km_lo, km_hi),
         shift_factor_range=(round(shift_min, 4), round(shift_max, 4)),
@@ -301,11 +380,23 @@ def compute_0atp_occupancy_upper_bound(
     intact_cell_potency_measured: bool = False,
 ) -> OccupancyEstimate:
     """Compute `Occ_0_ATP = C_u / (C_u + Kd)` with mandatory `'Cell-Free 0-ATP Upper Bound'` label."""
-    if c_u_nm < 0.0 or math.isnan(c_u_nm):
-        raise ValueError(f"c_u_nm must be >= 0, got {c_u_nm!r}")
-    if kd_nm <= 0.0 or math.isnan(kd_nm):
-        raise ValueError(f"kd_nm must be > 0, got {kd_nm!r}")
-    occ_pct = (c_u_nm / (c_u_nm + kd_nm)) * 100.0
+    if (
+        isinstance(c_u_nm, bool)
+        or not isinstance(c_u_nm, (int, float))
+        or not math.isfinite(float(c_u_nm))
+        or float(c_u_nm) < 0.0
+    ):
+        raise ValueError(f"c_u_nm must be finite and >= 0, got {c_u_nm!r}")
+    if (
+        isinstance(kd_nm, bool)
+        or not isinstance(kd_nm, (int, float))
+        or not math.isfinite(float(kd_nm))
+        or float(kd_nm) <= 0.0
+    ):
+        raise ValueError(f"kd_nm must be finite and > 0, got {kd_nm!r}")
+    c_u_f = float(c_u_nm)
+    kd_f = float(kd_nm)
+    occ_pct = (c_u_f / (c_u_f + kd_f)) * 100.0
     if intact_cell_potency_measured:
         caveat = (
             f"Binding occupancy ({format_half_up(occ_pct, 1)}%) represents a {CELL_FREE_0ATP_REQUIRED_LABEL}; "
@@ -317,8 +408,8 @@ def compute_0atp_occupancy_upper_bound(
             f"{CELL_FREE_0ATP_REQUIRED_LABEL}; intact-cell potency under 1-3 mM physiological ATP is unmeasured."
         )
     return OccupancyEstimate(
-        c_u_nm=c_u_nm,
-        kd_nm=kd_nm,
+        c_u_nm=c_u_f,
+        kd_nm=kd_f,
         occ_0atp_upper_bound_pct=round(occ_pct, 4),
         required_label=CELL_FREE_0ATP_REQUIRED_LABEL,
         caveat_number_one=caveat,
@@ -342,8 +433,17 @@ def compute_intra_platform_selectivity(
     off_target_assay_platform: str,
 ) -> IntraPlatformSelectivityResult:
     """Enforce strict intra-platform selectivity comparison (blocks cross-platform ratio mixing)."""
-    if target_potency_nm <= 0.0 or off_target_potency_nm <= 0.0:
-        raise ValueError("target_potency_nm and off_target_potency_nm must both be > 0")
+    if (
+        isinstance(target_potency_nm, bool)
+        or isinstance(off_target_potency_nm, bool)
+        or not isinstance(target_potency_nm, (int, float))
+        or not isinstance(off_target_potency_nm, (int, float))
+        or not math.isfinite(float(target_potency_nm))
+        or not math.isfinite(float(off_target_potency_nm))
+        or float(target_potency_nm) <= 0.0
+        or float(off_target_potency_nm) <= 0.0
+    ):
+        raise ValueError("target_potency_nm and off_target_potency_nm must both be finite and > 0")
     p1 = _normalize_platform_name(target_assay_platform)
     p2 = _normalize_platform_name(off_target_assay_platform)
     if not p1 or not p2:
@@ -355,9 +455,9 @@ def compute_intra_platform_selectivity(
         )
     return IntraPlatformSelectivityResult(
         assay_platform=target_assay_platform.strip(),
-        target_potency_nm=target_potency_nm,
-        off_target_potency_nm=off_target_potency_nm,
-        selectivity_ratio=round(off_target_potency_nm / target_potency_nm, 4),
+        target_potency_nm=float(target_potency_nm),
+        off_target_potency_nm=float(off_target_potency_nm),
+        selectivity_ratio=round(float(off_target_potency_nm) / float(target_potency_nm), 4),
     )
 
 
@@ -407,17 +507,21 @@ def check_patient_safety_collisions(
             hard.append(msg)
 
     # 2. Hepatic / LFT / Child-Pugh / additive hepatotoxicity collision (general across all hepatotoxic agents)
-    cand_hepatotoxic = is_hepatotoxic or any(
-        re.search(rf"\b{re.escape(agent)}\b", cand_low) for agent in _HEPATOTOXIC_AGENTS
-    )
-    has_child_pugh_c = bool(re.search(r"child[- ]pugh\s*(?:class\s*)?c\b", hepatic_low))
-    has_child_pugh_b = bool(re.search(r"child[- ]pugh\s*(?:class\s*)?b\b", hepatic_low))
-    has_active_alt_flare = bool(
-        re.search(
-            r"(?:active\s+transaminitis|ongoing\s+transaminitis|alt\s*>\s*3\s*x|"
-            r"alt\s*[>=]\s*(?:1[2-9]\d|[2-9]\d\d|\d{4,})|hy'?s\s+law|\bdili\b)",
-            hepatic_low,
-        )
+    cand_canonical_hepatotox: set[str] = set()
+    for agent in _HEPATOTOXIC_AGENTS:
+        if re.search(rf"\b{re.escape(agent)}\b", cand_low):
+            cand_canonical_hepatotox.add(agent)
+    for alias, canonical in _HEPATOTOXIC_AGENT_ALIASES.items():
+        if re.search(rf"\b{re.escape(alias)}\b", cand_low):
+            cand_canonical_hepatotox.add(canonical)
+    cand_hepatotoxic = is_hepatotoxic or bool(cand_canonical_hepatotox)
+
+    has_child_pugh_c = _has_unnegated_match(hepatic_low, r"child[- ]pugh\s*(?:class\s*)?c\b")
+    has_child_pugh_b = _has_unnegated_match(hepatic_low, r"child[- ]pugh\s*(?:class\s*)?b\b")
+    has_active_alt_flare = _has_unnegated_match(
+        hepatic_low,
+        r"(?:active\s+transaminitis|ongoing\s+transaminitis|alt\s*>\s*3\s*x|"
+        r"alt\s*[>=]\s*(?:1[2-9]\d|[2-9]\d\d|\d{4,})|hy'?s\s+law|\bdili\b)",
     )
     has_prior_alt_flare = bool(
         re.search(
@@ -429,13 +533,16 @@ def check_patient_safety_collisions(
 
     active_hepatotoxic_agents: list[str] = []
     for agent in sorted(_HEPATOTOXIC_AGENTS):
-        if re.search(rf"\b{re.escape(agent)}\b", active_low) and not re.search(rf"\b{re.escape(agent)}\b", cand_low):
+        if (
+            re.search(rf"\b{re.escape(agent)}\b", active_low)
+            and agent not in cand_canonical_hepatotox
+        ):
             active_hepatotoxic_agents.append(agent)
     for alias, canonical in _HEPATOTOXIC_AGENT_ALIASES.items():
         if (
             re.search(rf"\b{re.escape(alias)}\b", active_low)
             and canonical not in active_hepatotoxic_agents
-            and not re.search(rf"\b{re.escape(canonical)}\b", cand_low)
+            and canonical not in cand_canonical_hepatotox
         ):
             active_hepatotoxic_agents.append(canonical)
 
@@ -488,9 +595,13 @@ def check_patient_safety_collisions(
                 for tok in ("peptide vaccine", "personalized vaccine", "neoantigen vaccine", "cancer vaccine")
             )
         )
+        cand_name_low = candidate_name.strip().lower()
         direct_name_hit = (
-            len(candidate_name.strip()) >= 4
-            and re.search(rf"\b{re.escape(candidate_name.strip().lower())}\b", allergy_blob) is not None
+            len(cand_name_low) >= 2
+            and cand_name_low not in _SHORT_GENERIC_WORDS
+            and cand_name_low not in _ALLERGY_TOKEN_STOPWORDS
+            and not cand_name_low.isdigit()
+            and re.search(rf"\b{re.escape(cand_name_low)}\b", allergy_blob) is not None
         )
         shared_agent_tokens = _extract_distinctive_name_tokens(candidate_name) & _extract_distinctive_name_tokens(
             allergy_blob
@@ -527,7 +638,10 @@ def check_patient_safety_collisions(
     # 6. Platelet / bleeding risk check
     if increases_bleeding_risk and patient_safety.platelet_bleeding_risk_note:
         note_low = patient_safety.platelet_bleeding_risk_note.lower()
-        if any(tok in note_low for tok in ("thrombocytopenia", "hemorrhage", "bleed", "anticoag", "< 50", "<50")):
+        if _has_unnegated_match(
+            note_low,
+            r"(?:thrombocytopenia|hemorrhage|bleed\w*|anticoag\w*|<\s*50\b)",
+        ):
             hard.append(
                 f"BLEEDING_PLATELET_COLLISION: Candidate '{candidate_name}' elevates bleeding risk "
                 f"({patient_safety.platelet_bleeding_risk_note})."
@@ -616,8 +730,28 @@ def evaluate_small_molecule_gate(
       - Emits `PK_UNBOUND_OVERCLAIM` or `CNS_EFFLUX_MISS` to `MistakeLedger` on Gate 3 failure!
     """
     fu_val = _validate_fu(fu_primary)
-    if potency_nm <= 0.0 or math.isnan(potency_nm):
+    if (
+        isinstance(potency_nm, bool)
+        or not isinstance(potency_nm, (int, float))
+        or not math.isfinite(float(potency_nm))
+        or float(potency_nm) <= 0.0
+    ):
         raise ValueError(f"potency_nm must be finite and > 0, got {potency_nm!r}")
+    potency_val = float(potency_nm)
+
+    for opt_name, opt_val in (
+        ("cavg_u_nm", cavg_u_nm),
+        ("active_metabolite_ratio", active_metabolite_ratio),
+        ("cns_kpuu_brain", cns_kpuu_brain),
+        ("csf_unbound_nm", csf_unbound_nm),
+        ("efflux_ratio", efflux_ratio),
+    ):
+        if opt_val is not None and (
+            isinstance(opt_val, bool)
+            or not isinstance(opt_val, (int, float))
+            or not math.isfinite(float(opt_val))
+        ):
+            raise ValueError(f"{opt_name} must be finite when provided, got {opt_val!r}")
 
     if cmax_total_ng_ml is not None and mw_g_mol is not None:
         _, cmax_u_nm = compute_unbound_concentration_nm(cmax_total_ng_ml, mw_g_mol, fu_val)
@@ -626,29 +760,30 @@ def evaluate_small_molecule_gate(
     else:
         raise ValueError("Must supply either (cmax_total_ng_ml and mw_g_mol) or cmax_total_um")
 
-    ratio = cmax_u_nm / float(potency_nm)
+    ratio = cmax_u_nm / potency_val
 
     occ_0atp: Optional[float] = None
     cp_range: Optional[tuple[float, float]] = None
     if is_atp_competitive_cell_free:
         cp = compute_cheng_prusoff_atp_shift(
-            potency_nm,
+            potency_val,
             atp_mm_range=atp_mm_range,
             km_um_range=km_um_range,
         )
         cp_range = cp.ic50_app_range_nm
-        occ = compute_0atp_occupancy_upper_bound(cmax_u_nm, potency_nm)
+        occ = compute_0atp_occupancy_upper_bound(cmax_u_nm, potency_val)
         occ_0atp = occ.occ_0atp_upper_bound_pct
 
     efflux_list = list(dict.fromkeys(efflux_flags))
     if efflux_ratio is not None and efflux_ratio >= 2.0 and not efflux_list:
         efflux_list.append(f"EFFLUX_RATIO_{efflux_ratio:.2f}")
 
+    merged_safety_kwargs = dict(safety_kwargs or {})
+    merged_safety_kwargs.setdefault("active_medications", active_medications)
     safety_report = check_patient_safety_collisions(
         candidate_name,
         patient_safety,
-        active_medications=active_medications,
-        **dict(safety_kwargs or {}),
+        **merged_safety_kwargs,
     )
     artifact_flags = list(public_screen_artifact_flags)
     faers_list = [dict(x) for x in faers_audited_pts]
@@ -756,17 +891,20 @@ def evaluate_small_molecule_gate(
     else:
         verdict = "PASS"
 
+    cmax_u_stored = round(cmax_u_nm, 4) if (cmax_u_nm == 0.0 or cmax_u_nm >= 1.0) else float(f"{cmax_u_nm:.6g}")
+    ratio_stored = round(ratio, 6) if (ratio == 0.0 or ratio >= 0.01) else float(f"{ratio:.6g}")
+
     return PharmacologyGateResult(
         candidate_name=candidate_name,
         modality="small_molecule",
         mw_g_mol=mw_g_mol,
         fu_primary=fu_val,
         fu_source_ref=fu_source_ref,
-        cmax_u_nm=round(cmax_u_nm, 4),
+        cmax_u_nm=cmax_u_stored,
         cavg_u_nm=cavg_u_nm,
-        potency_nm=potency_nm,
+        potency_nm=potency_val,
         assay_platform=assay_platform,
-        cmax_u_to_potency_ratio=round(ratio, 6),
+        cmax_u_to_potency_ratio=ratio_stored,
         active_metabolite_mediated=active_metabolite_mediated,
         active_metabolite_ratio=active_metabolite_ratio,
         occ_0atp_upper_bound_pct=occ_0atp,
@@ -804,22 +942,42 @@ def evaluate_biologic_mab_adc_gate(
     expr_ok = bool(target_expression_verified)
     collisions: list[str] = []
 
-    if tumor_target_tpm is not None and tumor_target_tpm < min_target_tpm:
-        expr_ok = False
-        collisions.append(
-            f"SILENT_TARGET_EXPRESSION: Tumor target TPM {tumor_target_tpm:.2f} < minimum {min_target_tpm:.2f} TPM."
-        )
+    if tumor_target_tpm is not None:
+        if (
+            isinstance(tumor_target_tpm, bool)
+            or not isinstance(tumor_target_tpm, (int, float))
+            or not math.isfinite(float(tumor_target_tpm))
+        ):
+            expr_ok = False
+            collisions.append(
+                f"SILENT_TARGET_EXPRESSION: Non-finite tumor target TPM ({tumor_target_tpm!r}); fail-closed."
+            )
+        elif float(tumor_target_tpm) < min_target_tpm:
+            expr_ok = False
+            collisions.append(
+                f"SILENT_TARGET_EXPRESSION: Tumor target TPM {float(tumor_target_tpm):.2f} < minimum {min_target_tpm:.2f} TPM."
+            )
 
-    if gtex_normal_brain_tpm is not None and gtex_normal_brain_tpm > max_safe_normal_brain_tpm:
-        collisions.append(
-            f"GTEX_NORMAL_BRAIN_EXPRESSION_RISK: Normal brain TPM {gtex_normal_brain_tpm:.2f} > {max_safe_normal_brain_tpm:.2f} TPM."
-        )
+    if gtex_normal_brain_tpm is not None:
+        if (
+            isinstance(gtex_normal_brain_tpm, bool)
+            or not isinstance(gtex_normal_brain_tpm, (int, float))
+            or not math.isfinite(float(gtex_normal_brain_tpm))
+        ):
+            collisions.append(
+                f"GTEX_NORMAL_BRAIN_EXPRESSION_RISK: Non-finite normal brain TPM ({gtex_normal_brain_tpm!r}); requires verification."
+            )
+        elif float(gtex_normal_brain_tpm) > max_safe_normal_brain_tpm:
+            collisions.append(
+                f"GTEX_NORMAL_BRAIN_EXPRESSION_RISK: Normal brain TPM {float(gtex_normal_brain_tpm):.2f} > {max_safe_normal_brain_tpm:.2f} TPM."
+            )
 
+    merged_safety_kwargs = dict(safety_kwargs or {})
+    merged_safety_kwargs.setdefault("active_medications", active_medications)
     safety_report = check_patient_safety_collisions(
         candidate_name,
         patient_safety,
-        active_medications=active_medications,
-        **dict(safety_kwargs or {}),
+        **merged_safety_kwargs,
     )
     all_collisions = [*collisions, *safety_report.all_collisions]
     artifact_flags = list(public_screen_artifact_flags)
@@ -926,12 +1084,13 @@ def evaluate_vaccine_or_cell_therapy_gate(
     zero_inference_ae_compliant: bool = True,
 ) -> PharmacologyGateResult:
     """Stage 5A gate for personalized vaccines and cell therapies (`vaccine` / `cell_therapy`)."""
+    merged_safety_kwargs = dict(safety_kwargs or {})
+    merged_safety_kwargs.setdefault("active_medications", active_medications)
+    merged_safety_kwargs.setdefault("is_peptide_vaccine_related", modality == "vaccine")
     safety_report = check_patient_safety_collisions(
         candidate_name,
         patient_safety,
-        active_medications=active_medications,
-        is_peptide_vaccine_related=(modality == "vaccine"),
-        **dict(safety_kwargs or {}),
+        **merged_safety_kwargs,
     )
     artifact_flags = list(public_screen_artifact_flags)
     if artifact_flags or not zero_inference_ae_compliant:

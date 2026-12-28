@@ -11,6 +11,7 @@ emitting `URGENT_CLINICAL_TRIAGE_ALERT` records.
 from __future__ import annotations
 
 from datetime import date
+import math
 from pathlib import Path
 import re
 from typing import Any, Literal, Mapping, Optional, Sequence
@@ -22,6 +23,7 @@ from patient_harness.ingest.lab_normalizer import (
     NormalizedLabBundle,
     NormalizedLabSeries,
     normalize_unit_and_value,
+    parse_lab_date,
 )
 from patient_harness.schemas.contracts import (
     ClinicalFindingRecord,
@@ -56,6 +58,63 @@ DEFAULT_REFERENCE_BOUNDS: dict[str, tuple[Optional[float], Optional[float]]] = {
     "Sodium": (135.0, 145.0),
     "Calcium": (8.5, 10.5),
 }
+
+_DEFAULT_REFERENCE_UNITS: dict[str, str] = {
+    "ALT": "U/L",
+    "AST": "U/L",
+    "ALP": "U/L",
+    "Total_Bilirubin": "mg/dL",
+    "Albumin": "g/dL",
+    "Total_Protein": "g/dL",
+    "Globulin": "g/dL",
+    "AG_Ratio": "ratio",
+    "Hemoglobin": "g/dL",
+    "WBC": "K/uL",
+    "ANC": "/uL",
+    "Platelets": "/uL",
+    "Creatinine": "mg/dL",
+    "Potassium": "mmol/L",
+    "Sodium": "mmol/L",
+    "Calcium": "mg/dL",
+}
+
+_REF_BOUNDS_NAME_ALIASES: dict[str, str] = {
+    "a/g ratio": "AG_Ratio",
+    "a/g_ratio": "AG_Ratio",
+    "ag ratio": "AG_Ratio",
+    "ag_ratio": "AG_Ratio",
+    "absolute neutrophils": "ANC",
+    "absolute_neutrophils": "ANC",
+    "anc": "ANC",
+    "total bilirubin": "Total_Bilirubin",
+    "total_bilirubin": "Total_Bilirubin",
+    "total protein": "Total_Protein",
+    "total_protein": "Total_Protein",
+}
+
+_G_PER_L_TO_DL_ANALYTES: frozenset[str] = frozenset(
+    {"Hemoglobin", "Albumin", "Globulin", "Total Protein", "Total_Protein"}
+)
+
+_THOUSAND_COUNT_UNITS: frozenset[str] = frozenset(
+    {
+        "k/ul",
+        "10*3/ul",
+        "10^3/ul",
+        "x10^3/ul",
+        "x10*3/ul",
+        "x10e3/ul",
+        "10e3/ul",
+        "10^9/l",
+        "10*9/l",
+        "x10^9/l",
+        "x10*9/l",
+        "x10e9/l",
+        "thousand/ul",
+        "thou/ul",
+        "k/mm3",
+    }
+)
 
 DEFAULT_BCP_BCG_CONFIG: dict[str, Any] = {
     "window_days": 14,
@@ -352,6 +411,21 @@ _NEGATION_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NEGATION_RESET_PIVOT_RE = re.compile(
+    r"(?:\b(?:but|however|although|though|yet|except|whereas)\b|"
+    r",\s*(?:new|acute|worsening|progressive|developing|increasing|interval|"
+    r"with|now|there\s+(?:is|are)|findings?\s+of|concerning\s+for)\b|"
+    r"\b(?:now\s+)?(?:shows?|showing|demonstrat(?:es?|ing)|reveals?|revealing|"
+    r"consistent\s+with|concerning\s+for)\b)",
+    re.IGNORECASE,
+)
+
+_UNRELATED_NEGATION_QUALIFIER_RE = re.compile(
+    r"\b(?:no|without)\s+(?:prior|previous|comparison|contrast|iv|intravenous|"
+    r"available|recent|known|history|other|significant\s+change|interval\s+change)\b",
+    re.IGNORECASE,
+)
+
 
 def _default_config_path() -> Optional[Path]:
     candidate = Path(__file__).resolve().parents[3] / "config" / "oncology_multiomic.yaml"
@@ -376,22 +450,38 @@ def load_forensics_config(
             if isinstance(raw_rf, dict):
                 if "anc_critical_low_per_ul" in raw_rf:
                     rf_cfg["anc_critical_low_per_ul"] = float(raw_rf["anc_critical_low_per_ul"])
+                if "platelets_critical_low_per_ul" in raw_rf:
+                    rf_cfg["platelets_critical_low_per_ul"] = float(raw_rf["platelets_critical_low_per_ul"])
                 if "hemoglobin_critical_low_g_dl" in raw_rf:
                     rf_cfg["hemoglobin_critical_low_g_dl"] = float(raw_rf["hemoglobin_critical_low_g_dl"])
                 if "potassium_critical_high_mmol_l" in raw_rf:
                     rf_cfg["potassium_critical_high_mmol_l"] = float(raw_rf["potassium_critical_high_mmol_l"])
+                if "potassium_critical_low_mmol_l" in raw_rf:
+                    rf_cfg["potassium_critical_low_mmol_l"] = float(raw_rf["potassium_critical_low_mmol_l"])
                 if "sodium_critical_low_mmol_l" in raw_rf:
                     rf_cfg["sodium_critical_low_mmol_l"] = float(raw_rf["sodium_critical_low_mmol_l"])
                 if "sodium_critical_high_mmol_l" in raw_rf:
                     rf_cfg["sodium_critical_high_mmol_l"] = float(raw_rf["sodium_critical_high_mmol_l"])
                 if "calcium_critical_high_mg_dl" in raw_rf:
                     rf_cfg["calcium_critical_high_mg_dl"] = float(raw_rf["calcium_critical_high_mg_dl"])
+                if "severe_transaminitis_uln_multiplier" in raw_rf:
+                    rf_cfg["severe_transaminitis_uln_multiplier"] = float(
+                        raw_rf["severe_transaminitis_uln_multiplier"]
+                    )
+                if "ast_uln_u_l" in raw_rf:
+                    rf_cfg["ast_uln_u_l"] = float(raw_rf["ast_uln_u_l"])
+                if "alt_uln_u_l" in raw_rf:
+                    rf_cfg["alt_uln_u_l"] = float(raw_rf["alt_uln_u_l"])
+                if "hys_law_window_days" in raw_rf:
+                    rf_cfg["hys_law_window_days"] = int(raw_rf["hys_law_window_days"])
                 if isinstance(raw_rf.get("hys_law"), dict):
                     hl = raw_rf["hys_law"]
                     if "alt_uln_multiplier" in hl:
                         rf_cfg["hys_law_alt_uln_multiplier"] = float(hl["alt_uln_multiplier"])
                     if "default_alt_uln_u_l" in hl:
                         rf_cfg["alt_uln_u_l"] = float(hl["default_alt_uln_u_l"])
+                    if "default_ast_uln_u_l" in hl:
+                        rf_cfg["ast_uln_u_l"] = float(hl["default_ast_uln_u_l"])
                     if "total_bilirubin_uln_multiplier" in hl:
                         rf_cfg["hys_law_tbil_uln_multiplier"] = float(hl["total_bilirubin_uln_multiplier"])
                     if "default_tbil_uln_mg_dl" in hl:
@@ -400,6 +490,8 @@ def load_forensics_config(
                         rf_cfg["hys_law_alp_uln_max_multiplier"] = float(hl["alp_uln_max_multiplier"])
                     if "default_alp_uln_u_l" in hl:
                         rf_cfg["hys_law_alp_uln_u_l"] = float(hl["default_alp_uln_u_l"])
+                    if "window_days" in hl:
+                        rf_cfg["hys_law_window_days"] = int(hl["window_days"])
                 if isinstance(raw_rf.get("radiology_emergent_keywords"), list):
                     existing = list(rf_cfg["radiology_emergent_keywords"])
                     for kw in raw_rf["radiology_emergent_keywords"]:
@@ -479,12 +571,70 @@ def _coerce_optional_float(value: Any) -> Optional[float]:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
     try:
         s = str(value).strip()
-        return float(s) if s else None
+        if not s:
+            return None
+        fval = float(s)
+        return fval if math.isfinite(fval) else None
     except (TypeError, ValueError):
         return None
+
+
+def _resolve_ref_bounds_key(
+    canonical_name: str,
+    ref_bounds: Mapping[str, tuple[Optional[float], Optional[float]]],
+) -> tuple[Optional[str], Optional[tuple[Optional[float], Optional[float]]]]:
+    if canonical_name in ref_bounds:
+        return canonical_name, ref_bounds[canonical_name]
+    underscored = canonical_name.replace(" ", "_")
+    if underscored in ref_bounds:
+        return underscored, ref_bounds[underscored]
+    aliased = _REF_BOUNDS_NAME_ALIASES.get(canonical_name.strip().lower())
+    if aliased and aliased in ref_bounds:
+        return aliased, ref_bounds[aliased]
+    return None, None
+
+
+def _normalize_value_to_unit(
+    canonical_name: str,
+    value_num: Optional[float],
+    raw_unit: Optional[str],
+    target_unit: str,
+) -> Optional[float]:
+    """Convert a finite numeric lab value into `target_unit` handling SI Calcium/Bilirubin/x10^3 counts."""
+    if value_num is None or isinstance(value_num, bool) or not math.isfinite(float(value_num)):
+        return None
+    val = float(value_num)
+    unit_in = (raw_unit or "").strip()
+    if not unit_in or not target_unit:
+        return val
+    u_low = unit_in.lower().replace("μ", "u").replace("µ", "u").replace(" ", "")
+    t_low = target_unit.lower().replace("μ", "u").replace("µ", "u").replace(" ", "")
+    if u_low == t_low:
+        return val
+
+    # SI Calcium mmol/L -> mg/dL (* 4.008) and mEq/L -> mg/dL (* 2.004)
+    if canonical_name == "Calcium" and t_low == "mg/dl":
+        if u_low in {"mmol/l", "mmol/liter"}:
+            return round(val * 4.008, 4)
+        if u_low in {"meq/l"}:
+            return round(val * 2.004, 4)
+
+    # Cell count variants including x10^3/uL and x10^9/L
+    if t_low == "/ul" and u_low in _THOUSAND_COUNT_UNITS:
+        return round(val * 1000.0, 4)
+    if t_low == "k/ul" and u_low in {"/ul", "cells/ul", "/mm3", "1/ul", "10^6/l"}:
+        return round(val / 1000.0, 4)
+    if t_low == "k/ul" and u_low in _THOUSAND_COUNT_UNITS:
+        return val
+
+    converted, _ = normalize_unit_and_value(canonical_name, val, unit_in, target_unit)
+    if converted is None or not math.isfinite(float(converted)):
+        return None
+    return float(converted)
 
 
 def _lookup_draw_ref_bounds(
@@ -551,12 +701,14 @@ def _is_draw_normal(
     """
     if isinstance(draw, Mapping):
         raw_flag = draw.get("abnormal_flag") if draw.get("abnormal_flag") is not None else draw.get("flag")
-        val_num = _coerce_optional_float(
-            draw.get("value_num") if draw.get("value_num") is not None else draw.get("number")
-        )
+        raw_val = draw.get("value_num") if draw.get("value_num") is not None else draw.get("number")
+        val_num = _coerce_optional_float(raw_val)
+        raw_unit = str(draw.get("unit") or draw.get("unit_canonical") or "").strip()
     else:
         raw_flag = draw.abnormal_flag
-        val_num = draw.value_num
+        raw_val = draw.value_num
+        val_num = _coerce_optional_float(raw_val)
+        raw_unit = str(draw.unit_canonical or "").strip()
 
     if raw_flag is not None:
         flag_up = str(raw_flag).strip().upper()
@@ -564,6 +716,11 @@ def _is_draw_normal(
             return False
         if flag_up in _NORMAL_FLAGS:
             return True
+
+    if raw_val is not None and val_num is None:
+        # Non-finite numeric values (NaN/Inf) are never normal
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+            return False
 
     if val_num is None:
         return True
@@ -582,13 +739,21 @@ def _is_draw_normal(
         return True
 
     # Fallback to global reference bounds ONLY when BOTH chart flag and per-draw bounds are absent
-    bounds = ref_bounds.get(canonical_name) or ref_bounds.get(canonical_name.replace(" ", "_"))
-    if bounds is None:
+    bounds_key, bounds = _resolve_ref_bounds_key(canonical_name, ref_bounds)
+    if bounds is None or bounds_key is None:
         return True
+
+    cmp_val = val_num
+    target_unit = _DEFAULT_REFERENCE_UNITS.get(bounds_key)
+    if target_unit and raw_unit:
+        norm_val = _normalize_value_to_unit(bounds_key, val_num, raw_unit, target_unit)
+        if norm_val is not None:
+            cmp_val = norm_val
+
     def_lo, def_hi = bounds
-    if def_lo is not None and val_num < def_lo:
+    if def_lo is not None and cmp_val < def_lo:
         return False
-    if def_hi is not None and val_num > def_hi:
+    if def_hi is not None and cmp_val > def_hi:
         return False
     return True
 
@@ -620,8 +785,10 @@ def compute_window_stats(
     ref_bounds: Mapping[str, tuple[Optional[float], Optional[float]]] = DEFAULT_REFERENCE_BOUNDS,
     draw_ref_bounds: Optional[Mapping[Any, tuple[Optional[float], Optional[float]]]] = None,
 ) -> Optional[LabWindowStats]:
-    """Compute exact `LabWindowStats` over all numeric draws in a date window."""
-    numeric_draws = [d for d in draws if d.value_num is not None]
+    """Compute exact `LabWindowStats` over all finite numeric draws in a date window."""
+    numeric_draws = [
+        d for d in draws if d.value_num is not None and math.isfinite(float(d.value_num))
+    ]
     if not numeric_draws:
         return None
     numeric_draws.sort(key=lambda d: d.draw_date)
@@ -799,7 +966,9 @@ def audit_medications_against_lab_peaks(
             audit = lab_audits.get(lab_name)
             if audit is None:
                 continue
-            numeric_draws = [d for d in audit.all_draws if d.value_num is not None]
+            numeric_draws = [
+                d for d in audit.all_draws if d.value_num is not None and math.isfinite(float(d.value_num))
+            ]
             if not numeric_draws:
                 continue
 
@@ -862,10 +1031,13 @@ def audit_medications_against_lab_peaks(
                 discrepancies.append(
                     f"Hold date {matched_hold.isoformat()} precedes start date {med.start_date.isoformat()}"
                 )
-            if matched_restart is not None and matched_hold is not None and matched_restart < matched_hold:
-                discrepancies.append(
-                    f"Restart date {matched_restart.isoformat()} precedes hold date {matched_hold.isoformat()}"
-                )
+            if med.restart_dates and med.hold_dates:
+                earliest_hold = min(med.hold_dates)
+                for rd in sorted(med.restart_dates):
+                    if rd < earliest_hold:
+                        discrepancies.append(
+                            f"Restart date {rd.isoformat()} precedes hold date {earliest_hold.isoformat()}"
+                        )
 
             # Record peak audit whenever there is a hold/restart to verify OR a clinically elevated peak (>=2x ULN)
             if med.hold_dates or med.restart_dates or (uln is not None and peak_val >= 2.0 * uln):
@@ -889,11 +1061,17 @@ def audit_medications_against_lab_peaks(
     return peak_audits
 
 
-def _normalize_albumin_g_dl(draw: LabDraw) -> Optional[float]:
-    if draw.value_num is None:
+def _normalize_protein_g_dl(draw: LabDraw, lab_name: str) -> Optional[float]:
+    if draw.value_num is None or not math.isfinite(float(draw.value_num)):
         return None
-    val, _ = normalize_unit_and_value("Albumin", draw.value_num, draw.unit_canonical, "g/dL")
-    return val
+    val, _ = normalize_unit_and_value(lab_name, float(draw.value_num), draw.unit_canonical, "g/dL")
+    if val is None or not math.isfinite(float(val)):
+        return None
+    return float(val)
+
+
+def _normalize_albumin_g_dl(draw: LabDraw) -> Optional[float]:
+    return _normalize_protein_g_dl(draw, "Albumin")
 
 
 def detect_analytical_lab_offsets(
@@ -966,15 +1144,15 @@ def detect_analytical_lab_offsets(
         }
     )
 
-    # Cross-check paired inverse Globulin swing
+    # Cross-check paired inverse Globulin swing (normalizing g/L -> g/dL cleanly)
     max_glob_inv_delta: Optional[float] = None
     glob_audit = lab_audits.get("Globulin")
     if glob_audit is not None:
-        glob_by_date_lab = {
-            (d.draw_date, (d.performing_lab or "").strip().lower()): float(d.value_num)
-            for d in glob_audit.all_draws
-            if d.value_num is not None
-        }
+        glob_by_date_lab: dict[tuple[date, str], float] = {}
+        for d in glob_audit.all_draws:
+            g_val = _normalize_protein_g_dl(d, "Globulin")
+            if g_val is not None:
+                glob_by_date_lab[(d.draw_date, (d.performing_lab or "").strip().lower())] = g_val
         for d1, v1, d2, v2, _ in cross_pairs:
             g1 = glob_by_date_lab.get((d1.draw_date, (d1.performing_lab or "").strip().lower()))
             g2 = glob_by_date_lab.get((d2.draw_date, (d2.performing_lab or "").strip().lower()))
@@ -988,12 +1166,14 @@ def detect_analytical_lab_offsets(
 
     # Cross-check low A/G ratio during evidence dates
     min_ag_ratio: Optional[float] = None
-    ag_audit = lab_audits.get("AG_Ratio")
+    ag_audit = lab_audits.get("AG_Ratio") or lab_audits.get("A/G Ratio")
     if ag_audit is not None:
         ag_vals = [
             float(d.value_num)
             for d in ag_audit.all_draws
-            if d.value_num is not None and d.draw_date in set(evidence_dates)
+            if d.value_num is not None
+            and math.isfinite(float(d.value_num))
+            and d.draw_date in set(evidence_dates)
         ]
         if ag_vals:
             candidate_min = min(ag_vals)
@@ -1013,15 +1193,18 @@ def detect_analytical_lab_offsets(
         f"{glob_note}{ag_note}. Suppress spurious myeloma/SPEP workup until confirmed on same assay methodology."
     )
 
-    # Mark affected LabSeriesAudit models cleanly
+    # Mark affected LabSeriesAudit models cleanly (avoid duplicate flags on repeat calls)
     alb_audit.suspected_analytical_lab_offset = True
-    alb_audit.analytical_offset_flags.append(rationale)
+    if rationale not in alb_audit.analytical_offset_flags:
+        alb_audit.analytical_offset_flags.append(rationale)
     if glob_audit is not None and max_glob_inv_delta is not None:
         glob_audit.suspected_analytical_lab_offset = True
-        glob_audit.analytical_offset_flags.append(rationale)
+        if rationale not in glob_audit.analytical_offset_flags:
+            glob_audit.analytical_offset_flags.append(rationale)
     if ag_audit is not None and min_ag_ratio is not None:
         ag_audit.suspected_analytical_lab_offset = True
-        ag_audit.analytical_offset_flags.append(rationale)
+        if rationale not in ag_audit.analytical_offset_flags:
+            ag_audit.analytical_offset_flags.append(rationale)
 
     return [
         AnalyticalOffsetFinding(
@@ -1042,20 +1225,26 @@ def detect_analytical_lab_offsets(
 
 def _normalize_count_per_ul(draw: LabDraw, lab_name: str) -> Optional[float]:
     """Convert cell count (`Platelets` or `ANC`) cleanly to `/uL` regardless of `K/uL` vs `/uL`."""
-    if draw.value_num is None:
+    if draw.value_num is None or not math.isfinite(float(draw.value_num)):
         return None
     u_low = (draw.unit_canonical or "").strip().lower().replace("μ", "u").replace("µ", "u").replace(" ", "")
-    if u_low in {"k/ul", "10*3/ul", "10^3/ul", "x10e3/ul", "10^9/l", "10*9/l", "thousand/ul"}:
+    if u_low in _THOUSAND_COUNT_UNITS:
         return float(draw.value_num) * 1000.0
-    if u_low in {"/ul", "cells/ul", "/mm3", ""}:
-        # Heuristic safety: if unit is missing and ANC <= 15 or Platelets <= 1000, treat carefully only if unit explicit
+    if u_low in {"/ul", "cells/ul", "/mm3", "1/ul", "10^6/l", ""}:
         return float(draw.value_num)
-    converted, _ = normalize_unit_and_value(lab_name, draw.value_num, draw.unit_canonical, "/uL")
-    return converted
+    converted, _ = normalize_unit_and_value(lab_name, float(draw.value_num), draw.unit_canonical, "/uL")
+    if converted is None or not math.isfinite(float(converted)):
+        return None
+    return float(converted)
 
 
 def _keyword_is_negated(text: str, match_start: int) -> bool:
-    """Return True if a matched radiology keyword is negated within the same local clause."""
+    """Return True if a matched radiology keyword is negated within the same local clause.
+
+    Resets negation scope on contrastive or new-finding pivots (e.g. ``but``, ``however``,
+    ``, new``, ``, acute``, ``shows``) and on unrelated non-finding comma-separated prefixes
+    such as ``"No prior scans available, ..."`` or ``"No contrast administered, ..."``.
+    """
     clause_start = max(
         text.rfind(".", 0, match_start),
         text.rfind(";", 0, match_start),
@@ -1064,6 +1253,26 @@ def _keyword_is_negated(text: str, match_start: int) -> bool:
     prefix = text[clause_start + 1 : match_start]
     # Limit negation scope to local phrase (~80 chars)
     local_prefix = prefix[-80:]
+
+    # Reset negation scope after the last contrastive/new-finding pivot inside local_prefix
+    last_pivot = None
+    for pm in _NEGATION_RESET_PIVOT_RE.finditer(local_prefix):
+        last_pivot = pm
+    if last_pivot is not None:
+        local_prefix = local_prefix[last_pivot.end() :]
+
+    # If a comma separates an unrelated non-finding negation (e.g., "No prior scans, ..."),
+    # only evaluate negation after that comma.
+    if "," in local_prefix:
+        comma_parts = local_prefix.split(",")
+        kept_parts: list[str] = []
+        for idx, part in enumerate(comma_parts):
+            if idx < len(comma_parts) - 1 and _UNRELATED_NEGATION_QUALIFIER_RE.search(part):
+                kept_parts = []
+            else:
+                kept_parts.append(part)
+        local_prefix = ",".join(kept_parts)
+
     return bool(_NEGATION_PREFIX_RE.search(local_prefix))
 
 
@@ -1101,18 +1310,19 @@ def run_acute_red_flag_triage(
     # 1. Severe transaminitis (ALT/AST >= 5x ULN)
     for enzyme, uln in (("ALT", alt_uln), ("AST", ast_uln)):
         audit = lab_audits.get(enzyme)
-        if audit is None:
+        if audit is None or uln <= 0.0:
             continue
         thresh = severe_mult * uln
         for d in audit.all_draws:
-            if d.value_num is not None and d.value_num >= thresh:
+            val_u_l = _normalize_value_to_unit(enzyme, d.value_num, d.unit_canonical, "U/L")
+            if val_u_l is not None and val_u_l >= thresh:
                 alerts.append(
                     UrgentClinicalTriageAlert(
                         category="SEVERE_TRANSAMINITIS",
                         severity="EMERGENT",
                         event_date=d.draw_date,
                         metric_or_keyword=enzyme,
-                        observed_value=f"{d.value_num:g} {d.unit_canonical} ({d.value_num / uln:.1f}x ULN)",
+                        observed_value=f"{val_u_l:g} {d.unit_canonical or 'U/L'} ({val_u_l / uln:.1f}x ULN)",
                         threshold_rule=f"{enzyme} >= {severe_mult:g}x ULN ({thresh:g} U/L)",
                         recommended_escalation=(
                             "Immediate treating-oncologist review for Grade >=3 transaminitis "
@@ -1123,40 +1333,44 @@ def run_acute_red_flag_triage(
                 )
 
     # 2. Hy's Law (ALT or AST >= 3x ULN + Total Bilirubin >= 2x ULN within <=7 days)
-    tbil_audit = lab_audits.get("Total_Bilirubin")
+    tbil_audit = lab_audits.get("Total_Bilirubin") or lab_audits.get("Total Bilirubin")
     if tbil_audit is not None:
-        tbil_draws = [
-            d
-            for d in tbil_audit.all_draws
-            if d.value_num is not None and d.value_num >= tbil_mult * tbil_uln
-        ]
+        tbil_draws: list[tuple[LabDraw, float]] = []
+        for d in tbil_audit.all_draws:
+            tbil_mg_dl = _normalize_value_to_unit("Total_Bilirubin", d.value_num, d.unit_canonical, "mg/dL")
+            if tbil_mg_dl is not None and tbil_mg_dl >= tbil_mult * tbil_uln:
+                tbil_draws.append((d, tbil_mg_dl))
         alp_audit = lab_audits.get("ALP")
         hys_seen_dates: set[date] = set()
-        for tbil_d in tbil_draws:
+        for tbil_d, tbil_mg_dl in tbil_draws:
             for enzyme, uln in (("ALT", alt_uln), ("AST", ast_uln)):
                 enz_audit = lab_audits.get(enzyme)
-                if enz_audit is None:
+                if enz_audit is None or uln <= 0.0:
                     continue
-                matching_enz = [
-                    ed
-                    for ed in enz_audit.all_draws
-                    if ed.value_num is not None
-                    and ed.value_num >= hys_alt_mult * uln
-                    and abs((ed.draw_date - tbil_d.draw_date).days) <= hys_window
-                ]
+                matching_enz: list[tuple[LabDraw, float]] = []
+                for ed in enz_audit.all_draws:
+                    enz_u_l = _normalize_value_to_unit(enzyme, ed.value_num, ed.unit_canonical, "U/L")
+                    if (
+                        enz_u_l is not None
+                        and enz_u_l >= hys_alt_mult * uln
+                        and abs((ed.draw_date - tbil_d.draw_date).days) <= hys_window
+                    ):
+                        matching_enz.append((ed, enz_u_l))
                 if matching_enz and tbil_d.draw_date not in hys_seen_dates:
-                    peak_enz = max(matching_enz, key=lambda x: float(x.value_num or 0.0))
-                    # Note ALP context if available
+                    peak_enz, peak_enz_val = max(matching_enz, key=lambda x: x[1])
+                    # Note ALP context if available (closest draw to tbil_d)
                     alp_note = ""
                     if alp_audit is not None:
                         near_alp = [
-                            ad
+                            (ad, _normalize_value_to_unit("ALP", ad.value_num, ad.unit_canonical, "U/L"))
                             for ad in alp_audit.all_draws
                             if ad.value_num is not None
                             and abs((ad.draw_date - tbil_d.draw_date).days) <= hys_window
                         ]
+                        near_alp = [(ad, av) for ad, av in near_alp if av is not None]
                         if near_alp:
-                            alp_v = float(near_alp[0].value_num or 0.0)
+                            near_alp.sort(key=lambda pair: abs((pair[0].draw_date - tbil_d.draw_date).days))
+                            alp_v = float(near_alp[0][1])
                             if alp_v < alp_max_mult * alp_uln:
                                 alp_note = f", ALP {alp_v:g} (<{alp_max_mult:g}x ULN hepatocellular)"
                             else:
@@ -1169,8 +1383,8 @@ def run_acute_red_flag_triage(
                             event_date=tbil_d.draw_date,
                             metric_or_keyword=f"Hy's Law ({enzyme} + Total_Bilirubin)",
                             observed_value=(
-                                f"{enzyme} {peak_enz.value_num:g} U/L + "
-                                f"TBIL {tbil_d.value_num:g} {tbil_d.unit_canonical}{alp_note}"
+                                f"{enzyme} {peak_enz_val:g} U/L + "
+                                f"TBIL {tbil_mg_dl:g} mg/dL{alp_note}"
                             ),
                             threshold_rule=(
                                 f"{enzyme} >= {hys_alt_mult:g}x ULN ({hys_alt_mult * uln:g} U/L) AND "
@@ -1189,29 +1403,30 @@ def run_acute_red_flag_triage(
         k_hi = float(cfg["potassium_critical_high_mmol_l"])
         k_lo = float(cfg["potassium_critical_low_mmol_l"])
         for d in k_audit.all_draws:
-            if d.value_num is None:
+            k_val = _normalize_value_to_unit("Potassium", d.value_num, d.unit_canonical, "mmol/L")
+            if k_val is None:
                 continue
-            if d.value_num >= k_hi:
+            if k_val >= k_hi:
                 alerts.append(
                     UrgentClinicalTriageAlert(
                         category="CRITICAL_ELECTROLYTE",
                         severity="EMERGENT",
                         event_date=d.draw_date,
                         metric_or_keyword="Potassium",
-                        observed_value=f"{d.value_num:g} {d.unit_canonical}",
+                        observed_value=f"{k_val:g} {d.unit_canonical or 'mmol/L'}",
                         threshold_rule=f"K+ >= {k_hi:g} mmol/L (critical hyperkalemia)",
                         recommended_escalation="Immediate emergent ECG and clinical evaluation for hyperkalemia.",
                         source_id=d.raw_series_id,
                     )
                 )
-            elif d.value_num <= k_lo:
+            elif k_val <= k_lo:
                 alerts.append(
                     UrgentClinicalTriageAlert(
                         category="CRITICAL_ELECTROLYTE",
                         severity="EMERGENT",
                         event_date=d.draw_date,
                         metric_or_keyword="Potassium",
-                        observed_value=f"{d.value_num:g} {d.unit_canonical}",
+                        observed_value=f"{k_val:g} {d.unit_canonical or 'mmol/L'}",
                         threshold_rule=f"K+ <= {k_lo:g} mmol/L (severe hypokalemia)",
                         recommended_escalation="Urgent clinical evaluation for severe hypokalemia and arrhythmia risk.",
                         source_id=d.raw_series_id,
@@ -1223,16 +1438,17 @@ def run_acute_red_flag_triage(
         na_lo = float(cfg["sodium_critical_low_mmol_l"])
         na_hi = float(cfg["sodium_critical_high_mmol_l"])
         for d in na_audit.all_draws:
-            if d.value_num is None:
+            na_val = _normalize_value_to_unit("Sodium", d.value_num, d.unit_canonical, "mmol/L")
+            if na_val is None:
                 continue
-            if d.value_num <= na_lo or d.value_num >= na_hi:
+            if na_val <= na_lo or na_val >= na_hi:
                 alerts.append(
                     UrgentClinicalTriageAlert(
                         category="CRITICAL_ELECTROLYTE",
                         severity="EMERGENT",
                         event_date=d.draw_date,
                         metric_or_keyword="Sodium",
-                        observed_value=f"{d.value_num:g} {d.unit_canonical}",
+                        observed_value=f"{na_val:g} {d.unit_canonical or 'mmol/L'}",
                         threshold_rule=f"Na+ <= {na_lo:g} or >= {na_hi:g} mmol/L",
                         recommended_escalation="Immediate physician evaluation for critical dysnatremia.",
                         source_id=d.raw_series_id,
@@ -1243,14 +1459,15 @@ def run_acute_red_flag_triage(
     if ca_audit is not None:
         ca_hi = float(cfg["calcium_critical_high_mg_dl"])
         for d in ca_audit.all_draws:
-            if d.value_num is not None and d.value_num >= ca_hi:
+            ca_mg_dl = _normalize_value_to_unit("Calcium", d.value_num, d.unit_canonical, "mg/dL")
+            if ca_mg_dl is not None and ca_mg_dl >= ca_hi:
                 alerts.append(
                     UrgentClinicalTriageAlert(
                         category="CRITICAL_ELECTROLYTE",
                         severity="EMERGENT",
                         event_date=d.draw_date,
                         metric_or_keyword="Calcium",
-                        observed_value=f"{d.value_num:g} {d.unit_canonical}",
+                        observed_value=f"{ca_mg_dl:g} mg/dL",
                         threshold_rule=f"Ca >= {ca_hi:g} mg/dL (critical hypercalcemia)",
                         recommended_escalation="Immediate clinical evaluation for severe hypercalcemia.",
                         source_id=d.raw_series_id,
@@ -1262,9 +1479,7 @@ def run_acute_red_flag_triage(
     if hgb_audit is not None:
         hgb_lo = float(cfg["hemoglobin_critical_low_g_dl"])
         for d in hgb_audit.all_draws:
-            if d.value_num is None:
-                continue
-            val_g_dl, _ = normalize_unit_and_value("Hemoglobin", d.value_num, d.unit_canonical, "g/dL")
+            val_g_dl = _normalize_value_to_unit("Hemoglobin", d.value_num, d.unit_canonical, "g/dL")
             if val_g_dl is not None and val_g_dl <= hgb_lo:
                 alerts.append(
                     UrgentClinicalTriageAlert(
@@ -1358,11 +1573,7 @@ def index_immunomonitoring_assays(
     indexed: list[ImmunomonitoringAssayRecord] = []
     for idx, rec in enumerate(raw_assays, start=1):
         assay_date_raw = rec.get("assay_date") or rec.get("date")
-        assay_date_val = (
-            assay_date_raw
-            if isinstance(assay_date_raw, date)
-            else date.fromisoformat(str(assay_date_raw))
-        )
+        assay_date_val = parse_lab_date(assay_date_raw)
         subset_raw = str(rec.get("t_cell_subset") or rec.get("subset") or "OTHER").upper()
         if "CD4" in subset_raw:
             subset: Literal["CD4+", "CD8+", "OTHER"] = "CD4+"
@@ -1582,7 +1793,7 @@ def _detect_raw_cross_lab_offset_hint(
     return best[2] if best is not None else None
 
 
-def _unit_compat_bucket(unit: str) -> str:
+def _unit_compat_bucket(unit: str, canonical_name: str = "") -> str:
     u = (unit or "").strip().lower().replace("μ", "u").replace("µ", "u").replace(" ", "")
     if not u or u in {"—", "-", "n/a", "none"}:
         return ""
@@ -1590,11 +1801,13 @@ def _unit_compat_bucket(unit: str) -> str:
         return "u/l"
     if u in {"g/dl", "gm/dl", "g/100ml"}:
         return "g/dl"
+    if canonical_name in _G_PER_L_TO_DL_ANALYTES and u in {"g/l", "gm/l"}:
+        return "g/dl"
     if u in {"mg/dl"}:
         return "mg/dl"
     if u in {"mmol/l", "meq/l"}:
         return "mmol/l"
-    if u in {"k/ul", "10*3/ul", "10^3/ul", "x10^3/ul", "x10e3/ul", "10^9/l", "10*9/l", "x10e9/l", "thousand/ul"}:
+    if u in _THOUSAND_COUNT_UNITS:
         return "k/ul"
     if u in {"%", "percent"}:
         return "%"
@@ -1633,7 +1846,7 @@ def harmonize_raw_lab_series(
             continue
         raw_unit = str(series.get("unit") or "").strip()
         canon = canonicalize_raw_lab_name(raw_name, raw_unit)
-        ub = _unit_compat_bucket(raw_unit)
+        ub = _unit_compat_bucket(raw_unit, canon)
         if ub:
             pts = series.get("points") if isinstance(series.get("points"), list) else []
             unit_votes.setdefault(canon, {})
@@ -1651,13 +1864,18 @@ def harmonize_raw_lab_series(
             continue
         raw_unit = str(series.get("unit") or "").strip()
         canon = canonicalize_raw_lab_name(raw_name, raw_unit)
-        ub = _unit_compat_bucket(raw_unit)
+        ub = _unit_compat_bucket(raw_unit, canon)
         resolved_ub = ub or canonical_primary_unit.get(canon, "")
+        is_g_per_l_conv = (
+            canon in _G_PER_L_TO_DL_ANALYTES
+            and raw_unit.strip().lower() in {"g/l", "gm/l"}
+        )
+        effective_series_unit = "g/dL" if is_g_per_l_conv else (raw_unit if raw_unit and raw_unit != "—" else "")
         key = (canon, resolved_ub)
         if key not in grouped:
             grouped[key] = {
                 "canonical_name": canon,
-                "unit": raw_unit if raw_unit and raw_unit != "—" else "",
+                "unit": effective_series_unit,
                 "raw_names": [],
                 "series_count": 0,
                 "points": [],
@@ -1667,38 +1885,43 @@ def harmonize_raw_lab_series(
         bucket["series_count"] += 1
         if raw_name not in bucket["raw_names"]:
             bucket["raw_names"].append(raw_name)
-        if not bucket["unit"] and raw_unit and raw_unit != "—":
-            bucket["unit"] = raw_unit
+        if effective_series_unit and (
+            not bucket["unit"]
+            or (is_g_per_l_conv and bucket["unit"].strip().lower() in {"g/l", "gm/l"})
+        ):
+            bucket["unit"] = effective_series_unit
         pts = series.get("points") if isinstance(series.get("points"), list) else []
         for pt in pts:
             if not isinstance(pt, Mapping):
                 continue
             at = str(pt.get("at") or "").strip()
             val_str = str(pt.get("value") if pt.get("value") is not None else pt.get("number") or "").strip()
-            num = pt.get("number")
-            num_val = float(num) if isinstance(num, (int, float)) and not isinstance(num, bool) else None
-            if num_val is None and val_str:
-                _, parsed_n, _ = (
-                    (val_str, None, None)
-                    if not any(ch.isdigit() for ch in val_str)
-                    else (val_str, _coerce_optional_float(val_str), None)
-                )
-                num_val = parsed_n
-            # Normalize g/L -> g/dL for Hemoglobin/Albumin/Globulin/Total Protein if mixed
+            num_val = _coerce_optional_float(pt.get("number"))
+            if num_val is None and val_str and any(ch.isdigit() for ch in val_str):
+                num_val = _coerce_optional_float(val_str)
+            pt_low = _coerce_optional_float(pt.get("low"))
+            pt_high = _coerce_optional_float(pt.get("high"))
+            # Normalize g/L -> g/dL for Hemoglobin/Albumin/Globulin/Total Protein (including per-draw bounds!)
             pt_unit = raw_unit or bucket["unit"]
-            if canon in {"Hemoglobin", "Albumin", "Globulin", "Total Protein"} and pt_unit.strip().lower() in {"g/l", "gm/l"}:
+            if canon in _G_PER_L_TO_DL_ANALYTES and pt_unit.strip().lower() in {"g/l", "gm/l"}:
                 if num_val is not None:
                     num_val = round(num_val / 10.0, 4)
                     val_str = f"{num_val:g}"
+                if pt_low is not None:
+                    pt_low = round(pt_low / 10.0, 4)
+                if pt_high is not None:
+                    pt_high = round(pt_high / 10.0, 4)
                 pt_unit = "g/dL"
+                if bucket["unit"].strip().lower() in {"", "g/l", "gm/l"}:
+                    bucket["unit"] = "g/dL"
             bucket["points"].append(
                 {
                     "at": at,
                     "value": val_str,
                     "number": num_val,
                     "unit": pt_unit,
-                    "low": _coerce_optional_float(pt.get("low")),
-                    "high": _coerce_optional_float(pt.get("high")),
+                    "low": pt_low,
+                    "high": pt_high,
                     "flag": str(pt.get("flag")).strip() if pt.get("flag") is not None and str(pt.get("flag")).strip() else None,
                     "series": raw_name,
                 }
@@ -1805,8 +2028,9 @@ def harmonize_raw_lab_series(
             entry[k_yr] = v_yr
         if sub_windows_summary:
             entry["sub_windows"] = sub_windows_summary
-        if "2026" in all_normal_by_year:
-            entry["all_normal_2026"] = all_normal_by_year["2026"]
+        for yr_norm, is_norm in sorted(all_normal_by_year.items()):
+            if yr_norm.isdigit():
+                entry[f"all_normal_{yr_norm}"] = is_norm
         if include_cross_lab_hints:
             offset_hint = _detect_raw_cross_lab_offset_hint(ordered, canonical_name=canon)
             if offset_hint:

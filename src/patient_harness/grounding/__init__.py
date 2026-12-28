@@ -7,7 +7,9 @@ from patient_harness.grounding.bibtex_builder import (
     normalize_author_key,
     normalize_title,
     parse_bibtex,
+    parse_bibtex_raw_entries,
     render_bibtex,
+    split_bibtex_authors,
     verify_bibtex_entry,
 )
 from patient_harness.grounding.ontology_tables import (
@@ -44,8 +46,10 @@ __all__ = [
     "normalize_author_key",
     "normalize_title",
     "parse_bibtex",
+    "parse_bibtex_raw_entries",
     "render_bibtex",
     "resolve_hgnc_symbol",
+    "split_bibtex_authors",
     "split_sentences_with_utf8_offsets",
     "verify_bibtex_entry",
 ]

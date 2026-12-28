@@ -17,8 +17,9 @@ PUBMED_ESUMMARY_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fc
 _LATEX_CMD_RE = re.compile(r"\\[a-zA-Z]+\s*")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
-_BIB_ENTRY_RE = re.compile(r"@(\w+)\s*\{\s*([^,\s]+)\s*,(.*?)\n\}", re.DOTALL)
-_BIB_FIELD_RE = re.compile(r"(\w+)\s*=\s*(?:\{((?:[^{}]|\{[^{}]*\})*)\}|\"([^\"]*)\"|(\d+))", re.DOTALL)
+_BIB_ENTRY_START_RE = re.compile(r"@([A-Za-z][A-Za-z0-9_-]*)\s*([{(])")
+_SKIP_BIB_ENTRY_TYPES: frozenset[str] = frozenset({"comment", "preamble", "string"})
+_DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
 
 
 class BibEntry(BaseModel):
@@ -99,51 +100,103 @@ def normalize_author_key(author: str) -> tuple[str, str]:
     return (surname, first_initial)
 
 
-def _normalize_author_full_tokens(author: str) -> tuple[str, str]:
-    """Extract `(surname, full_first_token)` to catch subtle first-name or surname tampering (M04)."""
+def _normalize_author_components(author: str) -> tuple[str, str, list[str], bool]:
+    """Extract `(surname, first_token, middle_tokens, first_is_initials)` for strict author comparison."""
     raw = unicodedata.normalize("NFKD", author or "")
     raw = "".join(ch for ch in raw if not unicodedata.combining(ch))
     raw = raw.replace("{", "").replace("}", "").strip()
     if not raw:
-        return ("", "")
+        return ("", "", [], False)
+
     if "," in raw:
         last_part, first_part = [p.strip() for p in raw.split(",", 1)]
         surname = _NON_ALNUM_RE.sub("", last_part.lower())
-        first_tokens = [_NON_ALNUM_RE.sub("", t.lower()) for t in re.split(r"[\s.-]+", first_part) if t]
-        first_tok = first_tokens[0] if first_tokens else ""
-        return (surname, first_tok)
+        raw_given_tokens = [t for t in re.split(r"[\s-]+", first_part) if t]
+        # Handle PubMed-like "Smith, IK" (single compact 2-3 uppercase initial block without periods)
+        if len(raw_given_tokens) == 1:
+            single = raw_given_tokens[0].replace(".", "")
+            if single.isalpha() and single.isupper() and 1 <= len(single) <= 3:
+                chars = [ch.lower() for ch in single]
+                return (surname, chars[0], chars[1:], True)
+        # Split dotted initials like "I.K." into ["I", "K"] while preserving full names
+        parsed_given: list[tuple[str, bool]] = []
+        for tok in raw_given_tokens:
+            if "." in tok:
+                sub_parts = [p for p in tok.split(".") if p]
+                for p in sub_parts:
+                    cleaned = _NON_ALNUM_RE.sub("", p.lower())
+                    if cleaned:
+                        parsed_given.append((cleaned, len(cleaned) == 1 or p.isupper()))
+            else:
+                cleaned = _NON_ALNUM_RE.sub("", tok.lower())
+                if cleaned:
+                    is_init = len(cleaned) == 1 or (tok.isalpha() and tok.isupper() and len(cleaned) <= 3)
+                    parsed_given.append((cleaned, is_init))
+        if not parsed_given:
+            return (surname, "", [], False)
+        first_tok, first_is_init = parsed_given[0]
+        middles = [t for t, _ in parsed_given[1:]]
+        return (surname, first_tok, middles, first_is_init)
 
     tokens = [t for t in re.split(r"\s+", raw) if t]
     if len(tokens) == 1:
-        return (_NON_ALNUM_RE.sub("", tokens[0].lower()), "")
+        return (_NON_ALNUM_RE.sub("", tokens[0].lower()), "", [], False)
+
     last_clean = tokens[-1].replace(".", "")
-    if last_clean.isupper() and 1 <= len(last_clean) <= 3:
+    if last_clean.isalpha() and last_clean.isupper() and 1 <= len(last_clean) <= 3:
         surname = _NON_ALNUM_RE.sub("", "".join(tokens[:-1]).lower())
-        return (surname, last_clean.lower())
+        chars = [ch.lower() for ch in last_clean]
+        return (surname, chars[0], chars[1:], True)
+
     surname = _NON_ALNUM_RE.sub("", tokens[-1].lower())
-    first_tok = _NON_ALNUM_RE.sub("", tokens[0].lower())
+    parsed_given = []
+    for tok in tokens[:-1]:
+        if "." in tok:
+            for p in [x for x in tok.split(".") if x]:
+                cleaned = _NON_ALNUM_RE.sub("", p.lower())
+                if cleaned:
+                    parsed_given.append((cleaned, len(cleaned) == 1 or p.isupper()))
+        else:
+            cleaned = _NON_ALNUM_RE.sub("", tok.lower())
+            if cleaned:
+                is_init = len(cleaned) == 1 or (tok.isalpha() and tok.isupper() and len(cleaned) <= 3)
+                parsed_given.append((cleaned, is_init))
+    if not parsed_given:
+        return (surname, "", [], False)
+    first_tok, first_is_init = parsed_given[0]
+    middles = [t for t, _ in parsed_given[1:]]
+    return (surname, first_tok, middles, first_is_init)
+
+
+def _normalize_author_full_tokens(author: str) -> tuple[str, str]:
+    """Extract `(surname, full_first_token)` to catch subtle first-name or surname tampering (M04)."""
+    surname, first_tok, _, _ = _normalize_author_components(author)
     return (surname, first_tok)
 
 
 def _authors_match_strict(bib_author: str, api_author: str) -> bool:
-    """Strict per-position co-author verification (catches M04 altered co-author surname or first name)."""
-    b_sur, b_first = _normalize_author_full_tokens(bib_author)
-    a_sur, a_first = _normalize_author_full_tokens(api_author)
+    """Strict per-position co-author verification (catches M04 altered co-author surname, first name, or middle initial)."""
+    b_sur, b_first, b_mids, b_init = _normalize_author_components(bib_author)
+    a_sur, a_first, a_mids, a_init = _normalize_author_components(api_author)
     if not b_sur or not a_sur or b_sur != a_sur:
         return False
     if not b_first or not a_first:
         return b_first == a_first
-    # If both provide full first names (>1 char), require exact match; if one is initial(s), match prefix
-    if len(b_first) > 1 and len(a_first) > 1:
-        if b_first == a_first:
-            return True
-        # Handle PubMed multi-initial string like "ik" vs given "ingo"
-        if len(a_first) <= 3 and len(b_first) > 3 and b_first.startswith(a_first[0]):
-            return True
-        if len(b_first) <= 3 and len(a_first) > 3 and a_first.startswith(b_first[0]):
-            return True
-        return False
-    return b_first[0] == a_first[0]
+    # Both full given names -> require exact match (rejects "Jon" vs "Jennifer" / "Amy" vs "Alice")
+    if not b_init and not a_init:
+        if b_first != a_first:
+            return False
+    else:
+        if b_first[0] != a_first[0]:
+            return False
+    # If both carry middle tokens/initials, verify each shared position does not conflict
+    for bm, am in zip(b_mids, a_mids):
+        if len(bm) > 1 and len(am) > 1:
+            if bm != am:
+                return False
+        elif bm[0] != am[0]:
+            return False
+    return True
 
 
 def make_cite_key(authors: Sequence[str], year: int, title: str) -> str:
@@ -188,9 +241,14 @@ def entry_from_crossref(
         date_block = msg.get(date_key)
         if isinstance(date_block, Mapping):
             dp = date_block.get("date-parts")
-            if isinstance(dp, list) and dp and isinstance(dp[0], list) and dp[0]:
-                year = int(dp[0][0])
-                break
+            if isinstance(dp, list) and dp and isinstance(dp[0], list) and dp[0] and dp[0][0] is not None:
+                try:
+                    cand_year = int(dp[0][0])
+                except (TypeError, ValueError):
+                    continue
+                if 1800 <= cand_year <= 2100:
+                    year = cand_year
+                    break
     if year < 1800:
         raise ValueError("CrossRef payload missing valid publication year")
 
@@ -244,11 +302,18 @@ def entry_from_pubmed_esummary(
     if not authors:
         raise ValueError(f"PubMed PMID {clean_pmid} missing authors")
 
-    pubdate = str(rec.get("pubdate") or rec.get("epubdate") or "")
-    ym = re.search(r"\b(19|20)\d{2}\b", pubdate)
-    if not ym:
-        raise ValueError(f"PubMed PMID {clean_pmid} missing publication year in {pubdate!r}")
-    year = int(ym.group(0))
+    year: Optional[int] = None
+    checked_dates: list[str] = []
+    for d_key in ("pubdate", "epubdate", "sortpubdate"):
+        raw_d = str(rec.get(d_key) or "").strip()
+        if raw_d:
+            checked_dates.append(raw_d)
+            ym = re.search(r"\b(18|19|20)\d{2}\b", raw_d)
+            if ym:
+                year = int(ym.group(0))
+                break
+    if year is None:
+        raise ValueError(f"PubMed PMID {clean_pmid} missing publication year in {checked_dates!r}")
 
     doi: Optional[str] = None
     for aid in rec.get("articleids") or []:
@@ -278,28 +343,278 @@ def entry_from_pubmed_esummary(
     )
 
 
+def _strip_balanced_outer_braces(text: str) -> str:
+    """Strip redundant outer `{...}` wrappers only when they balance across the full string."""
+    val = text.strip()
+    while len(val) >= 2 and val[0] == "{" and val[-1] == "}":
+        depth = 0
+        wraps_whole = True
+        for i, ch in enumerate(val):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0 and i < len(val) - 1:
+                    wraps_whole = False
+                    break
+        if wraps_whole and depth == 0:
+            val = val[1:-1].strip()
+        else:
+            break
+    return val
+
+
+def _sanitize_bibtex_field_value(value: str) -> str:
+    """Normalize whitespace and strip unbalanced braces so rendered BibTeX always parses cleanly."""
+    compact = " ".join((value or "").split()).strip()
+    # Balance braces by dropping stray unmatched '}' and closing any unclosed '{'
+    out_chars: list[str] = []
+    depth = 0
+    for ch in compact:
+        if ch == "{":
+            depth += 1
+            out_chars.append(ch)
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                out_chars.append(ch)
+        else:
+            out_chars.append(ch)
+    if depth > 0:
+        out_chars.append("}" * depth)
+    return "".join(out_chars)
+
+
+def _format_bibtex_author(author: str) -> str:
+    """Format a single author for BibTeX, protecting corporate names containing 'and' with braces."""
+    clean = _sanitize_bibtex_field_value(author)
+    if not clean:
+        return ""
+    if re.search(r"\band\b", clean, re.IGNORECASE):
+        if _strip_balanced_outer_braces(clean) == clean:
+            return f"{{{clean}}}"
+    return clean
+
+
+def split_bibtex_authors(raw_authors: str) -> list[str]:
+    """Split a BibTeX `author` field on case-insensitive `and` strictly at brace depth 0."""
+    text = (raw_authors or "").strip()
+    if not text:
+        return []
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+            buf.append(ch)
+            i += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            i += 1
+        elif depth == 0:
+            m = re.match(r"\s+and\s+", text[i:], re.IGNORECASE)
+            if m:
+                chunk = _strip_balanced_outer_braces("".join(buf))
+                if chunk:
+                    parts.append(chunk)
+                buf = []
+                i += m.end()
+                continue
+            buf.append(ch)
+            i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    tail = _strip_balanced_outer_braces("".join(buf))
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_bibtex_fields(body: str) -> dict[str, str]:
+    """Parse `key = value` BibTeX entry fields supporting arbitrary nested braces, quotes, and bare tokens."""
+    fields: dict[str, str] = {}
+    i = 0
+    n = len(body)
+
+    while i < n:
+        while i < n and (body[i].isspace() or body[i] == ","):
+            i += 1
+        if i >= n:
+            break
+        key_start = i
+        while i < n and (body[i].isalnum() or body[i] in {"_", "-", ":"}):
+            i += 1
+        key = body[key_start:i].strip().lower()
+        while i < n and body[i].isspace():
+            i += 1
+        if not key or i >= n or body[i] != "=":
+            # Skip unexpected token until next comma at depth 0
+            depth = 0
+            while i < n:
+                if body[i] == "{":
+                    depth += 1
+                elif body[i] == "}":
+                    depth = max(0, depth - 1)
+                elif body[i] == "," and depth == 0:
+                    i += 1
+                    break
+                i += 1
+            continue
+        i += 1  # consume '='
+
+        value_chunks: list[str] = []
+        while i < n:
+            while i < n and body[i].isspace():
+                i += 1
+            if i >= n:
+                break
+            ch = body[i]
+            if ch == "{":
+                i += 1
+                start = i
+                depth = 1
+                while i < n and depth > 0:
+                    if body[i] == "{":
+                        depth += 1
+                    elif body[i] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    i += 1
+                value_chunks.append(body[start:i])
+                if i < n and body[i] == "}":
+                    i += 1
+            elif ch == '"':
+                i += 1
+                start = i
+                depth = 0
+                while i < n:
+                    if body[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if body[i] == "{":
+                        depth += 1
+                    elif body[i] == "}":
+                        depth = max(0, depth - 1)
+                    elif body[i] == '"' and depth == 0:
+                        break
+                    i += 1
+                value_chunks.append(body[start:i])
+                if i < n and body[i] == '"':
+                    i += 1
+            else:
+                start = i
+                while i < n and body[i] not in {",", "#", "\n", "\r", "}"}:
+                    i += 1
+                value_chunks.append(body[start:i].strip())
+
+            while i < n and body[i].isspace():
+                i += 1
+            if i < n and body[i] == "#":
+                i += 1
+                continue
+            if i < n and body[i] == ",":
+                i += 1
+            break
+
+        val = " ".join("".join(value_chunks).split()).strip()
+        fields[key] = val
+
+    return fields
+
+
+def parse_bibtex_raw_entries(bib_text: str) -> list[tuple[str, str, dict[str, str]]]:
+    """Parse BibTeX text via brace-depth scanning into `(entry_type, cite_key, fields)` tuples.
+
+    Handles arbitrarily nested braces (`{{...{IDH1}...}}`), indented closing braces,
+    single-line entries, quoted field values, and bare numeric/token fields while skipping
+    `@comment`, `@preamble`, and `@string` directives.
+    """
+    results: list[tuple[str, str, dict[str, str]]] = []
+    pos = 0
+    n = len(bib_text or "")
+    text = bib_text or ""
+
+    while pos < n:
+        m = _BIB_ENTRY_START_RE.search(text, pos)
+        if not m:
+            break
+        entry_type = m.group(1).strip().lower()
+        open_delim = m.group(2)
+        close_delim = "}" if open_delim == "{" else ")"
+
+        # Find matching closing delimiter tracking braces and top-level quotes
+        i = m.end()
+        depth = 1
+        in_quote = False
+        while i < n and depth > 0:
+            ch = text[i]
+            if in_quote:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_quote = False
+                i += 1
+                continue
+            if ch == '"' and depth == 1:
+                in_quote = True
+            elif ch == open_delim or ch == "{":
+                depth += 1
+            elif ch == close_delim or ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+
+        content = text[m.end() : i]
+        pos = i + 1 if i < n else n
+
+        if entry_type in _SKIP_BIB_ENTRY_TYPES:
+            continue
+
+        comma_idx = content.find(",")
+        if comma_idx == -1:
+            continue
+        cite_key = content[:comma_idx].strip()
+        if not cite_key:
+            continue
+        body = content[comma_idx + 1 :]
+        fields = _parse_bibtex_fields(body)
+        results.append((entry_type, cite_key, fields))
+
+    return results
+
+
 def render_bibtex(entries: Sequence[BibEntry]) -> str:
     """Render deterministic `refs.bib` contents from verified `BibEntry` records."""
     blocks: list[str] = []
     for entry in entries:
         lines = [f"@{entry.entry_type}{{{entry.cite_key},"]
-        lines.append(f"  author = {{{' and '.join(entry.authors)}}},")
-        lines.append(f"  title = {{{{{entry.title}}}}},")
+        formatted_authors = [a for a in (_format_bibtex_author(a) for a in entry.authors) if a]
+        lines.append(f"  author = {{{' and '.join(formatted_authors)}}},")
+        lines.append(f"  title = {{{{{_sanitize_bibtex_field_value(entry.title)}}}}},")
         if entry.journal:
-            lines.append(f"  journal = {{{entry.journal}}},")
+            lines.append(f"  journal = {{{_sanitize_bibtex_field_value(entry.journal)}}},")
         lines.append(f"  year = {{{entry.year}}},")
         if entry.volume:
-            lines.append(f"  volume = {{{entry.volume}}},")
+            lines.append(f"  volume = {{{_sanitize_bibtex_field_value(entry.volume)}}},")
         if entry.number:
-            lines.append(f"  number = {{{entry.number}}},")
+            lines.append(f"  number = {{{_sanitize_bibtex_field_value(entry.number)}}},")
         if entry.pages:
-            lines.append(f"  pages = {{{entry.pages}}},")
+            lines.append(f"  pages = {{{_sanitize_bibtex_field_value(entry.pages)}}},")
         if entry.doi:
-            lines.append(f"  doi = {{{entry.doi}}},")
+            lines.append(f"  doi = {{{_sanitize_bibtex_field_value(entry.doi)}}},")
         if entry.pmid:
-            lines.append(f"  pmid = {{{entry.pmid}}},")
+            lines.append(f"  pmid = {{{_sanitize_bibtex_field_value(entry.pmid)}}},")
         if entry.url:
-            lines.append(f"  url = {{{entry.url}}},")
+            lines.append(f"  url = {{{_sanitize_bibtex_field_value(entry.url)}}},")
         # Remove trailing comma on final field
         lines[-1] = lines[-1].rstrip(",")
         lines.append("}")
@@ -310,39 +625,35 @@ def render_bibtex(entries: Sequence[BibEntry]) -> str:
 def parse_bibtex(bib_text: str) -> list[BibEntry]:
     """Deterministically parse a `refs.bib` string into `BibEntry` records."""
     entries: list[BibEntry] = []
-    for m in _BIB_ENTRY_RE.finditer(bib_text):
-        entry_type = m.group(1).strip().lower()
-        cite_key = m.group(2).strip()
-        body = m.group(3)
-        fields: dict[str, str] = {}
-        for fm in _BIB_FIELD_RE.finditer(body):
-            key = fm.group(1).strip().lower()
-            val = fm.group(2) if fm.group(2) is not None else (fm.group(3) if fm.group(3) is not None else fm.group(4))
-            cleaned = " ".join((val or "").split()).strip()
-            if cleaned.startswith("{") and cleaned.endswith("}"):
-                cleaned = cleaned[1:-1].strip()
-            fields[key] = cleaned
-
-        raw_authors = fields.get("author", "")
-        authors = [a.strip() for a in re.split(r"\s+and\s+", raw_authors) if a.strip()]
-        year_str = fields.get("year", "0")
-        ym = re.search(r"\d{4}", year_str)
+    for entry_type, cite_key, fields in parse_bibtex_raw_entries(bib_text):
+        authors = split_bibtex_authors(fields.get("author", ""))
+        year_str = _strip_balanced_outer_braces(fields.get("year", "0"))
+        ym = re.search(r"\b(18|19|20)\d{2}\b", year_str)
         year = int(ym.group(0)) if ym else 1900
+
+        title = _strip_balanced_outer_braces(fields.get("title", "")) or cite_key
+        journal = _strip_balanced_outer_braces(fields.get("journal", ""))
+        doi = _strip_balanced_outer_braces(fields.get("doi", "")) or None
+        pmid = _strip_balanced_outer_braces(fields.get("pmid", "")) or None
+        volume = _strip_balanced_outer_braces(fields.get("volume", "")) or None
+        number = _strip_balanced_outer_braces(fields.get("number", "")) or None
+        pages = _strip_balanced_outer_braces(fields.get("pages", "")) or None
+        url = _strip_balanced_outer_braces(fields.get("url", "")) or None
 
         entries.append(
             BibEntry(
                 cite_key=cite_key,
                 entry_type=entry_type,
-                title=fields.get("title", ""),
+                title=title,
                 authors=authors or ["Unknown"],
                 year=year,
-                journal=fields.get("journal", ""),
-                doi=fields.get("doi") or None,
-                pmid=fields.get("pmid") or None,
-                volume=fields.get("volume") or None,
-                number=fields.get("number") or None,
-                pages=fields.get("pages") or None,
-                url=fields.get("url") or None,
+                journal=journal,
+                doi=doi,
+                pmid=pmid,
+                volume=volume,
+                number=number,
+                pages=pages,
+                url=url,
             )
         )
     return entries
@@ -374,7 +685,9 @@ def verify_bibtex_entry(
         )
 
     if bib_entry.doi and api_entry.doi:
-        if bib_entry.doi.strip().lower() != api_entry.doi.strip().lower():
+        bib_doi_norm = _DOI_PREFIX_RE.sub("", bib_entry.doi.strip()).strip().lower()
+        api_doi_norm = _DOI_PREFIX_RE.sub("", api_entry.doi.strip()).strip().lower()
+        if bib_doi_norm != api_doi_norm:
             errors.append(
                 f"DOI_MISMATCH[{bib_entry.cite_key}]: bib DOI {bib_entry.doi!r} != api DOI {api_entry.doi!r}"
             )
@@ -414,7 +727,7 @@ class BibTeXBuilder:
         self.bio_client = bio_client
 
     def fetch_from_doi(self, doi: str, *, cite_key: Optional[str] = None) -> BibEntry:
-        clean_doi = doi.strip().removeprefix("https://doi.org/").removeprefix("http://doi.org/")
+        clean_doi = _DOI_PREFIX_RE.sub("", (doi or "").strip()).strip()
         url = CROSSREF_WORK_URL.format(doi=quote(clean_doi, safe="/"))
         payload = self.bio_client.get_json(url)
         return entry_from_crossref(payload, cite_key=cite_key)

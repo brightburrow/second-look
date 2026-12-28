@@ -85,7 +85,7 @@ No immediate clinical-action changes were surfaced beyond standard-of-care revie
 | Medication | Dose & Schedule | Status | Start Date | Hold Dates | Restart Dates | Notes |
 |---|---|---|---|---|---|---|
 {% for med in ledger.medications %}
-| {{ med.canonical_name }} | {{ med.dose_and_schedule }} | {{ med.status }} | {{ med.start_date.isoformat() if med.start_date else 'Not recorded' }} | {{ med.hold_dates | map('iso_date') | join(', ') if med.hold_dates else 'None' }} | {{ med.restart_dates | map('iso_date') | join(', ') if med.restart_dates else 'None' }} | {{ med.source_note or 'Clinical record' }} |
+| {{ med.canonical_name | md_cell }} | {{ med.dose_and_schedule | md_cell }} | {{ med.status | md_cell }} | {{ med.start_date.isoformat() if med.start_date else 'Not recorded' }} | {{ (med.hold_dates | map('iso_date') | join(', ') if med.hold_dates else 'None') | md_cell }} | {{ (med.restart_dates | map('iso_date') | join(', ') if med.restart_dates else 'None') | md_cell }} | {{ (med.source_note or 'Clinical record') | md_cell }} |
 {% endfor %}
 {% endif %}
 
@@ -98,7 +98,7 @@ No immediate clinical-action changes were surfaced beyond standard-of-care revie
 - **{{ finding.event_date.isoformat() if finding.event_date else 'Undated' }} — {{ finding.category }} (`{{ finding.finding_id }}`):** {{ finding.summary }}
 {% for sr in finding.sentence_refs %}
 {% if sr.hydrated_verbatim %}
-  - Verbatim record `[S{{ sr.sentence_ids | join(', S') }}]` (`{{ sr.doc_id }}`): "{{ sr.hydrated_verbatim }}"
+  - **Verbatim record `[S{{ sr.sentence_ids | join(', S') }}]` (`{{ sr.doc_id }}`):** "{{ sr.hydrated_verbatim }}"
 {% endif %}
 {% endfor %}
 {% endfor %}
@@ -136,7 +136,7 @@ No immediate clinical-action changes were surfaced beyond standard-of-care revie
 | Gene | Origin | HGVS c. | HGVS p. | GRCh38 Coordinate | Filter | ClinVar / gnomAD | Verdict |
 |---|---|---|---|---|---|---|---|
 {% for var in clinical_variants %}
-| {{ var.gene }} | {{ var.origin }} | {{ var.hgvs_c }} | {{ var.hgvs_p or 'N/A' }} | {{ var.grch38_coord }} | {{ var.caller_filter }} | {{ var.clinvar_sig or 'Not listed' }}{% if var.gnomad_dataset %} ({{ var.gnomad_dataset }}){% endif %} | {{ var.verdict }} |
+| {{ var.gene | md_cell }} | {{ var.origin | md_cell }} | {{ var.hgvs_c | md_cell }} | {{ (var.hgvs_p or 'N/A') | md_cell }} | {{ var.grch38_coord | md_cell }} | {{ var.caller_filter | md_cell }} | {{ ((var.clinvar_sig or 'Not listed') ~ (' (' ~ var.gnomad_dataset ~ ')' if var.gnomad_dataset else '')) | md_cell }} | {{ var.verdict | md_cell }} |
 {% endfor %}
 {% endif %}
 
@@ -148,7 +148,7 @@ No immediate clinical-action changes were surfaced beyond standard-of-care revie
 | Assay Date | Assay | Target Peptide | T-Cell Subset | Stimulation Index (SI) | Normal Cutoff |
 |---|---|---|---|---:|---:|
 {% for assay in ledger.immunomonitoring_assays %}
-| {{ assay.assay_date.isoformat() }} | {{ assay.assay_name }} | {{ assay.target_peptide }} | {{ assay.t_cell_subset }} | {{ clean_num(assay.stimulation_index) }} | {{ clean_num(assay.normal_cutoff) if assay.normal_cutoff is not none else 'N/A' }} |
+| {{ assay.assay_date.isoformat() }} | {{ assay.assay_name | md_cell }} | {{ assay.target_peptide | md_cell }} | {{ assay.t_cell_subset | md_cell }} | {{ clean_num(assay.stimulation_index) }} | {{ clean_num(assay.normal_cutoff) if assay.normal_cutoff is not none else 'N/A' }} |
 {% endfor %}
 {% endif %}
 

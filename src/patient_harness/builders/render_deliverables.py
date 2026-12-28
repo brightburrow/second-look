@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
 import re
 import shutil
 from typing import Any, Mapping, Optional, Sequence
+import unicodedata
 import uuid
 from xml.sax.saxutils import escape as xml_escape
 
@@ -35,6 +36,10 @@ from patient_harness.core.io_utils import (
     format_half_up,
     round_half_up,
 )
+from patient_harness.grounding.bibtex_builder import (
+    parse_bibtex_raw_entries,
+    split_bibtex_authors,
+)
 from patient_harness.schemas.contracts import (
     CaseLedger,
     EpistemicTier,
@@ -59,6 +64,9 @@ _PDF_UNICODE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("\u2026", "..."), # ellipsis
     ("\u2265", ">="),  # >=
     ("\u2264", "<="),  # <=
+    ("\u2260", "!="),  # !=
+    ("\u2248", "~="),  # approx
+    ("\u221e", "Inf"), # infinity
     ("\u2192", "->"),  # ->
     ("\u2190", "<-"),  # <-
     ("\u00b5", "u"),   # micro sign
@@ -66,11 +74,26 @@ _PDF_UNICODE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("\u03b1", "alpha"),
     ("\u03b2", "beta"),
     ("\u03b3", "gamma"),
+    ("\u03b4", "delta"),
+    ("\u03ba", "kappa"),
+    ("\u03bb", "lambda"),
+    ("\u03c3", "sigma"),
+    ("\u03c4", "tau"),
+    ("\u03c9", "omega"),
     ("\u0394", "Delta"),
+    ("\u00b0", " deg"),
     ("\u00b1", "+/-"),
+    ("\u00b2", "^2"),
+    ("\u00b3", "^3"),
     ("\u00d7", "x"),
+    ("\u00df", "ss"),
     ("\u2022", "*"),
     ("\u00a0", " "),
+)
+
+_CHANNEL_A_TIER_LEAK_RE = re.compile(
+    r"\b(?:TIER_3_RESEARCH_PIPELINE|TIER_4_IN_SILICO|TIER_3|TIER_4|Boltz-2|NetMHCIIpan|AlphaGenome(?:\s*2)?|ag2_tissue|ag2_lcl)\b",
+    re.IGNORECASE,
 )
 
 
@@ -103,7 +126,14 @@ def _clean_num(value: Any, decimals: int = 3) -> str:
     """Format numeric values via single-step Decimal.ROUND_HALF_UP without trailing noise."""
     if value is None:
         return "N/A"
-    dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    if isinstance(value, bool):
+        return str(value)
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return "N/A"
+    if not dec.is_finite():
+        return "N/A"
     if dec == dec.to_integral_value():
         return str(int(dec))
     rounded = round_half_up(dec, decimals=decimals)
@@ -113,6 +143,28 @@ def _clean_num(value: Any, decimals: int = 3) -> str:
     return rendered
 
 
+def _safe_half_up(value: Any, dp: int = 1) -> str:
+    """Null/non-finite-safe wrapper around format_half_up for Jinja2 templates."""
+    if value is None or isinstance(value, bool):
+        return "N/A"
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return "N/A"
+    if not dec.is_finite():
+        return "N/A"
+    return format_half_up(dec, decimals=dp)
+
+
+def _md_table_cell(value: Any) -> str:
+    """Sanitize a dynamic value for Markdown table cells (collapse newlines, escape pipes)."""
+    if value is None:
+        return ""
+    text = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    text = " ".join(text.split())
+    return re.sub(r"(?<!\\)\|", r"\\|", text)
+
+
 def _iso_date(value: Any) -> str:
     if isinstance(value, (date, datetime)):
         return value.isoformat()
@@ -120,10 +172,12 @@ def _iso_date(value: Any) -> str:
 
 
 def _pdf_safe_text(text: str) -> str:
-    """Transliterate non-Latin-1 glyphs to ASCII-safe equivalents to guarantee zero PDF mojibake."""
+    """Transliterate non-Latin-1 glyphs and diacritics to ASCII-safe equivalents to guarantee zero PDF mojibake."""
     out = text
     for src, dst in _PDF_UNICODE_REPLACEMENTS:
         out = out.replace(src, dst)
+    # Transliterate Latin diacritics (e.g., Sjöberg -> Sjoberg, café -> cafe) cleanly via NFKD
+    out = "".join(ch for ch in unicodedata.normalize("NFKD", out) if not unicodedata.combining(ch))
     # Strip markdown bold/code emphasis cleanly for ReportLab Paragraph XML
     out = out.replace("`", "")
     # Guarantee strict printable Latin-1/ASCII compatibility (no [?] or U+FFFD)
@@ -236,7 +290,8 @@ def render_markdown_to_pdf(
         if stripped.startswith("|") and stripped.endswith("|"):
             table_rows: list[list[str]] = []
             while idx < len(lines) and lines[idx].strip().startswith("|") and lines[idx].strip().endswith("|"):
-                cells = [c.strip() for c in lines[idx].strip().strip("|").split("|")]
+                inner = lines[idx].strip()[1:-1]
+                cells = [c.strip().replace(r"\|", "|") for c in re.split(r"(?<!\\)\|", inner)]
                 # Skip alignment separator line (|---|---|)
                 if not all(re.fullmatch(r":?-{2,}:?", c.replace(" ", "")) for c in cells if c):
                     table_rows.append(cells)
@@ -325,9 +380,10 @@ def _build_jinja_env(templates_dir: Path) -> Environment:
         lstrip_blocks=True,
         autoescape=False,
     )
-    env.filters["half_up"] = lambda val, dp=1: format_half_up(val, decimals=dp)
+    env.filters["half_up"] = _safe_half_up
     env.filters["iso_date"] = _iso_date
-    env.globals["half_up"] = lambda val, dp=1: format_half_up(val, decimals=dp)
+    env.filters["md_cell"] = _md_table_cell
+    env.globals["half_up"] = _safe_half_up
     env.globals["clean_num"] = _clean_num
     return env
 
@@ -473,24 +529,21 @@ def _normalize_bib_text(value: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[{}]", "", value)).strip().lower()
 
 
+_BIB_DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
+
+
+def _normalize_bib_doi(value: str) -> str:
+    return _BIB_DOI_PREFIX_RE.sub("", _normalize_bib_text(value)).strip()
+
+
 def verify_bibtex_metadata(
     bibtex_text: str,
     expected_records: Mapping[str, Mapping[str, Any]],
 ) -> list[str]:
     """Verify refs.bib entries match API ground-truth title, DOI, and exact co-author list (catches M04)."""
     errors: list[str] = []
-    entry_re = re.compile(r"@\w+\s*\{\s*([^,\s]+)\s*,(.*?)\n\}", re.DOTALL)
-    field_re = re.compile(r"(\w+)\s*=\s*(?:\{((?:[^{}]|\{[^{}]*\})*)\}|\"([^\"]*)\")", re.DOTALL)
-
     parsed: dict[str, dict[str, str]] = {}
-    for m in entry_re.finditer(bibtex_text):
-        key = m.group(1).strip()
-        body = m.group(2)
-        fields: dict[str, str] = {}
-        for fm in field_re.finditer(body):
-            fname = fm.group(1).strip().lower()
-            fval = (fm.group(2) if fm.group(2) is not None else fm.group(3) or "").strip()
-            fields[fname] = fval
+    for _, key, fields in parse_bibtex_raw_entries(bibtex_text):
         parsed[key] = fields
 
     for key, expected in expected_records.items():
@@ -499,8 +552,8 @@ def verify_bibtex_metadata(
             continue
         fields = parsed[key]
         if "doi" in expected and expected["doi"]:
-            exp_doi = str(expected["doi"]).strip().lower()
-            got_doi = fields.get("doi", "").strip().lower()
+            exp_doi = _normalize_bib_doi(str(expected["doi"]))
+            got_doi = _normalize_bib_doi(fields.get("doi", ""))
             if got_doi != exp_doi:
                 errors.append(f"BIBTEX_DOI_MISMATCH:{key}: expected '{exp_doi}', got '{got_doi}'")
         if "title" in expected and expected["title"]:
@@ -512,7 +565,7 @@ def verify_bibtex_metadata(
             exp_authors = [_normalize_bib_text(str(a)) for a in expected["authors"]]
             raw_author = fields.get("author", "")
             got_authors = [
-                _normalize_bib_text(a) for a in re.split(r"\s+and\s+", raw_author) if a.strip()
+                _normalize_bib_text(a) for a in split_bibtex_authors(raw_author) if a.strip()
             ]
             if got_authors != exp_authors:
                 errors.append(
@@ -543,14 +596,11 @@ def _prepare_template_context(
         in {EpistemicTier.TIER_3_RESEARCH_PIPELINE, EpistemicTier.TIER_4_IN_SILICO}
     ]
 
+    # Never fall back to Channel B / Tier 3-4 hypotheses for Channel A's Lead Clinical Caveat
     lead_caveat = (
         channel_a_hypotheses[0].caveat_number_one
         if channel_a_hypotheses
-        else (
-            ledger.actionable_hypotheses[0].caveat_number_one
-            if ledger.actionable_hypotheses
-            else "Review complete longitudinal records with your oncology care team."
-        )
+        else "Review complete longitudinal records with your oncology care team."
     )
 
     clinical_variants: list[VerifiedVariant] = [
@@ -566,11 +616,32 @@ def _prepare_template_context(
         if v.verdict in {"FALSE_POSITIVE_ARTIFACT", "FALSE_ALARM_CLEARANCE", "BENIGN_OR_PARALOG_FILTERED"}
     ]
 
+    all_trial_cards = [
+        *ledger.trial_cards,
+        *(tc for hyp in ledger.actionable_hypotheses for tc in hyp.trial_cards),
+    ]
     inactive_nct_ids = {
         tc.nct_id.upper()
-        for tc in ledger.trial_cards
+        for tc in all_trial_cards
         if tc.verdict == "INACTIVE_TRIAL" or tc.overall_status.upper() != "RECRUITING"
     }
+    rejected_drug_names: set[str] = set()
+    for hyp in ledger.actionable_hypotheses:
+        gate = hyp.pharmacology_gate
+        if gate is not None:
+            if gate.verdict.startswith("REJECT_") and len(gate.candidate_name.strip()) >= 4:
+                rejected_drug_names.add(gate.candidate_name.strip().lower())
+            for comp in gate.component_gates:
+                if comp.verdict.startswith("REJECT_") and len(comp.candidate_name.strip()) >= 4:
+                    rejected_drug_names.add(comp.candidate_name.strip().lower())
+    for row in ledger.ruled_out:
+        joined_row = " ".join(str(v) for v in row.values())
+        if _REJECT_REASON_RE.search(joined_row):
+            for key_name in ("candidate", "drug", "item"):
+                cname = str(row.get(key_name) or "").strip().lower()
+                if len(cname) >= 4:
+                    rejected_drug_names.add(cname)
+
     # Channel A Ruled-Out ledger holds ONLY clinical/forensic clearances (zero REJECT_* drugs, zero inactive NCTs!)
     channel_a_ruled_out: list[dict[str, str]] = []
     for row in ledger.ruled_out:
@@ -579,7 +650,9 @@ def _prepare_template_context(
             continue
         if any(nct in joined.upper() for nct in inactive_nct_ids):
             continue
-        if re.search(r"\b(?:TIER_3|TIER_4|Boltz-2|NetMHCIIpan|AlphaGenome)\b", joined, re.IGNORECASE):
+        if _CHANNEL_A_TIER_LEAK_RE.search(joined):
+            continue
+        if any(re.search(rf"\b{re.escape(drug)}\b", joined, re.IGNORECASE) for drug in rejected_drug_names):
             continue
         channel_a_ruled_out.append(row)
 
@@ -776,13 +849,6 @@ def seal_verified_deliverables(
     if not draft_dir.is_dir():
         raise FileNotFoundError(f"Draft directory not found: {draft_dir}")
 
-    final_dir = Path(run_dir) / "final"
-    if final_dir.exists():
-        shutil.rmtree(final_dir)
-    final_dir.mkdir(parents=True, exist_ok=True)
-
-    verified_files: list[Path] = []
-
     required_deliverables = (
         "channel_a_clinical_brief.md",
         "channel_a_clinical_brief.pdf",
@@ -791,60 +857,94 @@ def seal_verified_deliverables(
         "channel_c_patient_guide.md",
         "channel_c_patient_guide.pdf",
     )
+    # Pre-validate all required draft files BEFORE staging or touching any existing final_dir
     for fname in required_deliverables:
         src = draft_dir / fname
         if not src.is_file():
             raise FileNotFoundError(f"Missing required verified deliverable in drafts/: {src}")
-        dst = final_dir / fname
-        shutil.copy2(src, dst)
-        verified_files.append(dst)
 
-    # Copy all 300-DPI PNG figures
-    draft_figs_dir = draft_dir / "figures"
-    if draft_figs_dir.is_dir():
-        final_figs_dir = final_dir / "figures"
-        final_figs_dir.mkdir(parents=True, exist_ok=True)
-        for png_file in sorted(draft_figs_dir.glob("*.png")):
-            dst = final_figs_dir / png_file.name
-            shutil.copy2(png_file, dst)
-            verified_files.append(dst)
+    run_root = Path(run_dir)
+    run_root.mkdir(parents=True, exist_ok=True)
+    final_dir = run_root / "final"
+    staging_dir = run_root / f".final.staging.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    backup_dir = run_root / f".final.backup.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    staging_dir.mkdir(parents=True, exist_ok=True)
 
-    # Write verified CaseLedger JSON (including passed PreflightReport)
-    final_ledger_path = atomic_write_json(final_dir / "case_ledger.json", validated_ledger)
-    verified_files.append(final_ledger_path)
-
-    # Copy or write refs.bib
-    bib_src = Path(bibtex_path) if bibtex_path is not None else (draft_dir / "refs.bib")
-    final_bib_path = final_dir / "refs.bib"
-    if bib_src.is_file():
-        shutil.copy2(bib_src, final_bib_path)
-    else:
-        atomic_write_text(final_bib_path, build_default_bibtex(validated_ledger))
-    verified_files.append(final_bib_path)
-
-    # Compute deterministic SHA256SUMS.txt sorted by relative POSIX path
     file_hashes: dict[str, str] = {}
-    lines: list[str] = []
-    for fpath in sorted(verified_files, key=lambda p: p.relative_to(final_dir).as_posix()):
-        rel = fpath.relative_to(final_dir).as_posix()
-        digest = compute_sha256(fpath)
-        file_hashes[rel] = digest
-        lines.append(f"{digest}  {rel}")
+    rel_paths: list[str] = []
+    try:
+        staged_files: list[Path] = []
+        for fname in required_deliverables:
+            src = draft_dir / fname
+            dst = staging_dir / fname
+            shutil.copy2(src, dst)
+            staged_files.append(dst)
 
-    sha256sums_path = atomic_write_text(final_dir / "SHA256SUMS.txt", "\n".join(lines) + "\n")
+        # Copy all 300-DPI PNG figures
+        draft_figs_dir = draft_dir / "figures"
+        if draft_figs_dir.is_dir():
+            staged_figs_dir = staging_dir / "figures"
+            staged_figs_dir.mkdir(parents=True, exist_ok=True)
+            for png_file in sorted(draft_figs_dir.glob("*.png")):
+                dst = staged_figs_dir / png_file.name
+                shutil.copy2(png_file, dst)
+                staged_files.append(dst)
 
+        # Write verified CaseLedger JSON (including passed PreflightReport)
+        staged_ledger_path = atomic_write_json(staging_dir / "case_ledger.json", validated_ledger)
+        staged_files.append(staged_ledger_path)
+
+        # Copy or write refs.bib
+        bib_src = Path(bibtex_path) if bibtex_path is not None else (draft_dir / "refs.bib")
+        staged_bib_path = staging_dir / "refs.bib"
+        if bib_src.is_file():
+            shutil.copy2(bib_src, staged_bib_path)
+        else:
+            atomic_write_text(staged_bib_path, build_default_bibtex(validated_ledger))
+        staged_files.append(staged_bib_path)
+
+        # Compute deterministic SHA256SUMS.txt sorted by relative POSIX path inside staging_dir
+        lines: list[str] = []
+        for fpath in sorted(staged_files, key=lambda p: p.relative_to(staging_dir).as_posix()):
+            rel = fpath.relative_to(staging_dir).as_posix()
+            digest = compute_sha256(fpath)
+            file_hashes[rel] = digest
+            rel_paths.append(rel)
+            lines.append(f"{digest}  {rel}")
+
+        atomic_write_text(staging_dir / "SHA256SUMS.txt", "\n".join(lines) + "\n")
+
+        # Transactional directory swap: preserve any prior sealed final_dir on error
+        had_existing = final_dir.exists()
+        if had_existing:
+            os.replace(final_dir, backup_dir)
+        try:
+            os.replace(staging_dir, final_dir)
+        except BaseException:
+            if had_existing and backup_dir.exists() and not final_dir.exists():
+                os.replace(backup_dir, final_dir)
+            raise
+        if had_existing and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    except BaseException:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+    final_verified_files = [final_dir / rel for rel in rel_paths]
     return SealedDelivery(
         case_id=validated_ledger.case_id,
         final_dir=final_dir,
-        sha256sums_path=sha256sums_path,
+        sha256sums_path=final_dir / "SHA256SUMS.txt",
         file_hashes=file_hashes,
-        verified_files=sorted(verified_files, key=lambda p: p.relative_to(final_dir).as_posix()),
+        verified_files=final_verified_files,
     )
 
 
 def verify_sha256sums(final_dir: Path | str) -> tuple[bool, list[str]]:
     """Verify every file recorded in final_dir/SHA256SUMS.txt against actual bytes on disk."""
     root = Path(final_dir)
+    root_resolved = root.resolve()
     sums_path = root / "SHA256SUMS.txt"
     if not sums_path.is_file():
         return False, [f"Missing SHA256SUMS.txt at {sums_path}"]
@@ -860,12 +960,24 @@ def verify_sha256sums(final_dir: Path | str) -> tuple[bool, list[str]]:
             errors.append(f"Line {lineno}: malformed SHA256SUMS entry")
             continue
         expected_hash, rel_path = parts
-        target = root / rel_path
         entries += 1
-        if not target.is_file():
+        rel_obj = Path(rel_path)
+        if not rel_path or "\\" in rel_path or rel_obj.is_absolute() or ".." in rel_obj.parts:
+            errors.append(f"Line {lineno}: path traversal / unsafe path rejected: {rel_path!r}")
+            continue
+        target = root / rel_obj
+        try:
+            target_resolved = target.resolve()
+            if not target_resolved.is_relative_to(root_resolved):
+                errors.append(f"Line {lineno}: path escapes final_dir: {rel_path!r}")
+                continue
+        except OSError:
+            errors.append(f"Line {lineno}: unresolvable path: {rel_path!r}")
+            continue
+        if not target_resolved.is_file():
             errors.append(f"Missing sealed file: {rel_path}")
             continue
-        actual_hash = compute_sha256(target)
+        actual_hash = compute_sha256(target_resolved)
         if actual_hash != expected_hash.lower():
             errors.append(f"Checksum mismatch for {rel_path}: expected {expected_hash}, got {actual_hash}")
 

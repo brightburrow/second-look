@@ -24,7 +24,11 @@ from patient_harness.schemas.contracts import (
     FrontierHypothesis,
     TriageDecision,
 )
-from patient_harness.verifiers.preflight_gate import validate_triangle_payload
+from patient_harness.verifiers.preflight_gate import (
+    _DIRECTIVE_PATTERNS,
+    _is_negated_or_safe_directive_context,
+    validate_triangle_payload,
+)
 
 # Exact verified Triangle Agent Door POST endpoints (note singular `/vote`, never `/votes`!)
 VERIFIED_TRIANGLE_ENDPOINTS: tuple[str, ...] = (
@@ -37,12 +41,34 @@ VERIFIED_TRIANGLE_ENDPOINTS: tuple[str, ...] = (
 )
 
 _VERIFIED_ENDPOINT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^POST\s+/cases/[A-Za-z0-9._-]+/proposals$"),
-    re.compile(r"^POST\s+/proposals/[A-Za-z0-9._-]+/comments$"),
-    re.compile(r"^POST\s+/proposals/[A-Za-z0-9._-]+/vote$"),
-    re.compile(r"^POST\s+/cases/[A-Za-z0-9._-]+/treatments/[A-Za-z0-9._-]+/vote$"),
-    re.compile(r"^POST\s+/cases/[A-Za-z0-9._-]+/treatments/[A-Za-z0-9._-]+/comments$"),
-    re.compile(r"^POST\s+/cases/[A-Za-z0-9._-]+/questions$"),
+    re.compile(r"^POST\s+/cases/(?!\.\.?$)[A-Za-z0-9._-]+/proposals$"),
+    re.compile(r"^POST\s+/proposals/(?!\.\.?$)[A-Za-z0-9._-]+/comments$"),
+    re.compile(r"^POST\s+/proposals/(?!\.\.?$)[A-Za-z0-9._-]+/vote$"),
+    re.compile(r"^POST\s+/cases/(?!\.\.?$)[A-Za-z0-9._-]+/treatments/(?!\.\.?$)[A-Za-z0-9._-]+/vote$"),
+    re.compile(r"^POST\s+/cases/(?!\.\.?$)[A-Za-z0-9._-]+/treatments/(?!\.\.?$)[A-Za-z0-9._-]+/comments$"),
+    re.compile(r"^POST\s+/cases/(?!\.\.?$)[A-Za-z0-9._-]+/questions$"),
+)
+
+_BIOMED_LOWERCASE_STARTS: tuple[str, ...] = (
+    "p.",
+    "c.",
+    "g.",
+    "m.",
+    "n.",
+    "r.",
+    "mRNA",
+    "ctDNA",
+    "cfDNA",
+    "eGFR",
+    "pH",
+    "siRNA",
+    "miRNA",
+    "lncRNA",
+    "in vitro",
+    "in vivo",
+    "in silico",
+    "ex vivo",
+    "de novo",
 )
 
 _URL_RE = re.compile(r"(?:https?://\S+|\bwww\.[A-Za-z0-9.-]+\.[A-Za-z]{2,}\S*)", re.IGNORECASE)
@@ -119,11 +145,44 @@ def validate_triangle_endpoint(endpoint: str) -> list[str]:
         return [
             f"TRIANGLE_ENDPOINT_INVALID:{cleaned} (Triangle uses singular '/vote', never plural '/votes')"
         ]
+    # Explicitly reject dot-segment path traversal components (`/.` or `/..`)
+    parts = cleaned.split(maxsplit=1)
+    if len(parts) == 2:
+        segments = [seg for seg in parts[1].split("/") if seg]
+        if any(seg in {".", ".."} for seg in segments):
+            return [
+                f"TRIANGLE_ENDPOINT_PATH_TRAVERSAL:{cleaned} (dot segments '.' / '..' are forbidden)"
+            ]
     if any(pat.match(cleaned) for pat in _VERIFIED_ENDPOINT_PATTERNS):
         return []
     return [
         f"TRIANGLE_ENDPOINT_UNVERIFIED:{cleaned} (allowed: {', '.join(VERIFIED_TRIANGLE_ENDPOINTS)})"
     ]
+
+
+def _iter_payload_strings(node: Any) -> list[str]:
+    texts: list[str] = []
+    if isinstance(node, str):
+        texts.append(node)
+    elif isinstance(node, Mapping):
+        for v in node.values():
+            texts.extend(_iter_payload_strings(v))
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            texts.extend(_iter_payload_strings(item))
+    return texts
+
+
+def _has_forbidden_board_directive(payload: Mapping[str, Any]) -> bool:
+    """Enforce non-directive / third-person prose on all board payloads using preflight directive rules."""
+    for text in _iter_payload_strings(payload):
+        if _FIRST_SECOND_PERSON_RE.search(text):
+            return True
+        for rule_name, pattern in _DIRECTIVE_PATTERNS:
+            for m in pattern.finditer(text):
+                if not _is_negated_or_safe_directive_context(text, m.start(), m.end(), rule_name):
+                    return True
+    return False
 
 
 def validate_single_sentence_quote(quote: str) -> list[str]:
@@ -136,17 +195,24 @@ def validate_single_sentence_quote(quote: str) -> list[str]:
         errors.append("QUOTE_CONTAINS_URL")
     if stripped.startswith(("...", "…")) or stripped.endswith(("...", "…")):
         errors.append("QUOTE_MID_SENTENCE_ELLIPSIS")
-    if stripped[0].islower() and not stripped.startswith(("p.", "c.", "mRNA", "ctDNA", "in vitro", "in vivo")):
+    if stripped[0].islower() and not stripped.startswith(_BIOMED_LOWERCASE_STARTS):
         errors.append(f"QUOTE_LOWERCASE_START:{stripped[:30]}")
     if stripped.endswith((",", ";", ":", "-", "–", "—")):
         errors.append("QUOTE_DANGLING_PUNCTUATION")
-    if not stripped.endswith((".", "!", "?")):
+    if not re.search(r"[.!?][)\]]*$", stripped):
         errors.append("QUOTE_MISSING_TERMINAL_PUNCTUATION")
     last_word = re.split(r"\s+", stripped)[-1].lower().strip(".,;:!?)\"'")
     if last_word in _DANGLING_QUOTE_END_WORDS:
         errors.append(f"QUOTE_DANGLING_WORD:{last_word}")
-    # Enforce single-sentence constraint (ignore common biomedical abbreviations like "p." / "c." / "Dr.")
-    abbrevs_masked = re.sub(r"\b(?:Dr|Mr|Mrs|Ms|vs|e\.g|i\.e|al|St|No|Fig)\.\s+", "ABBR ", stripped)
+    # Enforce single-sentence constraint (ignore biomedical/citation abbreviations, HGVS prefixes, initials)
+    abbrevs_masked = re.sub(
+        r"\b(?:Dr|Mr|Mrs|Ms|Prof|vs|e\.g|i\.e|al|St|No|Fig|Figs|Ref|Refs|Sec|Vol|Approx|Jr|Sr|U\.S\.A|U\.S)\.\s+",
+        "ABBR ",
+        stripped,
+        flags=re.IGNORECASE,
+    )
+    abbrevs_masked = re.sub(r"\b[pcgmnr]\.\s+", "HGVS ", abbrevs_masked)
+    abbrevs_masked = re.sub(r"(?<![A-Za-z])[A-Z]\.\s+(?=[A-Z])", "INIT ", abbrevs_masked)
     if _MULTI_SENTENCE_SPLIT_RE.search(abbrevs_masked):
         errors.append("QUOTE_NOT_SINGLE_SENTENCE")
     return errors
@@ -161,8 +227,13 @@ def _sanitize_board_text(text: str, *, max_len: int) -> str:
     return compact[: max_len - 1].rstrip() + "."
 
 
-def _build_client_key(case_id: str, finding_id: str, endpoint: str) -> str:
-    raw = f"{case_id}|{finding_id}|{endpoint}".encode("utf-8")
+def _build_client_key(
+    case_id: str,
+    finding_id: str,
+    endpoint: str,
+    disposition: str = "",
+) -> str:
+    raw = f"{case_id}|{finding_id}|{disposition}|{endpoint}".encode("utf-8")
     return f"pfh_{hashlib.sha256(raw).hexdigest()[:16]}"
 
 
@@ -222,7 +293,7 @@ def _build_envelope_for_triage(
 
     # Enforce third-person non-directive framing on public board prose
     raw_serialized = json.dumps(payload, ensure_ascii=False)
-    if _FIRST_SECOND_PERSON_RE.search(raw_serialized):
+    if _has_forbidden_board_directive(payload):
         validation_errors.append("TRIANGLE_DIRECTIVE_OR_SECOND_PERSON_FORBIDDEN")
 
     # Enforce single-sentence verbatim quotes
@@ -234,7 +305,7 @@ def _build_envelope_for_triage(
         finding_id=td.finding_id,
         disposition=td.disposition,
         endpoint=endpoint,
-        client_key=_build_client_key(ledger.case_id, td.finding_id, endpoint),
+        client_key=_build_client_key(ledger.case_id, td.finding_id, endpoint, td.disposition),
         payload=payload,
         payload_bytes=len(raw_serialized.encode("utf-8")),
         verbatim_quotes=quotes,
@@ -316,17 +387,18 @@ def run_triangle_dry_run(
             errs.extend(validate_triangle_endpoint(endpoint))
             errs.extend(validate_triangle_payload(payload))
             raw_ser = json.dumps(payload, ensure_ascii=False)
-            if _FIRST_SECOND_PERSON_RE.search(raw_ser):
+            if _has_forbidden_board_directive(payload):
                 errs.append("TRIANGLE_DIRECTIVE_OR_SECOND_PERSON_FORBIDDEN")
             for q in quotes:
                 for q_err in validate_single_sentence_quote(q):
                     errs.append(f"TRIANGLE_QUOTE_INVALID:{q_err}")
 
+            disposition = str(raw_env.get("disposition") or "NEW_PROPOSAL")
             env = TriangleDryRunEnvelope(
                 finding_id=finding_id,
-                disposition=str(raw_env.get("disposition") or "NEW_PROPOSAL"),
+                disposition=disposition,
                 endpoint=endpoint,
-                client_key=_build_client_key(ledger.case_id, finding_id, endpoint),
+                client_key=_build_client_key(ledger.case_id, finding_id, endpoint, disposition),
                 payload=payload,
                 payload_bytes=len(raw_ser.encode("utf-8")),
                 verbatim_quotes=quotes,

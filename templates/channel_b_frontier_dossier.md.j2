@@ -25,8 +25,8 @@
 {% if hyp.pharmacology_gate %}
 {% set pg = hyp.pharmacology_gate %}
 - **Pharmacology Gate (`{{ pg.modality }}`) — Verdict:** `{{ pg.verdict }}`
-{% if pg.fu_primary is not none %}
-  - Unbound fraction (`fu`): {{ clean_num(pg.fu_primary) }}{% if pg.cmax_u_nm is not none %}; `Cmax,u`: {{ clean_num(pg.cmax_u_nm) }} nM{% endif %}{% if pg.potency_nm is not none %}; Potency: {{ clean_num(pg.potency_nm) }} nM{% endif %}{% if pg.cmax_u_to_potency_ratio is not none %}; `Cmax,u/Potency`: {{ half_up(pg.cmax_u_to_potency_ratio, 2) }}x{% endif %}
+{% if pg.fu_primary is not none or pg.cmax_u_nm is not none or pg.potency_nm is not none or pg.cmax_u_to_potency_ratio is not none %}
+  - {% if pg.fu_primary is not none %}Unbound fraction (`fu`): {{ clean_num(pg.fu_primary) }}{% if pg.cmax_u_nm is not none or pg.potency_nm is not none or pg.cmax_u_to_potency_ratio is not none %}; {% endif %}{% endif %}{% if pg.cmax_u_nm is not none %}`Cmax,u`: {{ clean_num(pg.cmax_u_nm) }} nM{% if pg.potency_nm is not none or pg.cmax_u_to_potency_ratio is not none %}; {% endif %}{% endif %}{% if pg.potency_nm is not none %}Potency: {{ clean_num(pg.potency_nm) }} nM{% if pg.cmax_u_to_potency_ratio is not none %}; {% endif %}{% endif %}{% if pg.cmax_u_to_potency_ratio is not none %}`Cmax,u/Potency`: {{ half_up(pg.cmax_u_to_potency_ratio, 2) }}x{% endif %}
 {% endif %}
 {% if pg.occ_0atp_upper_bound_pct is not none %}
   - Cell-Free 0-ATP Upper Bound Occupancy: {{ half_up(pg.occ_0atp_upper_bound_pct, 1) }}%
@@ -36,6 +36,8 @@
 {% endif %}
 {% if pg.cns_kpuu_brain is not none %}
   - CNS Penetration (`Kp,uu,brain`): {{ clean_num(pg.cns_kpuu_brain) }}{% if pg.efflux_flags %} (Efflux flags: {{ pg.efflux_flags | join(', ') }}){% endif %}
+{% elif pg.efflux_flags %}
+  - CNS Efflux Flags: {{ pg.efflux_flags | join(', ') }}
 {% endif %}
 {% if pg.organ_ddi_germline_collisions %}
   - Safety / DDI / Germline Caveats: {{ pg.organ_ddi_germline_collisions | join('; ') }}
@@ -67,7 +69,7 @@ Zero frontier hypotheses survived quantitative pharmacology and epistemic quaran
 |---|---|---|---|---|
 {% if disagreement_rows %}
 {% for row in disagreement_rows %}
-| `{{ row.hypothesis_id }}` | `{{ row.target_channel }}` | {{ row.proposing_families }} | `{{ row.consensus_status }}` | {{ row.note }} |
+| `{{ row.hypothesis_id | md_cell }}` | `{{ row.target_channel | md_cell }}` | {{ row.proposing_families | md_cell }} | `{{ row.consensus_status | md_cell }}` | {{ row.note | md_cell }} |
 {% endfor %}
 {% else %}
 | None | N/A | N/A | N/A | All models converged with zero unresolved disagreements. |
@@ -115,7 +117,7 @@ Zero frontier hypotheses survived quantitative pharmacology and epistemic quaran
 | Gene | Source Pipeline | Metric Unit | Value | GTEx Normal Brain TPM | Copy-Number Context |
 |---|---|---|---:|---:|---|
 {% for rec in ledger.transcriptome_targets %}
-| {{ rec.gene }} | `{{ rec.source_pipeline }}` | `{{ rec.metric_unit }}` | {{ clean_num(rec.value) }} | {{ clean_num(rec.gtex_normal_brain_tpm) if rec.gtex_normal_brain_tpm is not none else 'N/A' }} | {{ rec.copy_number_context or 'N/A' }} |
+| {{ rec.gene | md_cell }} | `{{ rec.source_pipeline | md_cell }}` | `{{ rec.metric_unit | md_cell }}` | {{ clean_num(rec.value) }} | {{ clean_num(rec.gtex_normal_brain_tpm) if rec.gtex_normal_brain_tpm is not none else 'N/A' }} | {{ (rec.copy_number_context or 'N/A') | md_cell }} |
 {% endfor %}
 {% endif %}
 
@@ -155,7 +157,7 @@ Zero frontier hypotheses survived quantitative pharmacology and epistemic quaran
 | Step | In | Dropped | Out |
 |---|---:|---:|---:|
 {% for step in ledger.attrition_funnel %}
-| {{ step.step_name }} | {{ step.n_in }} | {{ step.n_dropped }} | {{ step.n_out }} |
+| {{ step.step_name | md_cell }} | {{ step.n_in }} | {{ step.n_dropped }} | {{ step.n_out }} |
 {% endfor %}
 {% endif %}
 

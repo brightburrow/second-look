@@ -299,10 +299,16 @@ class SentenceIndex:
         Never trusts LLM-transcribed quote strings — always reconstructs exact text, UTF-8 byte
         span, and SHA-256 directly from the compiled index.
         """
+        if isinstance(sentence_ids, bool):
+            raise TypeError("sentence_ids must be an int or sequence of ints, not bool")
         if isinstance(sentence_ids, int):
             ids = [sentence_ids]
         else:
-            ids = [int(i) for i in sentence_ids]
+            ids = []
+            for item in sentence_ids:
+                if isinstance(item, bool):
+                    raise TypeError("sentence_ids entries must be ints, not bool")
+                ids.append(int(item))
         if not ids:
             raise ValueError("sentence_ids must contain at least one 1-based sentence index")
 
@@ -328,6 +334,12 @@ class SentenceIndex:
         except KeyError as exc:
             return False, str(exc)
 
+        if ref.provenance != expected.provenance:
+            return (
+                False,
+                f"Provenance mismatch for {ref.doc_id} S{ref.sentence_ids}: "
+                f"got {ref.provenance!r}, expected {expected.provenance!r}",
+            )
         if ref.hydrated_verbatim is None:
             return False, f"SentenceRef {ref.doc_id} S{ref.sentence_ids} missing hydrated_verbatim"
         if ref.hydrated_verbatim.strip() != (expected.hydrated_verbatim or "").strip():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Optional, Sequence
 
 # Canonical HGNC oncology/glioma/PGx gene table with aliases & disambiguation notes.
@@ -414,15 +415,42 @@ def resolve_hgnc_symbol(symbol_or_alias: str) -> Optional[dict[str, Any]]:
 
 
 def lookup_mondo(query: str) -> Optional[dict[str, Any]]:
-    """Resolve a MONDO ID or disease label/synonym offline."""
-    q = query.strip()
+    """Resolve a MONDO ID or disease label/synonym offline using exact and word-boundary matching."""
+    q = (query or "").strip()
+    if not q:
+        return None
     if q.upper() in MONDO_DISEASE_TABLE:
         mid = q.upper()
         return {"mondo_id": mid, **MONDO_DISEASE_TABLE[mid]}
     q_low = q.lower()
+
+    # 1. Exact label or synonym match
     for mid, entry in MONDO_DISEASE_TABLE.items():
-        if q_low == entry["label"].lower() or any(q_low in syn for syn in entry.get("synonyms", [])):
+        if q_low == entry["label"].lower() or any(q_low == syn.lower() for syn in entry.get("synonyms", [])):
             return {"mondo_id": mid, **entry}
+
+    # 2. Longest word-boundary label/synonym contained inside the query
+    #    (handles full clinical descriptions like "WHO Grade 2 IDH-mutant diffuse astrocytoma, right frontal")
+    best_match: Optional[tuple[int, str, dict[str, Any]]] = None
+    for mid, entry in MONDO_DISEASE_TABLE.items():
+        terms = [entry["label"].lower(), *(syn.lower() for syn in entry.get("synonyms", []))]
+        for term in terms:
+            if not term:
+                continue
+            if re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", q_low):
+                if best_match is None or len(term) > best_match[0]:
+                    best_match = (len(term), mid, entry)
+    if best_match is not None:
+        return {"mondo_id": best_match[1], **best_match[2]}
+
+    # 3. Reverse word-boundary match ONLY for sufficiently specific queries (>= 4 chars, avoiding "all" -> "t-all")
+    if len(q_low) >= 4:
+        q_pat = re.compile(rf"(?<![a-z0-9-]){re.escape(q_low)}(?![a-z0-9-])")
+        for mid, entry in MONDO_DISEASE_TABLE.items():
+            terms = [entry["label"].lower(), *(syn.lower() for syn in entry.get("synonyms", []))]
+            if any(q_pat.search(term) for term in terms):
+                return {"mondo_id": mid, **entry}
+
     return None
 
 
@@ -437,13 +465,31 @@ def lookup_cpic_gene(gene: str) -> Optional[dict[str, Any]]:
 
 
 def lookup_glioma_biomarker(marker: str) -> Optional[dict[str, Any]]:
-    """Lookup a canonical glioma biomarker entry offline."""
-    key = marker.strip().upper().replace(" ", "_").replace("-", "_").replace(".", "_")
+    """Lookup a canonical glioma biomarker entry offline (returns None on empty or ambiguous keys)."""
+    key = re.sub(r"[^A-Z0-9]+", "_", (marker or "").strip().upper()).strip("_")
+    if not key:
+        return None
     if key in GLIOMA_BIOMARKER_TABLE:
         return {"marker": key, **GLIOMA_BIOMARKER_TABLE[key]}
-    for m_key, entry in GLIOMA_BIOMARKER_TABLE.items():
-        if key in m_key or m_key in key:
-            return {"marker": m_key, **entry}
+    # Prefer exact biomarker key contained inside a longer query string (longest first)
+    contained = [
+        (len(m_key), m_key, entry)
+        for m_key, entry in GLIOMA_BIOMARKER_TABLE.items()
+        if re.search(rf"(?<![A-Z0-9]){re.escape(m_key)}(?![A-Z0-9])", key)
+    ]
+    if contained:
+        contained.sort(key=lambda item: item[0], reverse=True)
+        _, m_key, entry = contained[0]
+        return {"marker": m_key, **entry}
+    # Fall back to partial token match ONLY when unambiguous (exactly 1 matching biomarker)
+    partial = [
+        (m_key, entry)
+        for m_key, entry in GLIOMA_BIOMARKER_TABLE.items()
+        if re.search(rf"(?<![A-Z0-9]){re.escape(key)}(?![A-Z0-9])", m_key)
+    ]
+    if len(partial) == 1:
+        m_key, entry = partial[0]
+        return {"marker": m_key, **entry}
     return None
 
 
@@ -454,7 +500,7 @@ def build_compact_ontology_context(
     biomarkers: Sequence[str] = (),
     max_bytes: int = 4096,
 ) -> dict[str, Any]:
-    """Build a compact offline ontology slice suitable for <= 20 KB Stage 4 packets."""
+    """Build a compact offline ontology slice strictly respecting `max_bytes` UTF-8 JSON budget."""
     ctx: dict[str, Any] = {
         "hgnc": {},
         "cpic": {},
@@ -486,11 +532,33 @@ def build_compact_ontology_context(
     for b in biomarkers:
         bm = lookup_glioma_biomarker(b)
         if bm:
-            ctx["glioma_biomarkers"][bm["marker"]] = bm
+            ctx["glioma_biomarkers"][bm["marker"]] = dict(bm)
 
-    encoded = json.dumps(ctx, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    if len(encoded) > max_bytes:
-        # Deterministically trim notes first to respect packet budget
+    def _encoded_size() -> int:
+        return len(json.dumps(ctx, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+
+    if _encoded_size() > max_bytes:
+        # Step 1: Trim verbose HGNC notes
         for entry in ctx["hgnc"].values():
             entry.pop("note", None)
+    if _encoded_size() > max_bytes:
+        # Step 2: Trim CPIC paralog warnings and secondary substrates
+        for entry in ctx["cpic"].values():
+            entry.pop("paralog_warning", None)
+    if _encoded_size() > max_bytes:
+        for entry in ctx["cpic"].values():
+            entry["key_substrates"] = entry.get("key_substrates", [])[:2]
+    if _encoded_size() > max_bytes:
+        # Step 3: Trim verbose biomarker caveats / descriptions
+        for entry in ctx["glioma_biomarkers"].values():
+            entry.pop("assay_caveat", None)
+    if _encoded_size() > max_bytes:
+        for entry in ctx["glioma_biomarkers"].values():
+            entry.pop("who_2021_significance", None)
+    if _encoded_size() > max_bytes:
+        # Step 4: Drop lowest-priority sections deterministically (tail keys first) until within budget
+        for section in ("glioma_biomarkers", "cpic", "hgnc", "mondo"):
+            keys = sorted(ctx[section].keys())
+            while keys and _encoded_size() > max_bytes:
+                ctx[section].pop(keys.pop(), None)
     return ctx

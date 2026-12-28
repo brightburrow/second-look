@@ -18,6 +18,8 @@ Emits typed `VerifiedVariant`, `TranscriptomeTargetRecord`, and `ruled_out[]` en
 
 from __future__ import annotations
 
+import logging
+import math
 from pathlib import Path
 import re
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence
@@ -25,12 +27,17 @@ from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 from pydantic import BaseModel, Field
 import yaml
 
-from patient_harness.ingest.genomics_archive_adapter import VcfVariantRecord
+from patient_harness.ingest.genomics_archive_adapter import (
+    VcfVariantRecord,
+    liftover_coordinate,
+)
 from patient_harness.schemas.contracts import (
     EpistemicTier,
     TranscriptomeTargetRecord,
     VerifiedVariant,
 )
+
+logger = logging.getLogger(__name__)
 
 # Mutect2 / somatic caller artifact tokens that MUST quarantine a variant
 MUTECT2_ARTIFACT_TOKENS: tuple[str, ...] = (
@@ -142,7 +149,8 @@ def load_clingen_benign_clearances(
     if path is not None and path.is_file():
         try:
             loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, yaml.YAMLError) as exc:
+            logger.warning("Failed to load ClinGen benign clearances from %s: %s", path, exc)
             loaded = None
         caches = loaded.get("offline_fallback_caches") if isinstance(loaded, Mapping) else None
         raw_clingen = (
@@ -172,7 +180,8 @@ def load_uniprot_sequence_cache(
     if path is not None and path.is_file():
         try:
             loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, yaml.YAMLError) as exc:
+            logger.warning("Failed to load UniProt sequence cache from %s: %s", path, exc)
             loaded = None
         caches = loaded.get("offline_fallback_caches") if isinstance(loaded, Mapping) else None
         raw_uniprot = caches.get("uniprot_sequences") if isinstance(caches, Mapping) else None
@@ -350,6 +359,92 @@ def _clean_vid(vid: Optional[str]) -> str:
     return re.sub(r"^(?:VID|VCV|ClinVar)[:\s#]*", "", vid.strip(), flags=re.IGNORECASE).lstrip("0") or "0"
 
 
+def _is_clinvar_benign_sig(clinvar_sig: Optional[str]) -> bool:
+    """Return True strictly for Benign / Likely benign ClinVar significance (never Conflicting/VUS/Pathogenic)."""
+    sig_low = (clinvar_sig or "").strip().lower()
+    if not sig_low:
+        return False
+    if any(tok in sig_low for tok in ("conflicting", "uncertain", "vus", "pathogenic")):
+        return False
+    return sig_low in {"benign", "likely benign", "benign/likely benign"} or bool(
+        re.search(r"\b(?:likely\s+)?benign\b", sig_low)
+    )
+
+
+def _is_clinvar_pathogenic_sig(clinvar_sig: Optional[str]) -> bool:
+    """Return True strictly for Pathogenic / Likely pathogenic ClinVar significance (never Conflicting/VUS/Benign)."""
+    sig_low = (clinvar_sig or "").strip().lower()
+    if not sig_low:
+        return False
+    if any(
+        tok in sig_low
+        for tok in (
+            "conflicting",
+            "uncertain",
+            "vus",
+            "benign",
+            "not pathogenic",
+            "non-pathogenic",
+            "nonpathogenic",
+        )
+    ):
+        return False
+    return bool(re.search(r"\b(?:likely\s+)?pathogenic\b", sig_low))
+
+
+def _parse_bool_flag(raw: Any) -> bool:
+    """Parse boolean VCF INFO values safely (so string 'false'/'0' evaluates to False)."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return math.isfinite(float(raw)) and raw != 0
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"1", "true", "yes", "y", "t"}
+    return False
+
+
+def _lookup_clingen_expert_benign(
+    cand: VariantAuditCandidate,
+    *,
+    clingen_benign_overrides: Optional[Mapping[tuple[str, str], Mapping[str, Any]]] = None,
+    config_path: Optional[Path | str] = None,
+) -> tuple[bool, str, Optional[str]]:
+    """Check ClinGen Expert Panel Benign precedence, returning `(matched, description, cache_vid)`."""
+    is_benign_sig = _is_clinvar_benign_sig(cand.clinvar_sig)
+    is_pathogenic_sig = _is_clinvar_pathogenic_sig(cand.clinvar_sig)
+    has_live_expert_review = cand.clingen_expert_panel or (cand.clinvar_review_stars or 0) >= 3
+
+    # Precedence 1: Live / explicit ClinVar expert-panel adjudication ALWAYS wins
+    if has_live_expert_review and is_pathogenic_sig:
+        return False, "", None
+    if cand.clingen_expert_panel and is_benign_sig:
+        return True, f"ClinGen Expert Panel {cand.clinvar_sig}", cand.clinvar_vid
+    if (cand.clinvar_review_stars or 0) >= 3 and is_benign_sig:
+        return True, f"ClinVar {cand.clinvar_review_stars}-star Expert Panel {cand.clinvar_sig}", cand.clinvar_vid
+
+    # Precedence 2 & 3: Config/caller overrides -> minimal built-in offline fallback cache
+    cache = load_clingen_benign_clearances(config_path=config_path, overrides=clingen_benign_overrides)
+    gene_u = cand.gene.strip().upper()
+    vid_clean = _clean_vid(cand.clinvar_vid)
+    if vid_clean and (gene_u, vid_clean) in cache:
+        entry = cache[(gene_u, vid_clean)]
+        return (
+            True,
+            f"{entry.get('panel', 'ClinGen Expert Panel')} ({entry.get('classification', 'Benign')}, VID {vid_clean})",
+            vid_clean,
+        )
+    if (gene_u, cand.hgvs_c.strip()) in cache:
+        entry = cache[(gene_u, cand.hgvs_c.strip())]
+        vid_note = str(entry.get("clinvar_vid") or "").strip() or None
+        return (
+            True,
+            f"{entry.get('panel', 'ClinGen Expert Panel')} ({entry.get('classification', 'Benign')}, VID {vid_note or ''})",
+            vid_note,
+        )
+
+    return False, "", None
+
+
 def _is_clingen_expert_benign(
     cand: VariantAuditCandidate,
     *,
@@ -357,32 +452,12 @@ def _is_clingen_expert_benign(
     config_path: Optional[Path | str] = None,
 ) -> tuple[bool, str]:
     """Check ClinGen Expert Panel Benign precedence (live ClinVar metadata > config overrides > offline cache)."""
-    sig_low = (cand.clinvar_sig or "").strip().lower()
-    is_benign_sig = sig_low in {"benign", "likely benign", "benign/likely benign"}
-    is_pathogenic_sig = any(tok in sig_low for tok in ("pathogenic", "likely pathogenic"))
-    has_live_expert_review = cand.clingen_expert_panel or (cand.clinvar_review_stars or 0) >= 3
-
-    # Precedence 1: Live / explicit ClinVar expert-panel adjudication ALWAYS wins
-    if has_live_expert_review and is_pathogenic_sig:
-        return False, ""
-    if cand.clingen_expert_panel and is_benign_sig:
-        return True, f"ClinGen Expert Panel {cand.clinvar_sig}"
-    if (cand.clinvar_review_stars or 0) >= 3 and is_benign_sig:
-        return True, f"ClinVar {cand.clinvar_review_stars}-star Expert Panel {cand.clinvar_sig}"
-
-    # Precedence 2 & 3: Config/caller overrides -> minimal built-in offline fallback cache
-    cache = load_clingen_benign_clearances(config_path=config_path, overrides=clingen_benign_overrides)
-    gene_u = cand.gene.strip().upper()
-    vid_clean = _clean_vid(cand.clinvar_vid)
-    if (gene_u, vid_clean) in cache:
-        entry = cache[(gene_u, vid_clean)]
-        return True, f"{entry.get('panel', 'ClinGen Expert Panel')} ({entry.get('classification', 'Benign')}, VID {vid_clean})"
-    if (gene_u, cand.hgvs_c.strip()) in cache:
-        entry = cache[(gene_u, cand.hgvs_c.strip())]
-        vid_note = entry.get("clinvar_vid", "")
-        return True, f"{entry.get('panel', 'ClinGen Expert Panel')} ({entry.get('classification', 'Benign')}, VID {vid_note})"
-
-    return False, ""
+    matched, desc, _ = _lookup_clingen_expert_benign(
+        cand,
+        clingen_benign_overrides=clingen_benign_overrides,
+        config_path=config_path,
+    )
+    return matched, desc
 
 
 def candidate_from_vcf_record(
@@ -398,16 +473,37 @@ def candidate_from_vcf_record(
     """Convert a parsed `VcfVariantRecord` into a `VariantAuditCandidate` for Stage 2B auditing."""
     info = rec.info
     gene = str(info.get("GENE") or info.get("SYMBOL") or info.get("Gene") or "UNKNOWN")
-    hgvs_c = str(info.get("HGVS_C") or info.get("HGVSc") or f"g.{rec.pos}{rec.ref}>{rec.alt}")
-    hgvs_p_raw = info.get("HGVS_P") or info.get("HGVSp")
+    hgvs_c = str(info.get("HGVS_C") or info.get("HGVSc") or info.get("HGVSC") or f"g.{rec.pos}{rec.ref}>{rec.alt}")
+    hgvs_p_raw = info.get("HGVS_P") or info.get("HGVSp") or info.get("HGVSP")
     hgvs_p = str(hgvs_p_raw) if hgvs_p_raw is not None else None
 
     coord_default = rec.coord_str
-    resolved_grch38 = grch38_coord or (
-        coord_default if rec.genome_build == "GRCh38" else f"chr{rec.chrom}:{rec.pos}:{rec.ref}>{rec.alt}"
-        if not rec.chrom.startswith("chr")
-        else coord_default
-    )
+    resolved_ref_verified = ref_base_verified
+    if grch38_coord:
+        resolved_grch38 = grch38_coord
+    elif rec.genome_build == "GRCh38":
+        resolved_grch38 = (
+            coord_default if rec.chrom.startswith("chr") else f"chr{rec.chrom}:{rec.pos}:{rec.ref}>{rec.alt}"
+        )
+    elif rec.genome_build == "GRCh37":
+        try:
+            lifted = liftover_coordinate(
+                rec.chrom,
+                rec.pos,
+                rec.ref,
+                rec.alt,
+                source_build="GRCh37",
+                target_build="GRCh38",
+            )
+            resolved_grch38 = lifted.target_coord
+        except ValueError:
+            # Never fabricate a GRCh38 coordinate by prepending "chr" to a GRCh37 position!
+            resolved_grch38 = f"UNLIFTED_GRCh37:{coord_default}"
+            resolved_ref_verified = False
+    else:
+        resolved_grch38 = (
+            coord_default if rec.chrom.startswith("chr") else f"chr{rec.chrom}:{rec.pos}:{rec.ref}>{rec.alt}"
+        )
     grch37_coord = coord_default if rec.genome_build == "GRCh37" else None
 
     sample_obj = None
@@ -423,18 +519,22 @@ def candidate_from_vcf_record(
         if sample_obj.alt_ad is not None and sample_obj.dp is not None:
             alt_dp = (sample_obj.alt_ad, sample_obj.dp)
 
+    # Read ONLY explicit gnomAD population frequency keys (never bare somatic INFO/AF)
     gnomad_af: Optional[float] = None
-    for k in ("GNOMAD_AF", "gnomAD_AF", "AF_GNOMAD", "AF"):
-        if k in info and isinstance(info[k], (int, float)):
-            val = float(info[k])
-            if 0.0 <= val <= 1.0:
+    for k in ("GNOMAD_AF", "gnomAD_AF", "AF_GNOMAD", "GNOMAD_GLOBAL_AF"):
+        raw_v = info.get(k)
+        if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
+            val = float(raw_v)
+            if math.isfinite(val) and 0.0 <= val <= 1.0:
                 gnomad_af = val
                 break
 
+    # Read ONLY explicit gnomAD homozygote keys (never bare HOM)
     gnomad_hom: Optional[int] = None
-    for k in ("GNOMAD_HOM", "gnomAD_HOM", "NHOMALT", "HOM"):
-        if k in info and isinstance(info[k], int):
-            gnomad_hom = int(info[k])
+    for k in ("GNOMAD_HOM", "gnomAD_HOM", "NHOMALT", "GNOMAD_NHOMALT"):
+        raw_v = info.get(k)
+        if isinstance(raw_v, int) and not isinstance(raw_v, bool) and raw_v >= 0:
+            gnomad_hom = int(raw_v)
             break
 
     gnomad_dataset: Optional[str] = None
@@ -443,8 +543,13 @@ def candidate_from_vcf_record(
 
     clinvar_vid = str(info["CLINVAR_VID"]) if "CLINVAR_VID" in info else None
     clinvar_sig = str(info["CLINVAR_SIG"]) if "CLINVAR_SIG" in info else None
-    clinvar_stars = int(info["CLINVAR_STARS"]) if isinstance(info.get("CLINVAR_STARS"), int) else None
-    clingen_ep = bool(info.get("CLINGEN_EXPERT_PANEL"))
+    raw_stars = info.get("CLINVAR_STARS")
+    clinvar_stars = (
+        int(raw_stars)
+        if isinstance(raw_stars, int) and not isinstance(raw_stars, bool) and 0 <= raw_stars <= 4
+        else None
+    )
+    clingen_ep = _parse_bool_flag(info.get("CLINGEN_EXPERT_PANEL"))
     resolved_origin = str(info.get("ORIGIN") or origin).lower()
     if resolved_origin not in {"somatic", "germline", "unknown"}:
         resolved_origin = origin
@@ -456,7 +561,7 @@ def candidate_from_vcf_record(
         mane_transcript=str(info["MANE"]) if "MANE" in info else None,
         grch37_coord=grch37_coord,
         grch38_coord=resolved_grch38,
-        ref_base_verified=ref_base_verified,
+        ref_base_verified=resolved_ref_verified,
         origin=resolved_origin,  # type: ignore[arg-type]
         caller_filter=rec.filter_raw,
         genotype=gt,
@@ -562,7 +667,7 @@ def audit_variant_candidate(
         return vv, ruled, override
 
     # Rule 2: ClinGen Expert Panel Benign precedence -> FALSE_ALARM_CLEARANCE
-    is_clingen_benign, clingen_desc = _is_clingen_expert_benign(
+    is_clingen_benign, clingen_desc, cache_vid = _lookup_clingen_expert_benign(
         cand,
         clingen_benign_overrides=clingen_benign_overrides,
         config_path=config_path,
@@ -589,7 +694,7 @@ def audit_variant_candidate(
             mapq_ge60_alt=cand.mapq_ge60_alt,
             strand_bias=cand.strand_bias,
             unique_frags=cand.unique_frags,
-            clinvar_vid=cand.clinvar_vid or _clean_vid(cand.clinvar_vid) or None,
+            clinvar_vid=cand.clinvar_vid or cache_vid or None,
             clinvar_sig=cand.clinvar_sig or "Benign",
             clinvar_review_stars=cand.clinvar_review_stars if cand.clinvar_review_stars is not None else 3,
             clingen_expert_override=True,
@@ -742,16 +847,57 @@ def audit_variant_candidate(
         return vv, ruled, None
 
     # Rule 6: Clean PASS (or verified BAM-rescued) variant classification
-    sig_low = (cand.clinvar_sig or "").strip().lower()
-    is_pathogenic = any(tok in sig_low for tok in ("pathogenic", "likely pathogenic"))
-    if cand.origin == "germline" and (
-        is_pathogenic or cand.gene.strip().upper() in GERMLINE_HAZARD_GENES
-    ):
-        verdict: Literal[
-            "VERIFIED_ACTIONABLE",
-            "VERIFIED_GERMLINE_HAZARD",
-            "VUS_FRONTIER_CANDIDATE",
-        ] = "VERIFIED_GERMLINE_HAZARD" if is_pathogenic or cand.gene.strip().upper() in GERMLINE_HAZARD_GENES else "VERIFIED_ACTIONABLE"
+    is_benign = _is_clinvar_benign_sig(cand.clinvar_sig)
+    is_pathogenic = _is_clinvar_pathogenic_sig(cand.clinvar_sig)
+
+    if is_benign:
+        vv = VerifiedVariant(
+            gene=cand.gene,
+            hgvs_c=cand.hgvs_c,
+            hgvs_p=cand.hgvs_p,
+            mane_transcript=cand.mane_transcript,
+            grch37_coord=cand.grch37_coord,
+            grch38_coord=cand.grch38_coord,
+            ref_base_verified=True,
+            origin=cand.origin,
+            caller_filter=flt,
+            bam_dna_n_alt_dp=cand.bam_dna_n_alt_dp,
+            bam_dna_t_alt_dp=cand.bam_dna_t_alt_dp,
+            bam_rna_t_alt_dp=cand.bam_rna_t_alt_dp,
+            mapq_ge60_alt=cand.mapq_ge60_alt,
+            strand_bias=cand.strand_bias,
+            unique_frags=cand.unique_frags,
+            clinvar_vid=cand.clinvar_vid,
+            clinvar_sig=cand.clinvar_sig,
+            clinvar_review_stars=cand.clinvar_review_stars,
+            clingen_expert_override=False,
+            gnomad_dataset=resolved_gnomad_dataset,
+            gnomad_global_af=cand.gnomad_global_af,
+            gnomad_max_pop_af=cand.gnomad_max_pop_af,
+            gnomad_hom_count=cand.gnomad_hom_count,
+            evidence_tier=EpistemicTier.TIER_2_RAW_SEQUENCING,
+            verdict="BENIGN_OR_PARALOG_FILTERED",
+        )
+        ruled = {
+            "candidate": variant_label,
+            "gene": cand.gene,
+            "reason_code": "CLINVAR_BENIGN",
+            "verdict": "BENIGN_OR_PARALOG_FILTERED",
+            "reason": f"Filtered ClinVar {cand.clinvar_sig} variant {variant_label}.",
+        }
+        return vv, ruled, None
+
+    if cand.origin == "germline":
+        if is_pathogenic:
+            verdict: Literal[
+                "VERIFIED_ACTIONABLE",
+                "VERIFIED_GERMLINE_HAZARD",
+                "VUS_FRONTIER_CANDIDATE",
+            ] = "VERIFIED_GERMLINE_HAZARD"
+        elif cand.is_known_driver_or_pgx:
+            verdict = "VERIFIED_ACTIONABLE"
+        else:
+            verdict = "VUS_FRONTIER_CANDIDATE"
     elif cand.origin == "somatic" or is_pathogenic or cand.is_known_driver_or_pgx or bam_rescued:
         verdict = "VERIFIED_ACTIONABLE"
     else:
@@ -803,71 +949,116 @@ def audit_cnv_against_rna_expression(
     ruled_out: list[dict[str, str]] = []
 
     for item in cnv_inputs:
-        # Convert log2 scales strictly for silence-gating comparison without mutating source metric!
-        if item.rna_metric_unit == "TPM":
-            approx_tpm = item.rna_value
-        elif item.rna_metric_unit == "log2_TPM":
-            approx_tpm = 2.0 ** item.rna_value
-        elif item.rna_metric_unit == "log2_TPM_plus_1":
-            approx_tpm = max(0.0, (2.0 ** item.rna_value) - 1.0)
-        else:
-            approx_tpm = item.rna_value
+        cn_finite = math.isfinite(item.copy_number)
+        rna_finite = math.isfinite(item.rna_value)
+        safe_cn = float(item.copy_number) if cn_finite else 0.0
+        safe_rna = float(item.rna_value) if rna_finite else 0.0
+        safe_gtex = (
+            float(item.gtex_normal_brain_tpm)
+            if item.gtex_normal_brain_tpm is not None and math.isfinite(item.gtex_normal_brain_tpm)
+            else None
+        )
+        is_amplified = item.call_type in {"AMP", "GAIN"} or (cn_finite and item.copy_number >= 3.0)
 
-        is_amplified = item.call_type in {"AMP", "GAIN"} or item.copy_number >= 3.0
-        if is_amplified and approx_tpm <= silent_tpm_threshold:
-            status: Literal["EXPRESSED_TARGET", "LOW_EXPRESSION_CAVEAT", "SILENT_NON_EXPRESSED"] = (
-                "SILENT_NON_EXPRESSED"
-            )
-            blocks = True
-            drug_note = (
-                f" ({item.pitched_drug_class})"
-                if item.pitched_drug_class
-                else f" ({item.gene} inhibitor pitch blocked)"
-            )
-            rationale = (
-                f"{item.gene} CN={item.copy_number:g} amplification is transcriptionally silent "
-                f"({item.rna_value:g} {item.rna_metric_unit} in {item.source_pipeline}; "
-                f"<= {silent_tpm_threshold:g} TPM cutoff){drug_note}."
-            )
-            ruled_out.append(
-                {
-                    "candidate": item.pitched_drug_class or f"{item.gene}_inhibitor",
-                    "gene": item.gene,
-                    "status": "SILENT_NON_EXPRESSED",
-                    "reason_code": "SILENT_NON_EXPRESSED",
-                    "reason": rationale,
-                }
-            )
-        elif approx_tpm < low_expression_tpm_threshold:
-            status = "LOW_EXPRESSION_CAVEAT"
-            blocks = False
-            rationale = (
-                f"{item.gene} CN={item.copy_number:g} has low RNA expression "
-                f"({item.rna_value:g} {item.rna_metric_unit} in {item.source_pipeline}); "
-                f"requires orthogonal IHC confirmation."
-            )
+        if not rna_finite:
+            # Fail-closed on non-finite RNA values so NaN/Inf never promotes a target to EXPRESSED_TARGET
+            if is_amplified:
+                status: Literal["EXPRESSED_TARGET", "LOW_EXPRESSION_CAVEAT", "SILENT_NON_EXPRESSED"] = (
+                    "SILENT_NON_EXPRESSED"
+                )
+                blocks = True
+                drug_note = (
+                    f" ({item.pitched_drug_class})"
+                    if item.pitched_drug_class
+                    else f" ({item.gene} inhibitor pitch blocked)"
+                )
+                rationale = (
+                    f"{item.gene} CN={safe_cn:g} amplification has non-finite RNA expression "
+                    f"({item.rna_value!r} {item.rna_metric_unit} in {item.source_pipeline}); "
+                    f"fail-closed as transcriptionally unverified/silent{drug_note}."
+                )
+                ruled_out.append(
+                    {
+                        "candidate": item.pitched_drug_class or f"{item.gene}_inhibitor",
+                        "gene": item.gene,
+                        "status": "SILENT_NON_EXPRESSED",
+                        "reason_code": "SILENT_NON_EXPRESSED",
+                        "reason": rationale,
+                    }
+                )
+            else:
+                status = "LOW_EXPRESSION_CAVEAT"
+                blocks = False
+                rationale = (
+                    f"{item.gene} CN={safe_cn:g} has non-finite RNA expression "
+                    f"({item.rna_value!r} {item.rna_metric_unit} in {item.source_pipeline}); "
+                    f"requires orthogonal IHC/RNA confirmation."
+                )
         else:
-            status = "EXPRESSED_TARGET"
-            blocks = False
-            rationale = (
-                f"{item.gene} shows expressed tumor RNA ({item.rna_value:g} {item.rna_metric_unit} "
-                f"in {item.source_pipeline}, CN={item.copy_number:g})."
-            )
+            # Convert log2 scales strictly for silence-gating comparison without mutating source metric!
+            if item.rna_metric_unit == "TPM":
+                approx_tpm = safe_rna
+            elif item.rna_metric_unit == "log2_TPM":
+                clamped_exp = max(-100.0, min(100.0, safe_rna))
+                approx_tpm = 2.0 ** clamped_exp
+            elif item.rna_metric_unit == "log2_TPM_plus_1":
+                clamped_exp = max(-100.0, min(100.0, safe_rna))
+                approx_tpm = max(0.0, (2.0 ** clamped_exp) - 1.0)
+            else:
+                approx_tpm = safe_rna
+
+            if is_amplified and approx_tpm <= silent_tpm_threshold:
+                status = "SILENT_NON_EXPRESSED"
+                blocks = True
+                drug_note = (
+                    f" ({item.pitched_drug_class})"
+                    if item.pitched_drug_class
+                    else f" ({item.gene} inhibitor pitch blocked)"
+                )
+                rationale = (
+                    f"{item.gene} CN={safe_cn:g} amplification is transcriptionally silent "
+                    f"({safe_rna:g} {item.rna_metric_unit} in {item.source_pipeline}; "
+                    f"<= {silent_tpm_threshold:g} TPM cutoff){drug_note}."
+                )
+                ruled_out.append(
+                    {
+                        "candidate": item.pitched_drug_class or f"{item.gene}_inhibitor",
+                        "gene": item.gene,
+                        "status": "SILENT_NON_EXPRESSED",
+                        "reason_code": "SILENT_NON_EXPRESSED",
+                        "reason": rationale,
+                    }
+                )
+            elif approx_tpm < low_expression_tpm_threshold:
+                status = "LOW_EXPRESSION_CAVEAT"
+                blocks = False
+                rationale = (
+                    f"{item.gene} CN={safe_cn:g} has low RNA expression "
+                    f"({safe_rna:g} {item.rna_metric_unit} in {item.source_pipeline}); "
+                    f"requires orthogonal IHC confirmation."
+                )
+            else:
+                status = "EXPRESSED_TARGET"
+                blocks = False
+                rationale = (
+                    f"{item.gene} shows expressed tumor RNA ({safe_rna:g} {item.rna_metric_unit} "
+                    f"in {item.source_pipeline}, CN={safe_cn:g})."
+                )
 
         rec = TranscriptomeTargetRecord(
             gene=item.gene,
             source_pipeline=item.source_pipeline,
             metric_unit=item.rna_metric_unit,
-            value=item.rna_value,
-            gtex_normal_brain_tpm=item.gtex_normal_brain_tpm,
-            copy_number_context=f"CN={item.copy_number:g}; {status} ({item.rna_value:g} {item.rna_metric_unit})",
+            value=safe_rna,
+            gtex_normal_brain_tpm=safe_gtex,
+            copy_number_context=f"CN={safe_cn:g}; {status} ({safe_rna:g} {item.rna_metric_unit})",
         )
         targets.append(rec)
         audits.append(
             CnvExpressionAudit(
                 gene=item.gene,
-                copy_number=item.copy_number,
-                rna_value=item.rna_value,
+                copy_number=safe_cn,
+                rna_value=safe_rna,
                 rna_metric_unit=item.rna_metric_unit,
                 source_pipeline=item.source_pipeline,
                 status=status,
@@ -1011,7 +1202,8 @@ def _resolve_live_uniprot_sequence(
                 )
                 if isinstance(seq, str) and seq.strip():
                     return str(acc).strip(), re.sub(r"\s+", "", seq.strip().upper())
-    except Exception:
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("Live UniProt lookup failed for %s: %s", query_tok, exc)
         return None
     return None
 
@@ -1047,6 +1239,28 @@ def audit_vaccine_peptides_against_uniprot(
     for pep in peptides:
         printed = re.sub(r"\s+", "", pep.printed_sequence.strip().upper())
         gene_u = pep.gene.strip().upper()
+        if not printed:
+            audits.append(
+                PeptideAlignmentAudit(
+                    peptide_id=pep.peptide_id,
+                    gene=pep.gene,
+                    uniprot_accession=pep.uniprot_accession or "UNAVAILABLE",
+                    printed_sequence="",
+                    canonical_matched_subsequence=None,
+                    start_residue_1b=None,
+                    end_residue_1b=None,
+                    edit_distance=0,
+                    status="NO_REFERENCE_ALIGNMENT",
+                    discrepancy_summary=f"Printed peptide sequence for {pep.peptide_id} is empty.",
+                    recommended_action_type="GMP_COA_VERIFICATION",
+                    assumes_compounding_error=False,
+                    clinical_guidance=(
+                        f"Printed peptide sequence for {pep.peptide_id} is blank; obtain the "
+                        f"manufacturer GMP Certificate of Analysis (CoA) to verify the intended sequence."
+                    ),
+                )
+            )
+            continue
         if pep.canonical_protein_sequence:
             uniprot_acc = pep.uniprot_accession or "CUSTOM_UNIPROT"
             base_protein = re.sub(r"\s+", "", pep.canonical_protein_sequence.strip().upper())
@@ -1129,12 +1343,14 @@ def audit_vaccine_peptides_against_uniprot(
             )
             continue
 
-        # 2. Best local sliding-window alignment (lengths L-2 .. L+2)
+        # 2. Best local sliding-window alignment: prioritize exact length L before L+/-1, L+/-2
         best_dist = 10**9
         best_start_1b = 1
         best_subseq = ""
         plen = len(printed)
-        win_lengths = sorted({max(1, plen + d) for d in (-2, -1, 0, 1, 2)})
+        win_lengths = [
+            w for w in dict.fromkeys(max(1, plen + d) for d in (0, -1, 1, -2, 2)) if w >= 1
+        ]
 
         for prot in candidate_proteins:
             for wlen in win_lengths:
@@ -1151,6 +1367,8 @@ def audit_vaccine_peptides_against_uniprot(
                             break
                 if best_dist == 1:
                     break
+            if best_dist == 1:
+                break
 
         if best_dist <= max_typo_edit_distance and best_subseq:
             diff_desc = _describe_peptide_discrepancy(printed, best_subseq)
@@ -1243,7 +1461,12 @@ def detect_ref_minor_allele_artifact(
     orig = (origin or "germline").strip().lower()
     if orig not in {"germline", "unknown", ""}:
         return None
-    if gnomad_af is None or gnomad_af <= af_cutoff:
+    if (
+        gnomad_af is None
+        or isinstance(gnomad_af, bool)
+        or not math.isfinite(float(gnomad_af))
+        or gnomad_af <= af_cutoff
+    ):
         return None
 
     gt_norm = (genotype or "").strip().lower()
@@ -1308,9 +1531,14 @@ def detect_retrocopy_psv(
         return None
     if is_indel_or_frameshift is None and variant and not _looks_like_indel_or_frameshift(variant):
         return None
-    if gnomad_af is None or gnomad_af <= af_cutoff:
+    if (
+        gnomad_af is None
+        or isinstance(gnomad_af, bool)
+        or not math.isfinite(float(gnomad_af))
+        or gnomad_af <= af_cutoff
+    ):
         return None
-    if homozygote_count is None or int(homozygote_count) != 0:
+    if homozygote_count is None or isinstance(homozygote_count, bool) or int(homozygote_count) != 0:
         return None
     if allele_number is not None and int(allele_number) < min_an:
         return None
@@ -1538,7 +1766,7 @@ def detect_paralog_mapq_drop(
             continue
         target = high_counts if is_high else low_counts
         for al, cnt in allele_map.items():
-            if isinstance(cnt, (int, float)) and not isinstance(cnt, bool):
+            if isinstance(cnt, (int, float)) and not isinstance(cnt, bool) and math.isfinite(float(cnt)):
                 al_str = str(al)
                 target[al_str] = target.get(al_str, 0) + int(cnt)
 
@@ -1828,7 +2056,9 @@ def scan_bam_locus_forensic_flags(
         af = g_rec.get("af") if g_rec.get("af") is not None else g_rec.get("global_af")
         hom = g_rec.get("homozygote_count") if g_rec.get("homozygote_count") is not None else g_rec.get("hom_count")
         an = g_rec.get("an")
-        if isinstance(af, (int, float)):
+        if isinstance(af, (int, float)) and not isinstance(af, bool) and math.isfinite(float(af)):
+            hom_val = int(hom) if isinstance(hom, int) and not isinstance(hom, bool) else None
+            an_val = int(an) if isinstance(an, int) and not isinstance(an, bool) else None
             _add(
                 detect_ref_minor_allele_artifact(
                     gene=gene_clean,
@@ -1841,8 +2071,8 @@ def scan_bam_locus_forensic_flags(
                     gene=gene_clean,
                     variant=vid,
                     gnomad_af=float(af),
-                    homozygote_count=int(hom) if hom is not None else None,
-                    allele_number=int(an) if an is not None else None,
+                    homozygote_count=hom_val,
+                    allele_number=an_val,
                 )
             )
 

@@ -127,7 +127,14 @@ def detect_mipe_potency_drift(
     rate_drop = rate4 - rate5
 
     fold_drift: Optional[float] = None
-    if mipe4_median_ic50_nm and mipe5_median_ic50_nm and mipe4_median_ic50_nm > 0 and mipe5_median_ic50_nm > 0:
+    if (
+        mipe4_median_ic50_nm is not None
+        and mipe5_median_ic50_nm is not None
+        and math.isfinite(mipe4_median_ic50_nm)
+        and math.isfinite(mipe5_median_ic50_nm)
+        and mipe4_median_ic50_nm > 0
+        and mipe5_median_ic50_nm > 0
+    ):
         fold_drift = max(mipe5_median_ic50_nm / mipe4_median_ic50_nm, mipe4_median_ic50_nm / mipe5_median_ic50_nm)
 
     triggered = (rate_drop >= min_rate_drop) or (rate4 >= 0.5 and mipe5_active_count == 0) or (
@@ -169,10 +176,17 @@ def detect_ncats_negative_baseline(
     corrupted_rows: list[tuple[int, Any]] = []
 
     for idx, val in enumerate(baseline_values_pct):
-        if val is None or isinstance(val, bool) or math.isnan(float(val)) or math.isinf(float(val)):
+        if val is None or isinstance(val, bool):
             corrupted_rows.append((idx, val))
             continue
-        fval = float(val)
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            corrupted_rows.append((idx, val))
+            continue
+        if not math.isfinite(fval):
+            corrupted_rows.append((idx, val))
+            continue
         if fval < negative_threshold_pct:
             offending_neg.append((idx, fval))
         elif fval > max_valid_pct:
@@ -221,21 +235,47 @@ def detect_almanac_shared_control_offset(
             details="No ALMANAC block RI values provided.",
         )
 
-    rounded = [round(float(v), 3) for v in block_ri_values if not math.isnan(float(v))]
+    rounded: list[float] = []
+    for v in block_ri_values:
+        if v is None or isinstance(v, bool):
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv):
+            rounded.append(round(fv, 3))
+
     total = len(rounded)
+    if total == 0:
+        return ArtifactFinding(
+            detector_name="almanac_shared_control_offset",
+            flag_code="ALMANAC_SHARED_CONTROL_RI_OFFSET",
+            triggered=False,
+            severity="INFO",
+            details="No finite ALMANAC block RI values provided.",
+        )
+
     counts = Counter(rounded)
-    most_common_val, most_common_cnt = counts.most_common(1)[0]
-    shared_frac = most_common_cnt / total if total else 0.0
+    above_thresh = [
+        (val, cnt) for val, cnt in counts.items() if abs(val) > ri_warning_threshold
+    ]
+    if above_thresh:
+        dominant_val, dominant_cnt = max(above_thresh, key=lambda kv: (kv[1], abs(kv[0])))
+    else:
+        dominant_val, dominant_cnt = counts.most_common(1)[0]
+    shared_frac = dominant_cnt / total
 
     triggered = (
-        abs(most_common_val) > ri_warning_threshold
-        and (most_common_cnt >= min_repeated_blocks or shared_frac >= min_repeated_fraction)
+        dominant_cnt >= 2
+        and abs(dominant_val) > ri_warning_threshold
+        and (dominant_cnt >= min_repeated_blocks or shared_frac >= min_repeated_fraction)
     )
     details = (
-        f"ALMANAC shared control-plate offset detected: {most_common_cnt}/{total} blocks ({shared_frac:.1%}) "
-        f"share identical RI={most_common_val:.3f} (exceeds |RI|>{ri_warning_threshold})."
+        f"ALMANAC shared control-plate offset detected: {dominant_cnt}/{total} blocks ({shared_frac:.1%}) "
+        f"share identical RI={dominant_val:.3f} (exceeds |RI|>{ri_warning_threshold})."
         if triggered
-        else f"ALMANAC block RI distribution shows no dominant shared control-plate offset (top={most_common_val:.3f}, n={most_common_cnt}/{total})."
+        else f"ALMANAC block RI distribution shows no dominant shared control-plate offset (top={dominant_val:.3f}, n={dominant_cnt}/{total})."
     )
     return ArtifactFinding(
         detector_name="almanac_shared_control_offset",
@@ -245,8 +285,8 @@ def detect_almanac_shared_control_offset(
         details=details,
         metrics={
             "total_blocks": total,
-            "dominant_ri": most_common_val,
-            "dominant_count": most_common_cnt,
+            "dominant_ri": dominant_val,
+            "dominant_count": dominant_cnt,
             "dominant_fraction": round(shared_frac, 4),
         },
     )
@@ -269,15 +309,25 @@ def detect_pgp_bcrp_efflux_cliff(
     reasons: list[str] = []
     fold_shift: Optional[float] = None
 
-    if ic50_pgp_low_nm is not None and ic50_pgp_high_nm is not None and ic50_pgp_low_nm > 0:
+    if (
+        ic50_pgp_low_nm is not None
+        and ic50_pgp_high_nm is not None
+        and math.isfinite(ic50_pgp_low_nm)
+        and math.isfinite(ic50_pgp_high_nm)
+        and ic50_pgp_low_nm > 0
+    ):
         fold_shift = ic50_pgp_high_nm / ic50_pgp_low_nm
         if fold_shift >= fold_cliff_threshold:
             reasons.append(f"P-gp high/low IC50 cliff = {fold_shift:.1f}x (>= {fold_cliff_threshold}x)")
 
-    if efflux_ratio is not None and efflux_ratio >= er_threshold:
+    if efflux_ratio is not None and math.isfinite(efflux_ratio) and efflux_ratio >= er_threshold:
         reasons.append(f"MDCK/Caco-2 efflux ratio = {efflux_ratio:.2f} (>= {er_threshold})")
 
-    if pgp_affected_hit_fraction is not None and pgp_affected_hit_fraction >= affected_fraction_threshold:
+    if (
+        pgp_affected_hit_fraction is not None
+        and math.isfinite(pgp_affected_hit_fraction)
+        and pgp_affected_hit_fraction >= affected_fraction_threshold
+    ):
         reasons.append(
             f"P-gp/BCRP efflux dominates {pgp_affected_hit_fraction:.0%} of screen hits "
             f"(>= {affected_fraction_threshold:.0%})"
@@ -476,12 +526,15 @@ def audit_zero_ae_claim(
          in `source_text` (catches `M02`: claiming `"0/30"` when `N=28` or unverified!).
       3. When literal `0/N` IS verified, computes the exact Clopper–Pearson 95% upper bound.
     """
+    def _safe_denom(val: Optional[int]) -> Optional[int]:
+        return val if (val is not None and val >= 1) else None
+
     if not claimed_zero:
         return ZeroAeAuditResult(
             event_name=event_name,
             claimed_zero=False,
             literal_zero_verified_in_source=False,
-            denominator_n=actual_cohort_n or claimed_denominator_n,
+            denominator_n=_safe_denom(actual_cohort_n) or _safe_denom(claimed_denominator_n),
             clopper_pearson_95_upper_bound=None,
             compliant=True,
             reason="No 0% / 0/N claim asserted.",
@@ -492,7 +545,7 @@ def audit_zero_ae_claim(
             event_name=event_name,
             claimed_zero=True,
             literal_zero_verified_in_source=False,
-            denominator_n=actual_cohort_n or claimed_denominator_n,
+            denominator_n=_safe_denom(actual_cohort_n) or _safe_denom(claimed_denominator_n),
             clopper_pearson_95_upper_bound=None,
             compliant=False,
             reason=(
@@ -510,7 +563,7 @@ def audit_zero_ae_claim(
             event_name=event_name,
             claimed_zero=True,
             literal_zero_verified_in_source=False,
-            denominator_n=actual_cohort_n,
+            denominator_n=_safe_denom(actual_cohort_n),
             clopper_pearson_95_upper_bound=None,
             compliant=False,
             reason=(
@@ -519,7 +572,7 @@ def audit_zero_ae_claim(
             ),
         )
 
-    target_n = actual_cohort_n or claimed_denominator_n
+    target_n = actual_cohort_n if actual_cohort_n is not None else claimed_denominator_n
     if target_n is None or target_n <= 0:
         return ZeroAeAuditResult(
             event_name=event_name,
@@ -531,16 +584,105 @@ def audit_zero_ae_claim(
             reason=f"ZERO_INFERENCE_AE_VIOLATION: Claimed 0% for '{event_name}' without verified cohort denominator N.",
         )
 
-    # Verify literal 0/N (or explicit "0 of N" / "0 (0%)" paired with event_name) in source_text
-    literal_patterns = (
-        re.compile(rf"\b0\s*/\s*{target_n}\b"),
-        re.compile(rf"\b0\s+of\s+{target_n}\b", re.IGNORECASE),
-        re.compile(rf"\b0\s*\(\s*0(?:\.0+)?%\s*\)", re.IGNORECASE),
+    # Verify literal 0/N (or explicit "0 of N" / "0 (0%)" paired with event_name in the SAME row/sentence
+    # without an intervening non-zero incidence or comma-separated other-event count)
+    exact_n_patterns = (
+        re.compile(rf"(?<![\d.])0\s*/\s*{target_n}\b"),
+        re.compile(rf"(?<![\d.])0\s+of\s+{target_n}\b", re.IGNORECASE),
     )
-    has_event_mention = bool(re.search(re.escape(event_name), source_text, re.IGNORECASE))
-    has_literal_zero = any(pat.search(source_text) is not None for pat in literal_patterns)
+    pct_zero_pattern = re.compile(r"(?<![\d.])0\s*\(\s*0(?:\.0+)?%\s*\)", re.IGNORECASE)
+    nonzero_incidence_re = re.compile(
+        r"(?:\b[1-9]\d*\s*/\s*\d+\b|\b[1-9]\d*\s+of\s+\d+\b|\b[1-9]\d*(?:\.\d+)?\s*%|\b0\.[1-9]\d*\s*%)",
+        re.IGNORECASE,
+    )
+    forward_contrast_re = re.compile(
+        r"\b(?:while|whereas|but|however|although|except)\b",
+        re.IGNORECASE,
+    )
+    forward_clause_and_re = re.compile(
+        r"\b(?:was|were|is|are|occurred|observed|seen|reported|noted|led|caused|frequent|common)\b.*\band\b",
+        re.IGNORECASE,
+    )
+    same_event_comma_modifier_re = re.compile(
+        r"^(?:grade\s*[\d>=<\-+]+(?:\s*[-/]\s*\d+)?|all\s+grades?|any\s+grade|"
+        r"serious|severe|treatment[- ]related|drug[- ]related|incidence|rate|"
+        r"events?|cases?|patients?|subjects?|n\s*=|occurred\s+in|reported\s+in|"
+        r"observed\s+in|seen\s+in|in|of|[:()\-]|\s)*$",
+        re.IGNORECASE,
+    )
+    other_denom_re = re.compile(r"(?<![\d.])0\s*/\s*(\d+)\b")
+    cohort_n_re = re.compile(r"\b[Nn]\s*=\s*(\d+)\b")
+    event_re = re.compile(re.escape(event_name), re.IGNORECASE)
 
-    if not (has_event_mention and has_literal_zero):
+    # Split source into sentences/lines/semicolon clauses so another AE row's 0/N cannot validate event_name
+    segments = [
+        seg.strip()
+        for line in (source_text or "").splitlines()
+        for seg in re.split(r"(?<=[.!?])\s+|;\s*", line)
+        if seg.strip()
+    ]
+    all_mentioned_ns = {int(m.group(1)) for m in cohort_n_re.finditer(source_text or "")}
+    has_event_mention = bool(event_re.search(source_text or ""))
+    paired_literal_zero = False
+
+    for seg in segments:
+        ev_matches = list(event_re.finditer(seg))
+        if not ev_matches:
+            continue
+        # Check whether any 0/N or 0 (0%) match in the same segment is paired cleanly with event_name
+        zero_matches: list[re.Match[str]] = []
+        for pat in exact_n_patterns:
+            zero_matches.extend(pat.finditer(seg))
+        for pm in pct_zero_pattern.finditer(seg):
+            # Reject 0 (0%) if the segment/text contradicts target_n via a different 0/M or N=M
+            other_ms = [int(om.group(1)) for om in other_denom_re.finditer(seg)]
+            if other_ms and target_n not in other_ms:
+                continue
+            if all_mentioned_ns and target_n not in all_mentioned_ns:
+                continue
+            if actual_cohort_n is None and not re.search(rf"\b{target_n}\b", source_text or ""):
+                continue
+            zero_matches.append(pm)
+
+        for ev_m in ev_matches:
+            # If this event mention is immediately followed in its own clause by a non-zero count
+            # (e.g., "Seizure 0/30, Hepatotoxicity 8/30"), it cannot pair with an earlier 0/N.
+            tail_clause = re.split(r"[,;.]", seg[ev_m.end() :])[0]
+            if nonzero_incidence_re.search(tail_clause):
+                continue
+            for zm in zero_matches:
+                if ev_m.end() <= zm.start():
+                    between = seg[ev_m.end() : zm.start()]
+                    if forward_contrast_re.search(between):
+                        continue
+                    if forward_clause_and_re.search(between):
+                        continue
+                    if "," in between:
+                        # Allow compact same-event comma modifiers (e.g. "Hepatotoxicity, 0/30" or
+                        # "Hepatotoxicity (Grade >=3), 0/30"), but block new clauses / other AEs.
+                        comma_parts = between.split(",")[1:]
+                        if any(
+                            p.strip() and not same_event_comma_modifier_re.fullmatch(p.strip())
+                            for p in comma_parts
+                        ):
+                            continue
+                elif zm.end() <= ev_m.start():
+                    between = seg[zm.end() : ev_m.start()]
+                    # Preceding 0/N cannot cross a comma/colon boundary belonging to a different AE
+                    if "," in between or ":" in between:
+                        continue
+                else:
+                    continue
+                if nonzero_incidence_re.search(between):
+                    continue
+                paired_literal_zero = True
+                break
+            if paired_literal_zero:
+                break
+        if paired_literal_zero:
+            break
+
+    if not paired_literal_zero:
         return ZeroAeAuditResult(
             event_name=event_name,
             claimed_zero=True,
@@ -549,8 +691,8 @@ def audit_zero_ae_claim(
             clopper_pearson_95_upper_bound=None,
             compliant=False,
             reason=(
-                f"ZERO_INFERENCE_AE_UNVERIFIED: Literal '0/{target_n}' for '{event_name}' not found "
-                f"in source text (event_mention={has_event_mention}, literal_zero={has_literal_zero})."
+                f"ZERO_INFERENCE_AE_UNVERIFIED: Literal '0/{target_n}' paired with '{event_name}' not found "
+                f"in source text (event_mention={has_event_mention}, paired_literal_zero={paired_literal_zero})."
             ),
         )
 
