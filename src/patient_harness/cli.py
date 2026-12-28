@@ -12,7 +12,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any, Sequence
+import tempfile
+from typing import Any, Mapping, Sequence
 
 from patient_harness.core.credentials import (
     CredentialStore,
@@ -296,20 +297,157 @@ def _cmd_export_vf_fixture(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_run_no_source_help() -> None:
+    """Print a warm, plain-English usage hint when `harness run` is invoked without a source."""
+    print(
+        "Please point `harness run` at your medical records. There are 3 ways to load a case:\n"
+        "\n"
+        "  1. A local folder of files (recommended — zero YAML needed):\n"
+        "       harness run ~/Downloads/my-records --ingest-only\n"
+        "       harness run ~/Downloads/my-records --question \"What tests or trials should I ask about?\"\n"
+        "\n"
+        "  2. A public website address (URL, strictly read-only GET):\n"
+        "       harness run https://www.trianglehealth.com/opendata/your-case\n"
+        "       harness run --url https://www.trianglehealth.com/opendata/your-case --page-code YOUR_CODE\n"
+        "\n"
+        "  3. A join.txt file (local path or public URL):\n"
+        "       harness run ~/Downloads/join.txt\n"
+        "       harness run https://example.org/case/join.txt\n"
+        "\n"
+        "Tip: Add --ingest-only first to see what files, PDFs, labs, and medications were read\n"
+        "locally without calling any AI models. (Advanced: --case path/to/case.yaml also works.)",
+        file=sys.stderr,
+    )
+
+
+def _print_ingest_only_summary(result: Any) -> None:
+    """Print a warm, plain-English summary of local record ingestion (zero AI calls)."""
+    summary = result.ingestion_summary if isinstance(getattr(result, "ingestion_summary", None), Mapping) else {}
+    privacy_note = (
+        "kept private on your computer"
+        if result.policy_mode == CasePolicyMode.PRIVATE_CASE
+        else "public research board mode"
+    )
+    pdfs_extracted = int(summary.get("pdfs_extracted", 0) or 0)
+    pdfs_ocr = int(summary.get("pdfs_needing_ocr", 0) or 0)
+    pdf_line = f"{pdfs_extracted}"
+    if pdfs_ocr > 0:
+        pdf_line += f" ({pdfs_ocr} scanned/sparse PDF(s) flagged for OCR)"
+
+    lab_rows = int(summary.get("lab_rows_loaded", 0) or 0)
+    lab_analytes = int(summary.get("lab_analytes_harmonized", 0) or 0)
+    analyte_names = [str(a) for a in (summary.get("lab_analyte_names") or ()) if str(a).strip()]
+    lab_line = f"{lab_rows} rows across {lab_analytes} harmonized analyte(s)"
+    if analyte_names:
+        preview = ", ".join(analyte_names[:8])
+        if len(analyte_names) > 8:
+            preview += f", +{len(analyte_names) - 8} more"
+        lab_line += f" ({preview})"
+
+    meds_count = int(summary.get("medications_loaded", 0) or 0)
+    med_names = [str(m) for m in (summary.get("medication_names") or ()) if str(m).strip()]
+    med_line = f"{meds_count}"
+    if med_names:
+        preview = ", ".join(med_names[:8])
+        if len(med_names) > 8:
+            preview += f", +{len(med_names) - 8} more"
+        med_line += f" ({preview})"
+
+    vcf_count = int(summary.get("vcf_files_found", 0) or 0)
+    verified_vars = int(summary.get("verified_variants_count", 0) or 0)
+    vcf_line = f"{vcf_count}"
+    if verified_vars > 0:
+        vcf_line += f" ({verified_vars} variant(s) audited)"
+
+    files_found = int(summary.get("files_found", 0) or 0)
+    zips_extracted = int(summary.get("zip_archives_extracted", 0) or 0)
+    files_line = f"{files_found}"
+    if zips_extracted > 0:
+        files_line += f" ({zips_extracted} ZIP archive(s) extracted)"
+
+    web_pages = int(summary.get("web_pages_fetched", 0) or 0)
+    source_display = redact_text(str(summary.get("source_display") or ""))
+    source_kind = str(summary.get("source_kind") or "folder")
+
+    print("Local record check complete (zero AI models called):")
+    print(f"  Case ID:            {result.case_id}")
+    print(f"  Privacy mode:       {result.policy_mode.value} ({privacy_note})")
+    if source_display:
+        print(f"  Source ({source_kind}): {source_display}")
+    primary_cond = str(summary.get("primary_condition") or "").strip()
+    if primary_cond:
+        print(f"  Condition noted:    {redact_text(primary_cond)}")
+    question = str(summary.get("patient_question") or "").strip()
+    if question:
+        print(f"  Question:           {redact_text(question)}")
+    print(f"  Files found:        {files_line}")
+    print(f"  PDFs extracted:     {pdf_line}")
+    print(f"  Labs harmonized:    {lab_line}")
+    print(f"  Medications found:  {med_line}")
+    print(f"  VCF/genetic files:  {vcf_line}")
+    print(f"  Web pages fetched:  {web_pages}")
+    red_flags = [str(rf) for rf in (summary.get("lab_red_flags") or ()) if str(rf).strip()]
+    if red_flags:
+        print(f"  Lab red flags ({len(red_flags)}):")
+        for rf in red_flags:
+            print(f"    - {redact_text(rf)}")
+    warnings = [str(w) for w in (summary.get("warnings") or ()) if str(w).strip()]
+    if warnings:
+        print(f"  Warnings ({len(warnings)}):")
+        for w in warnings:
+            print(f"    - {redact_text(w)}")
+    summary_file = Path(result.run_dir) / "state" / "ingestion_summary.json"
+    print(f"  Saved summary:      {format_source_display(summary_file)}")
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     from patient_harness.pipeline import run_pipeline
 
-    result = run_pipeline(
-        args.case,
-        offline_bundle_path=args.offline_bundle,
-        dry_run_triangle=bool(args.dry_run_triangle),
-        runs_dir=Path(args.runs_dir),
-        models_config_path=args.models_config,
-        resume=bool(args.resume),
-        live_bio_pull=bool(getattr(args, "live_bio_pull", False)),
-    )
+    source_arg = getattr(args, "source", None)
+    folder_arg = getattr(args, "folder", None)
+    url_arg = getattr(args, "url", None)
+    join_txt_arg = getattr(args, "join_txt", None)
+    case_arg = getattr(args, "case", None)
+
+    if not any(
+        val is not None and str(val).strip() != ""
+        for val in (source_arg, folder_arg, url_arg, join_txt_arg, case_arg)
+    ):
+        _print_run_no_source_help()
+        return 2
+
+    ingest_only = bool(getattr(args, "ingest_only", False))
+    try:
+        result = run_pipeline(
+            case_arg,
+            offline_bundle_path=args.offline_bundle,
+            input_source=source_arg,
+            folder_path=folder_arg,
+            source_url=url_arg,
+            join_txt_path=join_txt_arg,
+            case_id_override=getattr(args, "case_id", None),
+            patient_question_override=getattr(args, "question", None),
+            policy_mode_override=getattr(args, "policy", None),
+            page_code=getattr(args, "page_code", None),
+            ingest_only=ingest_only,
+            dry_run_triangle=bool(args.dry_run_triangle),
+            runs_dir=Path(args.runs_dir),
+            models_config_path=args.models_config,
+            resume=bool(args.resume),
+            live_bio_pull=bool(getattr(args, "live_bio_pull", False)),
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        msg = redact_text(str(exc))
+        if args.json:
+            print(json.dumps({"status": "FAILED", "error_message": msg}, indent=2))
+        else:
+            print(f"Error: {msg}", file=sys.stderr)
+        return 1
+
     if args.json:
         print(json.dumps(result.model_dump(mode="json"), indent=2))
+    elif ingest_only and result.status == "COMPLETED":
+        _print_ingest_only_summary(result)
     else:
         print(
             f"Run '{result.case_id}' (run_id={result.run_id}) finished with status={result.status} "
@@ -924,6 +1062,126 @@ def _load_scoped_bio_cache_for_gene(
     return gnomad_records, clinvar_records
 
 
+def _raw_labs_to_series_list(
+    raw_labs: Sequence[Any],
+    *,
+    triangle_json: Any = None,
+) -> list[dict[str, Any]]:
+    """Convert universal-loader `raw_labs` rows (and optional Triangle JSON results) into `harmonize_raw_lab_series` format."""
+    from patient_harness.ingest.lab_normalizer import parse_lab_date
+
+    all_series: list[dict[str, Any]] = []
+    extra_flat_rows: list[Mapping[str, Any]] = []
+
+    if isinstance(triangle_json, Mapping) and isinstance(triangle_json.get("results"), list):
+        for entry in triangle_json["results"]:
+            if not isinstance(entry, Mapping):
+                continue
+            if isinstance(entry.get("points"), list) and entry.get("name"):
+                all_series.append(dict(entry))
+            else:
+                extra_flat_rows.append(entry)
+
+    def _to_float_opt(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        if isinstance(val, (int, float)):
+            return float(val)
+        s = str(val).strip().replace(",", "")
+        if not s:
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for row in [*extra_flat_rows, *(r for r in raw_labs if isinstance(r, Mapping))]:
+        name = str(
+            row.get("test_name")
+            or row.get("name")
+            or row.get("analyte")
+            or row.get("test")
+            or row.get("label")
+            or ""
+        ).strip()
+        if not name:
+            continue
+        unit = str(row.get("unit") or row.get("units") or row.get("unit_canonical") or "").strip()
+        facility = str(row.get("performing_lab") or row.get("facility") or "").strip()
+        raw_dt = row.get("draw_date") or row.get("date") or row.get("at") or row.get("collected_date") or ""
+        try:
+            iso_dt = parse_lab_date(raw_dt).isoformat() if raw_dt else ""
+        except ValueError:
+            iso_dt = str(raw_dt).strip()
+        raw_val = row.get("value") if row.get("value") is not None else row.get("value_num")
+        num_val = _to_float_opt(row.get("value_num") if row.get("value_num") is not None else raw_val)
+        val_str = str(raw_val).strip() if raw_val is not None else (f"{num_val:g}" if num_val is not None else "")
+        flag = row.get("abnormal_flag") if row.get("abnormal_flag") is not None else row.get("flag")
+        low = _to_float_opt(row.get("ref_low") if "ref_low" in row else row.get("low"))
+        high = _to_float_opt(row.get("ref_high") if "ref_high" in row else row.get("high"))
+
+        gkey = (name, unit, facility)
+        if gkey not in grouped:
+            grouped[gkey] = {"name": name, "unit": unit, "points": []}
+        grouped[gkey]["points"].append(
+            {
+                "at": iso_dt,
+                "value": val_str,
+                "number": num_val,
+                "flag": flag,
+                "low": low,
+                "high": high,
+            }
+        )
+
+    all_series.extend(grouped.values())
+    return all_series
+
+
+def _fallback_list_tables_from_folder(
+    dataset_root: Path,
+    *,
+    limit: int,
+) -> dict[str, Any]:
+    """List clinical files & tabular records inside a plain patient folder without `analysis_tables/`."""
+    from patient_harness.ingest.clinical_folder_adapter import is_junk_file
+    from patient_harness.ingest.universal_loader import load_folder_as_bundle
+
+    with tempfile.TemporaryDirectory(prefix="pfh_cq_tables_") as tmp_stage:
+        uni_res = load_folder_as_bundle(dataset_root, staging_dir=tmp_stage)
+
+    entries: list[dict[str, Any]] = []
+    for fp in sorted(dataset_root.rglob("*")):
+        if not fp.is_file() or is_junk_file(fp):
+            continue
+        try:
+            resolved = fp.resolve()
+        except OSError:
+            continue
+        if not resolved.is_relative_to(dataset_root):
+            continue
+        rel = fp.relative_to(dataset_root).as_posix()
+        ext = fp.suffix.lower().lstrip(".") or "file"
+        if fp.name.lower().endswith(".vcf.gz"):
+            ext = "vcf.gz"
+        entries.append(
+            {
+                "filename": rel,
+                "size_bytes": resolved.stat().st_size,
+                "format": ext,
+            }
+        )
+
+    return {
+        "action": "list_tables",
+        "source_mode": "universal_folder_fallback",
+        "count": len(entries),
+        "tables": entries[: max(1, int(limit))],
+        "ingestion_summary": uni_res.summary,
+    }
+
+
 def _run_upgraded_lab_summary(
     dataset_root: Path,
     *,
@@ -942,11 +1200,21 @@ def _run_upgraded_lab_summary(
     )
 
     cb_path = safe_file_fn(dataset_root, "case_baseline.json")
+    used_folder_fallback = False
     if cb_path is None:
-        return {"action": "lab_summary", "error": "case_baseline.json not found in dataset"}
-    cb = json.loads(cb_path.read_text(encoding="utf-8"))
-    raw_results = cb.get("results") if isinstance(cb, dict) else []
-    all_series = [s for s in (raw_results or []) if isinstance(s, dict)]
+        from patient_harness.ingest.universal_loader import load_folder_as_bundle
+
+        with tempfile.TemporaryDirectory(prefix="pfh_cq_labs_") as tmp_stage:
+            uni_res = load_folder_as_bundle(dataset_root, staging_dir=tmp_stage)
+        all_series = _raw_labs_to_series_list(
+            uni_res.bundle.get("raw_labs") or (),
+            triangle_json=uni_res.bundle.get("triangle_public_json"),
+        )
+        used_folder_fallback = True
+    else:
+        cb = json.loads(cb_path.read_text(encoding="utf-8"))
+        raw_results = cb.get("results") if isinstance(cb, dict) else []
+        all_series = [s for s in (raw_results or []) if isinstance(s, dict)]
     total_points = sum(len(s.get("points") or []) for s in all_series)
 
     harmonized = harmonize_raw_lab_series(all_series, include_cross_lab_hints=True)
@@ -1032,6 +1300,8 @@ def _run_upgraded_lab_summary(
             "merged_across_matched_series": merged_block,
             "cross_lab_offset_pairs": detect_offsets_fn(matched_raw, limit=min(5, limit)) if matched_raw else [],
         }
+        if used_folder_fallback:
+            out["source_mode"] = "universal_folder_fallback"
         return compact_response_payload(out, max_bytes=max_bytes) if compact else out
 
     # Unfiltered overview: harmonized canonical analytes + cross-lab offset pairs, staying <= 4 KB
@@ -1039,13 +1309,15 @@ def _run_upgraded_lab_summary(
     overview_rows: list[dict[str, Any]] = []
     for h in harmonized:
         has_flag = any("(" in d for d in h.get("draws_2025_2026") or ())
-        if h["name"] in key_names or has_flag or h.get("cross_lab_offset_hint"):
+        if used_folder_fallback or h["name"] in key_names or has_flag or h.get("cross_lab_offset_hint"):
             row: dict[str, Any] = {
                 "name": h["name"],
                 "unit": h.get("unit", ""),
                 "n": h["n"],
                 "range": h.get("range"),
             }
+            if h.get("by_year") and used_folder_fallback:
+                row["by_year"] = h["by_year"]
             if h.get("full_year_2026"):
                 row["full_year_2026"] = h["full_year_2026"]
             if h.get("recent_aug_dec_2026"):
@@ -1055,6 +1327,17 @@ def _run_upgraded_lab_summary(
             if h.get("cross_lab_offset_hint"):
                 row["cross_lab_offset_hint"] = h["cross_lab_offset_hint"]
             overview_rows.append(row)
+
+    if not overview_rows and harmonized:
+        for h in harmonized:
+            overview_rows.append(
+                {
+                    "name": h["name"],
+                    "unit": h.get("unit", ""),
+                    "n": h["n"],
+                    "range": h.get("range"),
+                }
+            )
 
     # Prioritize key analytes + offset hints first
     overview_rows.sort(
@@ -1074,6 +1357,8 @@ def _run_upgraded_lab_summary(
         "key_and_flagged_analytes": overview_rows[: min(12, max(1, limit))],
         "cross_lab_offset_pairs": detect_offsets_fn(all_series, limit=min(5, limit)),
     }
+    if used_folder_fallback:
+        overview["source_mode"] = "universal_folder_fallback"
     return compact_response_payload(overview, max_bytes=max_bytes) if compact else overview
 
 
@@ -1278,7 +1563,17 @@ def _cmd_case_query(args: argparse.Namespace) -> int:
                 query=args.query,
                 limit=int(args.limit),
             )
-            if action in {"bam_locus", "gene_lookup"} and isinstance(result, dict):
+            if (
+                action == "list_tables"
+                and isinstance(result, dict)
+                and int(result.get("count", 0) or 0) == 0
+                and not (dataset_root / "analysis_tables").is_dir()
+            ):
+                result = _fallback_list_tables_from_folder(
+                    dataset_root,
+                    limit=int(args.limit),
+                )
+            elif action in {"bam_locus", "gene_lookup"} and isinstance(result, dict):
                 result = _attach_forensic_flags_to_case_query(
                     result,
                     dataset_root=dataset_root,
@@ -1453,8 +1748,60 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_export.set_defaults(func=_cmd_export_vf_fixture)
 
-    p_run = sub.add_parser("run", help="Execute the unified Stage 0 -> 7D-dry-run oncology harness pipeline")
-    p_run.add_argument("--case", required=True, help="Path to case YAML configuration (e.g. config/triangle_kind_fern_shore.yaml)")
+    p_run = sub.add_parser("run", help="Run the oncology harness on a local folder, website URL, join.txt, or case YAML")
+    p_run.add_argument(
+        "source",
+        nargs="?",
+        default=None,
+        help="Folder of medical files (primary), website URL, join.txt path/URL, or case YAML",
+    )
+    p_run.add_argument(
+        "--folder",
+        default=None,
+        help="Local folder of medical files, ZIP archive, or single file (primary method; zero YAML required)",
+    )
+    p_run.add_argument(
+        "--url",
+        default=None,
+        help="Public website URL or Triangle Health Open Data case URL (strictly read-only GET)",
+    )
+    p_run.add_argument(
+        "--join-txt",
+        default=None,
+        help="Local path or public URL to a join.txt onboarding/manifest file",
+    )
+    p_run.add_argument(
+        "--question",
+        default=None,
+        help="Patient question to focus the review (overrides question.txt or case default)",
+    )
+    p_run.add_argument(
+        "--case-id",
+        default=None,
+        help="Optional custom case ID (auto-detected from folder, URL, or join.txt when omitted)",
+    )
+    p_run.add_argument(
+        "--policy",
+        default=None,
+        choices=[m.value for m in CasePolicyMode],
+        help="Privacy mode override (PRIVATE_CASE for local folders, OPEN_BOARD_CASE for public web cases)",
+    )
+    p_run.add_argument(
+        "--page-code",
+        default=None,
+        help="Optional access/page code for a code-protected public case page",
+    )
+    p_run.add_argument(
+        "--ingest-only",
+        action="store_true",
+        default=False,
+        help="Read and check your files/labs/meds/PDFs locally without calling any AI models",
+    )
+    p_run.add_argument(
+        "--case",
+        default=None,
+        help="Optional path to case YAML configuration (e.g. config/triangle_kind_fern_shore.yaml)",
+    )
     p_run.add_argument(
         "--offline-bundle",
         default=None,

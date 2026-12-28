@@ -28,14 +28,62 @@ It does **not** diagnose, prescribe, or decide anything. It produces questions a
 
 ---
 
+## Three ways to load your records
+
+You do **not** need to write YAML files or convert your records into a special format. Pick whichever way matches what you have:
+
+### 1. A folder of files on your computer *(recommended)*
+
+Put your records in one folder (or point to a single file or `.zip` export): PDFs (pathology, scans, clinic letters), lab spreadsheets (CSV/TSV), medication lists, plain-text or Markdown notes, genetic reports / VCF files, or FHIR / Triangle Health JSON exports. **Zero configuration files needed.**
+
+```bash
+# Step A: Check what the tool reads from your folder first (100% local, zero AI calls)
+.venv/bin/harness run ~/Downloads/my-records --ingest-only
+
+# Step B: Run the review with your own question
+.venv/bin/harness run ~/Downloads/my-records --question "What tests or trials should I ask my oncologist about?" --live-bio-pull
+```
+
+You can also drop a `question.txt` file inside the folder instead of passing `--question`. If a PDF is a scanned image with very little selectable text, `--ingest-only` flags it clearly so you know it may need OCR first.
+
+### 2. A website address (URL)
+
+Point the tool directly at a public case page (such as a [Triangle Health Open Data](https://www.trianglehealth.com) case) or a direct link to a public `.json`, `.csv`, `.pdf`, or `.zip` export:
+
+```bash
+.venv/bin/harness run https://www.trianglehealth.com/opendata/your-case
+# Or explicitly with --url (and optional --page-code for code-protected pages):
+.venv/bin/harness run --url https://www.trianglehealth.com/opendata/your-case --page-code YOUR_CODE
+```
+
+Web loading is strictly **read-only (`GET` only)** — it never posts, edits, or submits anything to any website, and it refuses local or private network addresses.
+
+### 3. A `join.txt` file (on your computer or from a URL)
+
+A `join.txt` file is a simple plain-text checklist (used by some open research boards and shared case packets) that lists where a case's folders, files, website links, or question live in one place:
+
+```bash
+.venv/bin/harness run ~/Downloads/join.txt
+.venv/bin/harness run https://example.org/case/join.txt
+# Or explicitly:
+.venv/bin/harness run --join-txt ~/Downloads/join.txt
+```
+
+For safety, `join.txt` loading only reads listed links and files — **it never runs shell commands** found inside the text.
+
+---
+
 ## How it works, in plain terms
 
-1. **Reads the records.** It loads clinical notes, lab results, pathology and genetic reports, and (if available) tumor sequencing summaries.
+1. **Reads your records.** It loads your folder of files (PDFs, lab CSVs/TSVs, clinic notes, genetic/VCF reports, FHIR/JSON exports, or ZIP archives), a public website URL, or a `join.txt` file.
 2. **Checks the data before trusting it.** Plain computer code — not AI — looks for common problems: the same blood test reported under different names by different labs, lab results that disagree between facilities, readings likely caused by sample handling, and genetic findings that are known false alarms.
 3. **Looks up current evidence.** It searches public medical databases (listed [below](#where-the-evidence-comes-from)) for recent studies, clinical trial details, FDA drug labels, and genetic variant information.
-4. **Asks several AI models to think it through.** AI models from different companies independently review the case. One is asked to suggest ideas; another is asked to be a skeptic and point out weak or risky ones. Using different companies' models reduces the chance that they all share the same blind spot.
-5. **Has another AI double-check the result.** A model from a third company reviews the draft without seeing how it was produced and looks for errors and important things that were missed.
-6. **Verifies every quote and number automatically.** Before anything is finalized, code checks that each quoted sentence really appears in its source, each number matches the patient's records, and the writing never tells the patient to stop or change a treatment. **If these checks fail, the program stops rather than produce an unreliable report.**
+4. **Runs a structured AI review.** Rather than an open-ended chat between bots, the tool follows a fixed review pipeline that can use **up to three AI models in separate proposer, skeptic, and blind-reviewer roles** when you have those tools installed:
+   - a **proposer** looks for missed tests, trials, and safety checks,
+   - a **skeptic** challenges weak, risky, or duplicate ideas, and
+   - a **blind reviewer** inspects the finished draft without seeing how it was made, looking for errors or gaps.
+   *Be aware upfront:* using all three roles requires access to those providers; our best benchmark scores so far came from a single model (`Gemini Neon`) paired with our research tools, and the full 3-model pipeline is newer and still being tuned live.
+5. **Verifies every quote and number automatically.** Before anything is finalized, plain code checks that each quoted sentence really appears in its source, each number matches the patient's records, and the writing never tells the patient to stop or change a treatment. **If these checks fail, the program stops rather than produce an unreliable report.**
 
 ### What you get
 
@@ -53,15 +101,16 @@ It also produces charts of lab trends over time and a citation list.
 
 - Never tells the patient to stop or change a medication or treatment.
 - Every quote must be word-for-word from a real, checkable source.
-- Ideas the AI considered and rejected are listed with the reason, so clinicians can see the full picture.
+- Ideas considered and rejected are listed with the reason, so clinicians can see the full picture.
 - Nothing is posted anywhere publicly unless a person explicitly approves it.
 
 ---
 
 ## Privacy — please read
 
-- **By default, all results are saved only on your own computer.** Nothing is published or shared publicly.
-- **However, to do its analysis, the program sends case information to AI services run by outside companies** (currently Google's Gemini, Anthropic's Claude via Google's Antigravity tool, and Moonshot AI's Kimi). Their own privacy terms apply. Only use records you are comfortable sharing with these services — ideally your own records or data you have permission to use.
+- **By default, local folders stay in `PRIVATE_CASE` mode and all results are saved only on your own computer.** Nothing is published or shared publicly.
+- **`--ingest-only` runs 100% locally on your computer** with zero AI calls, so you can inspect what the tool read from your files before sending anything to an AI provider.
+- **When you run a full AI review, the program sends case information to AI services run by outside companies** (currently Google's Gemini, Anthropic's Claude via Google's Antigravity tool, and Moonshot AI's Kimi). Their own privacy terms apply. Only use records you are comfortable sharing with these services — ideally your own records or data you have permission to use.
 - Searches of medical databases (PubMed, ClinicalTrials.gov, etc.) send search terms such as gene or drug names, not full records.
 - API keys are stored in a private file on your computer with restricted permissions and are never printed or logged. See [SECURITY.md](SECURITY.md).
 
@@ -79,9 +128,8 @@ We test it the way you would test a student: give it a real case where experts h
 What we've learned so far:
 
 - **Research tools make a big difference.** Models that can look up current studies, trial rules, and the patient's raw data find far more useful ideas than models working from memory.
-- **Models differ.** Some are better explorers; others are more cautious and better at spotting false alarms. That's why the harness combines several.
+- **Single model vs. 3-model pipeline:** Our highest benchmark scores so far came from a single model (`Gemini Neon`) paired with our research tools. The full 3-model pipeline (separate proposer, skeptic, and blind-reviewer roles) is newer, requires access to those providers, and is still being tuned live.
 - **Mistakes still happen.** Missing fine print in clinical trial eligibility rules is a recurring weakness. This is exactly why every output must be reviewed by the patient's care team.
-- The full multi-model pipeline is newer than the single-model setup and is still being tuned.
 
 The test cases and grading tools are in [`benchmarks/`](benchmarks/).
 
@@ -111,9 +159,9 @@ All sources are public, read-only, and queried live:
 **What you'll need:**
 
 - A Mac or Linux computer with **Python 3.11 or newer**
-- Access to at least one supported AI tool: the **Antigravity CLI** (`agy`, provides Gemini and Claude) and/or the **Kimi Code CLI** (`kimi`)
+- **Your records** in a folder on your computer (PDFs, lab CSVs/TSVs, notes, genetic reports/VCFs, FHIR/JSON exports, or a ZIP — zero YAML needed), a public website URL, or a `join.txt` file
+- Access to at least one supported AI tool for full reviews: the **Antigravity CLI** (`agy`, provides Gemini and Claude) and/or the **Kimi Code CLI** (`kimi`). *(Using all three proposer, skeptic, and blind-reviewer roles requires access to those providers. Local `--ingest-only` checks need no AI tools at all.)*
 - Free API keys for **NCBI** (PubMed/ClinVar), **openFDA**, and **OpenAlex** (recommended; some sources work without keys)
-- The patient's records in a supported format. *Today the best-supported format is a case exported from [Triangle Health Open Data](https://www.trianglehealth.com); other formats require some setup.*
 
 **1. Install**
 
@@ -142,21 +190,29 @@ NO_NETWORK=1 ./verify.sh
 
 Where to get keys: [NCBI](https://account.ncbi.nlm.nih.gov/settings/) · [openFDA](https://open.fda.gov/apis/authentication/) · [OpenAlex](https://openalex.org/settings/api)
 
-**4. Try it on the included fictional patient** (no real data involved)
+**4. Try it on the included fictional patient** (no real data involved; zero AI calls)
 
 ```bash
+.venv/bin/harness run benchmarks/amber_cove_cedar/dataset --ingest-only
 .venv/bin/harness case-query --dataset benchmarks/amber_cove_cedar/dataset --action list_tables
 .venv/bin/harness case-query --dataset benchmarks/amber_cove_cedar/dataset --action lab_summary
 ```
 
-**5. Run an analysis**
+**5. Run an analysis on your own records**
 
 ```bash
-.venv/bin/harness init --case-id my-case
-.venv/bin/harness run --case config/oncology_multiomic.yaml --offline-bundle path/to/case_bundle.json --live-bio-pull --dry-run-triangle
+# Option 1 (recommended): A local folder of files on your computer (zero YAML needed)
+.venv/bin/harness run ~/Downloads/my-records --ingest-only
+.venv/bin/harness run ~/Downloads/my-records --question "What tests or trials should I ask my care team about?" --live-bio-pull
+
+# Option 2: A public website URL (strictly read-only GET)
+.venv/bin/harness run https://www.trianglehealth.com/opendata/your-case --live-bio-pull
+
+# Option 3: A join.txt file (local path or public URL)
+.venv/bin/harness run ~/Downloads/join.txt --live-bio-pull
 ```
 
-Reports are written to the run's output folder on your computer. Use `harness status --case-id my-case` to check progress; long runs can be resumed with `--resume`.
+Reports are written to `runs/<case-id>/` on your computer. Use `harness status --case-id <case-id>` to check progress; long runs can be resumed with `--resume`.
 
 ---
 
@@ -167,12 +223,12 @@ Reports are written to the run's output folder on your computer. Use `harness st
 
 | Command | What it does |
 |---|---|
+| `harness run` | Run the pipeline on a local folder, website URL, `join.txt`, or case YAML (`harness run <source>`, or `--folder`, `--url`, `--join-txt`, `--question`, `--case-id`, `--policy`, `--page-code`, `--ingest-only`, `--case`, `--offline-bundle`, `--live-bio-pull`, `--resume`, `--dry-run-triangle`) |
 | `harness init` | Create a case workspace (`--policy PRIVATE_CASE` default, or `OPEN_BOARD_CASE` for public research boards; `--compute local\|colab\|gcp-batch`) |
-| `harness run` | Run the full pipeline (`--case`, `--offline-bundle`, `--live-bio-pull`, `--resume`, `--dry-run-triangle`) |
 | `harness status` | Show progress of a run |
 | `harness keys` | Manage stored API keys (`init`, `set`, `status`, `test`); never prints key values |
 | `harness bio-query` | Query one of the 11 evidence sources directly (`--source`, `--query`; `--full` for complete records) |
-| `harness case-query` | Read-only lookups inside a case dataset (`lab_summary`, `gene_lookup`, `table_search`, `list_tables`, `bam_locus`, `peptide_check`) |
+| `harness case-query` | Read-only lookups inside a packaged dataset or plain patient folder (`lab_summary`, `gene_lookup`, `table_search`, `list_tables`, `bam_locus`, `peptide_check`) |
 | `harness bench` | Run, grade, and report benchmark tests (`run`, `grade`, `report`) |
 | `harness mistakes` | Review recorded model mistakes, grouped by type and model |
 | `harness export-vf-fixture` | Turn a recorded mistake into a regression test for the `verifiers` framework |
@@ -184,11 +240,12 @@ Reports are written to the run's output folder on your computer. Use `harness st
 <summary><strong>Architecture</strong></summary>
 
 - **Code owns the facts, models own the reasoning.** All patient data, lab values, and verification results live in a structured, validated record (`CaseLedger`). Models propose; deterministic code checks.
-- **Pipeline stages:** ingest → lab and genomic data checks → live evidence lookup → multi-model idea generation (Gemini as proposer, Kimi as skeptic) → reconciliation and safety gates → draft reports → automated number/quote/safety checks → independent blind review (Claude) → final sealed output.
+- **Universal Stage 1 loader:** auto-detects local folders/ZIPs/single files (PDFs, CSV/TSV labs & meds, FHIR R4 Bundles, Triangle JSONs, VCFs, `question.txt`), public website URLs (strictly read-only `GET`, SSRF-guarded), or local/remote `join.txt` manifests (commands ignored as inert text).
+- **Pipeline stages:** ingest → lab and genomic data checks → live evidence lookup → structured ideation (proposer and skeptic roles across Gemini and Kimi when installed) → reconciliation and safety gates → draft reports → automated number/quote/safety checks → independent blind review (Claude) → final sealed output.
 - **Fail-closed design:** if automated checks fail after limited repair attempts, the run stops instead of producing output.
 - **No silent model downgrades:** if an AI service runs out of quota, the run pauses rather than switching to a weaker model.
 - **Mistake tracking:** every caught error is logged by type (e.g., misquoted source, wrong date range, trusting a lab artifact) and by model, so weaknesses can be measured and improved.
-- **Two privacy modes:** `PRIVATE_CASE` (default; local outputs only) and `OPEN_BOARD_CASE` (for public research boards; adds protections against instructions hidden in untrusted documents, and any posting requires explicit human approval).
+- **Two privacy modes:** `PRIVATE_CASE` (default for local folders; local outputs only) and `OPEN_BOARD_CASE` (default for public web cases/research boards; adds protections against instructions hidden in untrusted documents, and any posting requires explicit human approval).
 - **Offline development:** the full test suite runs with `NO_NETWORK=1` and no API keys or AI CLIs.
 
 </details>

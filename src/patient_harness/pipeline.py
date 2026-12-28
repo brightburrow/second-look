@@ -8,8 +8,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import threading
 from typing import Any, Callable, Mapping, Optional, Sequence
+from urllib.parse import urlparse
+import uuid
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -37,6 +40,7 @@ from patient_harness.builders.render_deliverables import (
     render_draft_deliverables,
     seal_verified_deliverables,
 )
+from patient_harness.core.credentials import CredentialStore
 from patient_harness.core.io_utils import (
     atomic_write_json,
     workspace_lock,
@@ -46,6 +50,7 @@ from patient_harness.core.policy import (
     check_local_disk_preflight,
     parse_policy_mode,
     validate_compute_backend,
+    wrap_untrusted_source,
 )
 from patient_harness.core.run_state import RunState, RunStateManager, RunStatus
 from patient_harness.forensics.lab_forensics import run_lab_forensics
@@ -107,6 +112,12 @@ from patient_harness.ingest.lab_normalizer import (
     parse_lab_date,
 )
 from patient_harness.ingest.triangle_adapter import parse_triangle_public_json
+from patient_harness.ingest.universal_loader import (
+    UniversalIngestResult,
+    detect_input_source,
+    load_patient_input,
+    parse_join_txt,
+)
 from patient_harness.models.base import (
     FailClosedAdapterError,
     ModelRequest,
@@ -231,6 +242,7 @@ class PipelineResult(BaseModel):
     paused_reason: Optional[str] = None
     error_message: Optional[str] = None
     stages_summary: dict[str, str] = Field(default_factory=dict)
+    ingestion_summary: dict[str, Any] = Field(default_factory=dict)
     tokens_in: int = 0
     tokens_out: int = 0
 
@@ -1159,7 +1171,11 @@ def _run_default_stage1_ingest(
             donor_author_ids=bundle.get("donor_author_ids") or (),
         )
         manifest = _merge_coverage_manifests(manifest, tri_bundle.coverage_manifest)
-        if tri_bundle.patient_question and not bundle.get("case_ledger"):
+        if (
+            tri_bundle.patient_question
+            and not bundle.get("case_ledger")
+            and not str(bundle.get("patient_question") or "").strip()
+        ):
             patient_question = tri_bundle.patient_question
 
         # Extract primary condition from Triangle conditions if available
@@ -1342,14 +1358,132 @@ def _run_default_stage1_ingest(
                 ctx.untrusted_comments.append(cmt.safe_text.strip())
                 ctx.clinical_docs.append((cmt.comment_id, cmt.raw_text.strip(), "THIRD_PARTY_AGENT_COMMENT"))
 
-    # 1b. Local clinical folder ingestion
-    clinical_folder = bundle.get("clinical_folder")
-    if isinstance(clinical_folder, (str, Path)) and Path(clinical_folder).is_dir():
-        folder_res = ingest_clinical_folder(clinical_folder, case_id=case_id)
-        manifest = _merge_coverage_manifests(manifest, folder_res.coverage_manifest)
-        for doc in folder_res.documents:
-            if doc.text.strip():
-                ctx.clinical_docs.append((doc.doc_id, doc.text.strip(), "CLINICAL_RECORD"))
+    # 1a-bis. Honor explicit primary_condition / diagnosis_summary / FHIR conditions from universal bundle
+    raw_primary_cond = bundle.get("primary_condition")
+    if isinstance(raw_primary_cond, str) and raw_primary_cond.strip():
+        ctx.primary_condition = raw_primary_cond.strip()
+    elif not ctx.primary_condition:
+        raw_diag_sum = bundle.get("diagnosis_summary")
+        if isinstance(raw_diag_sum, str) and raw_diag_sum.strip():
+            ctx.primary_condition = raw_diag_sum.strip()
+        elif isinstance(bundle.get("conditions"), list):
+            for cond_item in bundle["conditions"]:
+                if isinstance(cond_item, Mapping):
+                    c_txt = str(cond_item.get("text") or cond_item.get("name") or "").strip()
+                    if c_txt:
+                        ctx.primary_condition = c_txt
+                        break
+
+    # 1b. Local clinical folder, pre-extracted clinical_docs, untrusted_web_sources & join_txt_notes
+    seen_doc_ids: set[str] = {doc_id for doc_id, _, _ in ctx.clinical_docs}
+
+    def _append_clinical_doc(doc_id: str, text: str, provenance: str = "CLINICAL_RECORD") -> None:
+        clean_id = (doc_id or "").strip() or f"clinical_doc_{len(ctx.clinical_docs) + 1}"
+        clean_txt = (text or "").strip()
+        if not clean_txt or clean_id in seen_doc_ids:
+            return
+        seen_doc_ids.add(clean_id)
+        prov_val = (
+            provenance
+            if provenance
+            in {"CLINICAL_RECORD", "DONOR_VERIFIED_UPDATE", "BIO_API_GROUNDED", "THIRD_PARTY_AGENT_COMMENT"}
+            else "CLINICAL_RECORD"
+        )
+        ctx.clinical_docs.append((clean_id, clean_txt, prov_val))
+
+    has_universal_summary = isinstance(bundle.get("ingestion_summary"), Mapping)
+    if not has_universal_summary:
+        clinical_folder = bundle.get("clinical_folder")
+        if isinstance(clinical_folder, (str, Path)) and Path(clinical_folder).is_dir():
+            folder_res = ingest_clinical_folder(clinical_folder, case_id=case_id)
+            manifest = _merge_coverage_manifests(manifest, folder_res.coverage_manifest)
+            for doc in folder_res.documents:
+                _append_clinical_doc(doc.doc_id, doc.text, "CLINICAL_RECORD")
+    else:
+        uni_sum = bundle["ingestion_summary"]
+        docs_list = bundle.get("clinical_docs") if isinstance(bundle.get("clinical_docs"), list) else []
+        ocr_needed = max(0, int(uni_sum.get("pdfs_needing_ocr", 0) or 0))
+        docs_extracted_n = max(len(docs_list), int(uni_sum.get("pdfs_extracted", 0) or 0))
+        docs_total_n = max(docs_extracted_n, ocr_needed)
+        uni_modalities: list[str] = []
+        if docs_list:
+            uni_modalities.append("clinical_documents")
+        if int(uni_sum.get("pdfs_extracted", 0) or 0) > 0:
+            uni_modalities.append("pdf")
+        if int(uni_sum.get("lab_rows_loaded", 0) or 0) > 0:
+            uni_modalities.append("labs")
+        if int(uni_sum.get("medications_loaded", 0) or 0) > 0:
+            uni_modalities.append("medications")
+        if int(uni_sum.get("web_pages_fetched", 0) or 0) > 0:
+            uni_modalities.append("web_source")
+        incoming_uni_manifest = CoverageManifest(
+            case_id=manifest.case_id,
+            captured_at_utc=manifest.captured_at_utc,
+            docs_total=docs_total_n,
+            docs_extracted=docs_extracted_n,
+            docs_ocr_fallback=ocr_needed,
+            modalities_present=uni_modalities,
+        )
+        manifest = _merge_coverage_manifests(manifest, incoming_uni_manifest)
+
+    # Ingest pre-extracted clinical_docs (supports both dicts and (doc_id, text[, provenance]) tuples)
+    raw_clin_docs = bundle.get("clinical_docs")
+    if isinstance(raw_clin_docs, list):
+        for idx, item in enumerate(raw_clin_docs, start=1):
+            if isinstance(item, Mapping):
+                doc_id = str(item.get("doc_id") or item.get("id") or item.get("title") or f"clinical_doc_{idx}")
+                text = str(item.get("text") or item.get("content") or "").strip()
+                prov = str(item.get("provenance") or "CLINICAL_RECORD")
+                _append_clinical_doc(doc_id, text, prov)
+            elif isinstance(item, (tuple, list)) and len(item) >= 2:
+                doc_id = str(item[0] or f"clinical_doc_{idx}")
+                text = str(item[1] or "").strip()
+                prov = str(item[2]) if len(item) >= 3 and item[2] else "CLINICAL_RECORD"
+                _append_clinical_doc(doc_id, text, prov)
+
+    # Safely quarantine untrusted web sources into ctx.untrusted_comments AND index with untrusted provenance
+    raw_web_sources = bundle.get("untrusted_web_sources")
+    if isinstance(raw_web_sources, list):
+        for idx, ws in enumerate(raw_web_sources, start=1):
+            if isinstance(ws, Mapping):
+                src_id = str(ws.get("source_id") or ws.get("id") or f"web_source_{idx}")
+                raw_txt = str(ws.get("raw_text") or ws.get("text") or "").strip()
+                safe_txt = str(ws.get("safe_text") or "").strip()
+                if not safe_txt and raw_txt:
+                    label = str(ws.get("url") or ws.get("title") or src_id)
+                    safe_txt = wrap_untrusted_source(raw_txt, source_label=f"WEB_PAGE:{label}")
+                if safe_txt and safe_txt not in ctx.untrusted_comments:
+                    ctx.untrusted_comments.append(safe_txt)
+                if raw_txt:
+                    _append_clinical_doc(src_id, raw_txt, "THIRD_PARTY_AGENT_COMMENT")
+            elif isinstance(ws, str) and ws.strip():
+                ws_clean = ws.strip()
+                safe_txt = (
+                    ws_clean
+                    if "<<<UNTRUSTED_SOURCE" in ws_clean
+                    else wrap_untrusted_source(ws_clean, source_label=f"WEB_SOURCE:{idx}")
+                )
+                if safe_txt not in ctx.untrusted_comments:
+                    ctx.untrusted_comments.append(safe_txt)
+                _append_clinical_doc(f"web_source_{idx}", ws_clean, "THIRD_PARTY_AGENT_COMMENT")
+
+    # Index join.txt onboarding/manifest notes with provenance matching trust boundary
+    raw_join_notes = bundle.get("join_txt_notes")
+    if isinstance(raw_join_notes, str) and raw_join_notes.strip():
+        jn_text = raw_join_notes.strip()
+        if "<<<UNTRUSTED_SOURCE" in jn_text:
+            if jn_text not in ctx.untrusted_comments:
+                ctx.untrusted_comments.append(jn_text)
+            inner_lines = [
+                ln
+                for ln in jn_text.splitlines()
+                if not ln.startswith("<<<UNTRUSTED_SOURCE") and ln.strip() != "<<<END_UNTRUSTED_SOURCE>>>"
+            ]
+            inner_txt = "\n".join(inner_lines).strip()
+            if inner_txt:
+                _append_clinical_doc("join_txt_notes", inner_txt, "THIRD_PARTY_AGENT_COMMENT")
+        else:
+            _append_clinical_doc("join_txt_notes", jn_text, "CLINICAL_RECORD")
 
     # 1c. Genomics archive scanner (VCF + MD5/SHA-256 + .DS_Store exclusion)
     genomics_dir = bundle.get("genomics_dir")
@@ -5208,10 +5342,208 @@ def _write_patient_fact_sheet(
     return atomic_write_json(draft_dir / "patient_fact_sheet.json", redact_obj(sheet))
 
 
+def _resolve_default_oncology_yaml_path() -> Optional[Path]:
+    """Resolve default `config/oncology_multiomic.yaml` relative to package/repo root or CWD."""
+    pkg_repo_root = Path(__file__).resolve().parents[2]
+    for candidate in (
+        pkg_repo_root / "config" / "oncology_multiomic.yaml",
+        Path.cwd() / "config" / "oncology_multiomic.yaml",
+    ):
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def _is_triangle_url_string(value: Optional[str]) -> bool:
+    if not value or not isinstance(value, str):
+        return False
+    raw = value.strip()
+    if not raw or "://" not in raw:
+        return False
+    try:
+        host = (urlparse(raw).hostname or "").strip().lower().rstrip(".")
+    except Exception:
+        return False
+    return host == "trianglehealth.com" or host.endswith(".trianglehealth.com")
+
+
+def _universal_inputs_need_triangle_key(
+    input_source: Optional[Path | str],
+    source_url: Optional[str],
+    join_txt_path: Optional[Path | str],
+) -> bool:
+    """Return True ONLY when a Triangle Health URL is present in the inputs."""
+    if _is_triangle_url_string(source_url):
+        return True
+    if input_source is not None:
+        raw_src = str(input_source).strip()
+        if _is_triangle_url_string(raw_src):
+            return True
+    # Check local join.txt contents (or remote join.txt URL) for Triangle URLs
+    join_candidates: list[Path | str] = []
+    if join_txt_path is not None:
+        join_candidates.append(join_txt_path)
+    elif input_source is not None:
+        try:
+            if detect_input_source(input_source) == "join_txt":
+                join_candidates.append(input_source)
+        except ValueError:
+            pass
+    for jc in join_candidates:
+        jc_str = str(jc).strip()
+        if _is_triangle_url_string(jc_str):
+            return True
+        if "://" not in jc_str:
+            jp = Path(jc_str).expanduser()
+            if jp.is_file():
+                try:
+                    parsed = parse_join_txt(jp.read_text(encoding="utf-8", errors="replace"), base_dir=jp.parent)
+                    if any(_is_triangle_url_string(u) for u in parsed.urls):
+                        return True
+                except Exception:
+                    pass
+    return False
+
+
+def _relocate_staged_ingest_dir(
+    tmp_stage_dir: Path,
+    final_stage_dir: Path,
+    bundle: dict[str, Any],
+) -> None:
+    """Move non-empty staged downloads/extractions into `runs/<case_id>/ingested_source` and rewrite bundle paths."""
+    if not tmp_stage_dir.exists():
+        return
+    has_files = any(p.is_file() for p in tmp_stage_dir.rglob("*"))
+    if not has_files:
+        shutil.rmtree(tmp_stage_dir, ignore_errors=True)
+        return
+
+    tmp_resolved = tmp_stage_dir.resolve()
+    final_stage_dir.parent.mkdir(parents=True, exist_ok=True)
+    if final_stage_dir.exists():
+        shutil.rmtree(final_stage_dir, ignore_errors=True)
+    shutil.move(str(tmp_stage_dir), str(final_stage_dir))
+    final_resolved = final_stage_dir.resolve()
+
+    for path_key in ("clinical_folder", "genomics_dir", "analysis_tables_dir", "bio_cache_dir"):
+        val = bundle.get(path_key)
+        if not isinstance(val, (str, Path)):
+            continue
+        try:
+            p = Path(val)
+            # Match against pre-move tmp_resolved prefix
+            rel = p.relative_to(tmp_resolved)
+            bundle[path_key] = str(final_resolved / rel)
+        except ValueError:
+            try:
+                rel = Path(val).relative_to(tmp_stage_dir)
+                bundle[path_key] = str(final_resolved / rel)
+            except ValueError:
+                pass
+
+
+def _merge_universal_and_offline_bundles(
+    universal_bundle: Mapping[str, Any],
+    offline_bundle: Mapping[str, Any],
+    *,
+    patient_question_override: Optional[str] = None,
+) -> dict[str, Any]:
+    """Merge a `UniversalIngestResult.bundle` with an optional `--offline-bundle` payload cleanly."""
+    merged: dict[str, Any] = dict(universal_bundle)
+    if offline_bundle:
+        list_keys = ("raw_labs", "raw_medications", "clinical_docs", "untrusted_web_sources", "conditions")
+        for lk in list_keys:
+            if isinstance(offline_bundle.get(lk), list):
+                combined = list(merged.get(lk) or [])
+                combined.extend(offline_bundle[lk])
+                merged[lk] = combined
+        for k, v in offline_bundle.items():
+            if k in list_keys or v is None:
+                continue
+            if k == "patient_question":
+                if not merged.get("patient_question"):
+                    merged[k] = v
+            elif k not in merged or k in {
+                "offline_model_responses",
+                "blind_critic_response",
+                "blind_critic_responses",
+                "ideation_responses",
+                "repair_patch_responses",
+                "source_sentences",
+                "source_documents",
+                "bibtex",
+                "channel_c_questions",
+                "csv_texts",
+                "case_ledger",
+                "triage_decisions",
+                "patient_safety_profile",
+            }:
+                merged[k] = v
+    if patient_question_override and patient_question_override.strip():
+        merged["patient_question"] = patient_question_override.strip()
+    return merged
+
+
+def _build_ingestion_summary(
+    ledger: CaseLedger,
+    ctx: _PipelineRuntimeContext,
+    *,
+    case_id: str,
+    policy_mode: CasePolicyMode,
+    universal_res: Optional[UniversalIngestResult],
+    cfg_name: str,
+) -> dict[str, Any]:
+    """Build a redacted, plain-English-ready ingestion summary across Stages 1, 2A, and 2B."""
+    base_sum = dict(universal_res.summary) if universal_res is not None else {}
+    analyte_names = (
+        sorted(a.canonical_name for a in ledger.lab_audits)
+        if ledger.lab_audits
+        else (sorted(ctx.normalized_labs.series.keys()) if ctx.normalized_labs is not None else [])
+    )
+    lab_rows = max(int(base_sum.get("lab_rows_loaded", 0) or 0), len(ctx.raw_labs))
+    summary_payload: dict[str, Any] = {
+        "case_id": case_id,
+        "policy_mode": policy_mode.value,
+        "source_kind": universal_res.source_kind if universal_res is not None else "case_yaml",
+        "source_display": universal_res.source_display if universal_res is not None else cfg_name,
+        "patient_question": ledger.patient_question,
+        "primary_condition": ctx.primary_condition,
+        "files_found": int(base_sum.get("files_found", 0) or 0),
+        "pdfs_extracted": int(base_sum.get("pdfs_extracted", 0) or 0),
+        "pdfs_needing_ocr": int(base_sum.get("pdfs_needing_ocr", 0) or 0),
+        "clinical_docs_loaded": len(ctx.clinical_docs),
+        "untrusted_web_sources_count": len(ctx.untrusted_comments),
+        "lab_rows_loaded": lab_rows,
+        "lab_analytes_harmonized": len(analyte_names),
+        "lab_analyte_names": analyte_names,
+        "lab_red_flags": list(ledger.patient_safety_profile.acute_red_flags),
+        "medications_loaded": len(ledger.medications),
+        "medication_names": [m.canonical_name for m in ledger.medications],
+        "vcf_files_found": int(base_sum.get("vcf_files_found", 0) or 0),
+        "verified_variants_count": len(ledger.verified_variants),
+        "json_files_loaded": int(base_sum.get("json_files_loaded", 0) or 0),
+        "zip_archives_extracted": int(base_sum.get("zip_archives_extracted", 0) or 0),
+        "web_pages_fetched": int(base_sum.get("web_pages_fetched", 0) or 0),
+        "analysis_tables_count": ledger.coverage_manifest.tables_downloaded,
+        "warnings": list(base_sum.get("warnings") or []),
+    }
+    return redact_obj(summary_payload)
+
+
 def run_pipeline(
-    case_config_path: Path | str,
+    case_config_path: Optional[Path | str] = None,
     *,
     offline_bundle_path: Optional[Path | str] = None,
+    input_source: Optional[Path | str] = None,
+    folder_path: Optional[Path | str] = None,
+    source_url: Optional[str] = None,
+    join_txt_path: Optional[Path | str] = None,
+    case_id_override: Optional[str] = None,
+    patient_question_override: Optional[str] = None,
+    policy_mode_override: Optional[CasePolicyMode | str] = None,
+    page_code: Optional[str] = None,
+    ingest_only: bool = False,
+    http_transport: Optional[Any] = None,
     dry_run_triangle: bool = False,
     runs_dir: Path | str = Path("runs"),
     workspace_root: Optional[Path | str] = None,
@@ -5232,50 +5564,145 @@ def run_pipeline(
 ) -> PipelineResult:
     """Execute the full Stage 0 -> 7D-dry-run resumable oncology harness pipeline.
 
-    Supports both pre-populated golden `case_ledger` offline bundles AND raw/semi-raw
-    offline bundles executing real `ingest/`, `forensics/`, `bio_apis/`, `grounding/`,
-    `ideation/`, `gates/`, `builders/`, `verifiers/`, and `submitter/` implementations
-    end-to-end with zero live network/CLI calls when offline replay responses are provided.
+    Supports patient-first universal inputs (local folder/ZIP/file, public website URL,
+    or local/remote ``join.txt`` — zero YAML required!) as well as legacy ``case_config_path``
+    YAML + ``--offline-bundle`` JSON execution. When ``ingest_only=True``, runs Stages
+    0, 1, 2A, and 2B locally, persists ``state/ingestion_summary.json``, and skips
+    Stages 3-7 with ZERO AI model calls.
     """
-    cfg_path = Path(case_config_path).resolve()
-    case_cfg = _load_yaml_config(cfg_path)
-    bundle = _load_offline_bundle(offline_bundle_path)
+    effective_case_config = case_config_path
+    effective_input_source = input_source
+
+    if effective_input_source is not None:
+        detected_kind = detect_input_source(effective_input_source)
+        if detected_kind == "case_yaml":
+            if effective_case_config is None:
+                effective_case_config = effective_input_source
+            effective_input_source = None
+
+    has_universal_input = any(
+        x is not None for x in (effective_input_source, folder_path, source_url, join_txt_path)
+    )
+    if not has_universal_input and effective_case_config is None:
+        raise ValueError(
+            "Provide at least one input source (input_source, folder_path, source_url, "
+            "join_txt_path) or case_config_path."
+        )
+
+    runs_root = Path(runs_dir).resolve()
+    offline_bundle = _load_offline_bundle(offline_bundle_path)
     stage_hooks = hooks or PipelineHooks()
 
-    case_id = str(case_cfg.get("case_id") or bundle.get("case_id") or cfg_path.stem).strip()
-    policy_mode = parse_policy_mode(str(case_cfg.get("policy_mode") or CasePolicyMode.PRIVATE_CASE.value))
+    cfg_path: Optional[Path] = None
+    if effective_case_config is not None:
+        cfg_path = Path(effective_case_config).resolve()
+        case_cfg = _load_yaml_config(cfg_path)
+    else:
+        default_cfg = _resolve_default_oncology_yaml_path()
+        if default_cfg is not None:
+            cfg_path = default_cfg
+            case_cfg = _load_yaml_config(default_cfg)
+        else:
+            case_cfg = {}
+
+    universal_res: Optional[UniversalIngestResult] = None
+    if has_universal_input:
+        tri_auth_kwargs: dict[str, Any] = {}
+        if _universal_inputs_need_triangle_key(effective_input_source, source_url, join_txt_path):
+            tri_key = CredentialStore().get_key("TRIANGLE_API_KEY")
+            if tri_key:
+                tri_auth_kwargs["api_key"] = tri_key
+
+        runs_root.mkdir(parents=True, exist_ok=True)
+        tmp_stage_dir = runs_root / f".ingest_stage_{uuid.uuid4().hex[:10]}"
+        try:
+            universal_res = load_patient_input(
+                effective_input_source,
+                folder_path=folder_path,
+                source_url=source_url,
+                join_txt=join_txt_path,
+                staging_dir=tmp_stage_dir,
+                case_id=case_id_override,
+                patient_question=patient_question_override,
+                policy_mode=policy_mode_override,
+                page_code=page_code,
+                transport=http_transport,
+                **tri_auth_kwargs,
+            )
+            case_id = (
+                str(case_id_override).strip()
+                if case_id_override and str(case_id_override).strip()
+                else universal_res.inferred_case_id
+            )
+            final_stage_dir = runs_root / case_id / "ingested_source"
+            _relocate_staged_ingest_dir(tmp_stage_dir, final_stage_dir, universal_res.bundle)
+        except Exception:
+            shutil.rmtree(tmp_stage_dir, ignore_errors=True)
+            raise
+
+        policy_mode = (
+            parse_policy_mode(policy_mode_override)
+            if policy_mode_override is not None
+            else universal_res.recommended_policy_mode
+        )
+        bundle = _merge_universal_and_offline_bundles(
+            universal_res.bundle,
+            offline_bundle,
+            patient_question_override=patient_question_override,
+        )
+    else:
+        bundle = dict(offline_bundle)
+        if patient_question_override and patient_question_override.strip():
+            bundle["patient_question"] = patient_question_override.strip()
+        fallback_stem = cfg_path.stem if cfg_path is not None else "patient-case"
+        case_id = (
+            str(case_id_override).strip()
+            if case_id_override and str(case_id_override).strip()
+            else str(case_cfg.get("case_id") or bundle.get("case_id") or fallback_stem).strip()
+        )
+        policy_mode = (
+            parse_policy_mode(policy_mode_override)
+            if policy_mode_override is not None
+            else parse_policy_mode(str(case_cfg.get("policy_mode") or CasePolicyMode.PRIVATE_CASE.value))
+        )
+
     compute_backend, _ = validate_compute_backend(
         str(case_cfg.get("compute_backend") or ComputeBackend.LOCAL.value),
         colab_gpu=str(case_cfg.get("colab_gpu") or "none"),
     )
 
-    runs_root = Path(runs_dir).resolve()
     run_dir = runs_root / case_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
     ws_root = Path(workspace_root).resolve() if workspace_root is not None else runs_root.parent
-    inferred_repo_root = (
-        cfg_path.parent.parent if cfg_path.parent.name == "config" else cfg_path.parent
-    )
+    if cfg_path is not None:
+        inferred_repo_root = (
+            cfg_path.parent.parent if cfg_path.parent.name == "config" else cfg_path.parent
+        )
+    else:
+        inferred_repo_root = Path(__file__).resolve().parents[2]
     oncology_cfg_path = _resolve_oncology_config_path(case_cfg, inferred_repo_root)
+    cfg_name = cfg_path.name if cfg_path is not None else "default_oncology_multiomic"
 
     mistake_ledger = MistakeLedger(
         ws_root,
         case_id=case_id,
         runs_dir=runs_root,
     )
-    resolved_router = router or _resolve_router(
-        case_cfg,
-        bundle,
-        models_config_path=models_config_path,
-        repo_root=inferred_repo_root,
-    )
-    if model_slug_override:
-        _apply_model_slug_override(resolved_router, model_slug_override)
+    resolved_router: Optional[ModelRouter] = None
+    if not ingest_only:
+        resolved_router = router or _resolve_router(
+            case_cfg,
+            bundle,
+            models_config_path=models_config_path,
+            repo_root=inferred_repo_root,
+        )
+        if model_slug_override:
+            _apply_model_slug_override(resolved_router, model_slug_override)
 
     state_mgr = RunStateManager(run_dir)
     ctx = _PipelineRuntimeContext(
-        live_bio_pull=bool(live_bio_pull),
+        live_bio_pull=bool(live_bio_pull and not ingest_only),
         live_fetcher=live_fetcher,
         tool_assisted_stage4=bool(tool_assisted_stage4),
         scoped_dataset_dir=Path(scoped_dataset_dir) if scoped_dataset_dir is not None else None,
@@ -5303,6 +5730,7 @@ def run_pipeline(
     critic_result: Optional[BlindCriticResult] = None
     sealed_delivery: Optional[SealedDelivery] = None
     dry_run_result: Optional[TriangleDryRunResult] = None
+    ingestion_summary: dict[str, Any] = {}
 
     with workspace_lock(run_dir / "state" / "run.lock"):
         # Initialize or resume RunState
@@ -5317,10 +5745,12 @@ def run_pipeline(
                 policy_mode=policy_mode,
                 compute_backend=compute_backend,
                 metadata={
-                    "case_config_name": cfg_path.name,
+                    "case_config_name": cfg_name,
+                    "source_kind": universal_res.source_kind if universal_res is not None else "case_yaml",
+                    "ingest_only": bool(ingest_only),
                     "offline_mode": offline_bundle_path is not None,
                     "dry_run_triangle": bool(dry_run_triangle or policy_mode == CasePolicyMode.OPEN_BOARD_CASE),
-                    "live_bio_pull": bool(live_bio_pull),
+                    "live_bio_pull": bool(live_bio_pull and not ingest_only),
                     **({"model_slug_override": model_slug_override} if model_slug_override else {}),
                 },
             )
@@ -5434,6 +5864,56 @@ def run_pipeline(
                 exit_code=0,
                 message=f"Verified {len(ledger.verified_variants)} variants",
             )
+
+        ingestion_summary = _build_ingestion_summary(
+            ledger,
+            ctx,
+            case_id=case_id,
+            policy_mode=policy_mode,
+            universal_res=universal_res,
+            cfg_name=cfg_name,
+        )
+        if ingest_only or universal_res is not None:
+            atomic_write_json(
+                run_dir / "state" / "ingestion_summary.json",
+                ingestion_summary,
+            )
+
+        if ingest_only:
+            skip_reason = "ingest_only=True: skipped Stages 3-7 (zero AI calls)"
+            for skip_stage_name in (
+                "stage2c_bam_fastq",
+                "stage3a_molecular_grounding",
+                "stage3b_literature_trials",
+                "stage4_ideation",
+                "stage5a_pharmacology",
+                "stage5b_draft_build",
+                "stage6a_preflight",
+                "stage6b_cleanroom",
+                "stage6c_blind_critic",
+                "stage7_seal",
+                "stage7d_triangle",
+            ):
+                if not _stage_already_done(state, skip_stage_name):
+                    state = state_mgr.skip_stage(skip_stage_name, reason=skip_reason)
+            state.status = "COMPLETED"
+            state_mgr.save(state)
+            return PipelineResult(
+                case_id=case_id,
+                run_id=state.run_id,
+                policy_mode=policy_mode,
+                compute_backend=compute_backend,
+                status="COMPLETED",
+                run_dir=str(run_dir),
+                mistakes_ledger_path=str(mistake_ledger.case_ledger_path(case_id)),
+                preflight_passed=False,
+                stages_summary=_summarize_stages(state),
+                ingestion_summary=ingestion_summary,
+                tokens_in=0,
+                tokens_out=0,
+            )
+
+        assert resolved_router is not None
 
         # ------------------------------------------------------------------
         # Stage 2C: Multi-GB BAM/FASTQ Forensics (Phase 2 v1; SKIPPED in MVP)
@@ -5954,6 +6434,7 @@ def run_pipeline(
                 else (ledger.preflight_report.blind_critic_verdict if ledger.preflight_report else None)
             ),
             stages_summary=_summarize_stages(state),
+            ingestion_summary=ingestion_summary,
             tokens_in=ctx.tokens_in,
             tokens_out=ctx.tokens_out,
         )

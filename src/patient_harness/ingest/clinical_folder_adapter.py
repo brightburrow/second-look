@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -323,9 +324,16 @@ def ingest_clinical_folder(
             elif suffix in {".csv", ".tsv"}:
                 raw_text = fpath.read_text(encoding="utf-8", errors="replace")
                 delim = "\t" if suffix == ".tsv" else ","
-                reader = csv.DictReader(raw_text.splitlines(), delimiter=delim)
+                reader = csv.DictReader(
+                    io.StringIO(raw_text.lstrip("\ufeff"), newline=""),
+                    delimiter=delim,
+                )
                 rows = [
-                    {str(k): ("" if v is None else str(v)) for k, v in row.items() if k is not None}
+                    {
+                        str(k).lstrip("\ufeff"): ("" if v is None else str(v))
+                        for k, v in row.items()
+                        if k is not None
+                    }
                     for row in reader
                 ]
                 modalities_seen.add("tabular_labs_or_clinical")
