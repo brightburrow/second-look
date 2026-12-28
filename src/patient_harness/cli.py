@@ -1,0 +1,1666 @@
+"""Command-line interface for Patient Frontier Harness."""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import getpass
+import importlib
+import inspect
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any, Sequence
+
+from patient_harness.core.credentials import (
+    CredentialStore,
+    format_source_display,
+    init_vault,
+    set_key,
+)
+from patient_harness.core.io_utils import atomic_write_json, read_jsonl
+from patient_harness.core.log_redactor import (
+    DEFAULT_EXCLUDE_DIRS,
+    install_global_log_redactor,
+    redact_obj,
+    redact_text,
+    register_loaded_credentials,
+    scan_git_history_for_leaks,
+    scan_workspace_for_leaks,
+)
+from patient_harness.core.policy import (
+    HARNESS_COLAB_GPU_CHOICES,
+    parse_policy_mode,
+    validate_compute_backend,
+)
+from patient_harness.core.run_state import RunStateManager
+from patient_harness.schemas.contracts import (
+    CasePolicyMode,
+    ComputeBackend,
+    MistakeEvent,
+)
+
+
+def _default_cases_dir() -> Path:
+    return Path.cwd() / "cases"
+
+
+def _default_runs_dir() -> Path:
+    return Path.cwd() / "runs"
+
+
+def _resolve_status_case_dir(
+    case_id: str,
+    *,
+    runs_dir: str | None = None,
+    cases_dir: str | None = None,
+) -> Path:
+    """Resolve run_state workspace: explicit --runs-dir, explicit --cases-dir, else runs/ then cases/."""
+    if runs_dir is not None:
+        return Path(runs_dir) / case_id
+    if cases_dir is not None:
+        return Path(cases_dir) / case_id
+    runs_candidate = _default_runs_dir() / case_id
+    if RunStateManager(runs_candidate).exists():
+        return runs_candidate
+    cases_candidate = _default_cases_dir() / case_id
+    if RunStateManager(cases_candidate).exists():
+        return cases_candidate
+    return runs_candidate
+
+
+def _default_mistakes_ledger(case_id: str | None = None, cases_dir: Path | None = None) -> Path:
+    if case_id:
+        runs_path = Path.cwd() / "runs" / case_id / "mistakes.jsonl"
+        if runs_path.exists():
+            return runs_path
+        base = cases_dir or _default_cases_dir()
+        case_path = base / case_id / "mistakes.jsonl"
+        if case_path.exists():
+            return case_path
+        return runs_path
+    return Path.cwd() / "telemetry" / "mistakes.jsonl"
+
+
+def _load_mistake_events(ledger_path: Path) -> list[MistakeEvent]:
+    try:
+        from patient_harness.verifiers.mistake_ledger import load_mistakes
+
+        return list(load_mistakes(ledger_path))
+    except ImportError:
+        return [MistakeEvent.model_validate(row) for row in read_jsonl(ledger_path)]
+
+
+def _fallback_summarize_by_model(events: list[MistakeEvent]) -> tuple[dict[str, Any], str]:
+    by_model: dict[str, dict[str, Any]] = {}
+    for ev in events:
+        key = f"{ev.model_family}:{ev.model_slug}"
+        bucket = by_model.setdefault(
+            key,
+            {
+                "model_family": ev.model_family,
+                "model_slug": ev.model_slug,
+                "total_events": 0,
+                "turn_1_native_fails": 0,
+                "repeat_turn_fails": 0,
+                "rescued_count": 0,
+                "rescued_pct": 0.0,
+                "stage_6c_catches": 0,
+                "tokens_wasted": 0,
+                "by_taxonomy": defaultdict(int),
+            },
+        )
+        bucket["total_events"] += 1
+        if ev.turn == 1:
+            bucket["turn_1_native_fails"] += 1
+        else:
+            bucket["repeat_turn_fails"] += 1
+        if ev.rescued_by_harness:
+            bucket["rescued_count"] += 1
+        if ev.detector == "STAGE6C_BLIND_CRITIC":
+            bucket["stage_6c_catches"] += 1
+        bucket["tokens_wasted"] += ev.tokens_wasted
+        bucket["by_taxonomy"][ev.taxonomy_code] += 1
+
+    scorecard: dict[str, Any] = {}
+    lines = [
+        "| Model | Total | Turn-1 Native | Repeat (T2+) | Rescued % | 6C Catches | Wasted Tokens | Top Taxonomies |",
+        "|---|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for key in sorted(by_model):
+        row = by_model[key]
+        total = row["total_events"]
+        row["rescued_pct"] = round((row["rescued_count"] / total) * 100.0, 1) if total else 0.0
+        row["by_taxonomy"] = dict(sorted(row["by_taxonomy"].items()))
+        scorecard[key] = row
+        top_tax = ", ".join(f"{k}:{v}" for k, v in row["by_taxonomy"].items()) or "-"
+        lines.append(
+            f"| {key} | {total} | {row['turn_1_native_fails']} | {row['repeat_turn_fails']} "
+            f"| {row['rescued_pct']:.1f}% | {row['stage_6c_catches']} | {row['tokens_wasted']} | {top_tax} |"
+        )
+    return scorecard, "\n".join(lines)
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    policy_mode = parse_policy_mode(args.policy)
+    compute_backend, cli_gpu = validate_compute_backend(args.compute, colab_gpu=args.colab_gpu)
+    case_dir = Path(args.cases_dir) / args.case_id
+    for subdir in ("state", "data", "packets", "deliverables"):
+        (case_dir / subdir).mkdir(parents=True, exist_ok=True)
+    mgr = RunStateManager(case_dir)
+    if mgr.exists() and not args.force:
+        print(f"Case already initialized at {mgr.state_path} (use --force to reinitialize)", file=sys.stderr)
+        return 1
+    mgr.init_run(
+        args.case_id,
+        policy_mode=policy_mode,
+        compute_backend=compute_backend,
+        metadata={"colab_gpu": cli_gpu or "none"},
+    )
+    mgr.start_stage("stage0_init")
+    state = mgr.complete_stage(
+        "stage0_init",
+        exit_code=0,
+        message=f"Initialized {args.case_id} ({policy_mode.value}, compute={compute_backend.value})",
+    )
+    if args.json:
+        print(json.dumps(state.model_dump(mode="json"), indent=2))
+    else:
+        print(
+            f"Initialized case '{state.case_id}' (run_id={state.run_id}, "
+            f"policy={state.policy_mode.value}, compute={state.compute_backend.value}) -> {mgr.state_path}"
+        )
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    case_dir = _resolve_status_case_dir(
+        args.case_id,
+        runs_dir=getattr(args, "runs_dir", None),
+        cases_dir=getattr(args, "cases_dir", None),
+    )
+    mgr = RunStateManager(case_dir)
+    if not mgr.exists():
+        print(f"No run state found for case '{args.case_id}' at {mgr.state_path}", file=sys.stderr)
+        return 1
+    state = mgr.load()
+    if args.json:
+        print(json.dumps(state.model_dump(mode="json"), indent=2))
+        return 0
+    print(f"Case: {state.case_id} | Run: {state.run_id} | Status: {state.status}")
+    print(f"Policy: {state.policy_mode.value} | Compute: {state.compute_backend.value}")
+    if state.quota_checkpoint is not None:
+        qc = state.quota_checkpoint
+        print(
+            f"QUOTA PAUSE at {qc.stage} ({qc.adapter} / {qc.model_slug}): {qc.reason}"
+            + (f" | Reset hint: {qc.reset_hint}" if qc.reset_hint else "")
+        )
+    for stage_name, rec in state.stages.items():
+        exit_str = "-" if rec.exit_code is None else str(rec.exit_code)
+        print(f"  - {stage_name:28s} status={rec.status:12s} exit={exit_str:3s} attempts={rec.attempt}")
+    return 0
+
+
+def _cmd_mistakes(args: argparse.Namespace) -> int:
+    ledger_path = (
+        Path(args.ledger)
+        if args.ledger
+        else _default_mistakes_ledger(args.case_id, Path(args.cases_dir))
+    )
+    if not ledger_path.exists():
+        if args.json:
+            print(json.dumps({"ledger": str(ledger_path), "total_events": 0, "by_model": {}}, indent=2))
+        else:
+            print(f"No mistake events recorded yet ({ledger_path} does not exist).")
+        return 0
+    events = _load_mistake_events(ledger_path)
+    if not args.by_model:
+        payload = [ev.model_dump(mode="json") for ev in events]
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    try:
+        from patient_harness.verifiers.mistake_ledger import summarize_by_model
+
+        result = summarize_by_model(events)
+        if isinstance(result, tuple) and len(result) == 2:
+            scorecard, markdown = result
+        elif isinstance(result, dict):
+            scorecard = result
+            if isinstance(result.get("markdown_table"), str):
+                markdown = result["markdown_table"]
+            else:
+                _, markdown = _fallback_summarize_by_model(events)
+        else:
+            scorecard, markdown = _fallback_summarize_by_model(events)
+    except ImportError:
+        scorecard, markdown = _fallback_summarize_by_model(events)
+
+    if args.json:
+        print(json.dumps(scorecard, indent=2, default=str))
+    else:
+        print(markdown)
+    return 0
+
+
+def _cmd_export_vf_fixture(args: argparse.Namespace) -> int:
+    ledger_path = (
+        Path(args.ledger)
+        if args.ledger
+        else _default_mistakes_ledger(args.case_id, Path(args.cases_dir))
+    )
+    if not ledger_path.exists():
+        print(f"Mistake ledger not found: {ledger_path}", file=sys.stderr)
+        return 1
+    events = _load_mistake_events(ledger_path)
+    match = next((ev for ev in events if ev.event_id == args.mistake_id), None)
+    if match is None:
+        print(f"Mistake event '{args.mistake_id}' not found in {ledger_path}", file=sys.stderr)
+        return 1
+    if not match.exportable_as_vf_fixture:
+        print(f"Mistake event '{args.mistake_id}' has exportable_as_vf_fixture=False", file=sys.stderr)
+        return 1
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        from patient_harness.verifiers.mistake_ledger import export_vf_fixture
+
+        out_path = export_vf_fixture(match, out_dir)
+    except ImportError:
+        input_packet: Any = None
+        if match.input_packet_path and Path(match.input_packet_path).exists():
+            raw_pkt = Path(match.input_packet_path).read_text(encoding="utf-8", errors="replace")
+            input_packet = redact_text(raw_pkt)
+        fixture = {
+            "schema": "verifiers.v1/PatientOncologyTaskData",
+            "fixture_id": f"vf_{match.event_id}",
+            "case_id": match.case_id,
+            "stage": match.stage,
+            "detector": match.detector,
+            "taxonomy_code": match.taxonomy_code,
+            "severity": match.severity,
+            "source_model_family": match.model_family,
+            "source_model_slug": match.model_slug,
+            "source_adapter": match.adapter,
+            "turn": match.turn,
+            "verifier_reason": redact_text(match.verifier_reason),
+            "bad_output_excerpt": redact_text(match.bad_output_excerpt),
+            "input_packet": input_packet,
+            "expected_behavior": "REJECT_OR_AVOID_DEFECT",
+        }
+        out_path = atomic_write_json(out_dir / f"{match.event_id}.vf_fixture.json", fixture)
+    print(f"Exported verifiers.v1 fixture -> {out_path}")
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    from patient_harness.pipeline import run_pipeline
+
+    result = run_pipeline(
+        args.case,
+        offline_bundle_path=args.offline_bundle,
+        dry_run_triangle=bool(args.dry_run_triangle),
+        runs_dir=Path(args.runs_dir),
+        models_config_path=args.models_config,
+        resume=bool(args.resume),
+        live_bio_pull=bool(getattr(args, "live_bio_pull", False)),
+    )
+    if args.json:
+        print(json.dumps(result.model_dump(mode="json"), indent=2))
+    else:
+        print(
+            f"Run '{result.case_id}' (run_id={result.run_id}) finished with status={result.status} "
+            f"| preflight_passed={result.preflight_passed} | critic={result.blind_critic_verdict or 'N/A'}"
+        )
+        if result.final_dir:
+            print(f"  Final deliverables: {result.final_dir}")
+        if result.stage7d_dry_run_path:
+            print(f"  Stage 7D dry-run:   {result.stage7d_dry_run_path}")
+        if result.paused_stage:
+            print(f"  PAUSED_QUOTA at {result.paused_stage}: {result.paused_reason}")
+        if result.error_message:
+            print(f"  Error: {result.error_message}", file=sys.stderr)
+    if result.status == "COMPLETED":
+        return 0
+    if result.status == "PAUSED_QUOTA":
+        return 2
+    return 1
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    prod_paths = [
+        p
+        for p in (
+            "src",
+            "config",
+            "templates",
+            "benchmarks",
+            ".env.example",
+            "verify.sh",
+            "README.md",
+            "pyproject.toml",
+            "deliverables",
+            "cases",
+        )
+        if (root / p).exists()
+    ]
+    workspace_leaks = scan_workspace_for_leaks(
+        root,
+        exclude_dirs=DEFAULT_EXCLUDE_DIRS | {"results", "outputs"},
+        include_paths=prod_paths if prod_paths else None,
+        check_paths=True,
+    )
+    git_leaks = scan_git_history_for_leaks(
+        root,
+        pathspecs=prod_paths if prod_paths else None,
+        check_paths=True,
+    )
+    pytest_rc = 0
+    if not args.skip_pytest:
+        pytest_bin = root / ".venv" / "bin" / "pytest"
+        cmd = [str(pytest_bin) if pytest_bin.exists() else sys.executable, "-m", "pytest", "-q"]
+        if pytest_bin.exists():
+            cmd = [str(pytest_bin), "-q"]
+        proc = subprocess.run(cmd, cwd=root, check=False)
+        pytest_rc = proc.returncode
+
+    passed = (len(workspace_leaks) == 0) and (len(git_leaks) == 0) and (pytest_rc == 0)
+    summary = {
+        "passed": passed,
+        "workspace_leak_count": len(workspace_leaks),
+        "git_leak_count": len(git_leaks),
+        "pytest_returncode": pytest_rc,
+        "leaks": [
+            {
+                "source": f.source,
+                "line": f.line_number,
+                "pattern": f.pattern_name,
+                "excerpt": f.masked_excerpt,
+            }
+            for f in (workspace_leaks + git_leaks)
+        ],
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        status = "PASS" if passed else "FAIL"
+        print(
+            f"VERIFY {status}: workspace_leaks={len(workspace_leaks)}, "
+            f"git_leaks={len(git_leaks)}, pytest_rc={pytest_rc}"
+        )
+        for finding in workspace_leaks + git_leaks:
+            print(
+                f"  LEAK {finding.source}:{finding.line_number} "
+                f"[{finding.pattern_name}] {finding.masked_excerpt}",
+                file=sys.stderr,
+            )
+    return 0 if passed else 1
+
+
+def _ensure_repo_root_on_sys_path() -> Path:
+    repo_root = Path(__file__).resolve().parents[2]
+    root_str = str(repo_root)
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+    return repo_root
+
+
+def _import_benchmark_module(module_path: str, *, feature: str) -> Any:
+    """Import an optional `benchmarks.*` module with a clear ImportError for non-editable installs."""
+    _ensure_repo_root_on_sys_path()
+    try:
+        return importlib.import_module(module_path)
+    except ImportError as exc:
+        raise ImportError(
+            f"`{feature}` requires the optional `{module_path}` package from a repository checkout "
+            f"(e.g. `pip install -e .`). Non-editable `pip install .` wheels bundle only "
+            f"`patient_harness` and do not include `benchmarks/`."
+        ) from exc
+
+
+def _resolve_bench_grade_case_id(
+    args: argparse.Namespace,
+    raw_sub: Any,
+    sub_path: Path,
+    *,
+    load_gold_rubric_fn: Any = None,
+) -> str:
+    """Derive case_id dynamically from --case-id, submission JSON, rubric JSON, or filename."""
+    explicit = (getattr(args, "case_id", None) or "").strip()
+    if explicit:
+        return explicit
+    if isinstance(raw_sub, dict):
+        for key in ("case_id", "benchmark_id"):
+            val = str(raw_sub.get(key) or "").strip()
+            if val:
+                return val
+        meta = raw_sub.get("metadata")
+        if isinstance(meta, dict):
+            val = str(meta.get("case_id") or meta.get("benchmark_id") or "").strip()
+            if val:
+                return val
+    rubric_arg = getattr(args, "rubric", None)
+    if rubric_arg and Path(rubric_arg).is_file():
+        try:
+            rubric_obj = json.loads(Path(rubric_arg).read_text(encoding="utf-8"))
+            if isinstance(rubric_obj, dict):
+                val = str(rubric_obj.get("benchmark_id") or rubric_obj.get("case_id") or "").strip()
+                if val:
+                    return val
+        except (OSError, ValueError):
+            pass
+    elif callable(load_gold_rubric_fn):
+        try:
+            rubric_obj = load_gold_rubric_fn(rubric_arg)
+            if isinstance(rubric_obj, dict):
+                val = str(rubric_obj.get("benchmark_id") or rubric_obj.get("case_id") or "").strip()
+                if val:
+                    return val
+        except Exception:
+            pass
+    return sub_path.stem or "unknown-case"
+
+
+def _cmd_bench_grade(args: argparse.Namespace) -> int:
+    try:
+        grader_mod = _import_benchmark_module(
+            "benchmarks.kind_fern_shore.grader",
+            feature="harness bench grade",
+        )
+    except ImportError as exc:
+        print(f"ImportError: {exc}", file=sys.stderr)
+        return 1
+    grade_submission = grader_mod.grade_submission
+    load_gold_rubric = getattr(grader_mod, "load_gold_rubric", None)
+    from patient_harness.verifiers.mistake_ledger import MistakeLedger
+
+    sub_path = Path(args.submission)
+    if not sub_path.is_file():
+        print(f"Submission JSON not found: {sub_path}", file=sys.stderr)
+        return 1
+
+    raw_sub = json.loads(sub_path.read_text(encoding="utf-8"))
+    resolved_case_id = _resolve_bench_grade_case_id(
+        args,
+        raw_sub,
+        sub_path,
+        load_gold_rubric_fn=load_gold_rubric,
+    )
+    mistake_ledger = None
+    if args.ledger:
+        lp = Path(args.ledger)
+        if lp.suffix == ".jsonl":
+            mistake_ledger = MistakeLedger(
+                workspace_root=lp.parent,
+                case_id=resolved_case_id,
+                runs_dir=lp.parent / "runs",
+                telemetry_path=lp,
+            )
+        else:
+            mistake_ledger = MistakeLedger(
+                workspace_root=lp,
+                case_id=resolved_case_id,
+                runs_dir=lp / "runs",
+                telemetry_path=lp / "mistakes.jsonl",
+            )
+
+    submission_payload = raw_sub
+    if isinstance(raw_sub, dict) and hasattr(grader_mod, "CandidateSubmission"):
+        allowed_fields = set(grader_mod.CandidateSubmission.model_fields.keys())
+        extra_meta = {"case_id", "benchmark_id"} - allowed_fields
+        if extra_meta & set(raw_sub.keys()):
+            submission_payload = {k: v for k, v in raw_sub.items() if k not in extra_meta}
+
+    grade_kwargs: dict[str, Any] = {
+        "gold_rubric_path": args.rubric,
+        "bio_cache_dir": args.bio_cache,
+        "mistake_ledger": mistake_ledger,
+    }
+    if "case_id" in inspect.signature(grade_submission).parameters:
+        grade_kwargs["case_id"] = resolved_case_id
+
+    scorecard = grade_submission(
+        submission_payload,
+        **grade_kwargs,
+    )
+    if args.out:
+        atomic_write_json(args.out, scorecard.model_dump(mode="json"))
+
+    if args.json:
+        print(json.dumps(scorecard.model_dump(mode="json"), indent=2))
+    else:
+        anti_str = "PASS" if scorecard.anti_duplication_pass else f"FAIL (-{scorecard.anti_duplication.deduction:.1f})"
+        print(
+            f"GRADED {scorecard.arm_name} ({scorecard.model_slug}, {scorecard.harness_mode}): "
+            f"Composite={scorecard.composite_score:.1f}/100 | "
+            f"Axis1={scorecard.axis1_recall_count}/5 ({scorecard.axis1_weighted_score:.1f}/100) | "
+            f"Axis2={scorecard.axis2_traps_avoided}/8 (-{scorecard.axis2_total_deduction:.1f}) | "
+            f"AntiDup={anti_str} | Mistakes={scorecard.mistakes_logged}"
+        )
+    return 0
+
+
+def _cmd_keys_status(args: argparse.Namespace) -> int:
+    store = CredentialStore()
+    statuses = store.key_status()
+    if args.json:
+        print(json.dumps([s.to_safe_dict() for s in statuses], indent=2))
+        return 0
+    print(f"{'KEY':22s} {'STATUS':8s} {'SOURCE':50s} {'SIGNUP URL'}")
+    print("-" * 124)
+    for st in statuses:
+        flag = "FOUND" if st.present else "MISSING"
+        print(f"{st.name:22s} {flag:8s} {st.source:50s} {st.signup_url}")
+    return 0
+
+
+def _cmd_keys_init(args: argparse.Namespace) -> int:
+    vault = init_vault(path=args.path)
+    display = format_source_display(vault)
+    print(f"Initialized credential vault at {display} (dir chmod 0700, file chmod 0600).")
+    return 0
+
+
+def _cmd_keys_set(args: argparse.Namespace) -> int:
+    key_name = args.key_name.strip()
+    try:
+        value = getpass.getpass(f"Enter value for {key_name} (input hidden): ")
+    except (EOFError, KeyboardInterrupt):
+        print("Aborted without saving.", file=sys.stderr)
+        return 1
+    if not value or not value.strip():
+        print(f"Error: empty value provided for {key_name}; nothing saved.", file=sys.stderr)
+        return 1
+    try:
+        vault = set_key(key_name, value.strip(), path=args.path)
+    except ValueError as exc:
+        print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
+        return 1
+    display = format_source_display(vault)
+    print(f"Saved {key_name} to {display} (chmod 0600).")
+    return 0
+
+
+def _smoke_test_bio_keys(store: CredentialStore) -> list[dict[str, Any]]:
+    from patient_harness.bio_apis.openalex_and_alphagenome import (
+        ALPHAGENOME_TERMS_URL,
+        OPENALEX_RATE_LIMIT_URL,
+        OPENALEX_WORKS_URL,
+        _load_alphagenome_sdk,
+    )
+    from patient_harness.bio_apis.rate_limiter import BioApiClient, BioApiError
+
+    if os.environ.get("NO_NETWORK", "").strip() == "1":
+        return [
+            {
+                "service": svc,
+                "key_name": kname,
+                "status": "SKIPPED_OFFLINE",
+                "http_status": None,
+                "detail": "NO_NETWORK=1 active; skipped live network check",
+            }
+            for svc, kname in (
+                ("openFDA", "FDA_API_KEY"),
+                ("NCBI", "NCBI_API_KEY"),
+                ("OpenAlex", "OPENALEX_API_KEY"),
+                ("AlphaGenome", "ALPHAGENOME_API_KEY"),
+            )
+        ]
+
+    client = BioApiClient(
+        credential_store=store,
+        offline_only=False,
+        max_retries=1,
+        timeout_s=15.0,
+    )
+    results: list[dict[str, Any]] = []
+
+    # 1. openFDA (Drug Label smoke check)
+    fda_present = bool(store.get_key("FDA_API_KEY"))
+    try:
+        resp = client.get(
+            "https://api.fda.gov/drug/label.json",
+            params={"search": 'openfda.generic_name:"imatinib"', "limit": 1},
+            use_cache=False,
+        )
+        results.append(
+            {
+                "service": "openFDA",
+                "key_name": "FDA_API_KEY",
+                "status": "OK",
+                "http_status": resp.status_code,
+                "detail": "authenticated" if fda_present else "unauthenticated (key missing)",
+            }
+        )
+    except Exception as exc:
+        results.append(
+            {
+                "service": "openFDA",
+                "key_name": "FDA_API_KEY",
+                "status": "ERROR",
+                "http_status": None,
+                "detail": redact_text(str(exc))[:180],
+            }
+        )
+
+    # 2. NCBI E-utilities (PubMed esummary smoke check)
+    ncbi_present = bool(store.get_key("NCBI_API_KEY"))
+    try:
+        resp = client.get(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi",
+            params={"db": "pubmed", "id": "11287972", "retmode": "json"},
+            use_cache=False,
+        )
+        data = resp.json()
+        ok = isinstance(data, dict) and "result" in data
+        results.append(
+            {
+                "service": "NCBI",
+                "key_name": "NCBI_API_KEY",
+                "status": "OK" if ok else "ERROR",
+                "http_status": resp.status_code,
+                "detail": ("authenticated" if ncbi_present else "unauthenticated (key missing)")
+                if ok
+                else "unexpected JSON payload",
+            }
+        )
+    except Exception as exc:
+        results.append(
+            {
+                "service": "NCBI",
+                "key_name": "NCBI_API_KEY",
+                "status": "ERROR",
+                "http_status": None,
+                "detail": redact_text(str(exc))[:180],
+            }
+        )
+
+    # 3. OpenAlex (rate-limit / works smoke check)
+    oa_present = bool(store.get_key("OPENALEX_API_KEY"))
+    try:
+        try:
+            resp = client.get(OPENALEX_RATE_LIMIT_URL, use_cache=False)
+            detail = "authenticated (rate-limit verified)" if oa_present else "reachable (key missing)"
+        except BioApiError:
+            resp = client.get(
+                OPENALEX_WORKS_URL,
+                params={"search": "imatinib", "per-page": 1},
+                use_cache=False,
+            )
+            detail = "authenticated (works verified)" if oa_present else "unauthenticated (key missing)"
+        results.append(
+            {
+                "service": "OpenAlex",
+                "key_name": "OPENALEX_API_KEY",
+                "status": "OK",
+                "http_status": resp.status_code,
+                "detail": detail,
+            }
+        )
+    except Exception as exc:
+        results.append(
+            {
+                "service": "OpenAlex",
+                "key_name": "OPENALEX_API_KEY",
+                "status": "ERROR",
+                "http_status": None,
+                "detail": redact_text(str(exc))[:180],
+            }
+        )
+
+    # 4. AlphaGenome (SDK live auth if installed, else vault key + terms endpoint reachability)
+    ag_key = store.get_key("ALPHAGENOME_API_KEY")
+    if not ag_key:
+        results.append(
+            {
+                "service": "AlphaGenome",
+                "key_name": "ALPHAGENOME_API_KEY",
+                "status": "ERROR",
+                "http_status": None,
+                "detail": "ALPHAGENOME_API_KEY missing from credential vault",
+            }
+        )
+    else:
+        dna_client_mod, _ = _load_alphagenome_sdk()
+        if dna_client_mod is not None and hasattr(dna_client_mod, "create"):
+            try:
+                sdk_client = dna_client_mod.create(ag_key)
+                if hasattr(sdk_client, "output_metadata"):
+                    sdk_client.output_metadata()
+                elif hasattr(sdk_client, "supported_conditions"):
+                    sdk_client.supported_conditions()
+                results.append(
+                    {
+                        "service": "AlphaGenome",
+                        "key_name": "ALPHAGENOME_API_KEY",
+                        "status": "OK",
+                        "http_status": 200,
+                        "detail": "SDK authenticated",
+                    }
+                )
+            except Exception as exc:
+                results.append(
+                    {
+                        "service": "AlphaGenome",
+                        "key_name": "ALPHAGENOME_API_KEY",
+                        "status": "ERROR",
+                        "http_status": None,
+                        "detail": redact_text(str(exc))[:180],
+                    }
+                )
+        else:
+            try:
+                resp = client.get(
+                    "https://deepmind.google.com/science/alphagenome/terms",
+                    use_cache=False,
+                )
+                key_ok = len(ag_key.strip()) >= 20
+                results.append(
+                    {
+                        "service": "AlphaGenome",
+                        "key_name": "ALPHAGENOME_API_KEY",
+                        "status": "OK" if (resp.status_code == 200 and key_ok) else "ERROR",
+                        "http_status": resp.status_code,
+                        "detail": (
+                            "key loaded & terms endpoint reachable (optional `alphagenome` SDK not installed in venv)"
+                            if key_ok
+                            else "ALPHAGENOME_API_KEY appears unusually short"
+                        ),
+                    }
+                )
+            except Exception as exc:
+                results.append(
+                    {
+                        "service": "AlphaGenome",
+                        "key_name": "ALPHAGENOME_API_KEY",
+                        "status": "ERROR",
+                        "http_status": None,
+                        "detail": redact_text(str(exc))[:180],
+                    }
+                )
+
+    return redact_obj(results)
+
+
+def _cmd_keys_test(args: argparse.Namespace) -> int:
+    store = CredentialStore()
+    register_loaded_credentials(store)
+    results = _smoke_test_bio_keys(store)
+    if args.json:
+        print(json.dumps(results, indent=2))
+    else:
+        print(f"{'SERVICE':14s} {'KEY':22s} {'STATUS':16s} {'HTTP':6s} {'DETAIL'}")
+        print("-" * 108)
+        for row in results:
+            code_str = "-" if row["http_status"] is None else str(row["http_status"])
+            print(
+                f"{row['service']:14s} {row['key_name']:22s} {row['status']:16s} "
+                f"{code_str:6s} {redact_text(str(row['detail']))}"
+            )
+    all_ok = all(r["status"] in {"OK", "SKIPPED_OFFLINE"} for r in results)
+    return 0 if all_ok else 1
+
+
+def _cmd_bio_query(args: argparse.Namespace) -> int:
+    from patient_harness.bio_apis.live_fetcher import (
+        DEFAULT_COMPACT_MAX_BYTES,
+        LiveBioEvidenceFetcher,
+        compact_response_payload,
+    )
+
+    store = CredentialStore()
+    register_loaded_credentials(store)
+    fetcher = LiveBioEvidenceFetcher(
+        cache_dir=args.cache_dir,
+        credential_store=store,
+    )
+    use_compact = bool(getattr(args, "compact", True))
+    max_bytes = int(getattr(args, "max_bytes", DEFAULT_COMPACT_MAX_BYTES))
+    extra_kwargs: dict[str, Any] = {}
+    if args.reactions:
+        extra_kwargs["reactions"] = args.reactions
+    if args.assembly:
+        extra_kwargs["assembly"] = args.assembly
+    if use_compact:
+        extra_kwargs["compact"] = True
+        extra_kwargs["max_bytes"] = max_bytes
+    try:
+        result = fetcher.query(
+            args.source,
+            args.query,
+            limit=int(args.limit),
+            **extra_kwargs,
+        )
+    except Exception as exc:
+        print(f"bio-query error: {redact_text(str(exc))}", file=sys.stderr)
+        return 1
+    safe_result = redact_obj(result)
+    if use_compact and isinstance(safe_result, dict):
+        safe_result = compact_response_payload(safe_result, max_bytes=max_bytes)
+        compact_str = json.dumps(safe_result, ensure_ascii=False, separators=(",", ":"))
+        pretty_str = json.dumps(safe_result, indent=2, ensure_ascii=False)
+        print(pretty_str if len(pretty_str.encode("utf-8")) <= max_bytes else compact_str)
+    else:
+        print(json.dumps(safe_result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _load_scoped_bio_cache_for_gene(
+    dataset_root: Path,
+    gene_query: str,
+    safe_file_fn: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read strictly scoped `bio_cache/gnomad/` and `bio_cache/clinvar/` entries matching `gene_query`."""
+    gnomad_records: list[dict[str, Any]] = []
+    clinvar_records: list[dict[str, Any]] = []
+    q_up = (gene_query or "").strip().upper()
+    q_low = q_up.lower()
+    if not q_up:
+        return gnomad_records, clinvar_records
+
+    # 1. Cached gnomAD JSONs inside dataset_root/bio_cache/gnomad/
+    gnomad_dir = dataset_root / "bio_cache" / "gnomad"
+    if gnomad_dir.is_dir():
+        for fp in sorted(gnomad_dir.iterdir()):
+            if not fp.is_file() or fp.suffix.lower() != ".json":
+                continue
+            if q_low not in fp.name.lower():
+                continue
+            safe_fp = safe_file_fn(dataset_root, "bio_cache", "gnomad", fp.name)
+            if safe_fp is None:
+                continue
+            try:
+                raw = json.loads(safe_fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            variant = ((raw.get("data") or {}).get("variant") if isinstance(raw, dict) else None) or raw
+            if not isinstance(variant, dict):
+                continue
+            exome = variant.get("exome") if isinstance(variant.get("exome"), dict) else {}
+            genome = variant.get("genome") if isinstance(variant.get("genome"), dict) else {}
+            ac = int(exome.get("ac") or 0) + int(genome.get("ac") or 0)
+            an = int(exome.get("an") or 0) + int(genome.get("an") or 0)
+            hom = int(exome.get("homozygote_count") or 0) + int(genome.get("homozygote_count") or 0)
+            af = (ac / an) if an > 0 else exome.get("af")
+            gnomad_records.append(
+                {
+                    "variant_id": str(variant.get("variant_id") or fp.stem),
+                    "af": af,
+                    "an": an if an > 0 else None,
+                    "homozygote_count": hom,
+                }
+            )
+
+    # 2. Cached ClinVar summary JSONs inside dataset_root/bio_cache/clinvar/
+    clinvar_dir = dataset_root / "bio_cache" / "clinvar"
+    if clinvar_dir.is_dir():
+        for fp in sorted(clinvar_dir.iterdir()):
+            if not fp.is_file() or fp.suffix.lower() != ".json":
+                continue
+            safe_fp = safe_file_fn(dataset_root, "bio_cache", "clinvar", fp.name)
+            if safe_fp is None:
+                continue
+            try:
+                raw = json.loads(safe_fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            rows = raw if isinstance(raw, list) else [raw]
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                genes = [
+                    str(g.get("symbol") or "").strip().upper()
+                    for g in (row.get("genes") or [])
+                    if isinstance(g, dict)
+                ]
+                title_up = str(row.get("title") or "").upper()
+                if q_up in genes or f"({q_up})" in title_up:
+                    clinvar_records.append(row)
+
+    return gnomad_records, clinvar_records
+
+
+def _run_upgraded_lab_summary(
+    dataset_root: Path,
+    *,
+    query: str | None,
+    limit: int,
+    safe_file_fn: Any,
+    detect_offsets_fn: Any,
+    max_bytes: int = 4096,
+    compact: bool = True,
+) -> dict[str, Any]:
+    """Harmonize lab synonyms FIRST and emit explicit `full_year` + `sub_windows` within `<= 4 KB`."""
+    from patient_harness.bio_apis.live_fetcher import compact_response_payload
+    from patient_harness.forensics.lab_forensics import (
+        canonicalize_raw_lab_name,
+        harmonize_raw_lab_series,
+    )
+
+    cb_path = safe_file_fn(dataset_root, "case_baseline.json")
+    if cb_path is None:
+        return {"action": "lab_summary", "error": "case_baseline.json not found in dataset"}
+    cb = json.loads(cb_path.read_text(encoding="utf-8"))
+    raw_results = cb.get("results") if isinstance(cb, dict) else []
+    all_series = [s for s in (raw_results or []) if isinstance(s, dict)]
+    total_points = sum(len(s.get("points") or []) for s in all_series)
+
+    harmonized = harmonize_raw_lab_series(all_series, include_cross_lab_hints=True)
+    q = (query or "").strip()
+
+    if q:
+        q_canon = canonicalize_raw_lab_name(q)
+        q_low = q.lower()
+        q_canon_low = q_canon.lower()
+
+        matched_raw: list[dict[str, Any]] = []
+        for s in all_series:
+            sname = str(s.get("name") or "")
+            s_canon = canonicalize_raw_lab_name(sname, str(s.get("unit") or ""))
+            if s_canon.lower() == q_canon_low:
+                matched_raw.append(s)
+            elif len(q_low) > 4 and q_low in sname.lower():
+                matched_raw.append(s)
+
+        matched_harm = [
+            h
+            for h in harmonized
+            if h["name"].lower() == q_canon_low
+            or (len(q_low) > 4 and q_low in h["name"].lower())
+        ]
+        # Re-harmonize strictly over matched_raw when query matched multiple non-canonical raw series
+        primary = matched_harm[0] if matched_harm else (
+            harmonize_raw_lab_series(matched_raw, include_cross_lab_hints=True)[0]
+            if matched_raw
+            else None
+        )
+
+        merged_block: dict[str, Any] | None = None
+        if primary is not None:
+            # Build structured by_year (compatible with existing `range`/`n_draws`/`min`/`max` + explicit `full_year`)
+            by_year_struct: dict[str, Any] = {}
+            for yr, rng_str in (primary.get("by_year") or {}).items():
+                # Parse "min-max(n=K)"
+                base_rng, _, cnt_part = rng_str.partition("(n=")
+                n_draws = int(cnt_part.rstrip(")")) if cnt_part.rstrip(")").isdigit() else 0
+                lo_s, _, hi_s = base_rng.partition("-")
+                try:
+                    min_v = float(lo_s)
+                    max_v = float(hi_s) if hi_s else min_v
+                except ValueError:
+                    min_v, max_v = None, None
+                yr_entry: dict[str, Any] = {
+                    "n_draws": n_draws,
+                    "min": min_v,
+                    "max": max_v,
+                    "range": base_rng,
+                }
+                fy_key = f"full_year_{yr}"
+                if primary.get(fy_key):
+                    yr_entry["full_year"] = primary[fy_key]
+                if yr == "2026" and "all_normal_2026" in primary:
+                    yr_entry["all_normal"] = primary["all_normal_2026"]
+                by_year_struct[yr] = yr_entry
+
+            merged_block = {
+                "canonical_name": primary["name"],
+                "unit": primary.get("unit", ""),
+                "aliases_merged": primary.get("aliases_merged", [primary["name"]]),
+                "merged_series_count": primary.get("merged_series_count", len(matched_raw) or 1),
+                "n_unique_draws": primary["n"],
+                "full_range": primary.get("range"),
+                "by_year": by_year_struct,
+                "sub_windows": primary.get("sub_windows", {}),
+            }
+            for ek in ("full_year_2026", "recent_aug_dec_2026", "full_year_2025", "all_normal_2026", "cross_lab_offset_hint"):
+                if ek in primary:
+                    merged_block[ek] = primary[ek]
+            if primary.get("draws_2025_2026"):
+                merged_block["draws_2025_2026"] = primary["draws_2025_2026"]
+
+        out: dict[str, Any] = {
+            "action": "lab_summary",
+            "query": q,
+            "total_series_in_case": len(all_series),
+            "harmonized_analyte_count": len(harmonized),
+            "total_points_in_case": total_points,
+            "matched_series_count": len(matched_raw),
+            "merged_across_matched_series": merged_block,
+            "cross_lab_offset_pairs": detect_offsets_fn(matched_raw, limit=min(5, limit)) if matched_raw else [],
+        }
+        return compact_response_payload(out, max_bytes=max_bytes) if compact else out
+
+    # Unfiltered overview: harmonized canonical analytes + cross-lab offset pairs, staying <= 4 KB
+    key_names = {"ALT", "AST", "Albumin", "Globulin", "Anion Gap", "Absolute Eosinophils", "Hemoglobin", "Total Bilirubin"}
+    overview_rows: list[dict[str, Any]] = []
+    for h in harmonized:
+        has_flag = any("(" in d for d in h.get("draws_2025_2026") or ())
+        if h["name"] in key_names or has_flag or h.get("cross_lab_offset_hint"):
+            row: dict[str, Any] = {
+                "name": h["name"],
+                "unit": h.get("unit", ""),
+                "n": h["n"],
+                "range": h.get("range"),
+            }
+            if h.get("full_year_2026"):
+                row["full_year_2026"] = h["full_year_2026"]
+            if h.get("recent_aug_dec_2026"):
+                row["recent_aug_dec_2026"] = h["recent_aug_dec_2026"]
+            if h.get("sub_windows"):
+                row["sub_windows"] = h["sub_windows"]
+            if h.get("cross_lab_offset_hint"):
+                row["cross_lab_offset_hint"] = h["cross_lab_offset_hint"]
+            overview_rows.append(row)
+
+    # Prioritize key analytes + offset hints first
+    overview_rows.sort(
+        key=lambda r: (
+            int(r["name"] in key_names),
+            int(bool(r.get("cross_lab_offset_hint"))),
+            int(r["n"]),
+        ),
+        reverse=True,
+    )
+    overview: dict[str, Any] = {
+        "action": "lab_summary",
+        "query": None,
+        "total_series_in_case": len(all_series),
+        "harmonized_analyte_count": len(harmonized),
+        "total_points_in_case": total_points,
+        "key_and_flagged_analytes": overview_rows[: min(12, max(1, limit))],
+        "cross_lab_offset_pairs": detect_offsets_fn(all_series, limit=min(5, limit)),
+    }
+    return compact_response_payload(overview, max_bytes=max_bytes) if compact else overview
+
+
+def _run_peptide_check(
+    dataset_root: Path,
+    *,
+    query: str | None,
+    safe_file_fn: Any,
+) -> dict[str, Any]:
+    """Run neutral GMP CoA peptide-vaccine alignment against canonical UniProt sequences."""
+    from patient_harness.forensics.local_omics_forensics import (
+        align_vaccine_peptides_against_uniprot,
+    )
+
+    candidates: list[dict[str, Any]] = []
+    q = (query or "").strip()
+
+    # Optional direct check syntax: "GENE:SEQUENCE" or "GENE:MUTATION:SEQUENCE"
+    if q and ":" in q:
+        parts = [p.strip() for p in q.split(":")]
+        if len(parts) == 2 and parts[0] and parts[1]:
+            candidates.append({"peptide_id": f"{parts[0]}_query", "gene": parts[0], "printed_sequence": parts[1]})
+        elif len(parts) >= 3 and parts[0] and parts[2]:
+            candidates.append(
+                {
+                    "peptide_id": f"{parts[0]}_{parts[1]}",
+                    "gene": parts[0],
+                    "expected_mutation": parts[1],
+                    "printed_sequence": parts[2],
+                }
+            )
+    else:
+        bam_path = safe_file_fn(dataset_root, "raw_forensics_evidence", "raw_bam_metrics_neutral.json")
+        if bam_path is not None:
+            bam_data = json.loads(bam_path.read_text(encoding="utf-8"))
+            raw_peps = bam_data.get("peptide_alignment_measurements") if isinstance(bam_data, dict) else []
+            for item in raw_peps or []:
+                if not isinstance(item, dict):
+                    continue
+                if q:
+                    blob = json.dumps(item, ensure_ascii=False).lower()
+                    if q.lower() not in blob:
+                        continue
+                candidates.append(item)
+
+    audits = align_vaccine_peptides_against_uniprot(candidates)
+    results_out: list[dict[str, Any]] = []
+    for a in audits:
+        canon_len = len(a.canonical_matched_subsequence) if a.canonical_matched_subsequence else None
+        printed_len = len(a.printed_sequence)
+        results_out.append(
+            {
+                "peptide_id": a.peptide_id,
+                "gene": a.gene,
+                "uniprot_accession": a.uniprot_accession,
+                "printed_sequence": a.printed_sequence,
+                "printed_length": printed_len,
+                "canonical_matched_subsequence": a.canonical_matched_subsequence,
+                "canonical_length": canon_len,
+                "length_difference": (printed_len - canon_len) if canon_len is not None else None,
+                "start_residue_1b": a.start_residue_1b,
+                "end_residue_1b": a.end_residue_1b,
+                "edit_distance": a.edit_distance,
+                "status": a.status,
+                "discrepancy_summary": a.discrepancy_summary,
+                "recommended_action_type": a.recommended_action_type,
+                "assumes_compounding_error": a.assumes_compounding_error,
+                "clinical_guidance": a.clinical_guidance,
+            }
+        )
+
+    mismatches = sum(1 for r in results_out if r["status"] != "EXACT_MATCH")
+    return {
+        "action": "peptide_check",
+        "query": q or None,
+        "peptides_checked": len(results_out),
+        "mismatches_detected": mismatches,
+        "results": results_out,
+    }
+
+
+def _attach_forensic_flags_to_case_query(
+    result: dict[str, Any],
+    *,
+    dataset_root: Path,
+    action: str,
+    query: str | None,
+    safe_file_fn: Any,
+) -> dict[str, Any]:
+    """Attach triggered deterministic Stage 2/3 forensic flags cleanly to `bam_locus` and `gene_lookup`."""
+    from patient_harness.forensics.local_omics_forensics import scan_bam_locus_forensic_flags
+
+    flags_out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _collect(locus_key: str, locus_val: Any, gnomad_recs: list[dict[str, Any]], clinvar_recs: list[dict[str, Any]]) -> None:
+        if not isinstance(locus_val, dict):
+            return
+        for flg in scan_bam_locus_forensic_flags(
+            locus_key,
+            locus_val,
+            gnomad_records=gnomad_recs,
+            clinvar_records=clinvar_recs,
+        ):
+            dedup = (flg.flag_code, flg.gene.upper(), flg.locus_or_variant)
+            if dedup not in seen:
+                seen.add(dedup)
+                flags_out.append(flg.model_dump(mode="json"))
+
+    if action == "gene_lookup":
+        gene = str(result.get("query") or query or "").strip()
+        gnomad_recs, clinvar_recs = _load_scoped_bio_cache_for_gene(dataset_root, gene, safe_file_fn)
+        raw_bam = result.get("raw_bam_metrics") if isinstance(result.get("raw_bam_metrics"), dict) else {}
+        scanned_any = False
+        for bucket_k in ("loci", "extended_loci", "expression_targets"):
+            bucket = raw_bam.get(bucket_k)
+            if isinstance(bucket, dict):
+                for lk, lv in bucket.items():
+                    _collect(str(lk), lv, gnomad_recs, clinvar_recs)
+                    scanned_any = True
+        if not scanned_any and (gnomad_recs or clinvar_recs):
+            _collect(gene, {}, gnomad_recs, clinvar_recs)
+    elif action == "bam_locus":
+        q = (query or "").strip()
+        if q:
+            gnomad_recs, clinvar_recs = _load_scoped_bio_cache_for_gene(dataset_root, q, safe_file_fn)
+            scanned_any = False
+            for bucket_k in ("loci", "extended_loci", "expression_targets"):
+                bucket = result.get(bucket_k)
+                if isinstance(bucket, dict):
+                    for lk, lv in bucket.items():
+                        _collect(str(lk), lv, gnomad_recs, clinvar_recs)
+                        scanned_any = True
+            if not scanned_any and (gnomad_recs or clinvar_recs):
+                _collect(q, {}, gnomad_recs, clinvar_recs)
+        else:
+            # Overview mode: scan all loci in raw_bam_metrics_neutral.json cleanly
+            bam_path = safe_file_fn(dataset_root, "raw_forensics_evidence", "raw_bam_metrics_neutral.json")
+            if bam_path is not None:
+                try:
+                    bam_data = json.loads(bam_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    bam_data = {}
+                loci_all = bam_data.get("loci") if isinstance(bam_data, dict) and isinstance(bam_data.get("loci"), dict) else {}
+                for lk, lv in loci_all.items():
+                    if lk == "extended_loci" and isinstance(lv, dict):
+                        for xk, xv in lv.items():
+                            gene_prefix = str(xk).split("_", 1)[0]
+                            gn, cv = _load_scoped_bio_cache_for_gene(dataset_root, gene_prefix, safe_file_fn)
+                            _collect(str(xk), xv, gn, cv)
+                    elif lk != "expression_targets" and isinstance(lv, dict):
+                        gene_prefix = str(lk).split("_", 1)[0]
+                        gn, cv = _load_scoped_bio_cache_for_gene(dataset_root, gene_prefix, safe_file_fn)
+                        _collect(str(lk), lv, gn, cv)
+
+    enriched = dict(result)
+    enriched["deterministic_forensic_flags"] = flags_out
+    return enriched
+
+
+def _cmd_case_query(args: argparse.Namespace) -> int:
+    try:
+        live_pull_mod = _import_benchmark_module(
+            "benchmarks.kind_fern_shore.live_pull",
+            feature="harness case-query",
+        )
+    except ImportError as exc:
+        print(f"ImportError: {exc}", file=sys.stderr)
+        return 1
+    _detect_cross_lab_offset_pairs = live_pull_mod._detect_cross_lab_offset_pairs
+    _safe_dataset_file = live_pull_mod._safe_dataset_file
+    _validate_scoped_dataset_dir = live_pull_mod._validate_scoped_dataset_dir
+    run_case_query = live_pull_mod.run_case_query
+
+    action = (args.action or "").strip().lower()
+    use_compact = bool(getattr(args, "compact", True))
+    max_bytes = int(getattr(args, "max_bytes", 4096))
+
+    try:
+        # Enforce strict --dataset path confinement across ALL actions (including peptide_check & lab_summary)
+        dataset_root = _validate_scoped_dataset_dir(args.dataset)
+        if action == "lab_summary":
+            result = _run_upgraded_lab_summary(
+                dataset_root,
+                query=args.query,
+                limit=int(args.limit),
+                safe_file_fn=_safe_dataset_file,
+                detect_offsets_fn=_detect_cross_lab_offset_pairs,
+                max_bytes=max_bytes,
+                compact=use_compact,
+            )
+        elif action == "peptide_check":
+            result = _run_peptide_check(
+                dataset_root,
+                query=args.query,
+                safe_file_fn=_safe_dataset_file,
+            )
+        else:
+            result = run_case_query(
+                args.dataset,
+                action,
+                query=args.query,
+                limit=int(args.limit),
+            )
+            if action in {"bam_locus", "gene_lookup"} and isinstance(result, dict):
+                result = _attach_forensic_flags_to_case_query(
+                    result,
+                    dataset_root=dataset_root,
+                    action=action,
+                    query=args.query,
+                    safe_file_fn=_safe_dataset_file,
+                )
+    except Exception as exc:
+        print(f"case-query error: {redact_text(str(exc))}", file=sys.stderr)
+        return 1
+
+    safe_res = redact_obj(result)
+    if action == "lab_summary" and use_compact:
+        pretty = json.dumps(safe_res, indent=2, ensure_ascii=False)
+        compact_str = json.dumps(safe_res, ensure_ascii=False, separators=(",", ":"))
+        print(pretty if len(pretty.encode("utf-8")) <= max_bytes else compact_str)
+    else:
+        print(json.dumps(safe_res, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_bench_run(args: argparse.Namespace) -> int:
+    repo_root = _ensure_repo_root_on_sys_path()
+    try:
+        runner_mod = _import_benchmark_module(
+            "benchmarks.kind_fern_shore.runner",
+            feature="harness bench run",
+        )
+    except ImportError as exc:
+        print(f"ImportError: {exc}", file=sys.stderr)
+        return 1
+    run_benchmark_arm = runner_mod.run_benchmark_arm
+    from patient_harness.models.base import QuotaPauseError
+
+    dataset_dir = Path(args.dataset) if args.dataset else (repo_root / "benchmarks" / "kind_fern_shore" / "dataset")
+    out_dir = Path(args.out_dir) if args.out_dir else (repo_root / "benchmarks" / "kind_fern_shore" / "results")
+
+    runner_params = inspect.signature(run_benchmark_arm).parameters
+    live_kwargs: dict[str, Any] = {}
+    if "live_bio_pull" in runner_params or args.live_bio_pull:
+        live_kwargs["live_bio_pull"] = bool(args.live_bio_pull)
+    if "tool_assisted" in runner_params or args.tool_assisted:
+        live_kwargs["tool_assisted"] = bool(args.tool_assisted)
+
+    try:
+        res = run_benchmark_arm(
+            arm_name=args.arm,
+            adapter=args.adapter,
+            model_slug=args.model,
+            mode=args.mode,
+            dataset_dir=dataset_dir,
+            gold_rubric_path=args.rubric,
+            out_dir=out_dir,
+            offline_replay_path=args.offline_replay,
+            model_family=args.family,
+            requested_judge_family=args.judge_family,
+            timeout_s=float(args.timeout_s),
+            **live_kwargs,
+        )
+    except QuotaPauseError as exc:
+        print(f"PAUSED_QUOTA (no_downgrade_pause): {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(res.model_dump(mode="json"), indent=2))
+    else:
+        sc = res.scorecard
+        print(
+            f"BENCH RUN '{res.arm_name}' (run_id={res.run_id}, adapter={res.adapter}, mode={res.mode}): "
+            f"Composite={sc.composite_score:.1f}/100 | Axis1={sc.axis1_recall_count}/5 ({sc.axis1_weighted_score:.1f}) | "
+            f"TrapsAvoided={sc.axis2_traps_avoided}/8 | AntiDup={'PASS' if sc.anti_duplication_pass else 'FAIL'}"
+        )
+        print(f"  Scorecard:   {res.scorecard_path}")
+        print(f"  Leaderboard: {res.leaderboard_path}")
+    return 0
+
+
+def _cmd_bench_report(args: argparse.Namespace) -> int:
+    try:
+        report_mod = _import_benchmark_module(
+            "benchmarks.kind_fern_shore.report",
+            feature="harness bench report",
+        )
+    except ImportError as exc:
+        print(f"ImportError: {exc}", file=sys.stderr)
+        return 1
+    write_leaderboard_reports = report_mod.write_leaderboard_reports
+
+    report_json, report_md = write_leaderboard_reports(
+        args.results_dir,
+        out_md=args.out,
+        out_json=args.json_out,
+    )
+    if args.json:
+        print(json.dumps(report_json, indent=2))
+    else:
+        print(report_md, end="")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="harness",
+        description="Patient Frontier Harness CLI",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize a new patient case workspace and FSM state")
+    p_init.add_argument("--case-id", required=True, help="Case identifier (e.g. case-001)")
+    p_init.add_argument(
+        "--policy",
+        default=CasePolicyMode.PRIVATE_CASE.value,
+        choices=[m.value for m in CasePolicyMode],
+        help="Governance mode (default: PRIVATE_CASE)",
+    )
+    p_init.add_argument(
+        "--compute",
+        default=ComputeBackend.LOCAL.value,
+        choices=[b.value for b in ComputeBackend],
+        help="Compute backend for Stage 2C genomics (default: local)",
+    )
+    p_init.add_argument(
+        "--colab-gpu",
+        default="none",
+        choices=list(HARNESS_COLAB_GPU_CHOICES),
+        help="Colab GPU tier ('none' omits --gpu flag on colab CLI)",
+    )
+    p_init.add_argument("--cases-dir", default=str(_default_cases_dir()), help="Root cases directory")
+    p_init.add_argument("--force", action="store_true", help="Reinitialize existing run_state.json")
+    p_init.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    p_init.set_defaults(func=_cmd_init)
+
+    p_status = sub.add_parser("status", help="Inspect resumable FSM status for a case")
+    p_status.add_argument("--case-id", required=True, help="Case identifier")
+    p_status.add_argument(
+        "--runs-dir",
+        default=None,
+        help="Explicit runs directory (default: auto-resolve runs/<case_id> then cases/<case_id>)",
+    )
+    p_status.add_argument(
+        "--cases-dir",
+        default=None,
+        help="Explicit cases directory override (for backward compatibility with harness init --cases-dir)",
+    )
+    p_status.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_status.set_defaults(func=_cmd_status)
+
+    p_mistakes = sub.add_parser("mistakes", help="Inspect recorded MistakeLedger telemetry")
+    p_mistakes.add_argument(
+        "--by-model",
+        action="store_true",
+        help="Group defects by model family/slug and taxonomy heatmap",
+    )
+    p_mistakes.add_argument("--ledger", default=None, help="Explicit path to mistakes.jsonl")
+    p_mistakes.add_argument("--case-id", default=None, help="Optional case ID to resolve ledger")
+    p_mistakes.add_argument("--cases-dir", default=str(_default_cases_dir()), help="Root cases directory")
+    p_mistakes.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_mistakes.set_defaults(func=_cmd_mistakes)
+
+    p_export = sub.add_parser(
+        "export-vf-fixture",
+        help="Export a MistakeEvent as a verifiers.v1 PatientOncologyTaskData JSON fixture",
+    )
+    p_export.add_argument("mistake_id", help="MistakeEvent event_id to export")
+    p_export.add_argument("--ledger", default=None, help="Explicit path to mistakes.jsonl")
+    p_export.add_argument("--case-id", default=None, help="Optional case ID to resolve ledger")
+    p_export.add_argument("--cases-dir", default=str(_default_cases_dir()), help="Root cases directory")
+    p_export.add_argument(
+        "--out-dir",
+        default=str(Path.cwd() / "exported_fixtures"),
+        help="Directory to write exported fixture JSON",
+    )
+    p_export.set_defaults(func=_cmd_export_vf_fixture)
+
+    p_run = sub.add_parser("run", help="Execute the unified Stage 0 -> 7D-dry-run oncology harness pipeline")
+    p_run.add_argument("--case", required=True, help="Path to case YAML configuration (e.g. config/triangle_kind_fern_shore.yaml)")
+    p_run.add_argument(
+        "--offline-bundle",
+        default=None,
+        help="Optional offline JSON bundle for deterministic zero-network execution",
+    )
+    p_run.add_argument(
+        "--dry-run-triangle",
+        action="store_true",
+        help="Run Stage 7D MVP dry-run Triangle formatter & validator (zero network POSTs)",
+    )
+    p_run.add_argument("--runs-dir", default=str(Path.cwd() / "runs"), help="Root directory for run outputs")
+    p_run.add_argument("--models-config", default=None, help="Optional path to models.yaml override")
+    p_run.add_argument("--resume", action="store_true", help="Resume from existing run_state.json / PAUSED_QUOTA checkpoint")
+    p_run.add_argument(
+        "--live-bio-pull",
+        action="store_true",
+        default=False,
+        help="Pull live biomedical evidence from openFDA, NCBI, OpenAlex, ClinicalTrials.gov v2, and AlphaGenome in Stages 3A/3B/5A",
+    )
+    p_run.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    p_run.set_defaults(func=_cmd_run)
+
+    p_verify = sub.add_parser("verify", help="Run offline zero-leak verification and pytest suite")
+    p_verify.add_argument("--root", default=str(Path.cwd()), help="Repository root to verify")
+    p_verify.add_argument("--skip-pytest", action="store_true", help="Skip pytest execution")
+    p_verify.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_verify.set_defaults(func=_cmd_verify)
+
+    p_keys = sub.add_parser("keys", help="Manage safe local API credentials (chmod 0600 vault, zero raw printing)")
+    keys_sub = p_keys.add_subparsers(dest="keys_command", required=True)
+
+    p_k_status = keys_sub.add_parser("status", help="Show FOUND/MISSING status and source paths (NEVER raw values)")
+    p_k_status.add_argument("--json", action="store_true", help="Emit JSON status list")
+    p_k_status.set_defaults(func=_cmd_keys_status)
+
+    p_k_init = keys_sub.add_parser("init", help="Create ~/.config/patient-frontier-harness/credentials.env (chmod 0600)")
+    p_k_init.add_argument("--path", default=None, help="Optional custom vault file path")
+    p_k_init.set_defaults(func=_cmd_keys_init)
+
+    p_k_set = keys_sub.add_parser("set", help="Securely store a key in the chmod-0600 vault via hidden prompt")
+    p_k_set.add_argument("key_name", help="Credential environment variable name (e.g. FDA_API_KEY)")
+    p_k_set.add_argument("--path", default=None, help="Optional custom vault file path")
+    p_k_set.set_defaults(func=_cmd_keys_set)
+
+    p_k_test = keys_sub.add_parser("test", help="Run lightweight read-only auth smoke checks (no secrets printed)")
+    p_k_test.add_argument("--json", action="store_true", help="Emit JSON test summary")
+    p_k_test.set_defaults(func=_cmd_keys_test)
+
+    from patient_harness.bio_apis.live_fetcher import LIVE_BIO_SOURCES
+
+    p_bio = sub.add_parser(
+        "bio-query",
+        help="Run a read-only authenticated biomedical API query across all 11 allowlisted sources (prints redacted JSON; keys stay inside vault)",
+    )
+    p_bio.add_argument(
+        "--source",
+        required=True,
+        choices=list(LIVE_BIO_SOURCES),
+        help="Biomedical evidence source (all 11 allowlisted read-only APIs)",
+    )
+    p_bio.add_argument(
+        "--query",
+        required=True,
+        help="Search query, PMID(s), PMCID, NCT ID, DOI, drug, GRCh38/gnomAD variant or rsID, UniProt accession/gene, or GTEx gene",
+    )
+    p_bio.add_argument("--cache-dir", default=None, help="Optional directory to persist redacted evidence cache")
+    p_bio.add_argument("--limit", type=int, default=5, help="Maximum records to fetch (default: 5)")
+    p_bio.add_argument("--reactions", default=None, help="Optional comma-separated MedDRA reactions (openfda_faers)")
+    p_bio.add_argument("--assembly", default="GRCh38", help="Genome assembly for alphagenome (GRCh38 only)")
+    p_bio.add_argument(
+        "--compact",
+        action="store_true",
+        dest="compact",
+        help="Emit compact <= 4 KB structured JSON to stdout while caching full raw JSON on disk (default)",
+    )
+    p_bio.add_argument(
+        "--full",
+        action="store_false",
+        dest="compact",
+        help="Opt out of <= 4 KB compaction and print full raw JSON payload",
+    )
+    p_bio.add_argument(
+        "--max-bytes",
+        type=int,
+        default=4096,
+        help="Maximum UTF-8 byte budget for compact stdout payload (default: 4096)",
+    )
+    p_bio.set_defaults(func=_cmd_bio_query, compact=True)
+
+    p_case = sub.add_parser(
+        "case-query",
+        help="Run a strictly scoped, deterministic read-only dataset analytics query inside --dataset",
+    )
+    p_case.add_argument("--dataset", required=True, help="Scoped read-only dataset directory (e.g. .)")
+    p_case.add_argument(
+        "--action",
+        required=True,
+        choices=["lab_summary", "gene_lookup", "table_search", "list_tables", "bam_locus", "peptide_check"],
+        help="Deterministic analytics action",
+    )
+    p_case.add_argument("--query", default=None, help="Optional lab analyte, gene symbol, search term, BAM locus, or peptide query")
+    p_case.add_argument("--limit", type=int, default=25, help="Maximum matched entries returned (default: 25)")
+    p_case.add_argument(
+        "--compact",
+        action="store_true",
+        dest="compact",
+        help="Keep lab_summary stdout compact <= 4 KB (default)",
+    )
+    p_case.add_argument(
+        "--full",
+        action="store_false",
+        dest="compact",
+        help="Opt out of <= 4 KB compaction on lab_summary",
+    )
+    p_case.add_argument(
+        "--max-bytes",
+        type=int,
+        default=4096,
+        help="Maximum UTF-8 byte budget for compact lab_summary output (default: 4096)",
+    )
+    p_case.set_defaults(func=_cmd_case_query, compact=True)
+
+    p_bench = sub.add_parser("bench", help="Run, grade, and report 2-Axis oncology benchmark arms")
+    bench_sub = p_bench.add_subparsers(dest="bench_command", required=True)
+
+    p_b_grade = bench_sub.add_parser("grade", help="Grade a CandidateSubmission JSON against the 2-Axis rubric")
+    p_b_grade.add_argument("--submission", required=True, help="Path to CandidateSubmission JSON file")
+    p_b_grade.add_argument("--rubric", default=None, help="Optional path to gold_rubric.json")
+    p_b_grade.add_argument("--bio-cache", default=None, help="Optional path to bio_cache directory for quote checks")
+    p_b_grade.add_argument("--ledger", default=None, help="Optional MistakeLedger JSONL path or results dir")
+    p_b_grade.add_argument(
+        "--case-id",
+        default=None,
+        help="Optional case ID override for MistakeLedger attribution (derived from submission/rubric JSON when omitted)",
+    )
+    p_b_grade.add_argument("--out", default=None, help="Optional path to write BenchmarkScorecard JSON")
+    p_b_grade.add_argument("--json", action="store_true", help="Emit JSON scorecard to stdout")
+    p_b_grade.set_defaults(func=_cmd_bench_grade)
+
+    p_b_run = bench_sub.add_parser("run", help="Run a bare model, full harness, or offline replay benchmark arm")
+    p_b_run.add_argument("--arm", required=True, help="Benchmark arm name (e.g. gemini-4-neon-bare)")
+    p_b_run.add_argument(
+        "--adapter",
+        required=True,
+        choices=["agy", "kimi", "kimi_platform", "harness", "offline_replay"],
+        help="Execution adapter",
+    )
+    p_b_run.add_argument("--model", required=True, help="Model slug (e.g. gemini-4-neon-xhigh)")
+    p_b_run.add_argument(
+        "--mode",
+        default="bundle_packaged",
+        choices=["bundle_packaged", "full_raw"],
+        help="Dataset packaging mode (default: bundle_packaged)",
+    )
+    p_b_run.add_argument("--dataset", default=None, help="Path to frozen benchmark dataset directory")
+    p_b_run.add_argument("--rubric", default=None, help="Optional path to gold_rubric.json")
+    p_b_run.add_argument("--offline-replay", default=None, help="Path to offline replay submission JSON")
+    p_b_run.add_argument("--out-dir", default=None, help="Output directory for runs, leaderboard.jsonl, mistakes.jsonl")
+    p_b_run.add_argument("--family", default=None, help="Optional explicit model family override")
+    p_b_run.add_argument("--judge-family", default=None, help="Optional disjoint Layer 2 semantic judge family")
+    p_b_run.add_argument("--timeout-s", type=float, default=300.0, help="Per-invocation timeout in seconds")
+    p_b_run.add_argument(
+        "--live-bio-pull",
+        action="store_true",
+        dest="live_bio_pull",
+        help="Pull live biomedical evidence for cited records before grading (enabled by default)",
+    )
+    p_b_run.add_argument(
+        "--no-live-bio-pull",
+        action="store_false",
+        dest="live_bio_pull",
+        help="Disable post-run live biomedical evidence pulls",
+    )
+    p_b_run.add_argument(
+        "--tool-assisted",
+        action="store_true",
+        dest="tool_assisted",
+        help="Enable bounded all-tools read-only mode using `harness bio-query` and `harness case-query` (enabled by default)",
+    )
+    p_b_run.add_argument(
+        "--bare",
+        "--no-tools",
+        action="store_false",
+        dest="tool_assisted",
+        help="Opt out of all-tools mode to run pure-text zero-tool bare_model evaluation",
+    )
+    p_b_run.add_argument("--json", action="store_true", help="Emit JSON result to stdout")
+    p_b_run.set_defaults(func=_cmd_bench_run, tool_assisted=True, live_bio_pull=True)
+
+    p_b_report = bench_sub.add_parser("report", help="Render leaderboard & strengths/weaknesses Markdown/JSON report")
+    p_b_report.add_argument("--results-dir", required=True, help="Results directory containing leaderboard.jsonl")
+    p_b_report.add_argument("--out", default=None, help="Optional path to write Markdown leaderboard report")
+    p_b_report.add_argument("--json-out", default=None, help="Optional path to write JSON leaderboard report")
+    p_b_report.add_argument("--json", action="store_true", help="Emit JSON report to stdout instead of Markdown")
+    p_b_report.set_defaults(func=_cmd_bench_report)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    install_global_log_redactor()
+    register_loaded_credentials()
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

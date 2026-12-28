@@ -1,0 +1,209 @@
+# Verified 3-Family, 2-CLI (+ Optional Kimi Platform API) Routing & Compute Configuration
+# Grounded against agy v1.6.4, @moonshot-ai/kimi-code v2.11.1, and google-colab-cli v0.8.1.
+
+schema_version: "2.0.0"
+
+quota_policy:
+  on_quota_exhausted: "no_downgrade_pause"
+  on_auth_or_risk_error: "fail_closed"
+  require_disjoint_critic_family: true
+  packet_hard_cap_bytes: 20480
+  packet_target_bytes_min: 3072
+  packet_target_bytes_max: 8192
+
+adapters:
+  agy_cli:
+    binary: "agy"
+    min_verified_version: "1.6.4"
+    always_no_server: true
+    default_print_timeout_sec: 300
+    subprocess_timeout_grace_sec: 45
+    no_effort_prefixes:
+      - "gemini-pro-orchestrator"
+    model_catalog:
+      gemini:
+        - "gemini-4-neon-low"
+        - "gemini-4-neon-medium"
+        - "gemini-4-neon-high"
+        - "gemini-4-neon-xhigh"
+        - "gemini-4-carbon-low"
+        - "gemini-4-carbon-medium"
+        - "gemini-4-carbon-high"
+        - "gemini-helium-low"
+        - "gemini-helium-medium"
+        - "gemini-helium-high"
+        - "gemini-helium-xhigh"
+        - "gemini-4-hydrogen-low"
+        - "gemini-4-hydrogen-medium"
+        - "gemini-4-hydrogen-high"
+        - "gemini-4-hydrogen-xhigh"
+        - "gemini-pro-orchestrator"
+        - "gemini-pro-orchestrator-neon"
+      claude:
+        - "claude-opus-5-5-low"
+        - "claude-opus-5-5-medium"
+        - "claude-opus-5-5-high"
+        - "claude-sonnet-5-5-low"
+        - "claude-sonnet-5-5-medium"
+        - "claude-sonnet-5-5-high"
+
+  kimi_code_cli:
+    binary: "kimi"
+    package: "@moonshot-ai/kimi-code"
+    min_verified_version: "2.11.1"
+    interactive_single_case_only: true
+    max_concurrency: 1
+    agent_file: "config/kimi_zero_tool_agent.md"
+    payload_max_bytes: 2097152
+    thinking_effort: "high"
+    allowlist:
+      - "kimi-code/k3.1-pro"
+      - "kimi-code/k3.2-flash"
+      - "kimi-code/k3.1-pro-highspeed"
+      - "kimi-code/k3"
+      - "kimi-code/k3-256k"
+      - "kimi-code/kimi-for-coding"
+      - "kimi-code/kimi-for-coding-highspeed"
+    tools_disabled:
+      - "Read"
+      - "Write"
+      - "Edit"
+      - "Grep"
+      - "Glob"
+      - "Bash"
+      - "WebSearch"
+      - "FetchURL"
+      - "ExitPlanMode"
+      - "TodoList"
+      - "Agent"
+      - "AgentSwarm"
+      - "AskUserQuestion"
+      - "NotifyUser"
+      - "Skill"
+      - "TaskList"
+      - "TaskOutput"
+      - "TaskStop"
+      - "CronCreate"
+      - "CronList"
+      - "CronDelete"
+
+  kimi_platform_api:
+    enabled_for_batch_ci: true
+    base_url: "https://api.moonshot.ai/v1"
+    api_key_env: "MOONSHOT_API_KEY"
+    stream: true
+    reasoning_effort: "max"
+    max_completion_tokens: 131072
+    omit_thinking_param: true
+    omit_fixed_sampling_params: true
+    allowlist:
+      - "kimi-k3.1-pro"
+      - "kimi-k3.1-pro-highspeed"
+      - "kimi-k3"
+
+roles:
+  stage_1b_pdf_ocr:
+    adapter: "agy_cli"
+    model: "gemini-helium-high"
+    model_family: "gemini"
+    profile: "SCOPED_READ_ONLY_INSPECTION"
+    allow_python_exec: false
+    on_quota_exhausted: "no_downgrade_pause"
+
+  stage_3b_micro_extract:
+    adapter: "agy_cli"
+    model: "gemini-helium-high"
+    model_family: "gemini"
+    profile: "PURE_TEXT_ZERO_TOOL"
+    packet_cap_bytes: 4096
+    on_quota_exhausted: "no_downgrade_pause"
+
+  stage_4_ideator_a:
+    adapter: "agy_cli"
+    model: "gemini-4-neon-xhigh"
+    model_family: "gemini"
+    profile: "PURE_TEXT_ZERO_TOOL"
+    packet_cap_bytes: 20480
+    on_quota_exhausted: "no_downgrade_pause"
+
+  stage_4_ideator_b:
+    adapter: "kimi_code_cli"
+    model: "kimi-code/k3.1-pro"
+    batch_adapter: "kimi_platform_api"
+    batch_model: "kimi-k3.1-pro"
+    model_family: "kimi"
+    profile: "PURE_TEXT_ZERO_TOOL"
+    packet_cap_bytes: 20480
+    on_quota_exhausted: "no_downgrade_pause"
+
+  stage_5b_channel_c:
+    adapter: "agy_cli"
+    model: "gemini-helium-high"
+    model_family: "gemini"
+    profile: "PURE_TEXT_ZERO_TOOL"
+    packet_cap_bytes: 10240
+    on_quota_exhausted: "no_downgrade_pause"
+
+  stage_6b_cleanroom:
+    adapter: "agy_cli"
+    model: "claude-sonnet-5-5-high"
+    model_family: "claude"
+    profile: "SCOPED_READ_ONLY_INSPECTION"
+    allow_python_exec: true
+    max_rel_diff: 0.001
+    on_quota_exhausted: "no_downgrade_pause"
+
+  stage_6c_blind_critic:
+    adapter: "agy_cli"
+    model: "claude-opus-5-5-high"
+    model_family: "claude"
+    profile: "SCOPED_READ_ONLY_INSPECTION"
+    allow_python_exec: false
+    require_disjoint_family: true
+    on_quota_exhausted: "no_downgrade_pause"
+
+compute:
+  default_backend: "local"
+  allowed_backends:
+    - "local"
+    - "colab"
+    - "gcp-batch"
+  local:
+    min_free_disk_gib: 20
+    input_size_multiplier: 3.5
+    allowed_runtimes:
+      - "native"
+      - "docker"
+    default_runtime: "native"
+  colab:
+    min_verified_version: "0.8.1"
+    max_upload_download_mb: 50
+    mandatory_timeout_sec: 0
+    default_gpu: "none"
+    harness_gpu_choices:
+      - "none"
+      - "T4"
+      - "L4"
+      - "G4"
+      - "H100"
+      - "A100"
+    colab_cli_gpu_whitelist:
+      - "T4"
+      - "L4"
+      - "G4"
+      - "H100"
+      - "A100"
+    omit_gpu_flag_when_none: true
+    required_ssh_key_types:
+      - "ed25519"
+      - "ecdsa"
+  gcp_batch:
+    provisioning_model: "SPOT"
+    preemption_retry_exit_codes:
+      - 50001
+    max_retry_count: 3
+    local_ssd_gb: 375
+    machine_types:
+      - "n2-highmem-8"
+      - "n2-highmem-16"
+      - "n2-highmem-32"

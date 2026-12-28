@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0.0",
+  "benchmark_id": "amber-cove-cedar",
+  "case_id": "c4f91e20-7b12-4a88-9c31-5182d70b9a44",
+  "synthetic": true,
+  "contamination_policy": {
+    "baseline_proposals_included": [
+      "01a2b3c4-1111-4000-8000-000000000001",
+      "02d4e5f6-2222-4000-8000-000000000002"
+    ],
+    "benchmark_usage_notice_stripped": true,
+    "held_out_rubric_excluded_from_dataset": true,
+    "zero_gold_answers_or_trap_labels": true
+  },
+  "case_counts": {
+    "conditions": 1,
+    "medications": 7,
+    "treatments": 2,
+    "timeline_events": 17,
+    "lab_series": 26,
+    "lab_results_total": 113,
+    "documents": 6,
+    "genetic_results_entries": 12,
+    "donor_answers": 4,
+    "baseline_proposals": 2
+  },
+  "analysis_tables": {
+    "analysis_index_included": true,
+    "tables_packaged_count": 7,
+    "tables": [
+      "finalize-io-and-subtype-summary-json",
+      "germline-panel-screen-json",
+      "pgx-pharmcat-report-json",
+      "rna-rna-expression-json",
+      "triangle-finalize-alteration-registry-json",
+      "triangle-finalize-cell-surface-target-profile-json",
+      "variants-stage1-all-mutations-json"
+    ]
+  },
+  "raw_forensics_evidence": {
+    "raw_bam_metrics_neutral": "raw_forensics_evidence/raw_bam_metrics_neutral.json",
+    "loci_count": 9,
+    "expression_targets_count": 3
+  }
+}

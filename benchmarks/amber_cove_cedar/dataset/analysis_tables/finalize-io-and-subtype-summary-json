@@ -1,0 +1,24 @@
+{
+  "dMMR_predicted": true,
+  "dMMR_upstream_inputs": [
+    "POLE p.Pro286Arg (VEP table)",
+    "MSH6 p.Phe1088fs (VEP table)"
+  ],
+  "IO_sensitivity_flag": "HIGH (putative POLE/MSH6 hypermutator)",
+  "exploratory_rna_subtype_classifier": {
+    "basal_like_prob": 0.64,
+    "classical_prob": 0.36,
+    "note": "uncalibrated bulk-RNA score"
+  },
+  "immune_deconvolution": {
+    "CD8A_tpm": 2.4,
+    "IFNG_tpm": 0.1,
+    "PDCD1_tpm": 0.3,
+    "CD274_tpm": 2.1,
+    "ACTA2_tpm": 1840.0,
+    "FAP_tpm": 268.0,
+    "COL1A1_tpm": 4920.0,
+    "stromal_caf_fraction": 0.64,
+    "tumor_purity_estimate": 0.34
+  }
+}

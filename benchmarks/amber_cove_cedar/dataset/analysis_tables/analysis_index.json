@@ -1,0 +1,58 @@
+[
+  {
+    "filename": "variants-stage1-all-mutations-json",
+    "key": "variants-stage1-all-mutations",
+    "title": "Raw Mutect2 Somatic Calls (Excerpt)",
+    "category": "somatic_variants",
+    "status": "ok",
+    "rows": 4
+  },
+  {
+    "filename": "finalize-io-and-subtype-summary-json",
+    "key": "finalize-io-and-subtype-summary",
+    "title": "Automated IO & Subtype Research Summary",
+    "category": "research_summary",
+    "status": "ok",
+    "rows": 1
+  },
+  {
+    "filename": "rna-rna-expression-json",
+    "key": "rna-rna-expression",
+    "title": "Salmon RNA Expression TPM (GENCODE v44 Excerpt)",
+    "category": "rna_expression",
+    "status": "ok",
+    "rows": 18
+  },
+  {
+    "filename": "pgx-pharmcat-report-json",
+    "key": "pgx-pharmcat-report",
+    "title": "Automated Research PharmCAT PGx Report",
+    "category": "pharmacogenomics",
+    "status": "ok",
+    "rows": 4
+  },
+  {
+    "filename": "germline-panel-screen-json",
+    "key": "germline-panel-screen",
+    "title": "Automated Research Germline Panel Screen",
+    "category": "germline",
+    "status": "ok",
+    "rows": 3
+  },
+  {
+    "filename": "triangle-finalize-cell-surface-target-profile-json",
+    "key": "cell-surface-target-profile",
+    "title": "Cell-Surface & Biomarker Target Profile",
+    "category": "targets",
+    "status": "ok",
+    "rows": 3
+  },
+  {
+    "filename": "triangle-finalize-alteration-registry-json",
+    "key": "alteration-registry",
+    "title": "Consolidated Alteration Registry",
+    "category": "alterations",
+    "status": "ok",
+    "rows": 17
+  }
+]

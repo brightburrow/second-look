@@ -1,0 +1,76 @@
+Patient Frontier Harness
+Copyright 2026 BrightBurrow Labs
+
+This product includes software developed at BrightBurrow Labs and is licensed
+under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+MEDICAL & RESEARCH SOFTWARE NOTICE
+================================================================================
+
+This software is RESEARCH SOFTWARE ONLY — NOT medical advice, NOT a medical
+device, and NOT clinically validated. Never discontinue, initiate, or modify
+any medical treatment based on software output.
+
+================================================================================
+THIRD-PARTY API, MODEL, AND BIOMEDICAL DATA TERMS & ATTRIBUTIONS
+================================================================================
+
+The core software package is licensed under Apache-2.0, while optional external
+biomedical APIs, datasets, and tools queried at runtime are governed by their
+respective providers' terms of use:
+
+1. Google DeepMind AlphaGenome (Optional Extra: `.[alphagenome]`)
+   - Terms of Use: https://alphagenome.google/terms
+   - IMPORTANT: The Google DeepMind AlphaGenome API and SDK are governed by
+     non-commercial research terms. Users who install the optional
+     `alphagenome` extra or configure `ALPHAGENOME_API_KEY` are solely
+     responsible for complying with https://alphagenome.google/terms.
+     Commercial users must omit the `alphagenome` optional dependency and
+     leave `ALPHAGENOME_API_KEY` unset.
+
+2. openFDA (U.S. Food and Drug Administration)
+   - Drug labeling and FAERS pharmacovigilance data are queried on demand via
+     https://open.fda.gov/.
+   - openFDA disclaimer: Do not rely on openFDA to make decisions regarding
+     medical care. While FDA makes every effort to ensure data accuracy, openFDA
+     data are not validated for clinical or production use.
+
+3. NCBI E-utilities (PubMed, ClinVar, dbSNP)
+   - Operated by the U.S. National Library of Medicine / National Center for
+     Biotechnology Information (https://www.ncbi.nlm.nih.gov/books/NBK25497/).
+   - PubMed abstracts and publisher records remain subject to their respective
+     copyright holders' terms and are queried on demand rather than
+     redistributed in bulk.
+
+4. ClinicalTrials.gov REST API v2
+   - Operated by the U.S. National Library of Medicine
+     (https://clinicaltrials.gov/about-site/terms-conditions).
+
+5. gnomAD (Genome Aggregation Database)
+   - Data queried on demand via the gnomAD GraphQL API
+     (https://gnomad.broadinstitute.org/terms).
+
+6. UniProt (Universal Protein Resource)
+   - Protein sequences and annotations queried via the UniProt REST API
+     (https://www.uniprot.org/help/license, CC-BY-4.0).
+
+7. GTEx (Genotype-Tissue Expression) Portal
+   - Reference tissue expression data queried via the GTEx Portal API
+     (https://gtexportal.org/).
+
+8. OpenAlex & Europe PMC
+   - Scholarly citation metadata and open-access biomedical literature queried
+     via https://openalex.org/ and https://europepmc.org/.
+
+9. Triangle Health Open Data
+   - Website: https://www.trianglehealth.com
+   - Patient records published on Triangle Health Open Data remain subject to
+     Triangle Health's Terms of Use and each donor's right to unpublish or take
+     down their data at any time. Real patient records (including the
+     `kind-fern-shore` dataset) are intentionally excluded from this repository
+     and must not be redistributed without explicit authorization.
+
+10. Prime Intellect `verifiers` (Optional Subpackage: `benchmarks/oncology_verifiers/`)
+    - Integrates with `PrimeIntellect-ai/verifiers` (`verifiers.v1`) under its
+      respective upstream license.

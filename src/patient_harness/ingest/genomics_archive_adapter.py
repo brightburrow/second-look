@@ -1,0 +1,893 @@
+"""Stage 1 local genomics archive ingestion, VCF 4.2 parsing, MD5/SHA-256 checks & GRCh37<->GRCh38 liftover.
+
+Provides deterministic zero-network VCF 4.2 parsing (`FILTER`, `INFO`, `FORMAT`
+`GT:AD:DP:AF`), `.DS_Store` exclusion, `.md5`/`.sha256` verification, genome-build
+detection, and verified local `GRCh37 <-> GRCh38` coordinate liftover asserting
+exact `ref == seq[pos_1b]` (`ref_base_verified`) against local reference sequences.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import gzip
+import os
+from pathlib import Path
+import re
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence
+
+from pydantic import BaseModel, Field
+import yaml
+
+from patient_harness.core.io_utils import compute_md5, compute_sha256, verify_checksum
+from patient_harness.ingest.clinical_folder_adapter import (
+    MANIFEST_FILENAMES,
+    SIDECAR_EXTENSIONS,
+    is_junk_file,
+    parse_checksum_manifest,
+    parse_checksum_sidecar,
+)
+from patient_harness.schemas.contracts import CoverageManifest
+
+GENOMICS_ARCHIVE_SUFFIXES: tuple[str, ...] = (
+    ".vcf",
+    ".vcf.gz",
+    ".bam",
+    ".bai",
+    ".cram",
+    ".crai",
+    ".fastq",
+    ".fastq.gz",
+    ".fq",
+    ".fq.gz",
+    ".tar.gz",
+    ".cnv.tsv",
+    ".cnv.csv",
+)
+
+_CONTIG_RE = re.compile(r"^##contig=<(.*)>$")
+_DNA_COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+
+
+def reverse_complement(seq: str) -> str:
+    """Return DNA reverse complement preserving case."""
+    return seq.translate(_DNA_COMPLEMENT)[::-1]
+
+
+def normalize_chrom(chrom: str, target_build: Literal["GRCh37", "GRCh38"]) -> str:
+    """Normalize chromosome prefix for GRCh37 (bare `1..22,X,Y,MT`) vs GRCh38 (`chr1..chr22,chrX,chrY,chrM`)."""
+    raw = chrom.strip()
+    bare = raw[3:] if raw.lower().startswith("chr") else raw
+    if bare.upper() in {"M", "MT"}:
+        return "MT" if target_build == "GRCh37" else "chrM"
+    if target_build == "GRCh38":
+        return f"chr{bare}"
+    return bare
+
+
+class SampleCallMetrics(BaseModel):
+    """Parsed VCF FORMAT/sample genotype metrics (`GT:AD:DP:AF`)."""
+
+    sample_name: str
+    gt: Optional[str] = None
+    ref_ad: Optional[int] = Field(default=None, ge=0)
+    alt_ad: Optional[int] = Field(default=None, ge=0)
+    ad: list[int] = Field(default_factory=list)
+    dp: Optional[int] = Field(default=None, ge=0)
+    af: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    raw_fields: dict[str, str] = Field(default_factory=dict)
+
+
+class VcfVariantRecord(BaseModel):
+    """Single parsed VCF 4.2 variant call with typed FILTER, INFO, and FORMAT metrics."""
+
+    chrom: str
+    pos: int = Field(ge=1)
+    variant_id: str = "."
+    ref: str
+    alt: str
+    alts: list[str] = Field(default_factory=list)
+    qual: Optional[float] = None
+    filter_raw: str
+    filter_tokens: list[str] = Field(default_factory=list)
+    is_pass: bool
+    info: dict[str, Any] = Field(default_factory=dict)
+    format_keys: list[str] = Field(default_factory=list)
+    samples: dict[str, SampleCallMetrics] = Field(default_factory=dict)
+    genome_build: Literal["GRCh37", "GRCh38", "UNKNOWN"] = "UNKNOWN"
+
+    @property
+    def coord_str(self) -> str:
+        return f"{self.chrom}:{self.pos}:{self.ref}>{self.alt}"
+
+
+class ParsedVcfFile(BaseModel):
+    """Complete parsed VCF 4.2 header metadata and variant records."""
+
+    source_path: Optional[str] = None
+    fileformat: str = "VCFv4.2"
+    genome_build: Literal["GRCh37", "GRCh38", "UNKNOWN"] = "UNKNOWN"
+    reference_header: Optional[str] = None
+    contigs: dict[str, Optional[int]] = Field(default_factory=dict)
+    sample_names: list[str] = Field(default_factory=list)
+    variants: list[VcfVariantRecord] = Field(default_factory=list)
+
+
+class LiftoverInterval(BaseModel):
+    """Deterministic 1-based closed interval liftover block between GRCh37 and GRCh38."""
+
+    grch37_chrom: str
+    grch37_start: int = Field(ge=1)
+    grch37_end: int = Field(ge=1)
+    grch38_chrom: str
+    grch38_start: int = Field(ge=1)
+    grch38_end: int = Field(ge=1)
+    strand: Literal["+", "-"] = "+"
+    locus_label: Optional[str] = None
+
+    def contains(self, build: Literal["GRCh37", "GRCh38"], chrom: str, pos: int) -> bool:
+        if build == "GRCh37":
+            c = normalize_chrom(chrom, "GRCh37")
+            return c == normalize_chrom(self.grch37_chrom, "GRCh37") and self.grch37_start <= pos <= self.grch37_end
+        c = normalize_chrom(chrom, "GRCh38")
+        return c == normalize_chrom(self.grch38_chrom, "GRCh38") and self.grch38_start <= pos <= self.grch38_end
+
+
+# Minimal OFFLINE FALLBACK CACHE of verified GRCh37 <-> GRCh38 intervals for zero-network unit tests.
+# Precedence in `liftover_coordinate()`:
+#   1. Live / full-genome `assembly_mapper` callback (e.g., Ensembl REST assembly map or UCSC chain/`pyliftover`)
+#   2. Caller-supplied `intervals`
+#   3. Config overrides in `config/oncology_multiomic.yaml` -> `offline_fallback_caches.liftover_intervals`
+#   4. This minimal 10-locus offline fallback cache (not a genome-wide chain file).
+DEFAULT_LIFTOVER_INTERVALS: tuple[LiftoverInterval, ...] = (
+    # IDH1 exon 4 (p.R132C: GRCh37 2:209113113 -> GRCh38 chr2:208248389, offset -864724)
+    LiftoverInterval(
+        grch37_chrom="2",
+        grch37_start=209100000,
+        grch37_end=209130000,
+        grch38_chrom="chr2",
+        grch38_start=208235276,
+        grch38_end=208265276,
+        locus_label="IDH1",
+    ),
+    # TP53 locus (c.685T>C p.Cys229Arg: GRCh37 17:7577580 -> GRCh38 chr17:7674262, offset +96682)
+    LiftoverInterval(
+        grch37_chrom="17",
+        grch37_start=7565000,
+        grch37_end=7591000,
+        grch38_chrom="chr17",
+        grch38_start=7661682,
+        grch38_end=7687682,
+        locus_label="TP53",
+    ),
+    # ATRX locus (GRCh37 X:76760000..77045000 -> GRCh38 chrX:77504500..77789500, offset +744500)
+    LiftoverInterval(
+        grch37_chrom="X",
+        grch37_start=76760000,
+        grch37_end=77045000,
+        grch38_chrom="chrX",
+        grch38_start=77504500,
+        grch38_end=77789500,
+        locus_label="ATRX",
+    ),
+    # HLA-B locus (GRCh37 6:31321649..31324989 -> GRCh38 chr6:31353872..31357212, offset +32223)
+    LiftoverInterval(
+        grch37_chrom="6",
+        grch37_start=31320000,
+        grch37_end=31330000,
+        grch38_chrom="chr6",
+        grch38_start=31352223,
+        grch38_end=31362223,
+        locus_label="HLA-B",
+    ),
+    # RYR1 c.6178G>T (VID 93279: GRCh37 19:38982807 -> GRCh38 chr19:38492205, offset -490602)
+    LiftoverInterval(
+        grch37_chrom="19",
+        grch37_start=38920000,
+        grch37_end=39080000,
+        grch38_chrom="chr19",
+        grch38_start=38429398,
+        grch38_end=38589398,
+        locus_label="RYR1",
+    ),
+    # PTEN locus (c.154+1delT ref-minor: GRCh37 10:89620000..89740000 -> GRCh38 chr10:87860243..87980243, offset -1759757)
+    LiftoverInterval(
+        grch37_chrom="10",
+        grch37_start=89620000,
+        grch37_end=89740000,
+        grch38_chrom="chr10",
+        grch38_start=87860243,
+        grch38_end=87980243,
+        locus_label="PTEN",
+    ),
+    # TDG locus (GRCh37 12:104350000..104390000 -> GRCh38 chr12:103956222..103996222, offset -393778)
+    LiftoverInterval(
+        grch37_chrom="12",
+        grch37_start=104350000,
+        grch37_end=104390000,
+        grch38_chrom="chr12",
+        grch38_start=103956222,
+        grch38_end=103996222,
+        locus_label="TDG",
+    ),
+    # CYP2C19 *17 (rs12248560: GRCh37 10:96521657 -> GRCh38 chr10:94761900, offset -1759757)
+    LiftoverInterval(
+        grch37_chrom="10",
+        grch37_start=96515000,
+        grch37_end=96620000,
+        grch38_chrom="chr10",
+        grch38_start=94755243,
+        grch38_end=94860243,
+        locus_label="CYP2C19",
+    ),
+    # CYP2B6 locus (GRCh37 19:41495000..41530000 -> GRCh38 chr19:40990848..41025848, offset -504152)
+    LiftoverInterval(
+        grch37_chrom="19",
+        grch37_start=41495000,
+        grch37_end=41530000,
+        grch38_chrom="chr19",
+        grch38_start=40990848,
+        grch38_end=41025848,
+        locus_label="CYP2B6",
+    ),
+    # MET locus (GRCh37 7:116310000..116450000 -> GRCh38 chr7:116669946..116809946, offset +359946)
+    LiftoverInterval(
+        grch37_chrom="7",
+        grch37_start=116310000,
+        grch37_end=116450000,
+        grch38_chrom="chr7",
+        grch38_start=116669946,
+        grch38_end=116809946,
+        locus_label="MET",
+    ),
+)
+
+
+def load_liftover_intervals(
+    config_path: Optional[Path | str] = None,
+    *,
+    extra_intervals: Sequence[LiftoverInterval] = (),
+) -> tuple[LiftoverInterval, ...]:
+    """Merge caller intervals, YAML config overrides, and the minimal offline fallback liftover cache."""
+    resolved: list[LiftoverInterval] = list(extra_intervals)
+    path = (
+        Path(config_path)
+        if config_path is not None
+        else (Path(__file__).resolve().parents[3] / "config" / "oncology_multiomic.yaml")
+    )
+    if path.is_file():
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except Exception:
+            loaded = None
+        caches = loaded.get("offline_fallback_caches") if isinstance(loaded, Mapping) else None
+        raw_ivs = caches.get("liftover_intervals") if isinstance(caches, Mapping) else None
+        if isinstance(raw_ivs, list):
+            for entry in raw_ivs:
+                if isinstance(entry, Mapping):
+                    try:
+                        resolved.append(LiftoverInterval.model_validate(entry))
+                    except Exception:
+                        continue
+    resolved.extend(DEFAULT_LIFTOVER_INTERVALS)
+    return tuple(resolved)
+
+
+class RefBaseVerificationResult(BaseModel):
+    """Result of verifying `ref == seq[pos_1b]` against a local reference sequence."""
+
+    chrom: str
+    pos_1b: int = Field(ge=1)
+    expected_ref: str
+    observed_ref: Optional[str] = None
+    ref_base_verified: bool
+    failure_reason: Optional[str] = None
+
+
+class LiftoverResult(BaseModel):
+    """Verified local GRCh37 <-> GRCh38 coordinate liftover outcome."""
+
+    source_build: Literal["GRCh37", "GRCh38"]
+    target_build: Literal["GRCh37", "GRCh38"]
+    source_coord: str
+    target_chrom: str
+    target_pos_1b: int = Field(ge=1)
+    target_ref: str
+    target_alt: str
+    target_coord: str
+    ref_base_verified: bool
+    observed_target_ref: Optional[str] = None
+    failure_reason: Optional[str] = None
+
+
+class GenomicsArchiveScanResult(BaseModel):
+    """Outcome of scanning a local genomics archive folder with MD5/SHA-256 verification."""
+
+    case_id: str
+    root_dir: str
+    archive_files: list[str] = Field(default_factory=list)
+    vcf_files: list[str] = Field(default_factory=list)
+    excluded_junk_files: list[str] = Field(default_factory=list)
+    checksum_status: dict[str, Literal["PASS", "FAIL", "UNCHECKED"]] = Field(default_factory=dict)
+    checksum_failures: list[str] = Field(default_factory=list)
+    detected_builds: dict[str, str] = Field(default_factory=dict)
+    coverage_manifest: CoverageManifest
+
+
+def _parse_info_field(raw_info: str) -> dict[str, Any]:
+    if not raw_info or raw_info == ".":
+        return {}
+    out: dict[str, Any] = {}
+    for token in raw_info.split(";"):
+        if not token:
+            continue
+        if "=" not in token:
+            out[token] = True
+            continue
+        key, val = token.split("=", 1)
+        # Try clean numeric conversion for single scalar numbers
+        if "," not in val:
+            try:
+                if "." in val or "e" in val.lower():
+                    out[key] = float(val)
+                else:
+                    out[key] = int(val)
+                continue
+            except ValueError:
+                pass
+        out[key] = val
+    return out
+
+
+def _parse_sample_column(
+    sample_name: str,
+    format_keys: list[str],
+    raw_sample: str,
+) -> SampleCallMetrics:
+    values = raw_sample.split(":") if raw_sample and raw_sample != "." else []
+    raw_fields = {
+        k: (values[i] if i < len(values) else ".") for i, k in enumerate(format_keys)
+    }
+    gt = raw_fields.get("GT")
+    if gt == ".":
+        gt = None
+
+    ad_list: list[int] = []
+    if "AD" in raw_fields and raw_fields["AD"] not in {".", ""}:
+        for part in raw_fields["AD"].split(","):
+            try:
+                ad_list.append(int(part))
+            except ValueError:
+                pass
+
+    ref_ad = ad_list[0] if len(ad_list) >= 1 else None
+    alt_ad = ad_list[1] if len(ad_list) >= 2 else None
+
+    dp: Optional[int] = None
+    if "DP" in raw_fields and raw_fields["DP"] not in {".", ""}:
+        try:
+            dp = int(raw_fields["DP"])
+        except ValueError:
+            dp = None
+    if dp is None and ad_list:
+        dp = sum(ad_list)
+
+    af: Optional[float] = None
+    for af_key in ("AF", "VAF", "FA"):
+        if af_key in raw_fields and raw_fields[af_key] not in {".", ""}:
+            first_af = raw_fields[af_key].split(",")[0]
+            try:
+                parsed = float(first_af)
+                if 0.0 <= parsed <= 1.0:
+                    af = parsed
+                    break
+            except ValueError:
+                pass
+    if af is None and alt_ad is not None and dp and dp > 0:
+        af = round(min(1.0, max(0.0, alt_ad / dp)), 6)
+
+    return SampleCallMetrics(
+        sample_name=sample_name,
+        gt=gt,
+        ref_ad=ref_ad,
+        alt_ad=alt_ad,
+        ad=ad_list,
+        dp=dp,
+        af=af,
+        raw_fields=raw_fields,
+    )
+
+
+def detect_genome_build(
+    reference_header: Optional[str],
+    contigs: Mapping[str, Optional[int]],
+    chroms_seen: Sequence[str],
+) -> Literal["GRCh37", "GRCh38", "UNKNOWN"]:
+    """Infer GRCh37 vs GRCh38 from VCF reference header, contig lengths, or chromosome names."""
+    ref_low = (reference_header or "").lower()
+    if any(tok in ref_low for tok in ("grch38", "hg38", "b38")):
+        return "GRCh38"
+    if any(tok in ref_low for tok in ("grch37", "hg19", "b37", "hs37d5")):
+        return "GRCh37"
+
+    # Definitive chr1 length check
+    for key in ("chr1", "1"):
+        length = contigs.get(key)
+        if length == 248956422:
+            return "GRCh38"
+        if length == 249250621:
+            return "GRCh37"
+
+    all_names = list(contigs.keys()) + list(chroms_seen)
+    if any(c.startswith("chr") for c in all_names):
+        return "GRCh38"
+    if any(c in {"1", "2", "10", "17", "19", "MT"} for c in all_names):
+        return "GRCh37"
+    return "UNKNOWN"
+
+
+def parse_vcf_text(
+    vcf_text: str,
+    *,
+    source_path: Optional[str] = None,
+) -> ParsedVcfFile:
+    """Parse standard VCF 4.2 text including headers, FILTER, INFO, and FORMAT/sample calls."""
+    fileformat = "VCFv4.2"
+    reference_header: Optional[str] = None
+    contigs: dict[str, Optional[int]] = {}
+    sample_names: list[str] = []
+    raw_rows: list[tuple[str, int, str, str, str, Optional[float], str, dict[str, Any], list[str], dict[str, SampleCallMetrics]]] = []
+    chroms_seen: list[str] = []
+
+    for raw_line in vcf_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("##"):
+            if line.startswith("##fileformat="):
+                fileformat = line.split("=", 1)[1].strip()
+            elif line.startswith("##reference="):
+                reference_header = line.split("=", 1)[1].strip()
+            else:
+                m = _CONTIG_RE.match(line)
+                if m:
+                    attrs: dict[str, str] = {}
+                    for part in m.group(1).split(","):
+                        if "=" in part:
+                            k, v = part.split("=", 1)
+                            attrs[k.strip()] = v.strip()
+                    cid = attrs.get("ID")
+                    if cid:
+                        clen: Optional[int] = None
+                        if "length" in attrs:
+                            try:
+                                clen = int(attrs["length"])
+                            except ValueError:
+                                clen = None
+                        contigs[cid] = clen
+            continue
+
+        if line.startswith("#CHROM"):
+            cols = line.split("\t")
+            if len(cols) > 9:
+                sample_names = cols[9:]
+            continue
+
+        cols = line.split("\t")
+        if len(cols) < 8:
+            continue
+        chrom = cols[0]
+        pos = int(cols[1])
+        vid = cols[2]
+        ref = cols[3].upper()
+        alt_field = cols[4].upper()
+        qual_raw = cols[5]
+        qual: Optional[float] = None
+        if qual_raw not in {".", ""}:
+            try:
+                qual = float(qual_raw)
+            except ValueError:
+                qual = None
+        flt_raw = cols[6]
+        info_dict = _parse_info_field(cols[7])
+
+        format_keys: list[str] = []
+        samples_map: dict[str, SampleCallMetrics] = {}
+        if len(cols) >= 10:
+            format_keys = cols[8].split(":")
+            for idx, s_val in enumerate(cols[9:]):
+                s_name = sample_names[idx] if idx < len(sample_names) else f"SAMPLE_{idx + 1}"
+                samples_map[s_name] = _parse_sample_column(s_name, format_keys, s_val)
+
+        chroms_seen.append(chrom)
+        raw_rows.append(
+            (chrom, pos, vid, ref, alt_field, qual, flt_raw, info_dict, format_keys, samples_map)
+        )
+
+    build = detect_genome_build(reference_header, contigs, chroms_seen)
+    variants: list[VcfVariantRecord] = []
+    for chrom, pos, vid, ref, alt_field, qual, flt_raw, info_dict, fmt_keys, samples_map in raw_rows:
+        alts = [a for a in alt_field.split(",") if a]
+        primary_alt = alts[0] if alts else alt_field
+        tokens = [t.strip() for t in flt_raw.split(";") if t.strip()]
+        is_pass = flt_raw.strip() == "PASS"
+        variants.append(
+            VcfVariantRecord(
+                chrom=chrom,
+                pos=pos,
+                variant_id=vid,
+                ref=ref,
+                alt=primary_alt,
+                alts=alts,
+                qual=qual,
+                filter_raw=flt_raw,
+                filter_tokens=tokens,
+                is_pass=is_pass,
+                info=info_dict,
+                format_keys=fmt_keys,
+                samples=samples_map,
+                genome_build=build,
+            )
+        )
+
+    return ParsedVcfFile(
+        source_path=source_path,
+        fileformat=fileformat,
+        genome_build=build,
+        reference_header=reference_header,
+        contigs=contigs,
+        sample_names=sample_names,
+        variants=variants,
+    )
+
+
+def parse_vcf_file(vcf_path: Path | str) -> ParsedVcfFile:
+    """Parse a local `.vcf` or `.vcf.gz` file."""
+    path = Path(vcf_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"VCF file not found: {path}")
+    if path.suffix.lower() == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    else:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    return parse_vcf_text(text, source_path=str(path))
+
+
+def load_fasta_sequences(fasta_path: Path | str) -> dict[str, tuple[int, str]]:
+    """Load a local FASTA file into `{chrom: (1, uppercase_sequence)}`.
+
+    Also parses optional 1-based start offset if header is formatted `>chr2:208248380-208248410`.
+    """
+    sequences: dict[str, tuple[int, str]] = {}
+    current_key: Optional[str] = None
+    current_start = 1
+    chunks: list[str] = []
+
+    with Path(fasta_path).open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if current_key is not None:
+                    sequences[current_key] = (current_start, "".join(chunks).upper())
+                header_tok = line[1:].split()[0]
+                m = re.match(r"^([^:]+):(\d+)-\d+$", header_tok)
+                if m:
+                    current_key = m.group(1)
+                    current_start = int(m.group(2))
+                else:
+                    current_key = header_tok
+                    current_start = 1
+                chunks = []
+            else:
+                chunks.append(line)
+        if current_key is not None:
+            sequences[current_key] = (current_start, "".join(chunks).upper())
+    return sequences
+
+
+def verify_ref_base(
+    chrom: str,
+    pos_1b: int,
+    expected_ref: str,
+    reference_windows: Mapping[str, tuple[int, str] | str],
+) -> RefBaseVerificationResult:
+    """Verify exact 1-based closed `ref == seq[pos_1b]` invariant against local reference sequence.
+
+    `reference_windows` maps `chrom` (with or without `chr`) to either:
+      - `(window_start_1b, sequence_str)`
+      - `sequence_str` (assumed 1-based from position 1)
+    """
+    exp = expected_ref.strip().upper()
+    if pos_1b < 1 or not exp:
+        return RefBaseVerificationResult(
+            chrom=chrom,
+            pos_1b=max(1, pos_1b),
+            expected_ref=exp,
+            observed_ref=None,
+            ref_base_verified=False,
+            failure_reason="Invalid 1-based position or empty REF allele",
+        )
+
+    entry = reference_windows.get(chrom)
+    if entry is None:
+        alt_chrom = chrom[3:] if chrom.startswith("chr") else f"chr{chrom}"
+        entry = reference_windows.get(alt_chrom)
+    if entry is None:
+        return RefBaseVerificationResult(
+            chrom=chrom,
+            pos_1b=pos_1b,
+            expected_ref=exp,
+            observed_ref=None,
+            ref_base_verified=False,
+            failure_reason=f"Chromosome '{chrom}' not present in local reference sequence store",
+        )
+
+    if isinstance(entry, str):
+        start_1b, seq = 1, entry.upper()
+    else:
+        start_1b, seq = int(entry[0]), entry[1].upper()
+
+    offset = pos_1b - start_1b
+    if offset < 0 or offset + len(exp) > len(seq):
+        return RefBaseVerificationResult(
+            chrom=chrom,
+            pos_1b=pos_1b,
+            expected_ref=exp,
+            observed_ref=None,
+            ref_base_verified=False,
+            failure_reason=(
+                f"Coordinate {chrom}:{pos_1b}..{pos_1b + len(exp) - 1} outside local window "
+                f"{start_1b}..{start_1b + len(seq) - 1}"
+            ),
+        )
+
+    observed = seq[offset : offset + len(exp)]
+    matched = observed == exp
+    return RefBaseVerificationResult(
+        chrom=chrom,
+        pos_1b=pos_1b,
+        expected_ref=exp,
+        observed_ref=observed,
+        ref_base_verified=matched,
+        failure_reason=(
+            None
+            if matched
+            else f"REF mismatch at {chrom}:{pos_1b}: expected '{exp}', reference has '{observed}'"
+        ),
+    )
+
+
+def liftover_coordinate(
+    chrom: str,
+    pos_1b: int,
+    ref: str,
+    alt: str,
+    *,
+    source_build: Literal["GRCh37", "GRCh38"] = "GRCh37",
+    target_build: Literal["GRCh37", "GRCh38"] = "GRCh38",
+    reference_windows: Optional[Mapping[str, tuple[int, str] | str]] = None,
+    intervals: Optional[Sequence[LiftoverInterval]] = None,
+    assembly_mapper: Optional[Callable[[str, int, str, str], Optional[tuple[str, int, str]]]] = None,
+    config_path: Optional[Path | str] = None,
+) -> LiftoverResult:
+    """Perform `GRCh37 <-> GRCh38` liftover with `ref == seq[pos_1b]` verification.
+
+    Coordinate mapping precedence:
+      1. Optional live/chain-file `assembly_mapper(chrom, pos_1b, source_build, target_build)`
+         returning `(target_chrom, target_pos_1b, strand)`.
+      2. Explicit `intervals` plus `config/oncology_multiomic.yaml` overrides.
+      3. Built-in minimal offline fallback cache `DEFAULT_LIFTOVER_INTERVALS`.
+    """
+    ref_u = ref.strip().upper()
+    alt_u = alt.strip().upper()
+    src_chrom_norm = normalize_chrom(chrom, source_build)
+    src_coord = f"{src_chrom_norm}:{pos_1b}:{ref_u}>{alt_u}"
+
+    if source_build == target_build:
+        tgt_chrom = normalize_chrom(chrom, target_build)
+        tgt_pos = pos_1b
+        tgt_ref = ref_u
+        tgt_alt = alt_u
+    else:
+        mapped_live: Optional[tuple[str, int, str]] = None
+        if assembly_mapper is not None:
+            mapped_live = assembly_mapper(src_chrom_norm, pos_1b, source_build, target_build)
+
+        if mapped_live is not None:
+            raw_tgt_chrom, raw_tgt_pos, strand = mapped_live
+            tgt_chrom = normalize_chrom(str(raw_tgt_chrom), target_build)
+            tgt_pos = int(raw_tgt_pos)
+            if str(strand).strip() == "-":
+                tgt_ref, tgt_alt = reverse_complement(ref_u), reverse_complement(alt_u)
+            else:
+                tgt_ref, tgt_alt = ref_u, alt_u
+        else:
+            effective_intervals = (
+                tuple(intervals)
+                if intervals is not None
+                else load_liftover_intervals(config_path=config_path)
+            )
+            matched_interval: Optional[LiftoverInterval] = None
+            for iv in effective_intervals:
+                if iv.contains(source_build, chrom, pos_1b):
+                    matched_interval = iv
+                    break
+            if matched_interval is None:
+                raise ValueError(
+                    f"No local liftover interval covers {source_build} {src_chrom_norm}:{pos_1b}; "
+                    f"supply a live/chain-file `assembly_mapper`, custom `intervals`, or "
+                    f"`offline_fallback_caches.liftover_intervals` in config/oncology_multiomic.yaml"
+                )
+
+            if source_build == "GRCh37":
+                tgt_chrom = normalize_chrom(matched_interval.grch38_chrom, "GRCh38")
+                if matched_interval.strand == "+":
+                    tgt_pos = matched_interval.grch38_start + (pos_1b - matched_interval.grch37_start)
+                    tgt_ref, tgt_alt = ref_u, alt_u
+                else:
+                    tgt_pos = matched_interval.grch38_end - (pos_1b - matched_interval.grch37_start) - (len(ref_u) - 1)
+                    tgt_ref, tgt_alt = reverse_complement(ref_u), reverse_complement(alt_u)
+            else:
+                tgt_chrom = normalize_chrom(matched_interval.grch37_chrom, "GRCh37")
+                if matched_interval.strand == "+":
+                    tgt_pos = matched_interval.grch37_start + (pos_1b - matched_interval.grch38_start)
+                    tgt_ref, tgt_alt = ref_u, alt_u
+                else:
+                    tgt_pos = matched_interval.grch37_end - (pos_1b - matched_interval.grch38_start) - (len(ref_u) - 1)
+                    tgt_ref, tgt_alt = reverse_complement(ref_u), reverse_complement(alt_u)
+
+    tgt_coord = f"{tgt_chrom}:{tgt_pos}:{tgt_ref}>{tgt_alt}"
+
+    if reference_windows is None:
+        return LiftoverResult(
+            source_build=source_build,
+            target_build=target_build,
+            source_coord=src_coord,
+            target_chrom=tgt_chrom,
+            target_pos_1b=tgt_pos,
+            target_ref=tgt_ref,
+            target_alt=tgt_alt,
+            target_coord=tgt_coord,
+            ref_base_verified=False,
+            observed_target_ref=None,
+            failure_reason="No local target reference sequence provided for ref_base_verified check",
+        )
+
+    ver = verify_ref_base(tgt_chrom, tgt_pos, tgt_ref, reference_windows)
+    return LiftoverResult(
+        source_build=source_build,
+        target_build=target_build,
+        source_coord=src_coord,
+        target_chrom=tgt_chrom,
+        target_pos_1b=tgt_pos,
+        target_ref=tgt_ref,
+        target_alt=tgt_alt,
+        target_coord=tgt_coord,
+        ref_base_verified=ver.ref_base_verified,
+        observed_target_ref=ver.observed_ref,
+        failure_reason=ver.failure_reason,
+    )
+
+
+def _is_genomics_archive(path: Path) -> bool:
+    low = path.name.lower()
+    return any(low.endswith(sfx) for sfx in GENOMICS_ARCHIVE_SUFFIXES)
+
+
+def scan_genomics_archive(
+    archive_dir: Path | str,
+    *,
+    case_id: str,
+    captured_at_utc: Optional[datetime] = None,
+) -> GenomicsArchiveScanResult:
+    """Scan local genomics archive directory, exclude `.DS_Store`, verify MD5/SHA-256, and detect builds."""
+    root = Path(archive_dir)
+    if not root.is_dir():
+        raise FileNotFoundError(f"Genomics archive directory not found: {root}")
+
+    excluded_junk: list[str] = []
+    manifest_digests: dict[str, tuple[str, Literal["md5", "sha256"]]] = {}
+    candidate_files: list[Path] = []
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d != "__MACOSX" and not d.startswith("."))
+        for fname in sorted(filenames):
+            fpath = Path(dirpath) / fname
+            rel = fpath.relative_to(root).as_posix()
+            if is_junk_file(fpath):
+                excluded_junk.append(rel)
+                continue
+            if fname.lower() in MANIFEST_FILENAMES:
+                manifest_digests.update(parse_checksum_manifest(fpath))
+                continue
+            if fpath.suffix.lower() in SIDECAR_EXTENSIONS:
+                continue
+            if _is_genomics_archive(fpath):
+                candidate_files.append(fpath)
+
+    archive_files: list[str] = []
+    vcf_files: list[str] = []
+    checksum_status: dict[str, Literal["PASS", "FAIL", "UNCHECKED"]] = {}
+    checksum_failures: list[str] = []
+    detected_builds: dict[str, str] = {}
+    unread_items: list[str] = []
+
+    for fpath in candidate_files:
+        rel = fpath.relative_to(root).as_posix()
+        archive_files.append(rel)
+
+        checks: list[tuple[str, Literal["md5", "sha256"]]] = []
+        md5_sc = Path(f"{fpath}.md5")
+        if md5_sc.is_file():
+            exp = parse_checksum_sidecar(md5_sc)
+            if exp:
+                checks.append((exp, "md5"))
+        sha_sc = Path(f"{fpath}.sha256")
+        if sha_sc.is_file():
+            exp = parse_checksum_sidecar(sha_sc)
+            if exp:
+                checks.append((exp, "sha256"))
+        for key in (rel, fpath.name):
+            if key in manifest_digests:
+                checks.append(manifest_digests[key])
+                break
+
+        if not checks:
+            status: Literal["PASS", "FAIL", "UNCHECKED"] = "UNCHECKED"
+        else:
+            status = (
+                "PASS"
+                if all(verify_checksum(fpath, exp, algorithm=algo) for exp, algo in checks)
+                else "FAIL"
+            )
+        checksum_status[rel] = status
+        if status == "FAIL":
+            checksum_failures.append(rel)
+            unread_items.append(f"checksum_fail:{rel}")
+
+        low = fpath.name.lower()
+        if low.endswith(".vcf") or low.endswith(".vcf.gz"):
+            vcf_files.append(rel)
+            try:
+                parsed = parse_vcf_file(fpath)
+                detected_builds[rel] = parsed.genome_build
+            except Exception as exc:
+                unread_items.append(f"vcf_parse_error:{rel}:{exc}")
+
+    modalities_present: list[str] = []
+    modalities_absent: list[str] = []
+    has_vcf = bool(vcf_files)
+    has_bam = any(f.lower().endswith((".bam", ".cram")) for f in archive_files)
+    has_fastq = any(f.lower().endswith((".fastq", ".fastq.gz", ".fq", ".fq.gz", ".tar.gz")) for f in archive_files)
+    for mod, present in (("vcf", has_vcf), ("bam_cram", has_bam), ("fastq_archive", has_fastq)):
+        (modalities_present if present else modalities_absent).append(mod)
+
+    manifest = CoverageManifest(
+        case_id=case_id,
+        captured_at_utc=captured_at_utc or datetime.now(timezone.utc),
+        docs_total=len(vcf_files),
+        docs_extracted=len([v for v in vcf_files if v in detected_builds]),
+        docs_ocr_fallback=0,
+        tables_total=0,
+        tables_downloaded=0,
+        tables_413_capped=[],
+        raw_archives_md5_verified=checksum_status,
+        fallback_mappings={},
+        modalities_present=modalities_present,
+        modalities_absent=modalities_absent,
+        unread_items=unread_items,
+    )
+
+    return GenomicsArchiveScanResult(
+        case_id=case_id,
+        root_dir=str(root),
+        archive_files=archive_files,
+        vcf_files=vcf_files,
+        excluded_junk_files=excluded_junk,
+        checksum_status=checksum_status,
+        checksum_failures=checksum_failures,
+        detected_builds=detected_builds,
+        coverage_manifest=manifest,
+    )

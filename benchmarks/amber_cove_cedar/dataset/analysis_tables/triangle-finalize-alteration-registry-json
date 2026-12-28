@@ -1,0 +1,116 @@
+{
+  "schema_version": "1.0.0",
+  "alterations": [
+    {
+      "gene": "KRAS",
+      "label": "KRAS p.Gly12Asp (c.35G>A)",
+      "origin": "somatic",
+      "cgp_vaf": 0.368,
+      "mutect2_vaf": 0.384,
+      "filter": "PASS",
+      "cn_state": "12p CN=4, m=3"
+    },
+    {
+      "gene": "TP53",
+      "label": "TP53 p.Arg175His (c.524G>A)",
+      "origin": "somatic",
+      "cgp_vaf": 0.341,
+      "mutect2_vaf": 0.352,
+      "filter": "PASS",
+      "cn_state": "17p CN=2,0"
+    },
+    {
+      "gene": "SMAD4",
+      "label": "SMAD4 homozygous deletion (chr18q21)",
+      "origin": "somatic",
+      "cn_state": "CN=0"
+    },
+    {
+      "gene": "CDKN2A",
+      "label": "CDKN2A/CDKN2B/MTAP chr9p21 Loss (CN=1)",
+      "origin": "somatic",
+      "cn_state": "CN=1"
+    },
+    {
+      "gene": "MTAP",
+      "label": "MTAP chr9p21 hemizygous Loss (CN=1); RNA 48.6 TPM",
+      "origin": "somatic",
+      "cn_state": "CN=1",
+      "rna_tpm": 48.6
+    },
+    {
+      "gene": "ERBB2",
+      "label": "ERBB2 chr17q12 Copy Number Gain (CN=3); IHC 0; RNA 11.2 TPM",
+      "origin": "somatic",
+      "cn_state": "CN=3",
+      "rna_tpm": 11.2
+    },
+    {
+      "gene": "PALB2",
+      "label": "PALB2 c.3113G>A (p.Trp1038Ter, rs180177132)",
+      "origin": "germline",
+      "normal_vaf": 0.491,
+      "tumor_vaf": 0.606,
+      "cn_state": "16p CN=1,0"
+    },
+    {
+      "gene": "POLE",
+      "label": "POLE p.Pro286Arg (12:132676598 G>C)",
+      "origin": "somatic_unfiltered",
+      "mutect2_vaf": 0.029,
+      "filter": "contamination;orientation;weak_evidence",
+      "present_in_clinical_cgp": false
+    },
+    {
+      "gene": "MSH6",
+      "label": "MSH6 p.Phe1088fs (2:47803501 delC)",
+      "origin": "somatic_unfiltered",
+      "mutect2_vaf": 0.018,
+      "filter": "clustered_events;haplotype",
+      "present_in_clinical_cgp": false
+    },
+    {
+      "gene": "PMS2",
+      "label": "PMS2 c.1621A>G (rs2228006) & exon 14 p.Arg802Ter (14/78 raw FreeBayes)",
+      "origin": "germline_screen"
+    },
+    {
+      "gene": "DPYD",
+      "label": "DPYD c.85T>C (*9A, rs1801265); c.1236G>A (rs56038477) unreported in PharmCAT",
+      "origin": "pharmacogenomics"
+    },
+    {
+      "gene": "UGT1A1",
+      "label": "UGT1A1 PharmCAT no_call (WES TATA-box uncalled)",
+      "origin": "pharmacogenomics"
+    },
+    {
+      "gene": "CYP3A4",
+      "label": "CYP3A4 *1/*1 (intronic *22 0x WES off-target)",
+      "origin": "pharmacogenomics"
+    },
+    {
+      "gene": "CYP3A5",
+      "label": "CYP3A5 *3/*3 (non-expressor)",
+      "origin": "pharmacogenomics"
+    },
+    {
+      "gene": "CLDN18",
+      "label": "CLDN18 412.4 TPM (Salmon); IHC not performed",
+      "origin": "expression",
+      "rna_tpm": 412.4
+    },
+    {
+      "gene": "GATA6",
+      "label": "GATA6 142.8 TPM (Salmon); IHC not performed",
+      "origin": "expression",
+      "rna_tpm": 142.8
+    },
+    {
+      "gene": "FGFR2",
+      "label": "FGFR2 39.4 TPM (Salmon); no RNA fusion call",
+      "origin": "expression",
+      "rna_tpm": 39.4
+    }
+  ]
+}

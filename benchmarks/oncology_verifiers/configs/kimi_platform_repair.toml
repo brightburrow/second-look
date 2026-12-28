@@ -1,0 +1,29 @@
+# Verifier-guided Task.nudge repair on Kimi Open Platform (https://api.moonshot.ai/v1 + MOONSHOT_API_KEY)
+# Kimi K3.1 Pro enforces fixed sampling defaults (temperature/top_p/penalties/thinking MUST be omitted).
+model = "kimi-k3.1-pro"
+num_rollouts = 1
+max_concurrent = 2
+
+[client]
+base_url = "https://api.moonshot.ai/v1"
+api_key_var = "MOONSHOT_API_KEY"
+
+[env.taskset]
+id = "oncology_verifiers"
+subset = "all15"
+
+[env.taskset.task]
+max_repair_turns = 1
+
+[env.agent]
+max_turns = 2
+
+[env.agent.harness]
+id = "null"
+
+[env.agent.runtime]
+type = "subprocess"
+
+[env.agent.sampling]
+reasoning_effort = "high"
+max_tokens = 16384

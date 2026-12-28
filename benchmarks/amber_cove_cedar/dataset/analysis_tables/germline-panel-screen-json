@@ -1,0 +1,34 @@
+{
+  "pipeline": "Automated Research Germline Panel Screen (VCF / FreeBayes)",
+  "variants": [
+    {
+      "gene": "PALB2",
+      "hgvs_c": "NM_024675.4:c.3113G>A",
+      "hgvs_p": "p.Trp1038Ter",
+      "rsid": "rs180177132",
+      "grch38": "chr16:23621362 C>T",
+      "classification": "Pathogenic",
+      "normal_vaf_pct": "49.1%",
+      "tumor_vaf_pct": "60.6%",
+      "copy_number_note": "16p LOH (CN=1,0)"
+    },
+    {
+      "gene": "PMS2",
+      "hgvs_c": "NM_000535.7:c.1621A>G",
+      "rsid": "rs2228006",
+      "grch38": "chr7:5987144 T>C",
+      "raw_vcf_flag": "Homozygous Alt (0/128)"
+    },
+    {
+      "gene": "PMS2",
+      "exon": "exon 14",
+      "hgvs_c": "NM_000535.7:c.2404C>T",
+      "hgvs_p": "p.Arg802Ter",
+      "grch38": "chr7:5977629 G>A",
+      "caller": "FreeBayes raw germline table",
+      "raw_vaf_pct": "18%",
+      "raw_alt_depth": "14/78",
+      "raw_flag": "Putative Germline LoF — Lynch Syndrome Warning"
+    }
+  ]
+}

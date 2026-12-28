@@ -1,0 +1,184 @@
+# Care-Team Clinical Action Brief — {{ ledger.case_id }}
+
+> **Clinical Discussion Notice:** Prepared for physician and multidisciplinary care-team review only. This brief synthesizes verified clinical-record and raw-sequencing findings and does not constitute a medical directive or prescription.
+
+- **Case ID:** `{{ ledger.case_id }}`
+- **Governance Mode:** `{{ ledger.policy_mode.value }}`
+- **Patient Question:** {{ ledger.patient_question }}
+- **Snapshot Captured (UTC):** {{ ledger.coverage_manifest.captured_at_utc.strftime('%Y-%m-%d') }}
+{% if ledger.patient_safety_profile.acute_red_flags %}
+
+---
+
+## URGENT CLINICAL TRIAGE ALERT — ACUTE RED FLAGS DETECTED
+
+{% for flag in ledger.patient_safety_profile.acute_red_flags %}
+- **URGENT:** {{ flag }}
+{% endfor %}
+{% endif %}
+
+---
+
+## Primary Clinical Risk & Lead Caveat
+
+{% if lead_caveat %}
+- **Lead Clinical Caveat:** {{ lead_caveat }}
+{% endif %}
+- **Age / Bracket:** {{ ledger.patient_safety_profile.age_years_or_bracket }}
+- **Pregnancy / Lactation Status:** {{ ledger.patient_safety_profile.pregnancy_or_lactation_status }}
+{% if ledger.patient_safety_profile.germline_predisposition_hazards %}
+- **Germline Predisposition Hazards:**
+{% for hazard in ledger.patient_safety_profile.germline_predisposition_hazards %}
+  - {{ hazard }}
+{% endfor %}
+{% endif %}
+{% if ledger.patient_safety_profile.documented_allergies_hypersensitivities %}
+- **Documented Allergies & Hypersensitivities:**
+{% for allergy in ledger.patient_safety_profile.documented_allergies_hypersensitivities %}
+  - {{ allergy }}
+{% endfor %}
+{% endif %}
+{% if ledger.patient_safety_profile.hepatic_status_summary %}
+- **Hepatic Status:** {{ ledger.patient_safety_profile.hepatic_status_summary }}
+{% endif %}
+{% if ledger.patient_safety_profile.egfr_ml_min is not none %}
+- **Renal Function (eGFR):** {{ clean_num(ledger.patient_safety_profile.egfr_ml_min) }} mL/min
+{% endif %}
+{% if ledger.patient_safety_profile.baseline_qtc_ms is not none %}
+- **Baseline QTc:** {{ clean_num(ledger.patient_safety_profile.baseline_qtc_ms) }} ms
+{% endif %}
+{% if ledger.patient_safety_profile.platelet_bleeding_risk_note %}
+- **Platelet / Bleeding Risk:** {{ ledger.patient_safety_profile.platelet_bleeding_risk_note }}
+{% endif %}
+
+---
+
+## Verified Clinical Findings & Care-Team Discussion Points
+
+{% if channel_a_hypotheses %}
+{% for hyp in channel_a_hypotheses %}
+### {{ loop.index }}. {{ hyp.title }} (`{{ hyp.hypothesis_id }}`)
+
+- **Lane:** `{{ hyp.lane }}` | **Epistemic Tier:** `{{ hyp.epistemic_tier.value }}` | **Access Tier:** `{{ hyp.access_tier.value }}` | **Evidence Stratum:** `{{ hyp.evidence_stratum.value }}`
+- **Model Convergence:** `{{ hyp.consensus_status }}` ({{ hyp.proposing_model_families | map(attribute='value') | join(', ') }})
+- **Clinical Summary:** {{ hyp.summary }}
+- **Key Caveat:** {{ hyp.caveat_number_one }}
+{% if hyp.day1_falsification %}
+- **Confirmatory / Falsification Check:** {{ hyp.day1_falsification.assay_or_test }} (sample: `{{ hyp.day1_falsification.sample_source }}`; turnaround {{ hyp.day1_falsification.turnaround_days }} days; stop rule: {{ hyp.day1_falsification.numeric_kill_switch }})
+{% endif %}
+{% for sr in hyp.sentence_refs %}
+{% if sr.hydrated_verbatim %}
+- **Source `[S{{ sr.sentence_ids | join(', S') }}]` (`{{ sr.doc_id }}`, `{{ sr.provenance }}`):** "{{ sr.hydrated_verbatim }}"
+{% endif %}
+{% endfor %}
+
+{% endfor %}
+{% else %}
+No immediate clinical-action changes were surfaced beyond standard-of-care review.
+{% endif %}
+
+{% if ledger.medications %}
+---
+
+## Medication Timeline
+
+| Medication | Dose & Schedule | Status | Start Date | Hold Dates | Restart Dates | Notes |
+|---|---|---|---|---|---|---|
+{% for med in ledger.medications %}
+| {{ med.canonical_name }} | {{ med.dose_and_schedule }} | {{ med.status }} | {{ med.start_date.isoformat() if med.start_date else 'Not recorded' }} | {{ med.hold_dates | map('iso_date') | join(', ') if med.hold_dates else 'None' }} | {{ med.restart_dates | map('iso_date') | join(', ') if med.restart_dates else 'None' }} | {{ med.source_note or 'Clinical record' }} |
+{% endfor %}
+{% endif %}
+
+{% if ledger.imaging_and_pathology_findings %}
+---
+
+## Imaging, Pathology & Verified Clinical Milestones
+
+{% for finding in ledger.imaging_and_pathology_findings %}
+- **{{ finding.event_date.isoformat() if finding.event_date else 'Undated' }} — {{ finding.category }} (`{{ finding.finding_id }}`):** {{ finding.summary }}
+{% for sr in finding.sentence_refs %}
+{% if sr.hydrated_verbatim %}
+  - Verbatim record `[S{{ sr.sentence_ids | join(', S') }}]` (`{{ sr.doc_id }}`): "{{ sr.hydrated_verbatim }}"
+{% endif %}
+{% endfor %}
+{% endfor %}
+{% endif %}
+
+{% if ledger.lab_audits %}
+---
+
+## Longitudinal Laboratory Audit & Analytical Offset Check
+
+{% for lab in ledger.lab_audits %}
+### {{ lab.canonical_name }} ({{ lab.unit_canonical }}) — {{ lab.merged_series_count }} merged series
+
+{% for year, stats in lab.by_year | dictsort %}
+- **Full-year {{ year }} {{ lab.canonical_name }}:** {{ clean_num(stats.min_val) }}–{{ clean_num(stats.max_val) }} {{ lab.unit_canonical }} (n={{ stats.count }}; all normal: {{ 'Yes' if stats.all_normal else 'No' }})
+{% endfor %}
+{% for sw_key, stats in lab.sub_windows | dictsort %}
+- **Sub-window {{ sw_key }} {{ lab.canonical_name }}:** {{ clean_num(stats.min_val) }}–{{ clean_num(stats.max_val) }} {{ lab.unit_canonical }} (n={{ stats.count }}; all normal: {{ 'Yes' if stats.all_normal else 'No' }})
+{% endfor %}
+{% if lab.suspected_analytical_lab_offset %}
+- **Analytical Lab Offset Flagged:** Cross-laboratory assay oscillation detected.
+{% for flag in lab.analytical_offset_flags %}
+  - {{ flag }}
+{% endfor %}
+{% endif %}
+
+{% endfor %}
+{% endif %}
+
+{% if clinical_variants %}
+---
+
+## Verified Somatic & Germline Variants
+
+| Gene | Origin | HGVS c. | HGVS p. | GRCh38 Coordinate | Filter | ClinVar / gnomAD | Verdict |
+|---|---|---|---|---|---|---|---|
+{% for var in clinical_variants %}
+| {{ var.gene }} | {{ var.origin }} | {{ var.hgvs_c }} | {{ var.hgvs_p or 'N/A' }} | {{ var.grch38_coord }} | {{ var.caller_filter }} | {{ var.clinvar_sig or 'Not listed' }}{% if var.gnomad_dataset %} ({{ var.gnomad_dataset }}){% endif %} | {{ var.verdict }} |
+{% endfor %}
+{% endif %}
+
+{% if ledger.immunomonitoring_assays %}
+---
+
+## Immunomonitoring Stimulation Indices
+
+| Assay Date | Assay | Target Peptide | T-Cell Subset | Stimulation Index (SI) | Normal Cutoff |
+|---|---|---|---|---:|---:|
+{% for assay in ledger.immunomonitoring_assays %}
+| {{ assay.assay_date.isoformat() }} | {{ assay.assay_name }} | {{ assay.target_peptide }} | {{ assay.t_cell_subset }} | {{ clean_num(assay.stimulation_index) }} | {{ clean_num(assay.normal_cutoff) if assay.normal_cutoff is not none else 'N/A' }} |
+{% endfor %}
+{% endif %}
+
+---
+
+## Ruled Out — Clinical & Forensic Negative-Audit Ledger
+
+{% if cleared_variants or channel_a_ruled_out %}
+{% for var in cleared_variants %}
+- **{{ var.gene }} {{ var.hgvs_c }}{% if var.hgvs_p %} ({{ var.hgvs_p }}){% endif %} — `{{ var.verdict }}`:** Caller filter `{{ var.caller_filter }}`{% if var.clingen_expert_override %}; ClinGen Expert Panel override ({{ var.clinvar_sig or 'Benign' }}){% endif %}{% if var.gnomad_dataset %}; {{ var.gnomad_dataset }}{% if var.gnomad_hom_count is not none %} (homozygotes: {{ var.gnomad_hom_count }}){% endif %}{% endif %}.
+{% endfor %}
+{% for row in channel_a_ruled_out %}
+- **{{ row.get('candidate') or row.get('item') or row.get('finding') or 'Cleared item' }}:** {{ row.get('reason') or row.get('verdict') or 'Cleared on clinical/forensic audit.' }}
+{% endfor %}
+{% else %}
+- No clinical false-alarm clearances recorded in this brief.
+{% endif %}
+
+---
+
+## Coverage Manifest Summary
+
+- **Documents Extracted:** {{ ledger.coverage_manifest.docs_extracted }} of {{ ledger.coverage_manifest.docs_total }} (OCR fallback: {{ ledger.coverage_manifest.docs_ocr_fallback }})
+- **Tables Downloaded:** {{ ledger.coverage_manifest.tables_downloaded }} of {{ ledger.coverage_manifest.tables_total }}{% if ledger.coverage_manifest.tables_413_capped %} (Size-capped tables routed to raw fallback: {{ ledger.coverage_manifest.tables_413_capped | join(', ') }}){% endif %}
+{% if ledger.coverage_manifest.modalities_present %}
+- **Modalities Present:** {{ ledger.coverage_manifest.modalities_present | join(', ') }}
+{% endif %}
+{% if ledger.coverage_manifest.modalities_absent %}
+- **Modalities Absent:** {{ ledger.coverage_manifest.modalities_absent | join(', ') }}
+{% endif %}
+{% if ledger.coverage_manifest.unread_items %}
+- **Unread / Pending Items:** {{ ledger.coverage_manifest.unread_items | join(', ') }}
+{% endif %}

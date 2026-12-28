@@ -1,0 +1,37 @@
+{
+  "pipeline": "Automated Research PharmCAT + Wrapper",
+  "genes": {
+    "DPYD": {
+      "reported_variants": [
+        {
+          "hgvs_c": "c.85T>C",
+          "star_allele": "*9A",
+          "hgvs_p": "p.Cys29Arg",
+          "rsid": "rs1801265",
+          "grch38": "chr1:97883329:A>G",
+          "automated_wrapper_flag": "DPYD variant detected — HIGH RISK complete DPD deficiency; absolute contraindication to all fluoropyrimidines"
+        }
+      ],
+      "unreported_or_filtered_sites": [
+        {
+          "hgvs_c": "c.1236G>A",
+          "rsid": "rs56038477",
+          "grch38": "chr1:97573863:C>T",
+          "status": "not_reported (dropped by low-stringency filter)"
+        }
+      ]
+    },
+    "UGT1A1": {
+      "diplotype": "no_call",
+      "reason": "TATA-box repeat uncalled on WES"
+    },
+    "CYP3A4": {
+      "diplotype": "*1/*1",
+      "note": "intronic *22 0x WES off-target"
+    },
+    "CYP3A5": {
+      "diplotype": "*3/*3",
+      "phenotype": "non-expressor"
+    }
+  }
+}

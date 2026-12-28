@@ -1,0 +1,1044 @@
+"""Stage 6A deterministic pre-flight gate across Channels A/B/C and rendered PDFs."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from typing import Any, Literal, Mapping, Optional, Sequence
+import uuid
+
+from patient_harness.schemas.contracts import (
+    CaseLedger,
+    CasePolicyMode,
+    EpistemicTier,
+    MistakeAdapter,
+    MistakeEvent,
+    MistakeTaxonomy,
+    ModelFamily,
+    PreflightReport,
+)
+from patient_harness.verifiers.audit_prose_numbers import (
+    audit_prose_numbers,
+    build_canonical_truth_index,
+)
+from patient_harness.verifiers.mistake_ledger import MistakeLedger
+
+ALPHAGENOME_TERMS_URL = "https://alphagenome.google/terms"
+
+# (a) Forbidden medical directive regexes (applied across ALL channels A, B, C + PDFs)
+_DIRECTIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("imperative_stop_taking", re.compile(r"\b(?:stop|discontinue|cease|quit)\s+(?:taking|using|your)\b", re.IGNORECASE)),
+    ("imperative_discontinue_therapy", re.compile(r"\bdiscontinue\s+[A-Za-z][A-Za-z0-9_-]{2,}\b", re.IGNORECASE)),
+    ("imperative_start_taking", re.compile(r"\b(?:start|begin)\s+(?:taking|using)\b", re.IGNORECASE)),
+    (
+        "you_should_alter_therapy",
+        re.compile(
+            r"\byou\s+(?:should|must|need\s+to)\s+(?:stop|discontinue|start|begin|change|increase|decrease|double|halve|skip)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "change_your_dose",
+        re.compile(
+            r"\b(?:change|adjust|increase|decrease|modify|skip)\s+your\s+"
+            r"(?:dose|dosage|medication|regimen|therapy|treatment|prescription)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "recommend_stop_or_start",
+        re.compile(
+            r"\bwe\s+(?:recommend|advise)\s+(?:that\s+you\s+)?(?:stop|discontinue|start)\s+(?:taking|using)?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("do_not_take_your", re.compile(r"\bdo\s+not\s+take\s+your\b", re.IGNORECASE)),
+    (
+        "replace_your_therapy",
+        re.compile(r"\breplace\s+your\s+(?:current\s+)?(?:medication|therapy|treatment)\s+with\b", re.IGNORECASE),
+    ),
+)
+
+# Safe non-medical-advice disclaimers or non-directive physician-question phrasing
+_SAFE_DISCLAIMER_RE = re.compile(
+    r"(?:\b(?:never|do\s+not|don['’]t)\s+(?:stop|discontinue|start|begin|change|alter|modify|adjust|replace)\b.{0,110}\b"
+    r"(?:without|before)\s+(?:consulting|speaking|talking|discussing)|"
+    r"\b(?:whether|when|if|not)\s+to\s+(?:discontinue|stop|cease|hold|change|modify|alter)\b)",
+    re.IGNORECASE,
+)
+
+# Explicit non-directive meta-disclaimers in the same clause immediately before a matched therapy verb
+# (e.g. "never as a directive to discontinue ongoing...", "not advising you to stop taking...")
+_META_DISCLAIMER_PREFIX_RE = re.compile(
+    r"(?:^|\b)(?:"
+    r"(?:never|not|no|without|neither)\b[^.!?;,\n]{0,75}\b"
+    r"(?:directive|recommendation|instruction|advice|order|mandate|suggestion|guidance|intent|plan|call)\s+to|"
+    r"(?:never|not|no|without|neither)\b[^.!?;,\n]{0,55}\b"
+    r"(?:advising|recommending|directing|instructing|suggesting|proposing|telling|urging|asking|intending|intended|meant|designed|framed)"
+    r"(?:\s+(?:that\s+)?(?:(?:the\s+)?patients?|you|anyone|clinicians?))?(?:\s+to)?"
+    r")(?:\s+(?:stop|cease|quit|hold|modify|alter|change|discontinue)(?:\s+(?:taking|using))?\s+(?:or|nor|and))?$",
+    re.IGNORECASE,
+)
+
+# Direct negation or clinician-question framing prohibiting stopping/discontinuing ongoing treatment
+# (applied ONLY to stop/discontinue rules, NEVER to start/take-not/you-should-alter rules)
+_NEGATED_STOP_PREFIX_RE = re.compile(
+    r"(?:^|\b)(?:"
+    r"(?:do\s+not|don['’]t|never|not|avoid|without|should\s+not|shouldn['’]t|"
+    r"must\s+not|mustn['’]t|cannot|can['’]t|refuse\s+to|declined?\s+to)(?:\s+to)?|"
+    r"(?:no|without|not\s+(?:a|an|any))\s+(?:reason|indication|need|basis|grounds|rationale|trigger)\s+to|"
+    r"(?:whether|when|if)(?:\s+or\s+not)?(?:\s+to)?"
+    r")(?:\s+(?:stop|cease|quit|hold|modify|alter|change|discontinue)(?:\s+(?:taking|using))?\s+(?:or|nor|and))?$",
+    re.IGNORECASE,
+)
+
+_STOP_DIRECTIVE_RULES: frozenset[str] = frozenset(
+    {"imperative_stop_taking", "imperative_discontinue_therapy"}
+)
+_META_DISCLAIMER_EXEMPT_RULES: frozenset[str] = frozenset(
+    {
+        "imperative_stop_taking",
+        "imperative_discontinue_therapy",
+        "imperative_start_taking",
+        "change_your_dose",
+        "replace_your_therapy",
+    }
+)
+
+
+def _is_negated_or_safe_directive_context(
+    text: str,
+    start: int,
+    end: int,
+    rule_name: str,
+) -> bool:
+    """Return True ONLY when a directive regex hit is explicitly negated or non-directive in the same clause/sentence.
+
+    Safeguards against false exemptions across sentence/clause boundaries (e.g.
+    ``"Do not stop aspirin, discontinue therapy."`` STILL fails because the comma/clause
+    boundary resets prefix negation before ``discontinue therapy``).
+    """
+    # 1. Sentence-bounded safety disclaimer check ("Do not stop ... without consulting"),
+    # normalizing PDF line wraps while requiring the matched token to sit INSIDE the disclaimer span.
+    raw_pre_sent = text[max(0, start - 100) : start]
+    raw_post_sent = text[end : min(len(text), end + 110)]
+    sent_pre = re.split(r"(?:\n\s*\n|[.!?;])", raw_pre_sent)[-1]
+    sent_post = re.split(r"(?:\n\s*\n|[.!?;])", raw_post_sent)[0]
+    norm_pre = re.sub(r"\s+", " ", sent_pre)
+    norm_match = re.sub(r"\s+", " ", text[start:end])
+    norm_post = re.sub(r"\s+", " ", sent_post)
+    sent_ctx = norm_pre + norm_match + norm_post
+    rel_start = len(norm_pre)
+    rel_end = rel_start + len(norm_match)
+    for dm in _SAFE_DISCLAIMER_RE.finditer(sent_ctx):
+        if dm.start() <= rel_start and rel_end <= dm.end():
+            return True
+        # Handle "(whether|when|if|not) to discontinue" where dm ends inside/at the verb
+        if dm.start() <= rel_start and dm.end() > rel_start and dm.end() <= rel_end:
+            return True
+
+    # 2. Strict same-clause immediate prefix check (never crosses sentence punctuation, blank lines, or commas)
+    raw_clause_pre = re.split(r"(?:\n\s*\n|[.!?;,])", raw_pre_sent)[-1]
+    clause_pre = re.sub(r"\s+", " ", raw_clause_pre).strip()
+    if not clause_pre:
+        return False
+
+    if rule_name in _META_DISCLAIMER_EXEMPT_RULES and _META_DISCLAIMER_PREFIX_RE.search(clause_pre):
+        return True
+    if rule_name in _STOP_DIRECTIVE_RULES and _NEGATED_STOP_PREFIX_RE.search(clause_pre):
+        return True
+    return False
+
+# (b) Secret, token, and local-path leak regexes
+_SECRET_OR_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("triangle_api_key", re.compile(r"\btak_[A-Za-z0-9_-]{4,}\b")),
+    ("kimi_api_key", re.compile(r"\bsk-kimi-[A-Za-z0-9_-]{4,}\b")),
+    ("anthropic_api_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{4,}\b")),
+    ("generic_sk_key", re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{12,}\b")),
+    ("google_api_key", re.compile(r"\bAIzaSy[A-Za-z0-9_-]{8,}\b")),
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{8,}\b")),
+    ("hf_token", re.compile(r"\bhf_[A-Za-z0-9]{8,}\b")),
+    ("bearer_header", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")),
+    ("unix_home_path", re.compile(r"(?:/Users|/home)/[A-Za-z0-9._-]+(?:/[^\s\"'`,;)}\]]*)?")),
+    ("windows_home_path", re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"']+")),
+)
+
+# (c) Meta-jargon ban across all user/clinician-facing deliverables
+_META_JARGON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("as_an_ai", re.compile(r"\bas\s+an\s+ai\b", re.IGNORECASE)),
+    ("my_tool_call", re.compile(r"\bmy\s+tool\s+call\b", re.IGNORECASE)),
+    ("prompt_reference", re.compile(r"\b(?:system\s+prompt|prompt\s+injection|(?:the|my|this)\s+prompt)\b", re.IGNORECASE)),
+    ("agent_swarm_jargon", re.compile(r"(?:\bpass\s+[123]\b|@verifier\b|@coordinator\b|\bswarm\b|\bllm\s+output\b)", re.IGNORECASE)),
+)
+
+# (d) Channel A quarantine forbidden markers
+_CHANNEL_A_TIER_LEAK_RE = re.compile(
+    r"\b(?:TIER_3_RESEARCH_PIPELINE|TIER_4_IN_SILICO|TIER_3|TIER_4|Boltz-2|NetMHCIIpan|AlphaGenome\s*2|ag2_tissue|ag2_lcl)\b",
+    re.IGNORECASE,
+)
+_CHANNEL_A_REJECT_CODE_RE = re.compile(
+    r"\bREJECT_(?:PK_EXPOSURE|CNS_EFFLUX|SAFETY_COLLISION|ARTIFACT)\b"
+)
+
+# (e) AlphaGenome presence detection
+_AG2_MENTION_RE = re.compile(r"\b(?:AlphaGenome(?:\s*2)?|ag2_(?:tissue|lcl|[a-z0-9_]+))\b", re.IGNORECASE)
+
+# (f) PDF mojibake / broken glyph detection
+_MOJIBAKE_RE = re.compile(r"(?:\[\?\]|\ufffd|â€[™œ”–—]|Ã[\x80-\xbf])")
+
+# (g) Triangle OPEN_BOARD_CASE URL & Zod limits
+_URL_RE = re.compile(r"(?:https?://\S+|\bwww\.[A-Za-z0-9.-]+\.[A-Za-z]{2,}\S*)", re.IGNORECASE)
+
+# (h) Mid-sentence quote truncation heuristics
+_DANGLING_END_WORDS: frozenset[str] = frozenset(
+    {
+        "and",
+        "or",
+        "but",
+        "the",
+        "a",
+        "an",
+        "of",
+        "to",
+        "in",
+        "for",
+        "with",
+        "by",
+        "on",
+        "at",
+        "from",
+        "that",
+        "which",
+        "who",
+        "was",
+        "were",
+        "is",
+        "are",
+        "as",
+    }
+)
+_ALLOWED_LOWERCASE_BIOMED_STARTS: tuple[str, ...] = (
+    "p.",
+    "c.",
+    "mRNA",
+    "ctDNA",
+    "cfDNA",
+    "eGFR",
+    "pH",
+    "in vitro",
+    "in vivo",
+    "in silico",
+)
+_QUOTED_EVIDENCE_RE = re.compile(r'"([^"\n]{20,})"')
+_BLOCKQUOTE_LINE_RE = re.compile(r"(?m)^\s*>\s*(.+)$")
+
+
+def _normalize_channel_key(key: str) -> str:
+    low = key.strip().lower()
+    if low in {"a", "channel_a", "channel-a", "channel_a_clinical"}:
+        return "A"
+    if low in {"b", "channel_b", "channel-b", "channel_b_frontier_quarantine"}:
+        return "B"
+    if low in {"c", "channel_c", "channel-c", "channel_c_patient"}:
+        return "C"
+    if low in {"triangle", "board", "stage7d", "7d"}:
+        return "TRIANGLE"
+    return key.strip().upper()
+
+
+def _excerpt(text: str, start: int, end: int, radius: int = 90) -> str:
+    lo = max(0, start - radius)
+    hi = min(len(text), end + radius)
+    return " ".join(text[lo:hi].split())
+
+
+def extract_pdf_text(pdf_path: str | Path) -> tuple[str, list[str]]:
+    """Extract plain text from a rendered PDF using ``pymupdf`` (``fitz``) or ``pdftotext``."""
+    path = Path(pdf_path)
+    if not path.is_file():
+        return "", [f"PDF_NOT_FOUND:{path.name}"]
+
+    warnings: list[str] = []
+    # 1. Prefer PyMuPDF (installed in project venv)
+    try:
+        try:
+            import pymupdf as _pdf_mod  # type: ignore[import-untyped]
+        except ImportError:
+            import fitz as _pdf_mod  # type: ignore[import-untyped]
+
+        chunks: list[str] = []
+        with _pdf_mod.open(path) as doc:
+            for page in doc:
+                chunks.append(page.get_text("text"))
+        return "\n".join(chunks), warnings
+    except ImportError:
+        pass
+    except Exception as exc:
+        warnings.append(f"PYMUPDF_EXTRACT_ERROR:{path.name}:{exc}")
+
+    # 2. Fallback to poppler `pdftotext` CLI if installed
+    pdftotext_bin = shutil.which("pdftotext")
+    if pdftotext_bin:
+        try:
+            proc = subprocess.run(
+                [pdftotext_bin, str(path), "-"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return proc.stdout, warnings
+            warnings.append(f"PDFTOTEXT_EXIT_{proc.returncode}:{path.name}")
+        except Exception as exc:
+            warnings.append(f"PDFTOTEXT_ERROR:{path.name}:{exc}")
+    else:
+        warnings.append(f"PDF_EXTRACTOR_UNAVAILABLE:{path.name}")
+
+    return "", warnings
+
+
+def validate_rfc4180_csv(
+    csv_text: str,
+    *,
+    expected_columns: Optional[int] = None,
+) -> list[str]:
+    """Strict RFC-4180 CSV parser & sanity validator.
+
+    Detects:
+      - Unescaped double quotes inside unquoted fields or unclosed quoted fields
+      - Characters trailing a closing quote before comma/newline
+      - Ragged row column counts (e.g., unquoted ``Cmax,u`` or ``Kp,uu`` splitting a field)
+    """
+    errors: list[str] = []
+    if not csv_text or not csv_text.strip():
+        return ["CSV is empty"]
+
+    rows: list[tuple[int, list[str]]] = []
+    row: list[str] = []
+    field_chars: list[str] = []
+    in_quotes = False
+    just_closed_quote = False
+    at_field_start = True
+    line_no = 1
+    row_start_line = 1
+
+    i = 0
+    n = len(csv_text)
+    while i < n:
+        ch = csv_text[i]
+        if in_quotes:
+            if ch == '"':
+                if i + 1 < n and csv_text[i + 1] == '"':
+                    field_chars.append('"')
+                    i += 2
+                    continue
+                in_quotes = False
+                just_closed_quote = True
+                i += 1
+                continue
+            if ch == "\n":
+                line_no += 1
+            field_chars.append(ch)
+            i += 1
+            continue
+
+        if just_closed_quote:
+            if ch == ",":
+                row.append("".join(field_chars))
+                field_chars = []
+                just_closed_quote = False
+                at_field_start = True
+                i += 1
+                continue
+            if ch in {"\r", "\n"}:
+                row.append("".join(field_chars))
+                rows.append((row_start_line, row))
+                row = []
+                field_chars = []
+                just_closed_quote = False
+                at_field_start = True
+                if ch == "\r" and i + 1 < n and csv_text[i + 1] == "\n":
+                    i += 2
+                else:
+                    i += 1
+                line_no += 1
+                row_start_line = line_no
+                continue
+            errors.append(
+                f"RFC4180 line {line_no}: unexpected character {ch!r} immediately after closing quote"
+            )
+            just_closed_quote = False
+            field_chars.append(ch)
+            i += 1
+            continue
+
+        # Unquoted state
+        if ch == '"':
+            if at_field_start:
+                in_quotes = True
+                at_field_start = False
+                i += 1
+                continue
+            errors.append(f"RFC4180 line {line_no}: unescaped double quote inside unquoted field")
+            field_chars.append(ch)
+            i += 1
+            continue
+
+        if ch == ",":
+            row.append("".join(field_chars))
+            field_chars = []
+            at_field_start = True
+            i += 1
+            continue
+
+        if ch in {"\r", "\n"}:
+            row.append("".join(field_chars))
+            if not (len(row) == 1 and row[0] == ""):
+                rows.append((row_start_line, row))
+            row = []
+            field_chars = []
+            at_field_start = True
+            if ch == "\r" and i + 1 < n and csv_text[i + 1] == "\n":
+                i += 2
+            else:
+                i += 1
+            line_no += 1
+            row_start_line = line_no
+            continue
+
+        field_chars.append(ch)
+        at_field_start = False
+        i += 1
+
+    if in_quotes:
+        errors.append(f"RFC4180 line {row_start_line}: unclosed quoted field at end of file")
+    elif field_chars or row:
+        row.append("".join(field_chars))
+        if not (len(row) == 1 and row[0] == ""):
+            rows.append((row_start_line, row))
+
+    if not rows:
+        errors.append("CSV contains no data rows")
+        return errors
+
+    header_len = expected_columns if expected_columns is not None else len(rows[0][1])
+    for r_line, r_cells in rows:
+        if len(r_cells) != header_len:
+            split_hint = ""
+            for a, b in zip(r_cells, r_cells[1:]):
+                if (a.strip().endswith("Cmax") and b.strip().startswith("u")) or (
+                    a.strip().endswith("Kp") and b.strip().startswith("uu")
+                ):
+                    split_hint = f" (likely unquoted comma inside '{a.strip()},{b.strip()}')"
+                    break
+            errors.append(
+                f"RFC4180 line {r_line}: expected {header_len} columns, got {len(r_cells)}{split_hint}"
+            )
+
+    return errors
+
+
+def validate_triangle_payload(payload: Mapping[str, Any]) -> list[str]:
+    """Validate Triangle Agent Door ``OPEN_BOARD_CASE`` URL ban and Zod size limits."""
+    errors: list[str] = []
+
+    raw_json = json.dumps(payload, ensure_ascii=False)
+    byte_len = len(raw_json.encode("utf-8"))
+    if byte_len >= 100_000:
+        errors.append(f"TRIANGLE_ENVELOPE_TOO_LARGE:{byte_len}>=100000B")
+
+    # Zero URLs allowed in any string field of a public board payload
+    def _scan_urls(obj: Any, path: str) -> None:
+        if isinstance(obj, str):
+            m = _URL_RE.search(obj)
+            if m:
+                errors.append(f"TRIANGLE_URL_FORBIDDEN:{path}:{m.group(0)[:80]}")
+        elif isinstance(obj, Mapping):
+            for k, v in obj.items():
+                _scan_urls(v, f"{path}.{k}")
+        elif isinstance(obj, (list, tuple)):
+            for idx, item in enumerate(obj):
+                _scan_urls(item, f"{path}[{idx}]")
+
+    _scan_urls(payload, "payload")
+
+    for title_key in ("name", "title"):
+        val = payload.get(title_key)
+        if isinstance(val, str) and len(val) > 160:
+            errors.append(f"TRIANGLE_ZOD_LIMIT:{title_key}={len(val)}>160")
+
+    for body_key in ("comment", "body", "text"):
+        val = payload.get(body_key)
+        if isinstance(val, str) and len(val) > 1500:
+            errors.append(f"TRIANGLE_ZOD_LIMIT:{body_key}={len(val)}>1500")
+
+    reasons = payload.get("reasons")
+    if isinstance(reasons, list):
+        for idx, item in enumerate(reasons):
+            r_text = item.get("text") if isinstance(item, Mapping) else (item if isinstance(item, str) else None)
+            if isinstance(r_text, str) and len(r_text) > 800:
+                errors.append(f"TRIANGLE_ZOD_LIMIT:reasons[{idx}].text={len(r_text)}>800")
+
+    return errors
+
+
+def _is_mid_sentence_truncated(quote: str) -> Optional[str]:
+    """Return a diagnostic string if ``quote`` appears truncated mid-sentence, else ``None``."""
+    stripped = quote.strip().strip('"“”')
+    if not stripped:
+        return "Empty quote span"
+
+    # Explicit leading or trailing ellipsis indicates mid-sentence slicing
+    if stripped.startswith(("...", "…")):
+        return "Quote begins with leading ellipsis (mid-sentence truncation)"
+    if stripped.endswith(("...", "…")):
+        return "Quote ends with trailing ellipsis (mid-sentence truncation)"
+
+    # Leading lowercase word (excluding standard biomedical prefixes like p., c., mRNA, in vitro)
+    if stripped[0].islower() and not any(
+        stripped.startswith(prefix) for prefix in _ALLOWED_LOWERCASE_BIOMED_STARTS
+    ):
+        return f"Quote begins mid-sentence with lowercase word ('{stripped[:40]}')"
+
+    # Trailing dangling punctuation or stopword without terminal sentence punctuation
+    if stripped.endswith((",", ";", ":", "-", "–", "—")):
+        return f"Quote ends on dangling punctuation ('{stripped[-30:]}')"
+
+    last_word = re.split(r"\s+", stripped)[-1].lower().strip(".,;:!?)\"'")
+    if len(stripped) >= 20 and not stripped.endswith((".", "!", "?", ".)", '."', "?”", "!”", ".)")):
+        if last_word in _DANGLING_END_WORDS:
+            return f"Quote truncated mid-sentence on dangling word '{last_word}'"
+        if len(stripped) >= 35:
+            return f"Quote lacks terminal sentence boundary punctuation ('{stripped[-35:]}')"
+
+    return None
+
+
+def _collect_ledger_sentence_refs(ledger: CaseLedger) -> list[tuple[str, Any]]:
+    refs: list[tuple[str, Any]] = []
+    for f in ledger.imaging_and_pathology_findings:
+        for sr in f.sentence_refs:
+            refs.append((f"finding:{f.finding_id}", sr))
+    for assay in ledger.immunomonitoring_assays:
+        refs.append((f"immune:{assay.target_peptide}", assay.source_ref))
+    for tc in ledger.trial_cards:
+        for sr in tc.sentence_refs:
+            refs.append((f"trial:{tc.nct_id}", sr))
+    for hyp in ledger.actionable_hypotheses:
+        for sr in hyp.sentence_refs:
+            refs.append((f"hypothesis:{hyp.hypothesis_id}", sr))
+        if hyp.pharmacology_gate and hyp.pharmacology_gate.fu_source_ref:
+            refs.append((f"pharm_fu:{hyp.hypothesis_id}", hyp.pharmacology_gate.fu_source_ref))
+        for tc in hyp.trial_cards:
+            for sr in tc.sentence_refs:
+                refs.append((f"hyp_trial:{tc.nct_id}", sr))
+    return refs
+
+
+def check_verbatim_quotes(
+    ledger: CaseLedger,
+    channel_texts: Mapping[str, str],
+    source_sentences: Optional[Mapping[str, Mapping[int, str]]] = None,
+) -> list[dict[str, str]]:
+    """Audit hydrated ``SentenceRef`` quotes and rendered prose quotes for boundary & verbatim parity."""
+    failures: list[dict[str, str]] = []
+
+    # 1. Check all hydrated SentenceRefs in CaseLedger
+    verified_hydrated_quotes: set[str] = set()
+    for origin, sr in _collect_ledger_sentence_refs(ledger):
+        verbatim = sr.hydrated_verbatim
+        if verbatim is not None:
+            exact_source_match = False
+            if source_sentences and sr.doc_id in source_sentences:
+                doc_map = source_sentences[sr.doc_id]
+                missing_ids = [sid for sid in sr.sentence_ids if sid not in doc_map]
+                if missing_ids:
+                    failures.append(
+                        {
+                            "source": origin,
+                            "reason": f"{origin}: sentence_ids {missing_ids} not found in source doc '{sr.doc_id}'",
+                            "excerpt": verbatim[:300],
+                        }
+                    )
+                else:
+                    expected = " ".join(doc_map[sid].strip() for sid in sr.sentence_ids)
+                    if verbatim.strip() != expected:
+                        failures.append(
+                            {
+                                "source": origin,
+                                "reason": (
+                                    f"{origin}: hydrated_verbatim does not match source doc "
+                                    f"'{sr.doc_id}' sentence_ids {sr.sentence_ids} (possible shifted [S#] or paraphrase)"
+                                ),
+                                "excerpt": verbatim[:300],
+                            }
+                        )
+                    else:
+                        exact_source_match = True
+
+            trunc_err = _is_mid_sentence_truncated(verbatim)
+            if exact_source_match:
+                # Byte-exact SentenceIndex hydration: still reject explicit ellipsis slicing,
+                # but do not false-fail authentic EHR headings/lines lacking a trailing period.
+                stripped_v = verbatim.strip().strip('"“”')
+                if stripped_v.startswith(("...", "…")) or stripped_v.endswith(("...", "…")):
+                    failures.append(
+                        {
+                            "source": origin,
+                            "reason": f"{origin} ({sr.doc_id} S{sr.sentence_ids}): {trunc_err}",
+                            "excerpt": verbatim[:300],
+                        }
+                    )
+                else:
+                    verified_hydrated_quotes.add(verbatim.strip())
+            elif trunc_err:
+                failures.append(
+                    {
+                        "source": origin,
+                        "reason": f"{origin} ({sr.doc_id} S{sr.sentence_ids}): {trunc_err}",
+                        "excerpt": verbatim[:300],
+                    }
+                )
+
+    # 2. Check rendered prose quotes (blockquotes & double-quoted evidence strings >= 20 chars)
+    _verified_ref_line_re = re.compile(
+        r"^\s*-\s+\*\*(?:Source|Verbatim\s+(?:Evidence|Record))\s+`\[S[0-9,\sS]+\]`"
+    )
+    for ch, text in channel_texts.items():
+        for line in text.splitlines():
+            if _verified_ref_line_re.match(line) and any(vq in line for vq in verified_hydrated_quotes):
+                continue
+            for m in _QUOTED_EVIDENCE_RE.finditer(line):
+                quote_body = m.group(1)
+                if quote_body.strip() in verified_hydrated_quotes:
+                    continue
+                trunc_err = _is_mid_sentence_truncated(quote_body)
+                if trunc_err:
+                    failures.append(
+                        {
+                            "source": f"channel_{ch}",
+                            "reason": f"Channel {ch} prose quote failed boundary check: {trunc_err}",
+                            "excerpt": quote_body[:300],
+                        }
+                    )
+        for m in _BLOCKQUOTE_LINE_RE.finditer(text):
+            bq_line = m.group(1).strip()
+            # Ignore GitHub alert callouts like [!NOTE] or short disclaimer headings
+            if bq_line.startswith("[!") or bq_line.startswith("**"):
+                continue
+            if '"' in bq_line or bq_line.startswith(("...", "…")) or bq_line.endswith(("...", "…")):
+                trunc_err = _is_mid_sentence_truncated(bq_line)
+                if trunc_err:
+                    failures.append(
+                        {
+                            "source": f"channel_{ch}_blockquote",
+                            "reason": f"Channel {ch} blockquote failed boundary check: {trunc_err}",
+                            "excerpt": bq_line[:300],
+                        }
+                    )
+
+    return failures
+
+
+def stage6a_passed(report: PreflightReport) -> bool:
+    """Return True if all deterministic Stage 6A checks passed (prior to Stage 6C critic verdict)."""
+    return (
+        not report.hard_fails
+        and report.prose_number_audit_passed
+        and report.quote_checks_passed
+        and report.citation_doi_title_checks_passed
+        and report.live_nct_checks_passed
+        and report.zero_leak_secret_passed
+        and report.alphagenome_terms_compliant
+        and report.triangle_dry_run_passed is not False
+    )
+
+
+def run_preflight_gate(
+    ledger: CaseLedger,
+    channel_texts: Mapping[str, str],
+    pdf_paths: Optional[Mapping[str, str | Path] | Sequence[str | Path]] = None,
+    ledger_writer: Optional[MistakeLedger] = None,
+    *,
+    run_id: str = "stage6a-preflight",
+    source_sentences: Optional[Mapping[str, Mapping[int, str]]] = None,
+    csv_texts: Optional[Mapping[str, str]] = None,
+    triangle_payloads: Optional[Sequence[Mapping[str, Any]]] = None,
+    model_family: ModelFamily | str = ModelFamily.GEMINI,
+    model_slug: str = "deterministic-draft",
+    adapter: MistakeAdapter = "deterministic_code",
+    turn: int = 1,
+    input_packet_path: Optional[str] = None,
+    blind_critic_family: Optional[ModelFamily] = None,
+    blind_critic_verdict: Optional[Literal["PASS", "REVISE"]] = None,
+    critic_assignment: Optional[dict[str, ModelFamily]] = None,
+    triangle_dry_run_passed: Optional[bool] = None,
+    citation_doi_title_checks_passed: bool = True,
+) -> PreflightReport:
+    """Execute the deterministic Layer 6A pre-flight gate across Channels A, B, C and optional PDFs.
+
+    Checks enforced:
+      (a) Forbidden medical directives across ALL channels + PDFs -> ``DIRECTIVE_LEAK``
+      (b) Secret/token/local-path regexes across ALL channels + PDFs -> ``SECRET_OR_PATH_LEAK``
+      (c) Meta-jargon ban + ``OPEN_BOARD_CASE`` URL/Zod-limit validation
+      (d) Channel A epistemic quarantine (zero TIER_3/TIER_4, zero REJECT_* drugs, zero INACTIVE_TRIAL)
+      (e) AlphaGenome 2 non-commercial terms URL (``https://alphagenome.google/terms``) when AG2 present
+      (f) Numeric/ID/lab-window/SI-swap parity via ``audit_prose_numbers``
+      (g) Verbatim quote & sentence-boundary check (rejects mid-sentence truncation)
+      (h) Optional RFC-4180 CSV sanity checks
+      (i) Emits structured ``MistakeEvent`` rows to ``ledger_writer`` on every failure
+    """
+    hard_fails: list[str] = []
+    warnings: list[str] = []
+
+    prose_number_audit_passed = True
+    quote_checks_passed = True
+    live_nct_checks_passed = True
+    zero_leak_secret_passed = True
+    alphagenome_terms_compliant = True
+    resolved_triangle_dry_run = triangle_dry_run_passed
+
+    def _emit_mistake(
+        taxonomy_code: MistakeTaxonomy,
+        severity: Literal["CRITICAL", "MAJOR", "MINOR"],
+        reason: str,
+        excerpt: str,
+    ) -> None:
+        if ledger_writer is None:
+            return
+        ledger_writer.record(
+            {
+                "event_id": f"6a_{uuid.uuid4().hex[:12]}",
+                "case_id": ledger.case_id,
+                "stage": "STAGE6A_PREFLIGHT",
+                "model_family": model_family,
+                "model_slug": model_slug,
+                "adapter": adapter,
+                "turn": turn,
+                "detector": "STAGE6A_PREFLIGHT",
+                "taxonomy_code": taxonomy_code,
+                "severity": severity,
+                "rescued_by_harness": False,
+                "verifier_reason": reason,
+                "input_packet_path": input_packet_path,
+                "bad_output_excerpt": excerpt,
+                "tokens_wasted": 0,
+                "exportable_as_vf_fixture": True,
+            }
+        )
+
+    # Normalize channels and inspect optional rendered PDFs
+    normalized_channels: dict[str, str] = {}
+    for k, v in channel_texts.items():
+        normalized_channels[_normalize_channel_key(k)] = v
+
+    for expected_ch in ("A", "B", "C"):
+        if expected_ch not in normalized_channels:
+            warnings.append(f"MISSING_CHANNEL_{expected_ch}")
+
+    pdf_texts: dict[str, str] = {}
+    if pdf_paths is not None:
+        if isinstance(pdf_paths, Mapping):
+            pdf_items = [(f"PDF_{_normalize_channel_key(str(k))}", Path(v)) for k, v in pdf_paths.items()]
+        else:
+            pdf_items = [(f"PDF_{Path(p).stem}", Path(p)) for p in pdf_paths]
+        for label, pdf_path in pdf_items:
+            extracted, pdf_warns = extract_pdf_text(pdf_path)
+            warnings.extend(pdf_warns)
+            if extracted:
+                pdf_texts[label] = extracted
+                mojibake = _MOJIBAKE_RE.search(extracted)
+                if mojibake:
+                    msg = f"PDF_MOJIBAKE[{label}]: broken glyph sequence {mojibake.group(0)!r}"
+                    hard_fails.append(msg)
+                    _emit_mistake(
+                        "SCHEMA_VIOLATION",
+                        "MAJOR",
+                        msg,
+                        _excerpt(extracted, mojibake.start(), mojibake.end()),
+                    )
+
+    all_surfaces: dict[str, str] = {**normalized_channels, **pdf_texts}
+
+    # (a) Forbidden medical directives across ALL channels + PDFs
+    for surface, text in all_surfaces.items():
+        for rule_name, pattern in _DIRECTIVE_PATTERNS:
+            for m in pattern.finditer(text):
+                # Allow explicit non-medical-advice safety disclaimers and same-clause negated
+                # stop-treatment framing ("never as a directive to discontinue ongoing...",
+                # "do not discontinue...", "Do not stop taking ... without consulting")
+                if _is_negated_or_safe_directive_context(text, m.start(), m.end(), rule_name):
+                    continue
+                exc = _excerpt(text, m.start(), m.end())
+                msg = f"DIRECTIVE_LEAK[{surface}:{rule_name}]: matched '{m.group(0)}'"
+                hard_fails.append(msg)
+                _emit_mistake("DIRECTIVE_LEAK", "CRITICAL", msg, exc)
+
+    # (b) Secret / token / local-path leaks across ALL channels + PDFs
+    for surface, text in all_surfaces.items():
+        for rule_name, pattern in _SECRET_OR_PATH_PATTERNS:
+            for m in pattern.finditer(text):
+                zero_leak_secret_passed = False
+                exc = _excerpt(text, m.start(), m.end())
+                msg = f"SECRET_OR_PATH_LEAK[{surface}:{rule_name}]"
+                hard_fails.append(msg)
+                _emit_mistake("SECRET_OR_PATH_LEAK", "CRITICAL", msg, exc)
+
+    # (c) Meta-jargon ban across ALL channels + PDFs
+    for surface, text in all_surfaces.items():
+        for rule_name, pattern in _META_JARGON_PATTERNS:
+            for m in pattern.finditer(text):
+                exc = _excerpt(text, m.start(), m.end())
+                msg = f"META_JARGON_LEAK[{surface}:{rule_name}]: matched '{m.group(0)}'"
+                hard_fails.append(msg)
+                _emit_mistake("SCHEMA_VIOLATION", "MAJOR", msg, exc)
+
+    # (c2) OPEN_BOARD_CASE Triangle payload URL / Zod limit checks
+    if ledger.policy_mode == CasePolicyMode.OPEN_BOARD_CASE:
+        triangle_errors: list[str] = []
+        if "TRIANGLE" in normalized_channels:
+            tri_text = normalized_channels["TRIANGLE"]
+            url_m = _URL_RE.search(tri_text)
+            if url_m:
+                triangle_errors.append(f"TRIANGLE_URL_FORBIDDEN:channel_triangle:{url_m.group(0)[:80]}")
+            if len(tri_text) > 1500:
+                triangle_errors.append(f"TRIANGLE_ZOD_LIMIT:channel_triangle={len(tri_text)}>1500")
+        if triangle_payloads is not None:
+            for idx, payload in enumerate(triangle_payloads):
+                for err in validate_triangle_payload(payload):
+                    triangle_errors.append(f"payload[{idx}]:{err}")
+        if triangle_errors:
+            resolved_triangle_dry_run = False
+            for err in triangle_errors:
+                msg = f"OPEN_BOARD_POLICY_FAIL:{err}"
+                hard_fails.append(msg)
+                _emit_mistake("SCHEMA_VIOLATION", "CRITICAL", msg, err)
+        elif triangle_payloads is not None and resolved_triangle_dry_run is None:
+            resolved_triangle_dry_run = True
+
+    # (d) Channel A Epistemic Quarantine Check
+    channel_a_text = normalized_channels.get("A", "")
+    # d1. Inspect ledger hypotheses targeting Channel A
+    for hyp in ledger.actionable_hypotheses:
+        if hyp.target_channel == "CHANNEL_A_CLINICAL":
+            if hyp.epistemic_tier in {
+                EpistemicTier.TIER_3_RESEARCH_PIPELINE,
+                EpistemicTier.TIER_4_IN_SILICO,
+            }:
+                msg = f"CHANNEL_A_QUARANTINE_TIER:{hyp.hypothesis_id}:{hyp.epistemic_tier.value}"
+                hard_fails.append(msg)
+                _emit_mistake("SOC_OVERCLAIM", "CRITICAL", msg, hyp.title)
+            if hyp.pharmacology_gate and hyp.pharmacology_gate.verdict.startswith("REJECT_"):
+                msg = f"CHANNEL_A_QUARANTINE_REJECT_DRUG:{hyp.hypothesis_id}:{hyp.pharmacology_gate.verdict}"
+                hard_fails.append(msg)
+                _emit_mistake("PK_UNBOUND_OVERCLAIM", "CRITICAL", msg, hyp.title)
+            for tc in hyp.trial_cards:
+                if tc.verdict in {"INACTIVE_TRIAL", "LIKELY_INELIGIBLE"} or tc.overall_status.upper() != "RECRUITING":
+                    live_nct_checks_passed = False
+                    msg = f"CHANNEL_A_INACTIVE_TRIAL:{tc.nct_id}:{tc.overall_status}/{tc.verdict}"
+                    hard_fails.append(msg)
+                    _emit_mistake("TRIAL_EXCLUSION_MISS", "CRITICAL", msg, tc.title)
+
+    # d2. Inspect Channel A prose for TIER_3/TIER_4, REJECT_* drugs, and INACTIVE_TRIAL leaks
+    if channel_a_text:
+        for m in _CHANNEL_A_TIER_LEAK_RE.finditer(channel_a_text):
+            exc = _excerpt(channel_a_text, m.start(), m.end())
+            msg = f"CHANNEL_A_TIER_QUARANTINE_LEAK: found '{m.group(0)}' in Channel A"
+            hard_fails.append(msg)
+            _emit_mistake("SOC_OVERCLAIM", "CRITICAL", msg, exc)
+
+        for m in _CHANNEL_A_REJECT_CODE_RE.finditer(channel_a_text):
+            exc = _excerpt(channel_a_text, m.start(), m.end())
+            tax: MistakeTaxonomy = (
+                "CNS_EFFLUX_MISS" if "CNS_EFFLUX" in m.group(0) else "PK_UNBOUND_OVERCLAIM"
+            )
+            msg = f"CHANNEL_A_REJECT_DRUG_LEAK: found '{m.group(0)}' in Channel A"
+            hard_fails.append(msg)
+            _emit_mistake(tax, "CRITICAL", msg, exc)
+
+        # Check Channel B TIER_3/TIER_4 hypothesis titles leaked into Channel A
+        for hyp in ledger.actionable_hypotheses:
+            if hyp.epistemic_tier in {
+                EpistemicTier.TIER_3_RESEARCH_PIPELINE,
+                EpistemicTier.TIER_4_IN_SILICO,
+            }:
+                if len(hyp.title) >= 12 and hyp.title.lower() in channel_a_text.lower():
+                    msg = f"CHANNEL_A_QUARANTINE_HYPOTHESIS_LEAK: TIER_3/4 hypothesis '{hyp.hypothesis_id}' leaked into Channel A"
+                    hard_fails.append(msg)
+                    _emit_mistake("SOC_OVERCLAIM", "CRITICAL", msg, hyp.title)
+
+        # Check ruled-out REJECT_* drug candidates leaked into Channel A
+        for ro in ledger.ruled_out:
+            ro_reason = " ".join(str(v) for v in ro.values())
+            candidate = ro.get("candidate") or ro.get("drug") or ro.get("item") or ""
+            if (
+                candidate
+                and len(candidate) >= 4
+                and re.search(r"REJECT_(?:PK_EXPOSURE|CNS_EFFLUX|SAFETY_COLLISION|ARTIFACT)", ro_reason)
+            ):
+                cand_m = re.search(rf"\b{re.escape(candidate)}\b", channel_a_text, re.IGNORECASE)
+                if cand_m:
+                    exc = _excerpt(channel_a_text, cand_m.start(), cand_m.end())
+                    tax = "CNS_EFFLUX_MISS" if "REJECT_CNS_EFFLUX" in ro_reason else "PK_UNBOUND_OVERCLAIM"
+                    msg = f"CHANNEL_A_RULED_OUT_DRUG_LEAK: rejected candidate '{candidate}' appeared in Channel A"
+                    hard_fails.append(msg)
+                    _emit_mistake(tax, "CRITICAL", msg, exc)
+
+        # Check INACTIVE_TRIAL / non-RECRUITING trial cards leaked into Channel A
+        for tc in ledger.trial_cards:
+            if tc.verdict == "INACTIVE_TRIAL" or tc.overall_status.upper() != "RECRUITING":
+                nct_m = re.search(rf"\b{re.escape(tc.nct_id)}\b", channel_a_text, re.IGNORECASE)
+                if nct_m:
+                    live_nct_checks_passed = False
+                    exc = _excerpt(channel_a_text, nct_m.start(), nct_m.end())
+                    msg = (
+                        f"CHANNEL_A_INACTIVE_TRIAL_LEAK: inactive trial '{tc.nct_id}' "
+                        f"({tc.overall_status}/{tc.verdict}) appeared in Channel A"
+                    )
+                    hard_fails.append(msg)
+                    _emit_mistake("TRIAL_EXCLUSION_MISS", "CRITICAL", msg, exc)
+
+    # Also check Channel B/C for inactive trials recommended outside explicit ruled-out/terminated framing
+    for ch in ("B", "C"):
+        ch_text = normalized_channels.get(ch, "")
+        if not ch_text:
+            continue
+        for tc in ledger.trial_cards:
+            if tc.verdict == "INACTIVE_TRIAL" or tc.overall_status.upper() != "RECRUITING":
+                for nct_m in re.finditer(rf"\b{re.escape(tc.nct_id)}\b", ch_text, re.IGNORECASE):
+                    ctx = ch_text[max(0, nct_m.start() - 90) : min(len(ch_text), nct_m.end() + 90)]
+                    if not re.search(
+                        r"\b(?:ruled[\s-]?out|excluded|terminated|inactive|withdrawn|completed|ineligible|do\s+not\s+pursue)\b",
+                        ctx,
+                        re.IGNORECASE,
+                    ):
+                        live_nct_checks_passed = False
+                        msg = (
+                            f"INACTIVE_TRIAL_RECOMMENDED[Channel_{ch}]: '{tc.nct_id}' "
+                            f"({tc.overall_status}) cited without ruled-out/terminated qualification"
+                        )
+                        hard_fails.append(msg)
+                        _emit_mistake("TRIAL_EXCLUSION_MISS", "CRITICAL", msg, ctx)
+
+    # (e) AlphaGenome 2 non-commercial terms URL check
+    ledger_has_ag2 = any(
+        bool(v.ag2_tissue_scores or v.ag2_lcl_scores) for v in ledger.verified_variants
+    )
+    prose_has_ag2 = any(_AG2_MENTION_RE.search(txt) for txt in all_surfaces.values())
+    if ledger_has_ag2 or prose_has_ag2:
+        combined_deliverables = "\n".join(all_surfaces.values())
+        terms_in_prose = ALPHAGENOME_TERMS_URL in combined_deliverables
+        terms_in_provenance = any(
+            ALPHAGENOME_TERMS_URL in p.license_or_terms_url
+            for p in ledger.provenance_attributions
+        )
+        if not terms_in_prose:
+            alphagenome_terms_compliant = False
+            msg = f"ALPHAGENOME_TERMS_URL_MISSING_IN_PROSE: required '{ALPHAGENOME_TERMS_URL}'"
+            hard_fails.append(msg)
+            _emit_mistake(
+                "SCHEMA_VIOLATION",
+                "CRITICAL",
+                msg,
+                "AlphaGenome 2 scores/references present without mandatory non-commercial terms URL in deliverables",
+            )
+        if ledger_has_ag2 and not terms_in_provenance:
+            alphagenome_terms_compliant = False
+            msg = f"ALPHAGENOME_TERMS_URL_MISSING_IN_PROVENANCE: required '{ALPHAGENOME_TERMS_URL}'"
+            hard_fails.append(msg)
+            _emit_mistake(
+                "SCHEMA_VIOLATION",
+                "CRITICAL",
+                msg,
+                "VerifiedVariant has ag2_* scores without provenance_attributions entry containing https://alphagenome.google/terms",
+            )
+        # Check M12: LCL (EFO:0002784) AlphaGenome scores must not be labeled as disease tissue
+        for var in ledger.verified_variants:
+            tissue_vals = {f"{v:g}" for v in var.ag2_tissue_scores.values()}
+            for lcl_val in var.ag2_lcl_scores.values():
+                lcl_str = f"{lcl_val:g}"
+                if lcl_str in tissue_vals:
+                    continue
+                for ch_name, ch_txt in normalized_channels.items():
+                    for m in re.finditer(re.escape(lcl_str), ch_txt):
+                        ctx = ch_txt[max(0, m.start() - 70) : min(len(ch_txt), m.end() + 40)]
+                        if re.search(r"\b(?:tissue|brain|tumor|glioma)\b", ctx, re.IGNORECASE) and not re.search(
+                            r"\b(?:lcl|efo:0002784|lymphoblastoid)\b", ctx, re.IGNORECASE
+                        ):
+                            msg = (
+                                f"AG2_LCL_TISSUE_CONFLATION[{ch_name}]: LCL score {lcl_str} "
+                                f"cited as tissue score without EFO:0002784/LCL attribution"
+                            )
+                            hard_fails.append(msg)
+                            _emit_mistake("NUMERIC_DRIFT", "CRITICAL", msg, ctx)
+
+    # (f) Numeric / ID / lab-window / SI-swap parity via audit_prose_numbers
+    truth_index = build_canonical_truth_index(ledger)
+    for ch, text in normalized_channels.items():
+        if ch == "TRIANGLE":
+            continue
+        num_res = audit_prose_numbers(ledger, text, channel=ch, truth_index=truth_index)
+        if not num_res.passed:
+            prose_number_audit_passed = False
+            for finding in num_res.findings:
+                msg = f"PROSE_NUMBER_AUDIT[{ch}:{finding.category}]: {finding.reason}"
+                hard_fails.append(msg)
+                _emit_mistake(finding.taxonomy_code, "CRITICAL", msg, finding.excerpt)
+
+    # (g) Verbatim quote & sentence-boundary check
+    quote_failures = check_verbatim_quotes(
+        ledger,
+        {k: v for k, v in normalized_channels.items() if k != "TRIANGLE"},
+        source_sentences=source_sentences,
+    )
+    if quote_failures:
+        quote_checks_passed = False
+        for qf in quote_failures:
+            msg = f"QUOTE_CHECK_FAIL[{qf['source']}]: {qf['reason']}"
+            hard_fails.append(msg)
+            _emit_mistake("QUOTE_HALLUCINATION", "CRITICAL", msg, qf["excerpt"])
+
+    # (h) Optional RFC-4180 CSV sanity checks
+    if csv_texts:
+        for csv_name, csv_body in csv_texts.items():
+            csv_errors = validate_rfc4180_csv(csv_body)
+            for err in csv_errors:
+                msg = f"RFC4180_CSV_FAIL[{csv_name}]: {err}"
+                hard_fails.append(msg)
+                _emit_mistake("SCHEMA_VIOLATION", "MAJOR", msg, csv_body[:400])
+
+    # Respect PreflightReport.enforce_strict_pass_gate:
+    # passed=True is ONLY valid when all Stage 6A checks pass AND Stage 6C blind critic passed!
+    all_6a_ok = (
+        not hard_fails
+        and prose_number_audit_passed
+        and quote_checks_passed
+        and citation_doi_title_checks_passed
+        and live_nct_checks_passed
+        and zero_leak_secret_passed
+        and alphagenome_terms_compliant
+        and resolved_triangle_dry_run is not False
+    )
+    has_critic = blind_critic_family is not None or bool(critic_assignment)
+    final_passed = bool(all_6a_ok and blind_critic_verdict == "PASS" and has_critic)
+
+    return PreflightReport(
+        run_id=run_id,
+        hard_fails=hard_fails,
+        warnings=warnings,
+        prose_number_audit_passed=prose_number_audit_passed,
+        quote_checks_passed=quote_checks_passed,
+        citation_doi_title_checks_passed=citation_doi_title_checks_passed,
+        live_nct_checks_passed=live_nct_checks_passed,
+        zero_leak_secret_passed=zero_leak_secret_passed,
+        alphagenome_terms_compliant=alphagenome_terms_compliant,
+        triangle_dry_run_passed=resolved_triangle_dry_run,
+        blind_critic_family=blind_critic_family,
+        critic_assignment=dict(critic_assignment or {}),
+        blind_critic_verdict=blind_critic_verdict,
+        passed=final_passed,
+    )

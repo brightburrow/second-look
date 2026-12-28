@@ -1,0 +1,425 @@
+"""Minimal JSON-patch surgical repair engine with turn-1 MistakeLedger attribution."""
+
+from __future__ import annotations
+
+import copy
+import json
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence
+import uuid
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from patient_harness.models.base import extract_json_from_text
+from patient_harness.models.router import DEFAULT_MAX_PACKET_BYTES, ModelRouter
+from patient_harness.schemas.contracts import (
+    MistakeAdapter,
+    MistakeDetector,
+    MistakeEvent,
+    MistakeTaxonomy,
+    ModelFamily,
+)
+from patient_harness.verifiers.mistake_ledger import MistakeLedger
+
+
+class PatchApplicationError(ValueError):
+    """Raised when a surgical JSON patch targets a disallowed or invalid path."""
+
+
+class JsonPatchOp(BaseModel):
+    """Minimal RFC-6902-inspired field patch operation (`replace`, `add`, `remove`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["replace", "add", "remove"]
+    path: str = Field(min_length=1)
+    value: Optional[Any] = None
+
+
+class PatchDiagnostic(BaseModel):
+    """Single targeted failure diagnostic emitted by Stage 5A/6A/6C verifiers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    field_path: str = Field(min_length=1)
+    taxonomy_code: MistakeTaxonomy
+    severity: Literal["CRITICAL", "MAJOR", "MINOR"] = "MAJOR"
+    reason: str = Field(min_length=1)
+    excerpt: str = ""
+
+
+class PatchRepairResult(BaseModel):
+    """Outcome of surgical JSON-patch repair loop with native-vs-rescued `MistakeEvent`s."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    success: bool
+    rescued_by_harness: bool
+    attempts_used: int = Field(ge=0)
+    final_payload: dict[str, Any]
+    patches_applied: list[JsonPatchOp] = Field(default_factory=list)
+    remaining_diagnostics: list[PatchDiagnostic] = Field(default_factory=list)
+    recorded_events: list[MistakeEvent] = Field(default_factory=list)
+    escalate_human: bool = False
+
+
+def _parse_path_tokens(path: str) -> list[str]:
+    raw = path.strip()
+    if not raw:
+        raise PatchApplicationError("Empty JSON patch path")
+    if raw.startswith("/"):
+        return [
+            tok.replace("~1", "/").replace("~0", "~")
+            for tok in raw.lstrip("/").split("/")
+            if tok != ""
+        ]
+    return [tok for tok in raw.split(".") if tok != ""]
+
+
+def _normalize_pointer(path: str) -> str:
+    tokens = _parse_path_tokens(path)
+    return "/" + "/".join(t.replace("~", "~0").replace("/", "~1") for t in tokens)
+
+
+def _get_at_path(obj: Any, path: str) -> Any:
+    tokens = _parse_path_tokens(path)
+    cur = obj
+    for tok in tokens:
+        if isinstance(cur, dict) and tok in cur:
+            cur = cur[tok]
+        elif isinstance(cur, list) and tok.isdigit() and int(tok) < len(cur):
+            cur = cur[int(tok)]
+        else:
+            return None
+    return cur
+
+
+def apply_json_patches(
+    target_obj: Mapping[str, Any],
+    patches: Sequence[JsonPatchOp | Mapping[str, Any]],
+    *,
+    allowed_paths: Optional[Sequence[str]] = None,
+) -> dict[str, Any]:
+    """Apply minimal JSON-patch operations to a deep copy of `target_obj`.
+
+    If `allowed_paths` is supplied, every patch path MUST match or descend from an allowed failing
+    field path (preventing models from silently rewriting unrelated verified fields).
+    """
+    working: dict[str, Any] = copy.deepcopy(dict(target_obj))
+    norm_allowed: Optional[set[str]] = (
+        {_normalize_pointer(p) for p in allowed_paths} if allowed_paths is not None else None
+    )
+
+    for raw_patch in patches:
+        patch = (
+            raw_patch
+            if isinstance(raw_patch, JsonPatchOp)
+            else JsonPatchOp.model_validate(raw_patch)
+        )
+        norm_path = _normalize_pointer(patch.path)
+        if norm_allowed is not None:
+            permitted = any(
+                norm_path == allowed or norm_path.startswith(allowed + "/")
+                for allowed in norm_allowed
+            )
+            if not permitted:
+                raise PatchApplicationError(
+                    f"Surgical patch path {patch.path!r} is outside failing allowed_paths {sorted(norm_allowed)}"
+                )
+
+        tokens = _parse_path_tokens(patch.path)
+        if not tokens:
+            raise PatchApplicationError(f"Cannot patch root path {patch.path!r}")
+
+        parent: Any = working
+        for tok in tokens[:-1]:
+            if isinstance(parent, dict):
+                if tok not in parent:
+                    if patch.op == "add":
+                        parent[tok] = {}
+                    else:
+                        raise PatchApplicationError(f"Path segment {tok!r} not found in {patch.path!r}")
+                parent = parent[tok]
+            elif isinstance(parent, list):
+                if not tok.isdigit():
+                    raise PatchApplicationError(f"List index must be integer, got {tok!r} in {patch.path!r}")
+                idx = int(tok)
+                if not (0 <= idx < len(parent)):
+                    raise PatchApplicationError(f"List index {idx} out of range in {patch.path!r}")
+                parent = parent[idx]
+            else:
+                raise PatchApplicationError(f"Cannot traverse into scalar at {tok!r} for {patch.path!r}")
+
+        leaf = tokens[-1]
+        if isinstance(parent, dict):
+            if patch.op == "replace":
+                if leaf not in parent:
+                    raise PatchApplicationError(f"Cannot replace missing key {leaf!r} at {patch.path!r}")
+                parent[leaf] = copy.deepcopy(patch.value)
+            elif patch.op == "add":
+                parent[leaf] = copy.deepcopy(patch.value)
+            elif patch.op == "remove":
+                if leaf not in parent:
+                    raise PatchApplicationError(f"Cannot remove missing key {leaf!r} at {patch.path!r}")
+                del parent[leaf]
+        elif isinstance(parent, list):
+            if patch.op == "add" and leaf == "-":
+                parent.append(copy.deepcopy(patch.value))
+            else:
+                if not leaf.isdigit():
+                    raise PatchApplicationError(f"List leaf index must be integer or '-', got {leaf!r}")
+                idx = int(leaf)
+                if patch.op == "replace":
+                    if not (0 <= idx < len(parent)):
+                        raise PatchApplicationError(f"List replace index {idx} out of range")
+                    parent[idx] = copy.deepcopy(patch.value)
+                elif patch.op == "add":
+                    if not (0 <= idx <= len(parent)):
+                        raise PatchApplicationError(f"List add index {idx} out of range")
+                    parent.insert(idx, copy.deepcopy(patch.value))
+                elif patch.op == "remove":
+                    if not (0 <= idx < len(parent)):
+                        raise PatchApplicationError(f"List remove index {idx} out of range")
+                    parent.pop(idx)
+        else:
+            raise PatchApplicationError(f"Target parent for {patch.path!r} is not a container")
+
+    return working
+
+
+def _compact_value_for_repair(value: Any, *, max_chars: int = 3500) -> Any:
+    """Summarize oversized list/dict slices cleanly so surgical repair prompts stay within 20 KB."""
+    ser = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    if len(ser) <= max_chars:
+        return value
+    if isinstance(value, list):
+        compact_items: list[Any] = []
+        for idx, item in enumerate(value):
+            if isinstance(item, Mapping):
+                picked = {
+                    k: item[k]
+                    for k in ("hypothesis_id", "finding_id", "lane", "title", "target_channel", "epistemic_tier", "disposition", "overlaps_proposal_id")
+                    if k in item
+                }
+                picked["_index"] = idx
+                compact_items.append(picked)
+            else:
+                compact_items.append(str(item)[:180])
+        c_ser = json.dumps(compact_items, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        if len(c_ser) <= max_chars:
+            return compact_items
+        return compact_items[: max(1, len(compact_items) // 2)]
+    return ser[: max_chars - 16] + "...[truncated]"
+
+
+def build_surgical_repair_prompt(
+    target_obj: Mapping[str, Any],
+    diagnostics: Sequence[PatchDiagnostic],
+    *,
+    max_bytes: int = DEFAULT_MAX_PACKET_BYTES,
+) -> str:
+    """Build a minimal surgical JSON-patch prompt containing ONLY failing fields and verifier diagnostics."""
+    seen_paths: set[str] = set()
+    failing_slice: list[dict[str, Any]] = []
+    for diag in diagnostics:
+        norm_p = _normalize_pointer(diag.field_path)
+        entry: dict[str, Any] = {
+            "field_path": norm_p,
+            "taxonomy_code": diag.taxonomy_code,
+            "reason": diag.reason,
+        }
+        if norm_p not in seen_paths:
+            seen_paths.add(norm_p)
+            entry["current_value"] = _compact_value_for_repair(_get_at_path(target_obj, diag.field_path))
+        failing_slice.append(entry)
+    payload = {
+        "instruction": (
+            "Return ONLY a JSON object {\"patches\": [{\"op\": \"replace|add|remove\", \"path\": \"/...\", \"value\": ...}]} "
+            "fixing ONLY the listed failing field_paths. Do not modify any other fields."
+        ),
+        "failing_fields": failing_slice,
+    }
+    text = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    if len(text.encode("utf-8")) > max_bytes:
+        # Progressively compact oversized current_value previews so multi-diagnostic patches never exceed max_bytes.
+        for cap in (1500, 600, 200):
+            for item in failing_slice:
+                if "current_value" in item:
+                    item["current_value"] = _compact_value_for_repair(item["current_value"], max_chars=cap)
+            text = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            if len(text.encode("utf-8")) <= max_bytes:
+                break
+    if len(text.encode("utf-8")) > max_bytes:
+        raise ValueError(
+            f"Surgical repair prompt ({len(text.encode('utf-8'))} B) exceeds cap ({max_bytes} B)"
+        )
+    return text
+
+
+class SurgicalPatchEngine:
+    """Bounded surgical JSON-patch repair orchestrator integrated with `MistakeLedger`."""
+
+    def __init__(
+        self,
+        *,
+        mistake_ledger: Optional[MistakeLedger] = None,
+        max_attempts: int = 3,
+    ) -> None:
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be >= 1")
+        self.mistake_ledger = mistake_ledger
+        self.max_attempts = int(max_attempts)
+
+    def repair_payload(
+        self,
+        *,
+        case_id: str,
+        stage: str,
+        detector: MistakeDetector,
+        initial_payload: Mapping[str, Any],
+        validator_fn: Callable[[dict[str, Any]], Sequence[PatchDiagnostic]],
+        patch_provider: Optional[
+            Callable[[dict[str, Any], Sequence[PatchDiagnostic], int], Sequence[JsonPatchOp | Mapping[str, Any]]]
+        ] = None,
+        router: Optional[ModelRouter] = None,
+        role_name: str = "stage4_gemini",
+        model_family: ModelFamily | str = ModelFamily.GEMINI,
+        model_slug: str = "gemini-4-neon-xhigh",
+        adapter: MistakeAdapter = "agy_cli",
+        input_packet_path: Optional[str] = None,
+        enforce_allowed_paths: bool = True,
+        timeout_s: float = 300.0,
+    ) -> PatchRepairResult:
+        """Run surgical JSON-patch repair up to `max_attempts` while logging turn-1 MistakeEvents."""
+        current = copy.deepcopy(dict(initial_payload))
+        turn1_diagnostics = list(validator_fn(current))
+        if not turn1_diagnostics:
+            return PatchRepairResult(
+                success=True,
+                rescued_by_harness=False,
+                attempts_used=0,
+                final_payload=current,
+            )
+
+        if patch_provider is None and router is None:
+            raise ValueError("Either patch_provider or router must be supplied to repair_payload")
+
+        applied_all: list[JsonPatchOp] = []
+        repeat_events_raw: list[dict[str, Any]] = []
+        tokens_spent = 0
+        current_diags = turn1_diagnostics
+        attempts_used = 0
+        fam_str = model_family.value if isinstance(model_family, ModelFamily) else str(model_family)
+
+        for attempt in range(1, self.max_attempts + 1):
+            attempts_used = attempt
+            allowed = [d.field_path for d in current_diags] if enforce_allowed_paths else None
+
+            if patch_provider is not None:
+                raw_patches = list(patch_provider(current, current_diags, attempt))
+            else:
+                assert router is not None
+                prompt = build_surgical_repair_prompt(current, current_diags)
+                resp = router.invoke_role(role_name, prompt, timeout_s=timeout_s)
+                tokens_spent += resp.usage.total_tokens
+                parsed = resp.structured_output or extract_json_from_text(resp.text) or {}
+                raw_patches = parsed.get("patches", []) if isinstance(parsed, Mapping) else []
+
+            try:
+                parsed_ops = [
+                    p if isinstance(p, JsonPatchOp) else JsonPatchOp.model_validate(p)
+                    for p in raw_patches
+                ]
+                current = apply_json_patches(current, parsed_ops, allowed_paths=allowed)
+                applied_all.extend(parsed_ops)
+            except Exception as exc:
+                repeat_events_raw.append(
+                    {
+                        "event_id": f"sp_{uuid.uuid4().hex[:12]}",
+                        "case_id": case_id,
+                        "stage": stage,
+                        "model_family": fam_str,
+                        "model_slug": model_slug,
+                        "adapter": adapter,
+                        "turn": attempt + 1,
+                        "detector": detector,
+                        "taxonomy_code": "SCHEMA_VIOLATION",
+                        "severity": "MAJOR",
+                        "rescued_by_harness": False,
+                        "verifier_reason": f"Surgical patch attempt {attempt} failed to apply: {exc}",
+                        "input_packet_path": input_packet_path,
+                        "bad_output_excerpt": str(raw_patches)[:1000],
+                        "tokens_wasted": tokens_spent,
+                    }
+                )
+                continue
+
+            current_diags = list(validator_fn(current))
+            if not current_diags:
+                break
+
+            # Log repeat failure on turn >= 2
+            for diag in current_diags:
+                repeat_events_raw.append(
+                    {
+                        "event_id": f"sp_{uuid.uuid4().hex[:12]}",
+                        "case_id": case_id,
+                        "stage": stage,
+                        "model_family": fam_str,
+                        "model_slug": model_slug,
+                        "adapter": adapter,
+                        "turn": attempt + 1,
+                        "detector": detector,
+                        "taxonomy_code": diag.taxonomy_code,
+                        "severity": diag.severity,
+                        "rescued_by_harness": False,
+                        "verifier_reason": f"Post-patch attempt {attempt}: {diag.reason}",
+                        "input_packet_path": input_packet_path,
+                        "bad_output_excerpt": (diag.excerpt or str(_get_at_path(current, diag.field_path)))[:1000],
+                        "tokens_wasted": tokens_spent,
+                    }
+                )
+
+        rescued = len(current_diags) == 0
+
+        # Record turn-1 native MistakeEvent(s) with accurate rescued_by_harness=True/False
+        recorded_events: list[MistakeEvent] = []
+        for diag in turn1_diagnostics:
+            ev_dict: dict[str, Any] = {
+                "event_id": f"t1_{uuid.uuid4().hex[:12]}",
+                "case_id": case_id,
+                "stage": stage,
+                "model_family": fam_str,
+                "model_slug": model_slug,
+                "adapter": adapter,
+                "turn": 1,
+                "detector": detector,
+                "taxonomy_code": diag.taxonomy_code,
+                "severity": diag.severity,
+                "rescued_by_harness": rescued,
+                "verifier_reason": diag.reason,
+                "input_packet_path": input_packet_path,
+                "bad_output_excerpt": (diag.excerpt or str(_get_at_path(initial_payload, diag.field_path)))[:1000],
+                "tokens_wasted": tokens_spent,
+            }
+            if self.mistake_ledger is not None:
+                recorded_events.append(self.mistake_ledger.record(ev_dict))
+            else:
+                recorded_events.append(MistakeEvent.model_validate(ev_dict))
+
+        for rep in repeat_events_raw:
+            rep["rescued_by_harness"] = rescued
+            if self.mistake_ledger is not None:
+                recorded_events.append(self.mistake_ledger.record(rep))
+            else:
+                recorded_events.append(MistakeEvent.model_validate(rep))
+
+        return PatchRepairResult(
+            success=rescued,
+            rescued_by_harness=rescued,
+            attempts_used=attempts_used,
+            final_payload=current,
+            patches_applied=applied_all,
+            remaining_diagnostics=current_diags,
+            recorded_events=recorded_events,
+            escalate_human=not rescued,
+        )

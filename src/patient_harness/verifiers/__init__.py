@@ -1,0 +1,71 @@
+"""Deterministic verification gates, MistakeLedger, prose parity auditor, and telemetry."""
+
+from patient_harness.verifiers.audit_prose_numbers import (
+    CanonicalTruthIndex,
+    ProseNumericAuditResult,
+    ProseNumericFinding,
+    audit_channels_prose_numbers,
+    audit_prose_numbers,
+    build_canonical_truth_index,
+    expand_allowed_decimals,
+    round_half_up,
+)
+from patient_harness.verifiers.mistake_ledger import (
+    MistakeLedger,
+    export_vf_fixture,
+    export_vf_fixture_by_id,
+    load_mistakes,
+    redact_secrets_and_paths,
+    render_model_taxonomy_heatmap,
+    sanitize_excerpt,
+    sanitize_mistake_event,
+    summarize_by_model,
+)
+from patient_harness.verifiers.preflight_gate import (
+    ALPHAGENOME_TERMS_URL,
+    check_verbatim_quotes,
+    extract_pdf_text,
+    run_preflight_gate,
+    stage6a_passed,
+    validate_rfc4180_csv,
+    validate_triangle_payload,
+)
+from patient_harness.verifiers.telemetry import (
+    LEAK_TAXONOMIES,
+    NUMERIC_OR_QUOTE_TAXONOMIES,
+    SEMANTIC_OR_INJECTION_TAXONOMIES,
+    compute_attribution_metrics,
+    render_attribution_markdown,
+)
+
+__all__ = [
+    "ALPHAGENOME_TERMS_URL",
+    "CanonicalTruthIndex",
+    "LEAK_TAXONOMIES",
+    "MistakeLedger",
+    "NUMERIC_OR_QUOTE_TAXONOMIES",
+    "ProseNumericAuditResult",
+    "ProseNumericFinding",
+    "SEMANTIC_OR_INJECTION_TAXONOMIES",
+    "audit_channels_prose_numbers",
+    "audit_prose_numbers",
+    "build_canonical_truth_index",
+    "check_verbatim_quotes",
+    "compute_attribution_metrics",
+    "expand_allowed_decimals",
+    "export_vf_fixture",
+    "export_vf_fixture_by_id",
+    "extract_pdf_text",
+    "load_mistakes",
+    "redact_secrets_and_paths",
+    "render_attribution_markdown",
+    "render_model_taxonomy_heatmap",
+    "round_half_up",
+    "run_preflight_gate",
+    "sanitize_excerpt",
+    "sanitize_mistake_event",
+    "stage6a_passed",
+    "summarize_by_model",
+    "validate_rfc4180_csv",
+    "validate_triangle_payload",
+]

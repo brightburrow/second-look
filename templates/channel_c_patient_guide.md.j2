@@ -1,0 +1,49 @@
+# Patient & Caregiver Discussion Guide — {{ ledger.case_id }}
+
+> **Informational Guide Only — Not Medical Advice:** Do not stop taking or change your medication without consulting your oncology care team. Every point below is intended solely to help you prepare structured questions for your physicians.
+
+## Your Question
+
+> {{ ledger.patient_question }}
+{% if ledger.patient_safety_profile.acute_red_flags %}
+
+---
+
+## Important Notice for Prompt Care-Team Contact
+
+Some findings in your records may warrant prompt review with your oncology care team:
+{% for flag in ledger.patient_safety_profile.acute_red_flags %}
+- {{ flag }}
+{% endfor %}
+Please contact your care team promptly to review these items.
+{% endif %}
+
+---
+
+## Summary of Reviewed Records
+
+- **Documents Reviewed:** {{ ledger.coverage_manifest.docs_extracted }} of {{ ledger.coverage_manifest.docs_total }} clinical documents included in this review.
+{% if active_medications %}
+- **Current Therapies Noted:** {% for med in active_medications %}{{ med.canonical_name }} ({{ med.dose_and_schedule }}){% if not loop.last %}; {% endif %}{% endfor %}.
+{% endif %}
+{% if channel_a_takeaways %}
+- **Key Points for Discussion with Your Care Team:**
+{% for item in channel_a_takeaways %}
+  - {{ item }}
+{% endfor %}
+{% endif %}
+
+---
+
+## Prioritized Questions for Your Next Oncology Appointment
+
+{% for question in care_team_questions %}
+{{ loop.index }}. {{ question }}
+{% endfor %}
+
+---
+
+## Next Steps & Preparation
+
+- Bring this question list along with any outside laboratory results or imaging reports to your next appointment.
+- Ask your care team which findings reflect standard monitoring versus longer-term contingency research options kept for future reference.

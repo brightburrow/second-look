@@ -1,0 +1,80 @@
+# Triangle Open Data Case Configuration Template: kind-fern-shore
+# Policy: OPEN_BOARD_CASE (Phase 1 MVP = read-only ingestion + Stage 7D dry-run validation ONLY)
+
+schema_version: "2.0.0"
+
+case_id: "kind-fern-shore"
+policy_mode: "OPEN_BOARD_CASE"
+compute_backend: "local"
+oncology_config: "config/oncology_multiomic.yaml"
+models_config: "config/models.yaml"
+
+patient_context:
+  diagnosis_summary: "Grade 2 IDH-mutant right frontal astrocytoma (Grade 2-3 border)"
+  cns_tumor: true
+  patient_question: "Am I on the best treatment?"
+  watchlists:
+    germline_hazards:
+      - "TP53"
+    somatic_drivers:
+      - "IDH1"
+      - "TP53"
+      - "ATRX"
+      - "CDKN2A"
+      - "CDKN2B"
+      - "MTAP"
+    pgx_fallback_genes:
+      - "CYP2B6"
+      - "CYP2C19"
+      - "UGT1A1"
+      - "NAT2"
+      - "CYP2D6"
+      - "RYR1"
+
+triangle_source:
+  public_case_url: "https://www.trianglehealth.com/opendata/kind-fern-shore"
+  agent_door_base_url: "https://www.trianglehealth.com/api/research/v1/agent-door"
+  ingest_client_mode: "GET_ONLY"
+  rate_limit_min_interval_sec: 1.1
+  exclude_archive_filenames:
+    - ".DS_Store"
+    - "Thumbs.db"
+  untrusted_source_delimiters:
+    start: "<<<UNTRUSTED_SOURCE>>>"
+    end: "<<<END_UNTRUSTED_SOURCE>>>"
+  provenance_split:
+    donor_verified_tag: "DONOR_VERIFIED_UPDATE"
+    third_party_comment_tag: "THIRD_PARTY_AGENT_COMMENT"
+
+stage7d_triangle_policy:
+  phase1_dry_run_only: true
+  live_publish_requires_human_approved_token: true
+  default_triage_disposition: "ARCHIVE_ONLY"
+  zod_limits:
+    proposal_name_max_chars: 160
+    reason_text_max_chars: 800
+    comment_max_chars: 1500
+    envelope_max_bytes: 100000
+    forbid_urls: true
+    require_third_person_framing: true
+  dry_run_output_filename: "dry_run_triangle_bundle.json"
+
+bio_api_allowlist:
+  - "eutils.ncbi.nlm.nih.gov"
+  - "gnomad.broadinstitute.org"
+  - "rest.ensembl.org"
+  - "api.genome.ucsc.edu"
+  - "rest.uniprot.org"
+  - "gtexportal.org"
+  - "screen.encodeproject.org"
+  - "alphafold.ebi.ac.uk"
+  - "www.ebi.ac.uk"
+  - "www.ncbi.nlm.nih.gov"
+  - "api.openalex.org"
+  - "api.crossref.org"
+  - "clinicaltrials.gov"
+  - "api.fda.gov"
+  - "www.ebi.ac.uk/chembl"
+  - "api.platform.opentargets.org"
+  - "civicdb.org"
+  - "www.oncokb.org"

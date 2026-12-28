@@ -1,0 +1,1507 @@
+"""Deterministic numeric, rounding, ID, lab-window, and immunomonitoring parity auditor.
+
+Audits rendered Channel A/B/C markdown prose against the canonical ``CaseLedger``:
+  1. Single-step ``Decimal.ROUND_HALF_UP`` expansion at 1-3 dp (catching double-rounding
+     drift such as ``47.845% -> 47.85% -> 47.9%`` instead of ``47.8%``).
+  2. Strict membership checks for ``NCT`` IDs, ``PMID``s, genomic coordinates, percentages,
+     and standalone numeric claims.
+  3. Lab date-window integrity (catching partial-year windows like ``ALT 24-30``
+     masquerading as full-year ``2026`` ``24-49``).
+  4. Immunomonitoring ``CD4+``/``CD8+`` Stimulation Index (SI) binding checks (catching
+     swapped peptide/subset SI rows like ``5.9/2.2`` vs ``2.4/3.1``).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import re
+from typing import Any, Literal, Mapping, Optional
+
+from patient_harness.ingest.lab_normalizer import (
+    DEFAULT_LAB_SYNONYMS,
+    normalize_unit_and_value,
+)
+from patient_harness.schemas.contracts import (
+    CaseLedger,
+    LabSeriesAudit,
+    MistakeTaxonomy,
+    PharmacologyGateResult,
+)
+
+# Regexes for structured identifiers and numeric tokens
+_NCT_RE = re.compile(r"\bNCT\d{8}\b", re.IGNORECASE)
+_PMID_RE = re.compile(r"\bPMID[:\s#]*(\d{5,9})\b", re.IGNORECASE)
+_GENOMIC_COORD_RE = re.compile(
+    r"\b(?:chr(?:[1-9]|1\d|2[0-2]|X|Y|M|MT):\d+(?::[ACGT]+>[ACGT]+)?|"
+    r"(?:[1-9]|1\d|2[0-2]|X|Y|MT):\d+:[ACGT]+>[ACGT]+)\b",
+    re.IGNORECASE,
+)
+_URL_RE = re.compile(r"https?://\S+")
+_ISO_DATE_RE = re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b")
+_SENTENCE_REF_RE = re.compile(r"\[S\d+(?:\s*[-–,]\s*S?\d+)*\]")
+_HGVS_C_RE = re.compile(r"\bc\.[0-9_+-]+(?:del|ins|dup|[ACGT]>[ACGT])[A-Za-z0-9_+-]*\b")
+_HGVS_P_RE = re.compile(r"\bp\.[A-Z][a-z]{0,2}\d+[A-Za-z0-9_*]*\b")
+_LIST_OR_HEADING_PREFIX_RE = re.compile(r"(?m)^\s*(?:#{1,6}\s+)?\d+(?:\.\d+)*[.)]\s+")
+
+# Structural / biomedical fixed expressions whose embedded digits are identifiers, not lab/PK claims
+_STRUCTURAL_TOKEN_RES: tuple[re.Pattern[str], ...] = (
+    # IMGT/HLA allele nomenclature (e.g. HLA-A*03:01, HLA-B*15:02, HLA-DRB1*04:01:01G)
+    re.compile(r"\bHLA-[A-Z0-9]+\*\d+(?::\d+)*[A-Z]?\b", re.IGNORECASE),
+    # Pharmacogene / star-allele nomenclature (e.g. *1/*28, *31:01, *4/*10)
+    re.compile(r"\*[0-9]+[A-Za-z0-9]*(?::[0-9]+[A-Za-z0-9]*)*(?:/\*[0-9]+[A-Za-z0-9]*(?::[0-9]+[A-Za-z0-9]*)*)*"),
+    # Internal hypothesis / proposal / lane / domain / board reference IDs (e.g. L4-D5-01, L1-D2-03, H-01, P-02, D5-01, HYP_015)
+    re.compile(r"\b(?:L\d+[-_.]D\d+[-_.]\d+|D\d+[-_.]\d+|[HLPRQTSF][-_]\d{1,4}|HYP[-_]\d+[A-Za-z0-9_-]*)\b", re.IGNORECASE),
+    # Bracketed item/comment/reference indices (e.g. comment[10], proposal[2], ref[1-3])
+    re.compile(r"\b[A-Za-z][A-Za-z0-9_.-]*\[\s*\d+(?:\s*[-–,]\s*\d+)*\s*\]"),
+    # RefSeq / Ensembl / ontology / dbSNP / ChEMBL versioned identifiers
+    re.compile(
+        r"\b(?:(?:NM|NP|NC|NR|XM|XP)_\d+(?:\.\d+)?|ENS[A-Z]*[GTP]\d+(?:\.\d+)?|CHEMBL\d+|"
+        r"(?:EFO|UBERON|MONDO|HP|GO|DOID|OMIM|ORPHA|CL|NCIT|CHEBI|MESH):[A-Za-z]*\d+|rs\d+)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:AlphaGenome\s+2|Boltz-2|NetMHCIIpan-4\.1|ChEMBL\s+35|ACMG\s+SF\s+v3\.2|"
+        r"GRCh37|GRCh38|GTEx\s+v(?:8|10)|ENCODE\s+SCREEN\s+v3|LitVar\s+2|"
+        r"1p/19q|2-HG|0-ATP|Day-1|N-of-1|Phase\s+[1-4](?:/[1-4])?|"
+        r"Grade\s+[1-4](?:\s*[–-]\s*[1-4])?|Tier\s*[1-4](?:\s*[–-]\s*[1-4])?|"
+        r"Stage\s+\d+[A-Z]?(?:\s*[–-]\s*\d?[A-Z])?|Lane\s+\d+|Domain\s+\d+|"
+        r"Proposal\s+#?\d+|Hypothesis\s+#?\d+|Comment\s+#?\d+|"
+        r"Table\s+\d+(?:\.\d+)*|Figure\s+\d+(?:\.\d+)*|Section\s+\d+(?:\.\d+)*|"
+        r"Part\s+\d+|Step\s+\d+|Turn\s+\d+|"
+        r"Channel\s+[A-C]|Suite\s+\d+[A-Z]?|"
+        r"v\d+(?:\.\d+)+|IDH1\s*#\d+|#\d+|CD4\+|CD8\+)\b",
+        re.IGNORECASE,
+    ),
+    # Alphanumeric gene/allele/band/tier identifiers (e.g. TP53, IDH1, CYP2B6, 9p, UGT1A1, R132C)
+    re.compile(r"\b[A-Za-z][A-Za-z0-9_/-]*\d[A-Za-z0-9_+*/-]*\b"),
+    re.compile(r"\b\d+[pq]\b"),
+)
+
+_NUMBER_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(%?)(?![A-Za-z0-9_])"
+)
+_RANGE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?)\s*(?:[–—-]|\bto\b)\s*(\d+(?:\.\d+)?)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
+_MULTI_YEAR_SPAN_RE = re.compile(r"\b(19\d{2}|20\d{2})\s*[–—-]\s*(19\d{2}|20\d{2})\b")
+_FULL_YEAR_QUALIFIER_RE = re.compile(
+    r"\b(?:full[\s-]?year|entire\s+year|all\s+of\s+20\d{2}|whole\s+year|calendar\s+year)\b",
+    re.IGNORECASE,
+)
+_SUBWINDOW_QUALIFIER_RE = re.compile(
+    r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|"
+    r"q[1-4]|partial[\s-]?year|sub[\s-]?window|recent|on[\s-]?treatment|pre[\s-]?treatment|"
+    r"post[\s-]?restart|aug[\s–-]+dec|all[\s-]?time|overall)\b",
+    re.IGNORECASE,
+)
+
+# Leading-anchored check for genuine numeric raw lab strings (excludes narrative notes like "normal at 7", "TP53 mutation")
+_LEADING_NUMERIC_LAB_RAW_RE = re.compile(
+    r"^\s*(?:[<>]=?\s*|[~≈]\s*)?[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
+    r"(?=$|\s|[()%,;/]|(?:U/L|IU/L|g/dL|g/L|mg/dL|mg/L|mmol/L|umol/L|µmol/L|μmol/L|mcmol/L|mEq/L|K/uL|/uL|mL/min|H|HH|L|LL)\b)",
+    re.IGNORECASE,
+)
+
+# Trailing clinical lab unit capture immediately after a numeric range
+_TRAILING_LAB_UNIT_RE = re.compile(
+    r"^\s*(mL/min/1\.73m2|mL/min|umol/L|µmol/L|μmol/L|mcmol/L|micromol/L|"
+    r"mg/dL|mg/L|g/dL|g/L|mmol/L|mEq/L|IU/L|U/L|"
+    r"10\^[39]/[uμµ]?L|10\*[39]/[uμµ]?L|K/uL|K/µL|K/μL|K/mm3|cells/uL|/uL|/µL|/μL|%|ratio)\b",
+    re.IGNORECASE,
+)
+
+# Non-lab measurement units immediately following a numeric range (age, duration, tumor size, DNA mass, dose)
+_NON_LAB_UNIT_AFTER_RE = re.compile(
+    r"^\s*(?:days?|weeks?|wks?|months?|mos?|years?|yrs?|hours?|hrs?|minutes?|mins?|"
+    r"mm|cm|ng|ug|mcg|mg(?!/)|ml(?!/)|bp|kb|mb|patients?|doses?|cycles?|sites?|"
+    r"sections?|reads?|copies|fold)\b",
+    re.IGNORECASE,
+)
+_NON_LAB_PREFIX_BEFORE_RE = re.compile(
+    r"(?:\b(?:grade|stage|tier|phase|ages?|exon|chromosome|turnaround|window|q)\s*)$",
+    re.IGNORECASE,
+)
+
+# Standard clinical lab boundary vocabulary so ranges following ANY named analyte (even if not in ledger.lab_audits)
+# are never attributed to an earlier analyte in the same sentence.
+_KNOWN_CLINICAL_ANALYTE_BOUNDARIES: tuple[str, ...] = (
+    "Total Bilirubin",
+    "Bilirubin Total",
+    "Bilirubin, Total",
+    "Direct Bilirubin",
+    "Bilirubin, Direct",
+    "Indirect Bilirubin",
+    "Bilirubin, Indirect",
+    "TBIL",
+    "Bilirubin",
+    "Alkaline Phosphatase",
+    "Alk Phos",
+    "ALP",
+    "Alanine Aminotransferase",
+    "Alanine Transaminase",
+    "SGPT",
+    "ALT",
+    "Aspartate Aminotransferase",
+    "SGOT",
+    "AST",
+    "GGT",
+    "Albumin",
+    "Total Protein",
+    "Globulin",
+    "A/G Ratio",
+    "Albumin/Globulin Ratio",
+    "Hemoglobin A1c",
+    "HbA1c",
+    "Hemoglobin",
+    "Haemoglobin",
+    "Hgb",
+    "HGB",
+    "Hematocrit",
+    "Hct",
+    "Platelet Count",
+    "Platelets",
+    "PLT",
+    "White Blood Cell Count",
+    "Leukocytes",
+    "WBC",
+    "RBC",
+    "Absolute Neutrophil Count",
+    "Absolute Neutrophils",
+    "Neutrophils",
+    "ANC",
+    "Absolute Lymphocyte Count",
+    "Lymphocytes",
+    "Monocytes",
+    "Eosinophils",
+    "Basophils",
+    "Anion Gap",
+    "Creatinine",
+    "Estimated GFR",
+    "eGFR",
+    "BUN",
+    "Potassium",
+    "Sodium",
+    "Chloride",
+    "Bicarbonate",
+    "CO2",
+    "Calcium",
+    "Magnesium",
+    "Phosphorus",
+    "Glucose",
+    "LDH",
+    "Lactate Dehydrogenase",
+    "INR",
+    "PTT",
+    "Fibrinogen",
+    "Ferritin",
+    "TSH",
+    "CRP",
+    "ESR",
+)
+
+# Conjunctions/pivots that terminate post-range temporal attachment for a preceding range
+_POST_TIGHT_STOP_RE = re.compile(
+    r"(?:,\s*(?:and|or|but|while|whereas|with|followed\s+by|then)\b|"
+    r"\b(?:while|whereas|although|though|before|after)\b|"
+    r"\band\s+(?:in|during|completely|subsequently|then|later|was|were|normalized|"
+    r"resolved|remained|rose|fell|dropped|peaked|stabilized|persisted)\b|"
+    r"[();.!?])",
+    re.IGNORECASE,
+)
+
+# Clauses separating a preceding analyte from a later range belonging to a different subject
+_BETWEEN_CLAUSE_BREAK_RE = re.compile(
+    r"(?:,\s*(?:and|or|while|whereas|vs\.?|versus)\b|\b(?:while|whereas|versus|vs\.?|alongside)\b)",
+    re.IGNORECASE,
+)
+_BETWEEN_POST_RANGE_CONJ_RE = re.compile(
+    r"(?:,\s*(?:and|or|while|whereas|with)\b|\b(?:and|or|while|whereas|vs\.?|versus|alongside)\s+[A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+def _to_decimal(value: float | int | str | Decimal) -> Decimal:
+    """Convert numeric input cleanly via ``str()`` to avoid binary float representation drift."""
+    if isinstance(value, Decimal):
+        return value
+    if isinstance(value, bool):
+        raise TypeError("bool is not a numeric measurement")
+    return Decimal(str(value).replace(",", "").strip())
+
+
+def round_half_up(value: float | int | str | Decimal, places: int) -> str:
+    """Deterministic single-step ``Decimal.ROUND_HALF_UP`` string formatter."""
+    if places < 0:
+        raise ValueError("places must be >= 0")
+    dec = _to_decimal(value)
+    quant = Decimal("1") if places == 0 else Decimal(f"1e-{places}")
+    rounded = dec.quantize(quant, rounding=ROUND_HALF_UP)
+    return format(rounded, "f")
+
+
+def _normalize_decimal_str(token: str) -> str:
+    """Strip commas and normalize ``-0`` -> ``0`` while preserving explicit decimal places."""
+    cleaned = token.replace(",", "").strip()
+    if cleaned in {"-0", "-0.0", "-0.00", "-0.000"}:
+        return cleaned.lstrip("-")
+    return cleaned
+
+
+def _canonical_number_variants(dec: Decimal) -> set[str]:
+    """Build single-step ``ROUND_HALF_UP`` variants at exact precision + 1, 2, 3 dp."""
+    out: set[str] = set()
+    # Exact string representation (without scientific notation)
+    raw_fixed = format(dec.normalize(), "f")
+    if "." in raw_fixed:
+        raw_fixed = raw_fixed.rstrip("0").rstrip(".") or "0"
+    out.add(raw_fixed)
+
+    # Also keep exact raw decimal places if <= 6
+    exact_fixed = format(dec, "f")
+    out.add(exact_fixed)
+
+    # Integer representations (including comma-separated) if exact integer
+    if dec == dec.to_integral_value():
+        int_val = int(dec)
+        out.add(str(int_val))
+        out.add(f"{int_val:,}")
+
+    # Single-step ROUND_HALF_UP at 1, 2, 3 decimal places
+    for dp in (1, 2, 3):
+        r = round_half_up(dec, dp)
+        out.add(r)
+        # Also allow stripped trailing zeros on exact rounded representation (e.g., 40.0 -> 40)
+        if "." in r:
+            stripped = r.rstrip("0").rstrip(".") or "0"
+            out.add(stripped)
+            try:
+                if Decimal(r) == Decimal(r).to_integral_value():
+                    out.add(f"{int(Decimal(r)):,}")
+            except InvalidOperation:
+                pass
+    return out
+
+
+def expand_allowed_decimals(
+    value: float | int | str | Decimal,
+    *,
+    include_pct_scale: bool = False,
+) -> tuple[set[str], set[str]]:
+    """Return ``(number_forms, pct_forms)`` derived from ``value`` using single-step ROUND_HALF_UP."""
+    dec = _to_decimal(value)
+    num_forms = _canonical_number_variants(dec)
+    pct_forms = set(num_forms)
+    if include_pct_scale:
+        scaled = dec * Decimal("100")
+        pct_forms |= _canonical_number_variants(scaled)
+    return num_forms, pct_forms
+
+
+@dataclass
+class ProseNumericFinding:
+    """Single deterministic parity defect identified in rendered prose."""
+
+    category: Literal[
+        "UNGROUNDED_NUMBER",
+        "ROUNDING_DRIFT",
+        "UNGROUNDED_NCT",
+        "UNGROUNDED_PMID",
+        "UNGROUNDED_COORD",
+        "DATE_WINDOW_ERROR",
+        "SWAPPED_METRIC",
+    ]
+    taxonomy_code: MistakeTaxonomy
+    channel: str
+    token: str
+    excerpt: str
+    reason: str
+
+
+@dataclass
+class ProseNumericAuditResult:
+    """Aggregated result of auditing prose numbers, IDs, lab windows, and SI bindings."""
+
+    passed: bool
+    findings: list[ProseNumericFinding] = field(default_factory=list)
+    checked_numbers_count: int = 0
+    checked_nct_ids: list[str] = field(default_factory=list)
+    checked_pmids: list[str] = field(default_factory=list)
+    checked_coords: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CanonicalTruthIndex:
+    """Canonical numeric, coordinate, ID, lab-window, and immune-SI ground truth from ``CaseLedger``."""
+
+    allowed_numbers: set[str] = field(default_factory=set)
+    allowed_percentages: set[str] = field(default_factory=set)
+    canonical_decimals: list[Decimal] = field(default_factory=list)
+    canonical_pct_decimals: list[Decimal] = field(default_factory=list)
+    allowed_nct_ids: set[str] = field(default_factory=set)
+    allowed_pmids: set[str] = field(default_factory=set)
+    allowed_genomic_coords: set[str] = field(default_factory=set)
+    allowed_years: set[str] = field(default_factory=set)
+    allowed_iso_dates: set[str] = field(default_factory=set)
+    lab_audits_by_name: dict[str, LabSeriesAudit] = field(default_factory=dict)
+    immune_si_map: dict[str, dict[str, set[Decimal]]] = field(default_factory=dict)
+
+    def add_number(
+        self,
+        value: float | int | str | Decimal | None,
+        *,
+        include_pct_scale: bool = False,
+    ) -> None:
+        if value is None or isinstance(value, bool):
+            return
+        try:
+            dec = _to_decimal(value)
+        except (InvalidOperation, ValueError, TypeError):
+            return
+        self.canonical_decimals.append(dec)
+        self.canonical_pct_decimals.append(dec)
+        nums, pcts = expand_allowed_decimals(dec, include_pct_scale=include_pct_scale)
+        self.allowed_numbers |= nums
+        self.allowed_percentages |= pcts
+        if include_pct_scale:
+            self.canonical_pct_decimals.append(dec * Decimal("100"))
+
+    def add_date(self, d: date | datetime | None) -> None:
+        if d is None:
+            return
+        iso = d.date().isoformat() if isinstance(d, datetime) else d.isoformat()
+        self.allowed_iso_dates.add(iso)
+        year_str = str(d.year)
+        self.allowed_years.add(year_str)
+        self.allowed_numbers.add(year_str)
+
+    def add_coord(self, coord: Optional[str]) -> None:
+        if not coord or not coord.strip():
+            return
+        norm = coord.strip().lower()
+        self.allowed_genomic_coords.add(norm)
+        # Also allow chr:pos prefix if full chr:pos:ref>alt is provided
+        parts = norm.split(":")
+        if len(parts) >= 2:
+            self.allowed_genomic_coords.add(f"{parts[0]}:{parts[1]}")
+            if parts[0].startswith("chr"):
+                bare = parts[0][3:]
+                self.allowed_genomic_coords.add(f"{bare}:{parts[1]}")
+                if len(parts) >= 3:
+                    self.allowed_genomic_coords.add(f"{bare}:{parts[1]}:{parts[2]}")
+
+    def ingest_free_text(self, text: Optional[str]) -> None:
+        """Index IDs, coordinates, dates, and numbers already grounded inside canonical ledger text."""
+        if not text:
+            return
+        for m in _NCT_RE.finditer(text):
+            self.allowed_nct_ids.add(m.group(0).upper())
+        for m in _PMID_RE.finditer(text):
+            self.allowed_pmids.add(m.group(1))
+        for m in _GENOMIC_COORD_RE.finditer(text):
+            self.add_coord(m.group(0))
+        for m in _ISO_DATE_RE.finditer(text):
+            iso = m.group(0)
+            self.allowed_iso_dates.add(iso)
+            self.allowed_years.add(iso[:4])
+            self.allowed_numbers.add(iso[:4])
+        masked = _mask_non_measurement_tokens(text)
+        for m in _NUMBER_TOKEN_RE.finditer(masked):
+            raw_num, pct_sign = m.group(1), m.group(2)
+            self.add_number(raw_num, include_pct_scale=False)
+            if pct_sign:
+                self.allowed_percentages.add(_normalize_decimal_str(raw_num))
+
+
+def _index_pharmacology_gate(index: CanonicalTruthIndex, gate: PharmacologyGateResult) -> None:
+    index.add_number(gate.mw_g_mol)
+    index.add_number(gate.fu_primary, include_pct_scale=True)
+    index.add_number(gate.cmax_u_nm)
+    index.add_number(gate.cavg_u_nm)
+    index.add_number(gate.potency_nm)
+    index.add_number(gate.cmax_u_to_potency_ratio)
+    index.add_number(gate.active_metabolite_ratio)
+    index.add_number(gate.occ_0atp_upper_bound_pct)
+    if gate.cheng_prusoff_ic50_app_range_nm is not None:
+        index.add_number(gate.cheng_prusoff_ic50_app_range_nm[0])
+        index.add_number(gate.cheng_prusoff_ic50_app_range_nm[1])
+    index.add_number(gate.cns_kpuu_brain)
+    if gate.fu_source_ref and gate.fu_source_ref.hydrated_verbatim:
+        index.ingest_free_text(gate.fu_source_ref.hydrated_verbatim)
+    for item in gate.organ_ddi_germline_collisions:
+        index.ingest_free_text(item)
+    for item in gate.public_screen_artifact_flags:
+        index.ingest_free_text(item)
+    for row in gate.faers_audited_pts:
+        for val in row.values():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                index.add_number(val)
+            elif isinstance(val, str):
+                index.ingest_free_text(val)
+    for comp in gate.component_gates:
+        _index_pharmacology_gate(index, comp)
+
+
+def build_canonical_truth_index(ledger: CaseLedger) -> CanonicalTruthIndex:
+    """Walk every canonical field of ``CaseLedger`` to assemble allowed numbers/IDs/windows."""
+    index = CanonicalTruthIndex()
+    index.ingest_free_text(ledger.patient_question)
+
+    # Coverage manifest
+    cm = ledger.coverage_manifest
+    index.add_date(cm.captured_at_utc)
+    for n in (cm.docs_total, cm.docs_extracted, cm.docs_ocr_fallback, cm.tables_total, cm.tables_downloaded):
+        index.add_number(n)
+
+    # Patient safety profile
+    psp = ledger.patient_safety_profile
+    index.ingest_free_text(psp.age_years_or_bracket)
+    index.add_number(psp.egfr_ml_min)
+    index.add_number(psp.baseline_qtc_ms)
+    index.ingest_free_text(psp.hepatic_status_summary)
+    index.ingest_free_text(psp.platelet_bleeding_risk_note)
+    for entry in (*psp.documented_allergies_hypersensitivities, *psp.germline_predisposition_hazards, *psp.acute_red_flags):
+        index.ingest_free_text(entry)
+
+    # Medications
+    for med in ledger.medications:
+        index.ingest_free_text(med.canonical_name)
+        index.ingest_free_text(med.dose_and_schedule)
+        index.ingest_free_text(med.source_note)
+        index.add_date(med.start_date)
+        index.add_date(med.end_date)
+        for d in (*med.hold_dates, *med.restart_dates):
+            index.add_date(d)
+
+    # Imaging & pathology findings
+    for finding in ledger.imaging_and_pathology_findings:
+        index.add_date(finding.event_date)
+        index.ingest_free_text(finding.summary)
+        for val in finding.measurements.values():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                index.add_number(val, include_pct_scale=(0.0 < float(val) <= 1.0))
+            elif isinstance(val, str):
+                index.ingest_free_text(val)
+        for sr in finding.sentence_refs:
+            index.ingest_free_text(sr.hydrated_verbatim)
+
+    # Lab audits (preserve structured by_year and sub_windows for window-drift auditing)
+    for audit in ledger.lab_audits:
+        index.lab_audits_by_name[audit.canonical_name.upper()] = audit
+        index.add_number(audit.merged_series_count)
+        for draw in audit.all_draws:
+            index.add_date(draw.draw_date)
+            index.add_number(draw.value_num)
+            index.ingest_free_text(draw.value_raw)
+        for year_key, stats in audit.by_year.items():
+            if re.fullmatch(r"(?:19|20)\d{2}", year_key):
+                index.allowed_years.add(year_key)
+                index.allowed_numbers.add(year_key)
+            index.add_number(stats.min_val)
+            index.add_number(stats.max_val)
+            index.add_number(stats.count)
+            for d in stats.dates:
+                index.add_date(d)
+        for win_key, stats in audit.sub_windows.items():
+            for ym in _YEAR_RE.finditer(win_key):
+                index.allowed_years.add(ym.group(1))
+                index.allowed_numbers.add(ym.group(1))
+            index.add_number(stats.min_val)
+            index.add_number(stats.max_val)
+            index.add_number(stats.count)
+            for d in stats.dates:
+                index.add_date(d)
+        for flag in audit.analytical_offset_flags:
+            index.ingest_free_text(flag)
+
+    # Verified variants
+    for var in ledger.verified_variants:
+        index.add_coord(var.grch38_coord)
+        index.add_coord(var.grch37_coord)
+        for alt_dp in (var.bam_dna_n_alt_dp, var.bam_dna_t_alt_dp, var.bam_rna_t_alt_dp):
+            if alt_dp is not None:
+                alt, dp = alt_dp
+                index.add_number(alt)
+                index.add_number(dp)
+                if dp > 0:
+                    index.add_number(Decimal(alt) / Decimal(dp), include_pct_scale=True)
+        index.add_number(var.mapq_ge60_alt)
+        index.add_number(var.unique_frags)
+        index.add_number(var.clinvar_review_stars)
+        if var.clinvar_vid:
+            index.ingest_free_text(var.clinvar_vid)
+        index.add_number(var.gnomad_global_af, include_pct_scale=True)
+        index.add_number(var.gnomad_max_pop_af, include_pct_scale=True)
+        index.add_number(var.gnomad_hom_count)
+        for score in var.ag2_tissue_scores.values():
+            index.add_number(score)
+        for score in var.ag2_lcl_scores.values():
+            index.add_number(score)
+        if var.gtex_blood_lcl_tpm:
+            for tpm in var.gtex_blood_lcl_tpm.values():
+                index.add_number(tpm)
+
+    # Transcriptome targets
+    for rec in ledger.transcriptome_targets:
+        index.add_number(rec.value)
+        index.add_number(rec.gtex_normal_brain_tpm)
+        index.ingest_free_text(rec.copy_number_context)
+
+    # Immunomonitoring assays (structured peptide -> subset -> SI map)
+    for assay in ledger.immunomonitoring_assays:
+        index.add_date(assay.assay_date)
+        index.add_number(assay.stimulation_index)
+        index.add_number(assay.normal_cutoff)
+        index.ingest_free_text(assay.source_ref.hydrated_verbatim)
+        pep_key = assay.target_peptide.strip().upper()
+        index.immune_si_map.setdefault(pep_key, {}).setdefault(assay.t_cell_subset, set()).add(
+            _to_decimal(assay.stimulation_index)
+        )
+
+    # Trial cards
+    for tc in ledger.trial_cards:
+        index.allowed_nct_ids.add(tc.nct_id.upper())
+        index.add_date(tc.verified_date)
+        index.add_number(tc.us_sites_count)
+        index.ingest_free_text(tc.title)
+        for intr in tc.interventions:
+            index.ingest_free_text(intr)
+        for val in tc.inclusion_gates.values():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                index.add_number(val)
+            elif isinstance(val, str):
+                index.ingest_free_text(val)
+        for bullet in (*tc.all_exclusion_bullets, *tc.exclusion_conflicts_with_patient):
+            index.ingest_free_text(bullet)
+        for sr in tc.sentence_refs:
+            index.ingest_free_text(sr.hydrated_verbatim)
+
+    # Actionable hypotheses
+    for hyp in ledger.actionable_hypotheses:
+        index.ingest_free_text(hyp.title)
+        index.ingest_free_text(hyp.summary)
+        index.ingest_free_text(hyp.caveat_number_one)
+        if hyp.pharmacology_gate is not None:
+            _index_pharmacology_gate(index, hyp.pharmacology_gate)
+        for tc in hyp.trial_cards:
+            index.allowed_nct_ids.add(tc.nct_id.upper())
+            index.add_date(tc.verified_date)
+            index.add_number(tc.us_sites_count)
+            for sr in tc.sentence_refs:
+                index.ingest_free_text(sr.hydrated_verbatim)
+        if hyp.day1_falsification is not None:
+            index.add_number(hyp.day1_falsification.turnaround_days)
+            index.ingest_free_text(hyp.day1_falsification.assay_or_test)
+            index.ingest_free_text(hyp.day1_falsification.numeric_kill_switch)
+        for sr in hyp.sentence_refs:
+            index.ingest_free_text(sr.hydrated_verbatim)
+
+    # Disagreement map, ruled out, attrition & provenance
+    for row in ledger.disagreement_map:
+        for val in row.values():
+            if isinstance(val, str):
+                index.ingest_free_text(val)
+            elif isinstance(val, list):
+                for item in val:
+                    if isinstance(item, str):
+                        index.ingest_free_text(item)
+            elif isinstance(val, dict):
+                for sub_v in val.values():
+                    if isinstance(sub_v, str):
+                        index.ingest_free_text(sub_v)
+    for row in ledger.ruled_out:
+        for val in row.values():
+            index.ingest_free_text(val)
+    for step in ledger.attrition_funnel:
+        index.add_number(step.n_in)
+        index.add_number(step.n_dropped)
+        index.add_number(step.n_out)
+    for prov in ledger.provenance_attributions:
+        index.ingest_free_text(prov.version_or_snapshot_date)
+        index.ingest_free_text(prov.disclaimer_text)
+
+    return index
+
+
+def _blank_span(match: re.Match[str]) -> str:
+    """Replace matched span with equal-length spaces (preserving newlines) so char offsets stay aligned."""
+    s = match.group(0)
+    return "".join("\n" if ch == "\n" else " " for ch in s)
+
+
+def _mask_non_measurement_tokens(text: str) -> str:
+    """Replace URLs, IDs, HGVS, ISO dates, list indices, HLA alleles, and biomedical IDs with equal-length spaces."""
+    masked = _URL_RE.sub(_blank_span, text)
+    masked = _GENOMIC_COORD_RE.sub(_blank_span, masked)
+    masked = _NCT_RE.sub(_blank_span, masked)
+    masked = _PMID_RE.sub(_blank_span, masked)
+    masked = _ISO_DATE_RE.sub(_blank_span, masked)
+    masked = _SENTENCE_REF_RE.sub(_blank_span, masked)
+    masked = _HGVS_C_RE.sub(_blank_span, masked)
+    masked = _HGVS_P_RE.sub(_blank_span, masked)
+    masked = _LIST_OR_HEADING_PREFIX_RE.sub(_blank_span, masked)
+    for pat in _STRUCTURAL_TOKEN_RES:
+        masked = pat.sub(_blank_span, masked)
+    return masked
+
+
+def _excerpt_around(text: str, start: int, end: int, radius: int = 80) -> str:
+    lo = max(0, start - radius)
+    hi = min(len(text), end + radius)
+    return " ".join(text[lo:hi].split())
+
+
+def _is_rounding_drift(
+    token_str: str,
+    canonical_pool: list[Decimal],
+) -> Optional[tuple[Decimal, str]]:
+    """Detect whether ``token_str`` is within 1 ULP of a canonical decimal (e.g. double-rounding)."""
+    try:
+        observed = _to_decimal(token_str)
+    except InvalidOperation:
+        return None
+    norm = _normalize_decimal_str(token_str)
+    places = len(norm.split(".")[1]) if "." in norm else 0
+    if places == 0 or places > 3:
+        return None
+    step = Decimal(f"1e-{places}")
+    for cand in canonical_pool:
+        expected = round_half_up(cand, places)
+        if expected == norm:
+            continue
+        diff = abs(observed - Decimal(expected))
+        if diff <= step and abs(cand - observed) <= step * Decimal("1.5"):
+            return cand, expected
+    return None
+
+
+def _matches_window(
+    low: Decimal,
+    high: Decimal,
+    min_val: float,
+    max_val: float,
+    *,
+    allow_conversion_tol: bool = False,
+) -> bool:
+    min_d = _to_decimal(min_val)
+    max_d = _to_decimal(max_val)
+    low_norm = _normalize_decimal_str(format(low, "f"))
+    high_norm = _normalize_decimal_str(format(high, "f"))
+    if low_norm in _canonical_number_variants(min_d) and high_norm in _canonical_number_variants(max_d):
+        return True
+    if allow_conversion_tol:
+        # Tight tolerance ONLY for cross-unit conversions (e.g. umol/L -> mg/dL via /17.104)
+        def _close(obs: Decimal, exp: Decimal) -> bool:
+            tol = max(abs(exp) * Decimal("0.015"), Decimal("0.02"))
+            return abs(obs - exp) <= tol
+
+        return _close(low, min_d) and _close(high, max_d)
+    return False
+
+
+def _is_valid_numeric_lab_audit(audit: LabSeriesAudit) -> bool:
+    """Return True when ``audit`` represents genuine numeric lab measurements rather than narrative text.
+
+    Filters out corrupted qualitative EHR series where a narrative string (e.g. ``"normal at 7"``,
+    ``"TP53 mutation"``, ``"Mutant (p.X123Y)"``) had digits spuriously extracted into ``value_num``.
+    """
+    if not audit.by_year:
+        return False
+    if not audit.all_draws:
+        return True
+    numeric_draws = [d for d in audit.all_draws if d.value_num is not None]
+    if not numeric_draws:
+        return True
+    return any(_LEADING_NUMERIC_LAB_RAW_RE.match(d.value_raw or "") for d in numeric_draws)
+
+
+def _compile_analyte_pattern(label: str) -> re.Pattern[str]:
+    clean = label.strip()
+    if clean.lower() == "bilirubin":
+        # Match bare "bilirubin" ONLY when not explicitly qualified as direct/indirect/conjugated/urine
+        return re.compile(
+            r"(?<!direct\s)(?<!indirect\s)(?<!conjugated\s)(?<!unconjugated\s)(?<!urine\s)"
+            r"\bbilirubin\b"
+            r"(?!\s*,?\s*(?:direct|indirect|conjugated|unconjugated|urine)\b)",
+            re.IGNORECASE,
+        )
+    escaped = re.escape(clean)
+    return re.compile(rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])", re.IGNORECASE)
+
+
+def _norm_unit_str(unit: Optional[str]) -> str:
+    return (unit or "").strip().lower().replace("μ", "u").replace("µ", "u").replace(" ", "")
+
+
+def _resolve_audit_and_scale_range(
+    candidate_audits: list[LabSeriesAudit],
+    low_d: Decimal,
+    high_d: Decimal,
+    prose_unit: Optional[str],
+) -> Optional[tuple[LabSeriesAudit, Decimal, Decimal, bool]]:
+    """Select the unit-compatible ``LabSeriesAudit`` and convert ``(low_d, high_d)`` if convertible.
+
+    Returns ``(audit, eff_low, eff_high, was_converted)`` or ``None`` when ``prose_unit`` is
+    explicitly incompatible with every candidate audit (preventing false cross-unit / cross-analyte
+    comparisons like ``mmol/L`` vs ``g/dL``).
+    """
+    if not candidate_audits:
+        return None
+
+    if not prose_unit:
+        best = max(
+            candidate_audits,
+            key=lambda a: (bool((a.unit_canonical or "").strip()), len(a.all_draws)),
+        )
+        return best, low_d, high_d, False
+
+    prose_u = _norm_unit_str(prose_unit)
+    exact_matches: list[tuple[LabSeriesAudit, Decimal, Decimal, bool]] = []
+    convertible_matches: list[tuple[LabSeriesAudit, Decimal, Decimal, bool]] = []
+    unitless_matches: list[tuple[LabSeriesAudit, Decimal, Decimal, bool]] = []
+
+    for audit in candidate_audits:
+        audit_u_raw = (audit.unit_canonical or "").strip()
+        audit_u = _norm_unit_str(audit_u_raw)
+        if not audit_u:
+            unitless_matches.append((audit, low_d, high_d, False))
+            continue
+        if prose_u == audit_u:
+            exact_matches.append((audit, low_d, high_d, False))
+            continue
+        # Test conversion using canonical unit normalizer
+        conv_lo, res_u_lo = normalize_unit_and_value(
+            audit.canonical_name, float(low_d), prose_unit, audit_u_raw
+        )
+        conv_hi, res_u_hi = normalize_unit_and_value(
+            audit.canonical_name, float(high_d), prose_unit, audit_u_raw
+        )
+        if (
+            conv_lo is not None
+            and conv_hi is not None
+            and _norm_unit_str(res_u_lo) == audit_u
+            and _norm_unit_str(res_u_hi) == audit_u
+        ):
+            c_lo = _to_decimal(conv_lo)
+            c_hi = _to_decimal(conv_hi)
+            if c_lo == low_d and c_hi == high_d:
+                exact_matches.append((audit, c_lo, c_hi, False))
+            else:
+                convertible_matches.append((audit, c_lo, c_hi, True))
+
+    for bucket in (exact_matches, convertible_matches, unitless_matches):
+        if bucket:
+            return max(bucket, key=lambda item: len(item[0].all_draws))
+    return None
+
+
+def _has_unmatched_closing_paren(text: str) -> bool:
+    """Return True if ``text`` closes a parenthetical that was opened before ``text``."""
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return True
+    return False
+
+
+def _extract_enclosing_paren_tail(clause: str, pos: int, max_chars: int = 65) -> str:
+    """If ``pos`` sits inside an open ``(...)`` in ``clause``, return text from ``pos`` up to matching ``)``."""
+    depth = 0
+    for ch in clause[:pos]:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+    if depth == 0:
+        return ""
+    cur_depth = 0
+    end_idx = min(len(clause), pos + max_chars)
+    for idx in range(pos, end_idx):
+        ch = clause[idx]
+        if ch == "(":
+            cur_depth += 1
+        elif ch == ")":
+            if cur_depth == 0:
+                return clause[pos:idx]
+            cur_depth -= 1
+    return clause[pos:end_idx]
+
+
+def _audit_lab_date_windows(
+    prose: str,
+    truth_index: CanonicalTruthIndex,
+    channel: str,
+) -> list[ProseNumericFinding]:
+    """Catch partial-year lab ranges (e.g., ALT 24-30) masquerading as full-year (24-49).
+
+    Uses range-first nearest-analyte ownership with strict clause/conjunction/parenthetical
+    boundaries, unit-aware audit disambiguation, and preceding-year scope binding so
+    multi-analyte sentences (e.g. ``Bilirubin 0.2-0.7 mg/dL, ALP 66-98 U/L, and albumin
+    3.7-4.5 g/dL``) never misattribute ranges across neighboring analytes or trailing years.
+    """
+    findings: list[ProseNumericFinding] = []
+    if not truth_index.lab_audits_by_name:
+        return findings
+
+    # 1. Build analyte label -> list[LabSeriesAudit] map from valid numeric audits + standard synonyms
+    label_to_audits: dict[str, list[LabSeriesAudit]] = {}
+    all_boundary_labels: set[str] = set(_KNOWN_CLINICAL_ANALYTE_BOUNDARIES)
+
+    def _register_label(label: str, audit: LabSeriesAudit) -> None:
+        clean = label.strip()
+        if len(clean) < 2:
+            return
+        key = clean.lower()
+        bucket = label_to_audits.setdefault(key, [])
+        if audit not in bucket:
+            bucket.append(audit)
+        all_boundary_labels.add(clean)
+
+    for audit in truth_index.lab_audits_by_name.values():
+        all_boundary_labels.add(audit.canonical_name)
+        spaced = audit.canonical_name.replace("_", " ")
+        if spaced != audit.canonical_name:
+            all_boundary_labels.add(spaced)
+        if not _is_valid_numeric_lab_audit(audit):
+            continue
+        _register_label(audit.canonical_name, audit)
+        if spaced != audit.canonical_name:
+            _register_label(spaced, audit)
+        syn_spec = DEFAULT_LAB_SYNONYMS.get(audit.canonical_name)
+        if syn_spec:
+            for alias in syn_spec.get("aliases", []):
+                alias_str = str(alias).strip()
+                # Skip ultra-short 2-letter aliases (Cr, Ca, TP) to avoid prose false hits
+                if len(alias_str) >= 3:
+                    _register_label(alias_str, audit)
+
+    if not label_to_audits:
+        return findings
+
+    compiled_mentions: list[tuple[re.Pattern[str], list[LabSeriesAudit]]] = []
+    seen_lower: set[str] = set()
+    for raw_label in sorted(all_boundary_labels, key=lambda s: (-len(s), s.lower())):
+        low = raw_label.strip().lower()
+        if not low or low in seen_lower:
+            continue
+        seen_lower.add(low)
+        compiled_mentions.append((_compile_analyte_pattern(raw_label), label_to_audits.get(low, [])))
+
+    # 2. Split into sentence/line clauses and perform range-first nearest-analyte ownership resolution
+    clauses = re.split(r"(?<=[.!?\n;])\s+", prose)
+    for clause in clauses:
+        if not clause.strip():
+            continue
+
+        range_matches = list(_RANGE_RE.finditer(clause))
+        if not range_matches:
+            continue
+
+        # Collect all non-overlapping analyte mentions in this clause (longest match wins)
+        raw_hits: list[tuple[int, int, list[LabSeriesAudit]]] = []
+        for pat, audits in compiled_mentions:
+            for hm in pat.finditer(clause):
+                raw_hits.append((hm.start(), hm.end(), audits))
+        if not raw_hits:
+            continue
+
+        raw_hits.sort(key=lambda item: (item[0], -(item[1] - item[0]), 0 if item[2] else 1))
+        mentions: list[tuple[int, int, list[LabSeriesAudit]]] = []
+        for start, end, audits in raw_hits:
+            if mentions and start < mentions[-1][1]:
+                continue
+            mentions.append((start, end, audits))
+
+        prev_range_end = 0
+        for rm in range_matches:
+            cur_prev_range_end = prev_range_end
+            prev_range_end = rm.end()
+
+            low_str, high_str = rm.group(1), rm.group(2)
+            try:
+                low_d, high_d = _to_decimal(low_str), _to_decimal(high_str)
+            except InvalidOperation:
+                continue
+            if low_d > high_d:
+                continue
+            # Ignore calendar year ranges (e.g. 2025-2026)
+            if low_d >= Decimal("1900") and high_d >= Decimal("1900"):
+                continue
+
+            tail_after_range = clause[rm.end() :]
+            head_before_range = clause[: rm.start()]
+            # Skip non-lab numeric ranges (durations, ages, DNA mass, tumor dimensions, Grade/Stage/Tier)
+            if _NON_LAB_UNIT_AFTER_RE.match(tail_after_range):
+                continue
+            if _NON_LAB_PREFIX_BEFORE_RE.search(head_before_range):
+                continue
+
+            # Determine the single owning analyte mention (nearest preceding mention, else immediate following)
+            owner: Optional[tuple[int, int, list[LabSeriesAudit]]] = None
+            preceding = [m for m in mentions if m[1] <= rm.start()]
+            owner_precedes = True
+            if preceding:
+                owner = preceding[-1]
+            else:
+                following = [m for m in mentions if m[0] >= rm.end() and (m[0] - rm.end()) <= 18]
+                if following:
+                    gap = clause[rm.end() : following[0][0]]
+                    if not re.search(r"[,;:()]", gap):
+                        owner = following[0]
+                        owner_precedes = False
+
+            if owner is None or not owner[2]:
+                continue
+
+            o_start, o_end, candidate_audits = owner
+
+            # Enforce strict syntactic / clause / parenthetical boundaries between owner and range
+            if owner_precedes:
+                between = clause[o_end : rm.start()]
+                if len(between) > 65:
+                    continue
+                if _has_unmatched_closing_paren(between):
+                    continue
+                if _BETWEEN_CLAUSE_BREAK_RE.search(between):
+                    continue
+                if cur_prev_range_end > o_end:
+                    between_after_prev = clause[cur_prev_range_end : rm.start()]
+                    if _BETWEEN_POST_RANGE_CONJ_RE.search(between_after_prev):
+                        continue
+
+            # Extract immediate trailing clinical unit (if any) and resolve unit-compatible audit
+            unit_m = _TRAILING_LAB_UNIT_RE.match(tail_after_range)
+            prose_unit = unit_m.group(1) if unit_m else None
+            resolved = _resolve_audit_and_scale_range(candidate_audits, low_d, high_d, prose_unit)
+            if resolved is None:
+                continue
+            audit, eff_low, eff_high, was_converted = resolved
+
+            # Compute tight post-range modifier (never crosses closing ')', next analyte, or new predicate)
+            next_analyte_pos = next((m[0] for m in mentions if m[0] >= rm.end()), len(clause))
+            post_limit = min(len(clause), rm.end() + 45, next_analyte_pos)
+            post_slice = clause[rm.end() : post_limit]
+            stop_m = _POST_TIGHT_STOP_RE.search(post_slice)
+            post_tight = post_slice[: stop_m.start()] if stop_m else post_slice
+
+            # Shared enclosing parenthetical tail (e.g. "(ALT 24-30 U/L, AST 22-32 U/L in Aug-Dec 2026)")
+            post_paren = _extract_enclosing_paren_tail(clause, rm.end(), max_chars=65)
+
+            # Immediate local prefix bounded after any preceding range
+            seg_start = max(cur_prev_range_end, min(o_start, rm.start() - 45))
+            pre_local = clause[seg_start : rm.start()]
+            # Include short pre-analyte context (e.g. "Full-year 2026 ALT:") bounded after previous range
+            pre_owner_start = max(cur_prev_range_end, o_start - 30)
+            pre_with_owner = clause[pre_owner_start : rm.start()]
+
+            # Sub-window tokens from ledger keys (e.g., "2026_aug_dec" -> "aug", "dec")
+            sub_tokens: set[str] = set()
+            for sw_key in audit.sub_windows:
+                for part in re.split(r"[^a-zA-Z]+", sw_key.lower()):
+                    if len(part) >= 3:
+                        sub_tokens.add(part)
+
+            full_ctx = f"{pre_with_owner} {post_tight}"
+            subwin_ctx = f"{pre_with_owner} {post_tight} {post_paren}"
+
+            has_local_subwindow = bool(_SUBWINDOW_QUALIFIER_RE.search(subwin_ctx)) or any(
+                re.search(rf"\b{re.escape(tok)}\b", subwin_ctx, re.IGNORECASE)
+                for tok in sub_tokens
+            )
+            explicit_full_year = bool(_FULL_YEAR_QUALIFIER_RE.search(full_ctx))
+
+            # Check explicit multi-year span (e.g. "across 2025-2026") first
+            span_m = _MULTI_YEAR_SPAN_RE.search(post_tight) or _MULTI_YEAR_SPAN_RE.search(pre_with_owner)
+            if span_m:
+                y1, y2 = int(span_m.group(1)), int(span_m.group(2))
+                if y1 < y2:
+                    span_stats = [
+                        audit.by_year[str(y)]
+                        for y in range(y1, y2 + 1)
+                        if str(y) in audit.by_year
+                    ]
+                    if span_stats:
+                        union_min = min(s.min_val for s in span_stats)
+                        union_max = max(s.max_val for s in span_stats)
+                        if _matches_window(
+                            eff_low, eff_high, union_min, union_max, allow_conversion_tol=was_converted
+                        ):
+                            continue
+                        all_time_stats = audit.sub_windows.get("all_time")
+                        if all_time_stats is not None and _matches_window(
+                            eff_low,
+                            eff_high,
+                            all_time_stats.min_val,
+                            all_time_stats.max_val,
+                            allow_conversion_tol=was_converted,
+                        ):
+                            continue
+                        findings.append(
+                            ProseNumericFinding(
+                                category="DATE_WINDOW_ERROR",
+                                taxonomy_code="DATE_WINDOW_ERROR",
+                                channel=channel,
+                                token=f"{audit.canonical_name} {low_str}-{high_str}",
+                                excerpt=" ".join(clause.split())[:220],
+                                reason=(
+                                    f"Lab range {low_str}-{high_str} for {audit.canonical_name} "
+                                    f"across {y1}-{y2} does not match canonical {y1}-{y2} window "
+                                    f"{union_min:g}-{union_max:g}"
+                                ),
+                            )
+                        )
+                        continue
+
+            # Year-scope precedence:
+            # 1) explicit year in tight post-range modifier ("3-4 mmol/L in 2025")
+            # 2) closest preceding year in the clause ("2025 ALT ... bilirubin (0.2-0.7), ALP (66-98)")
+            # 3) enclosing shared parenthetical year ("(ALT 24-30 U/L, AST 22-32 U/L in Aug-Dec 2026)")
+            # 4) single unambiguous trailing year in the clause ("Bilirubin 0.2-0.7 and ALP 66-98 in 2025")
+            post_years = [y for y in _YEAR_RE.findall(post_tight) if y in audit.by_year]
+            pre_years = [y for y in _YEAR_RE.findall(clause[: rm.start()]) if y in audit.by_year]
+            paren_years = [y for y in _YEAR_RE.findall(post_paren) if y in audit.by_year]
+
+            if post_years:
+                year = post_years[0]
+            elif pre_years:
+                year = pre_years[-1]
+            elif paren_years:
+                year = paren_years[0]
+            else:
+                all_clause_years = [y for y in _YEAR_RE.findall(clause) if y in audit.by_year]
+                unique_clause_years = list(dict.fromkeys(all_clause_years))
+                if len(unique_clause_years) == 1:
+                    year = unique_clause_years[0]
+                else:
+                    continue
+
+            full_stats = audit.by_year[year]
+            matches_full = _matches_window(
+                eff_low,
+                eff_high,
+                full_stats.min_val,
+                full_stats.max_val,
+                allow_conversion_tol=was_converted,
+            )
+            if matches_full:
+                continue
+
+            # If prose omitted a unit and matched an alias (e.g. "Bilirubin" -> Total_Bilirubin),
+            # also check whether the ledger itself carries a distinct exact-name audit (e.g. a
+            # legacy unitless "Bilirubin" audit rendered verbatim into the lab table).
+            if prose_unit is None:
+                mention_key = clause[o_start:o_end].strip().upper()
+                exact_audit = truth_index.lab_audits_by_name.get(mention_key)
+                if exact_audit is not None and exact_audit is not audit and year in exact_audit.by_year:
+                    exact_stats = exact_audit.by_year[year]
+                    if _matches_window(low_d, high_d, exact_stats.min_val, exact_stats.max_val):
+                        continue
+
+            # Prefer sub-window keys belonging to the target year (or year-less keys) before other years
+            ordered_sw = sorted(
+                audit.sub_windows.items(),
+                key=lambda kv: (
+                    0 if kv[0].startswith(f"{year}_") else (1 if not _YEAR_RE.search(kv[0]) else 2),
+                    kv[0],
+                ),
+            )
+            matched_sub_key: Optional[str] = None
+            for sw_key, sw_stats in ordered_sw:
+                if _matches_window(
+                    eff_low,
+                    eff_high,
+                    sw_stats.min_val,
+                    sw_stats.max_val,
+                    allow_conversion_tol=was_converted,
+                ):
+                    matched_sub_key = sw_key
+                    break
+
+            # Case 1: Explicitly labeled full-year OR unqualified year citing a sub-window range!
+            if matched_sub_key is not None and (explicit_full_year or not has_local_subwindow):
+                findings.append(
+                    ProseNumericFinding(
+                        category="DATE_WINDOW_ERROR",
+                        taxonomy_code="DATE_WINDOW_ERROR",
+                        channel=channel,
+                        token=f"{audit.canonical_name} {low_str}-{high_str}",
+                        excerpt=" ".join(clause.split())[:220],
+                        reason=(
+                            f"Partial-year sub-window '{matched_sub_key}' ({low_str}-{high_str}) "
+                            f"cited as {year} full-year {audit.canonical_name} "
+                            f"(canonical {year} range is {full_stats.min_val:g}-{full_stats.max_val:g})"
+                        ),
+                    )
+                )
+            elif matched_sub_key is None and (explicit_full_year or not has_local_subwindow):
+                findings.append(
+                    ProseNumericFinding(
+                        category="DATE_WINDOW_ERROR",
+                        taxonomy_code="DATE_WINDOW_ERROR",
+                        channel=channel,
+                        token=f"{audit.canonical_name} {low_str}-{high_str}",
+                        excerpt=" ".join(clause.split())[:220],
+                        reason=(
+                            f"Lab range {low_str}-{high_str} for {audit.canonical_name} in {year} "
+                            f"does not match canonical {year} window "
+                            f"{full_stats.min_val:g}-{full_stats.max_val:g}"
+                        ),
+                    )
+                )
+    return findings
+
+
+def _si_matches(observed: Decimal, expected_set: set[Decimal]) -> bool:
+    obs_str = _normalize_decimal_str(format(observed, "f"))
+    for exp in expected_set:
+        if obs_str in _canonical_number_variants(exp):
+            return True
+    return False
+
+
+def _find_owner_of_si(
+    observed: Decimal,
+    immune_si_map: Mapping[str, Mapping[str, set[Decimal]]],
+    exclude_peptide: str,
+    exclude_subset: str,
+) -> Optional[str]:
+    for pep, sub_map in immune_si_map.items():
+        for subset, vals in sub_map.items():
+            if pep == exclude_peptide and subset == exclude_subset:
+                continue
+            if _si_matches(observed, vals):
+                return f"{pep} {subset}"
+    return None
+
+
+def _audit_immunomonitoring_si_swaps(
+    prose: str,
+    truth_index: CanonicalTruthIndex,
+    channel: str,
+) -> list[ProseNumericFinding]:
+    """Catch swapped ``CD4+``/``CD8+`` Stimulation Indices across peptides or T-cell subsets."""
+    findings: list[ProseNumericFinding] = []
+    immune_map = truth_index.immune_si_map
+    if not immune_map:
+        return findings
+
+    reported: set[tuple[str, str, str]] = set()
+
+    def _check_binding(peptide: str, subset: str, val_str: str, context: str) -> None:
+        sub_map = immune_map.get(peptide)
+        if not sub_map or subset not in sub_map:
+            return
+        try:
+            obs = _to_decimal(val_str)
+        except InvalidOperation:
+            return
+        expected_vals = sub_map[subset]
+        if _si_matches(obs, expected_vals):
+            return
+        dedup_key = (peptide, subset, val_str)
+        if dedup_key in reported:
+            return
+        reported.add(dedup_key)
+        expected_fmt = "/".join(sorted(format(v, "f") for v in expected_vals))
+        swapped_owner = _find_owner_of_si(obs, immune_map, peptide, subset)
+        swap_note = f" ({val_str} belongs to {swapped_owner})" if swapped_owner else ""
+        findings.append(
+            ProseNumericFinding(
+                category="SWAPPED_METRIC",
+                taxonomy_code="NUMERIC_DRIFT",
+                channel=channel,
+                token=f"{peptide} {subset} SI={val_str}",
+                excerpt=" ".join(context.split())[:220],
+                reason=(
+                    f"Swapped or mismatched {subset} SI for {peptide}: prose cites {val_str}, "
+                    f"expected {expected_fmt}{swap_note}"
+                ),
+            )
+        )
+
+    # 1. Inspect Markdown tables with CD4+ / CD8+ columns
+    lines = prose.splitlines()
+    cd4_col: Optional[int] = None
+    cd8_col: Optional[int] = None
+    subset_col: Optional[int] = None
+    si_col: Optional[int] = None
+    for line in lines:
+        stripped = line.strip()
+        if not (stripped.startswith("|") and stripped.endswith("|")):
+            cd4_col = cd8_col = subset_col = si_col = None
+            continue
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if all(re.fullmatch(r":?-{2,}:?", c.replace(" ", "")) for c in cells if c):
+            continue
+        lower_cells = [c.lower() for c in cells]
+        if any("cd4" in c or "cd8" in c or "stimulation" in c or re.search(r"\bsi\b", c) for c in lower_cells):
+            if any("peptide" in c or "target" in c or "antigen" in c or "subset" in c for c in lower_cells):
+                cd4_col = next((i for i, c in enumerate(lower_cells) if "cd4" in c), None)
+                cd8_col = next((i for i, c in enumerate(lower_cells) if "cd8" in c), None)
+                subset_col = next((i for i, c in enumerate(lower_cells) if "subset" in c or "t-cell" in c or "t cell" in c), None)
+                si_col = next(
+                    (
+                        i
+                        for i, c in enumerate(lower_cells)
+                        if ("stimulation" in c or re.search(r"\bsi\b", c))
+                        and i not in {cd4_col, cd8_col}
+                    ),
+                    None,
+                )
+                continue
+
+        # Data row inside a table
+        row_upper = " ".join(cells).upper()
+        matched_peptides = [
+            pep for pep in immune_map if re.search(rf"\b{re.escape(pep)}\b", row_upper)
+        ]
+        if len(matched_peptides) != 1:
+            continue
+        pep = matched_peptides[0]
+        if cd4_col is not None and cd4_col < len(cells):
+            m = re.search(r"\d+(?:\.\d+)?", cells[cd4_col])
+            if m:
+                _check_binding(pep, "CD4+", m.group(0), stripped)
+        if cd8_col is not None and cd8_col < len(cells):
+            m = re.search(r"\d+(?:\.\d+)?", cells[cd8_col])
+            if m:
+                _check_binding(pep, "CD8+", m.group(0), stripped)
+        if subset_col is not None and si_col is not None and max(subset_col, si_col) < len(cells):
+            sub_txt = cells[subset_col].upper()
+            m = re.search(r"\d+(?:\.\d+)?", cells[si_col])
+            if m:
+                if "CD4" in sub_txt:
+                    _check_binding(pep, "CD4+", m.group(0), stripped)
+                elif "CD8" in sub_txt:
+                    _check_binding(pep, "CD8+", m.group(0), stripped)
+
+    # 2. Inspect inline prose clauses (e.g. "IDH1 CD4+ SI 2.4", "IDH1 (CD4+/CD8+ SI: 2.4/3.1)")
+    clauses = re.split(r"(?<=[.!?\n;])\s+", prose)
+    slash_pair_re = re.compile(
+        r"CD4\+?\s*/\s*CD8\+?\s*(?:SI|stimulation\s+index)?\s*[:=]?\s*(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)",
+        re.IGNORECASE,
+    )
+    single_subset_re = re.compile(
+        r"(CD4\+|CD8\+)\s*(?:T-?cell\s+)?(?:SI|stimulation\s+index)?\s*(?:of|was|is|=|:)?\s*(\d+(?:\.\d+)?)",
+        re.IGNORECASE,
+    )
+    for clause in clauses:
+        if not clause.strip() or clause.strip().startswith("|"):
+            continue
+        if not re.search(r"CD[48]\+|stimulation\s+index|\bSI\b", clause, re.IGNORECASE):
+            continue
+        # Find positions of all known peptides in this clause
+        pep_hits: list[tuple[int, int, str]] = []
+        for pep in immune_map:
+            for pm in re.finditer(rf"\b{re.escape(pep)}\b", clause, re.IGNORECASE):
+                pep_hits.append((pm.start(), pm.end(), pep))
+        if not pep_hits:
+            continue
+        pep_hits.sort()
+
+        for idx, (p_start, _p_end, pep) in enumerate(pep_hits):
+            seg_end = pep_hits[idx + 1][0] if idx + 1 < len(pep_hits) else len(clause)
+            segment = clause[p_start:seg_end]
+
+            # Handle "CD4+/CD8+ SI: 2.4/3.1"
+            slash_matched_spans: list[tuple[int, int]] = []
+            for sm in slash_pair_re.finditer(segment):
+                slash_matched_spans.append((sm.start(), sm.end()))
+                _check_binding(pep, "CD4+", sm.group(1), segment)
+                _check_binding(pep, "CD8+", sm.group(2), segment)
+
+            # Handle "CD4+ SI 2.4" / "CD8+ SI = 3.1"
+            for sm in single_subset_re.finditer(segment):
+                if any(lo <= sm.start() < hi for lo, hi in slash_matched_spans):
+                    continue
+                subset = "CD4+" if sm.group(1).upper().startswith("CD4") else "CD8+"
+                _check_binding(pep, subset, sm.group(2), segment)
+
+    return findings
+
+
+def audit_prose_numbers(
+    ledger: CaseLedger,
+    prose: str,
+    *,
+    channel: str = "UNKNOWN",
+    truth_index: Optional[CanonicalTruthIndex] = None,
+) -> ProseNumericAuditResult:
+    """Audit rendered prose against ``CaseLedger`` for ungrounded numbers, rounding drift,
+    IDs (NCT/PMID/genomic coords), partial-year lab windows, and swapped immunomonitoring SIs.
+    """
+    index = truth_index if truth_index is not None else build_canonical_truth_index(ledger)
+    findings: list[ProseNumericFinding] = []
+    checked_ncts: list[str] = []
+    checked_pmids: list[str] = []
+    checked_coords: list[str] = []
+
+    # 1. NCT ID membership
+    for m in _NCT_RE.finditer(prose):
+        nct = m.group(0).upper()
+        checked_ncts.append(nct)
+        if nct not in index.allowed_nct_ids:
+            findings.append(
+                ProseNumericFinding(
+                    category="UNGROUNDED_NCT",
+                    taxonomy_code="NUMERIC_DRIFT",
+                    channel=channel,
+                    token=nct,
+                    excerpt=_excerpt_around(prose, m.start(), m.end()),
+                    reason=f"NCT identifier '{nct}' is not present in canonical CaseLedger",
+                )
+            )
+
+    # 2. PMID membership
+    for m in _PMID_RE.finditer(prose):
+        pmid = m.group(1)
+        checked_pmids.append(pmid)
+        if pmid not in index.allowed_pmids:
+            findings.append(
+                ProseNumericFinding(
+                    category="UNGROUNDED_PMID",
+                    taxonomy_code="NUMERIC_DRIFT",
+                    channel=channel,
+                    token=f"PMID:{pmid}",
+                    excerpt=_excerpt_around(prose, m.start(), m.end()),
+                    reason=f"PMID:{pmid} is not present in canonical CaseLedger",
+                )
+            )
+
+    # 3. Genomic coordinate membership
+    for m in _GENOMIC_COORD_RE.finditer(prose):
+        coord_raw = m.group(0)
+        coord_norm = coord_raw.lower()
+        checked_coords.append(coord_raw)
+        if coord_norm not in index.allowed_genomic_coords:
+            findings.append(
+                ProseNumericFinding(
+                    category="UNGROUNDED_COORD",
+                    taxonomy_code="NUMERIC_DRIFT",
+                    channel=channel,
+                    token=coord_raw,
+                    excerpt=_excerpt_around(prose, m.start(), m.end()),
+                    reason=f"Genomic coordinate '{coord_raw}' is not present in canonical CaseLedger",
+                )
+            )
+
+    # 4. Lab date-window integrity (partial-year vs full-year traps)
+    findings.extend(_audit_lab_date_windows(prose, index, channel))
+
+    # 5. Immunomonitoring CD4+/CD8+ SI swap audit
+    findings.extend(_audit_immunomonitoring_si_swaps(prose, index, channel))
+
+    # 6. Standalone numeric & percentage membership (with ROUND_HALF_UP drift diagnosis)
+    masked = _mask_non_measurement_tokens(prose)
+    checked_numbers_count = 0
+    for m in _NUMBER_TOKEN_RE.finditer(masked):
+        raw_num, pct_sign = m.group(1), m.group(2)
+        checked_numbers_count += 1
+        norm = _normalize_decimal_str(raw_num)
+        if pct_sign:
+            if norm in index.allowed_percentages:
+                continue
+            drift = _is_rounding_drift(norm, index.canonical_pct_decimals)
+            if drift is not None:
+                cand, expected = drift
+                findings.append(
+                    ProseNumericFinding(
+                        category="ROUNDING_DRIFT",
+                        taxonomy_code="NUMERIC_DRIFT",
+                        channel=channel,
+                        token=f"{raw_num}%",
+                        excerpt=_excerpt_around(prose, m.start(), m.end()),
+                        reason=(
+                            f"Rounding drift for '{raw_num}%': canonical value {cand} "
+                            f"formats to '{expected}%' under single-step Decimal.ROUND_HALF_UP"
+                        ),
+                    )
+                )
+            else:
+                findings.append(
+                    ProseNumericFinding(
+                        category="UNGROUNDED_NUMBER",
+                        taxonomy_code="NUMERIC_DRIFT",
+                        channel=channel,
+                        token=f"{raw_num}%",
+                        excerpt=_excerpt_around(prose, m.start(), m.end()),
+                        reason=f"Percentage '{raw_num}%' is not grounded in canonical CaseLedger",
+                    )
+                )
+        else:
+            if norm in index.allowed_numbers:
+                continue
+            drift = _is_rounding_drift(norm, index.canonical_decimals)
+            if drift is not None:
+                cand, expected = drift
+                findings.append(
+                    ProseNumericFinding(
+                        category="ROUNDING_DRIFT",
+                        taxonomy_code="NUMERIC_DRIFT",
+                        channel=channel,
+                        token=raw_num,
+                        excerpt=_excerpt_around(prose, m.start(), m.end()),
+                        reason=(
+                            f"Rounding drift for '{raw_num}': canonical value {cand} "
+                            f"formats to '{expected}' under single-step Decimal.ROUND_HALF_UP"
+                        ),
+                    )
+                )
+            else:
+                findings.append(
+                    ProseNumericFinding(
+                        category="UNGROUNDED_NUMBER",
+                        taxonomy_code="NUMERIC_DRIFT",
+                        channel=channel,
+                        token=raw_num,
+                        excerpt=_excerpt_around(prose, m.start(), m.end()),
+                        reason=f"Numeric claim '{raw_num}' is not grounded in canonical CaseLedger",
+                    )
+                )
+
+    return ProseNumericAuditResult(
+        passed=(len(findings) == 0),
+        findings=findings,
+        checked_numbers_count=checked_numbers_count,
+        checked_nct_ids=checked_ncts,
+        checked_pmids=checked_pmids,
+        checked_coords=checked_coords,
+    )
+
+
+def audit_channels_prose_numbers(
+    ledger: CaseLedger,
+    channel_texts: Mapping[str, str],
+) -> ProseNumericAuditResult:
+    """Audit multiple rendered channels (A, B, C) sharing a single ``CanonicalTruthIndex``."""
+    truth_index = build_canonical_truth_index(ledger)
+    all_findings: list[ProseNumericFinding] = []
+    total_checked = 0
+    all_ncts: list[str] = []
+    all_pmids: list[str] = []
+    all_coords: list[str] = []
+
+    for channel, text in channel_texts.items():
+        res = audit_prose_numbers(ledger, text, channel=channel, truth_index=truth_index)
+        all_findings.extend(res.findings)
+        total_checked += res.checked_numbers_count
+        all_ncts.extend(res.checked_nct_ids)
+        all_pmids.extend(res.checked_pmids)
+        all_coords.extend(res.checked_coords)
+
+    return ProseNumericAuditResult(
+        passed=(len(all_findings) == 0),
+        findings=all_findings,
+        checked_numbers_count=total_checked,
+        checked_nct_ids=all_ncts,
+        checked_pmids=all_pmids,
+        checked_coords=all_coords,
+    )

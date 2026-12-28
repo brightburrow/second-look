@@ -1,0 +1,538 @@
+{
+  "schema_version": "1.0.0",
+  "measurement_policy": "Strictly neutral uninterpreted GRCh38 BAM/FASTQ alignment measurements (deduplicated unless noted).",
+  "case_id": "c4f91e20-7b12-4a88-9c31-5182d70b9a44",
+  "slug": "amber-cove-cedar",
+  "genome_build": "GRCh38",
+  "alignment_qc": {
+    "reference_genome": "GRCh38",
+    "estimated_tumor_purity": 0.34,
+    "pathology_tumor_cellularity_approx": 0.35,
+    "dna_N_mean_dedup_depth": 156.0,
+    "dna_T_mean_dedup_depth": 196.0,
+    "rna_aligner": "STAR_Salmon_GENCODE_v44"
+  },
+  "loci": {
+    "PALB2": {
+      "locus": "chr16:23621362 C>T",
+      "hgvs": "NM_024675.4:c.3113G>A (p.Trp1038Ter)",
+      "rsid": "rs180177132",
+      "dna_N_dedup": {
+        "depth": 185,
+        "alleles": {
+          "C": {
+            "count": 94,
+            "vaf": 0.5081,
+            "mq": 60
+          },
+          "T": {
+            "count": 91,
+            "vaf": 0.4919,
+            "mq": 60
+          }
+        },
+        "strand_T": {
+          "+": 46,
+          "-": 45
+        }
+      },
+      "dna_T_dedup": {
+        "depth": 203,
+        "alleles": {
+          "C": {
+            "count": 80,
+            "vaf": 0.3941,
+            "mq": 60
+          },
+          "T": {
+            "count": 123,
+            "vaf": 0.6059,
+            "mq": 60
+          }
+        },
+        "strand_T": {
+          "+": 61,
+          "-": 62
+        }
+      },
+      "rna_T": {
+        "depth": 20,
+        "alleles": {
+          "C": {
+            "count": 14,
+            "vaf": 0.7
+          },
+          "T": {
+            "count": 6,
+            "vaf": 0.3
+          }
+        }
+      },
+      "flanking_16p_het_snps_vaf_pct": "59-62%",
+      "segment_copy_number": "16p CN=1,0"
+    },
+    "KRAS": {
+      "grch38_sites": {
+        "chr12_25245350_G12D": {
+          "locus": "chr12:25245350 C>T",
+          "hgvs": "NM_004985.5:c.35G>A (p.Gly12Asp)",
+          "dna_N_dedup": {
+            "depth": 192,
+            "alleles": {
+              "C": {
+                "count": 192,
+                "vaf": 1.0
+              },
+              "T": {
+                "count": 0,
+                "vaf": 0.0
+              }
+            }
+          },
+          "dna_T_dedup": {
+            "depth": 201,
+            "alleles": {
+              "C": {
+                "count": 124,
+                "vaf": 0.6169,
+                "mq": 60
+              },
+              "T": {
+                "count": 77,
+                "vaf": 0.3831,
+                "mq": 60
+              }
+            },
+            "bidirectional": true
+          },
+          "rna_T": {
+            "depth": 132,
+            "alleles": {
+              "C": {
+                "count": 71,
+                "vaf": 0.5379
+              },
+              "T": {
+                "count": 61,
+                "vaf": 0.4621
+              }
+            }
+          },
+          "segment_copy_number": "12p CN=4, m=3"
+        },
+        "chr12_25245351_G12C": {
+          "locus": "chr12:25245351 C>A",
+          "dna_T_dedup": {
+            "depth": 201,
+            "alleles": {
+              "C": {
+                "count": 201,
+                "vaf": 1.0
+              },
+              "A": {
+                "count": 0,
+                "vaf": 0.0
+              }
+            }
+          },
+          "rna_T": {
+            "depth": 132,
+            "alleles": {
+              "C": {
+                "count": 132,
+                "vaf": 1.0
+              },
+              "A": {
+                "count": 0,
+                "vaf": 0.0
+              }
+            }
+          }
+        }
+      }
+    },
+    "TP53": {
+      "locus": "chr17:7675088 C>T",
+      "hgvs": "NM_000546.6:c.524G>A (p.Arg175His)",
+      "dna_N_dedup": {
+        "depth": 180,
+        "alleles": {
+          "C": {
+            "count": 180,
+            "vaf": 1.0
+          },
+          "T": {
+            "count": 0,
+            "vaf": 0.0
+          }
+        }
+      },
+      "dna_T_dedup": {
+        "depth": 196,
+        "alleles": {
+          "C": {
+            "count": 127,
+            "vaf": 0.648,
+            "mq": 60
+          },
+          "T": {
+            "count": 69,
+            "vaf": 0.352,
+            "mq": 60
+          }
+        },
+        "bidirectional": true
+      },
+      "segment_copy_number": "17p CN=2,0"
+    },
+    "POLE": {
+      "locus": "chr12:132676598 G>C",
+      "hgvs": "NM_006231.4:c.857C>G (p.Pro286Arg)",
+      "dna_N_dedup": {
+        "depth": 172,
+        "alleles": {
+          "G": {
+            "count": 172,
+            "vaf": 1.0
+          },
+          "C": {
+            "count": 0,
+            "vaf": 0.0
+          }
+        }
+      },
+      "dna_T_dedup": {
+        "depth": 184,
+        "alleles": {
+          "G": {
+            "count": 184,
+            "vaf": 1.0
+          },
+          "C": {
+            "count": 0,
+            "vaf": 0.0
+          }
+        }
+      },
+      "dna_T_raw": {
+        "depth": 184,
+        "alleles": {
+          "G": {
+            "count": 184,
+            "vaf": 1.0
+          },
+          "C": {
+            "count": 0,
+            "vaf": 0.0
+          }
+        }
+      },
+      "rna_T": {
+        "depth": 64,
+        "alleles": {
+          "G": {
+            "count": 64,
+            "vaf": 1.0
+          },
+          "C": {
+            "count": 0,
+            "vaf": 0.0
+          }
+        }
+      }
+    },
+    "MSH6": {
+      "locus": "chr2:47803501 delC",
+      "hgvs": "NM_000179.3:c.3261del (p.Phe1088fs)",
+      "sequence_context": "(C)8 homopolymer",
+      "dna_N_dedup": {
+        "depth": 198,
+        "alleles": {
+          "REF": {
+            "count": 198,
+            "vaf": 1.0
+          },
+          "delC": {
+            "count": 0,
+            "vaf": 0.0
+          }
+        }
+      },
+      "dna_T_dedup": {
+        "depth": 210,
+        "alleles": {
+          "REF": {
+            "count": 209,
+            "vaf": 0.9952
+          },
+          "delC": {
+            "count": 1,
+            "vaf": 0.0048,
+            "orient": "F1R2",
+            "bq": 14
+          }
+        }
+      },
+      "rna_T": {
+        "depth": 95,
+        "alleles": {
+          "REF": {
+            "count": 95,
+            "vaf": 1.0
+          },
+          "delC": {
+            "count": 0,
+            "vaf": 0.0
+          }
+        }
+      }
+    },
+    "MTAP": {
+      "region": "chr9:21802614-21937651",
+      "cytoband": "9p21",
+      "dna_N_mean_dedup": 144.0,
+      "gc_norm_T_N_every_exon_range": "0.78-0.92",
+      "segment_copy_number": "CN=1",
+      "coding_exons_span": "Coding exons 1-8 (all 8 exons coding)",
+      "rna_internal_coding_exons_2_to_7_depth_range": "68-94x",
+      "canonical_splice_junctions_all_7_introns": 164
+    },
+    "DPYD": {
+      "grch38_sites": {
+        "chr1_97573863": {
+          "locus": "chr1:97573863 C>T",
+          "hgvs": "NM_000110.4:c.1236G>A",
+          "rsid": "rs56038477",
+          "dna_N_dedup": {
+            "depth": 152,
+            "alleles": {
+              "C": {
+                "count": 78,
+                "vaf": 0.5132,
+                "mq": 60
+              },
+              "T": {
+                "count": 74,
+                "vaf": 0.4868,
+                "mq": 60,
+                "mean_bq": 36.4,
+                "strand": {
+                  "+": 38,
+                  "-": 36
+                }
+              }
+            }
+          },
+          "dna_T_dedup": {
+            "depth": 165,
+            "alleles": {
+              "C": {
+                "count": 84,
+                "vaf": 0.5091,
+                "mq": 60
+              },
+              "T": {
+                "count": 81,
+                "vaf": 0.4909,
+                "mq": 60
+              }
+            }
+          }
+        },
+        "chr1_97883329": {
+          "locus": "chr1:97883329 A>G",
+          "hgvs": "NM_000110.4:c.85T>C (p.Cys29Arg)",
+          "rsid": "rs1801265",
+          "dna_N_dedup": {
+            "depth": 160,
+            "alleles": {
+              "A": {
+                "count": 81,
+                "vaf": 0.5063,
+                "mq": 60
+              },
+              "G": {
+                "count": 79,
+                "vaf": 0.4938,
+                "mq": 60,
+                "bidirectional": true
+              }
+            }
+          },
+          "dna_T_dedup": {
+            "depth": 180,
+            "alleles": {
+              "A": {
+                "count": 92,
+                "vaf": 0.5111,
+                "mq": 60
+              },
+              "G": {
+                "count": 88,
+                "vaf": 0.4889,
+                "mq": 60,
+                "bidirectional": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "UGT1A1": {
+      "tata_box_chr2_233760230_233760260": {
+        "region": "chr2:233760230-233760260",
+        "rsid": "rs8175347",
+        "dna_N_spanning_reads": {
+          "A(TA)6TAA": 0,
+          "A(TA)7TAA": 142,
+          "total_spanning_reads": 142,
+          "ta7_fraction": 1.0,
+          "mq": 60
+        },
+        "dna_T_spanning_reads": {
+          "A(TA)6TAA": 0,
+          "A(TA)7TAA": 138,
+          "total_spanning_reads": 138,
+          "ta7_fraction": 1.0,
+          "mq": 60
+        }
+      },
+      "chr2_233760498_rs4148323": {
+        "locus": "chr2:233760498 G>A",
+        "rsid": "rs4148323",
+        "dna_N_dedup": {
+          "depth": 286,
+          "alleles": {
+            "G": {
+              "count": 286,
+              "vaf": 1.0,
+              "mq": 60
+            },
+            "A": {
+              "count": 0,
+              "vaf": 0.0
+            }
+          }
+        }
+      }
+    },
+    "PMS2": {
+      "grch38_sites": {
+        "chr7_5987144": {
+          "locus": "chr7:5987144 T>C",
+          "hgvs": "NM_000535.7:c.1621A>G",
+          "rsid": "rs2228006",
+          "dna_N_dedup": {
+            "depth": 128,
+            "alleles": {
+              "T": {
+                "count": 0,
+                "vaf": 0.0
+              },
+              "C": {
+                "count": 128,
+                "vaf": 1.0,
+                "mq": 60
+              }
+            }
+          },
+          "dna_T_dedup": {
+            "depth": 134,
+            "alleles": {
+              "T": {
+                "count": 0,
+                "vaf": 0.0
+              },
+              "C": {
+                "count": 134,
+                "vaf": 1.0,
+                "mq": 60
+              }
+            }
+          },
+          "rna_T": {
+            "depth": 52,
+            "alleles": {
+              "T": {
+                "count": 0,
+                "vaf": 0.0
+              },
+              "C": {
+                "count": 52,
+                "vaf": 1.0
+              }
+            }
+          }
+        },
+        "chr7_5977629": {
+          "locus": "chr7:5977629 G>A",
+          "exon": "exon 14",
+          "hgvs": "NM_000535.7:c.2404C>T (p.Arg802Ter)",
+          "by_mapq": {
+            "dna_N": {
+              "MQ>=60": {
+                "G": 64,
+                "A": 0
+              },
+              "MQ<20": {
+                "G": 0,
+                "A": 14
+              }
+            },
+            "dna_T": {
+              "MQ>=60": {
+                "G": 68,
+                "A": 0
+              },
+              "MQ<20": {
+                "G": 0,
+                "A": 12
+              }
+            }
+          },
+          "rna_T": {
+            "depth": 42,
+            "alleles": {
+              "G": {
+                "count": 42,
+                "vaf": 1.0
+              },
+              "A": {
+                "count": 0,
+                "vaf": 0.0
+              }
+            }
+          },
+          "alt_read_alignment_metrics": "100% of A reads have MQ=0-12 with XA/SA secondary alignment tags present"
+        }
+      }
+    },
+    "expression_targets": {
+      "CLDN18": {
+        "region": "chr3:137998735-138033655",
+        "dna_copy_state": "diploid",
+        "dna_T_N": 0.98,
+        "rna_mean_exonic_depth_exons_2_to_5": 284.5,
+        "exon_1b_to_2_canonical_junctions": 214,
+        "exon_1a_to_2_canonical_junctions": 4,
+        "exon_1b_to_2_fraction": 0.9817
+      },
+      "ERBB2": {
+        "region": "chr17:39687914-39730426",
+        "dna_N_mean_dedup": 162.0,
+        "dna_T_mean_dedup": 190.0,
+        "gc_norm_T_N": 1.17,
+        "segment_copy_number": "whole-arm chr17q CN=3",
+        "rna_mean_exonic_depth": 5.4
+      },
+      "FGFR2": {
+        "region": "chr10:121478331-121598770",
+        "dna_copy_state": "diploid",
+        "rna_mean_exonic_depth": 34.2,
+        "interchromosomal_or_gt500kb_chimeric_fusion_fragments": 0
+      }
+    },
+    "extended_loci": {}
+  },
+  "peptide_alignment_measurements": []
+}

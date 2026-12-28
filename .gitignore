@@ -1,0 +1,58 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Runtime state, case data, telemetry, deliverables & scratch
+cases/
+runs/
+telemetry/
+state/
+scratch/
+deliverables/
+outputs/
+exported_fixtures/
+benchmarks/kind_fern_shore/results/
+benchmarks/amber_cove_cedar/results/
+*.part
+run.lock
+*.run.lock
+*.log
+.coverage
+htmlcov/
+
+# Excluded real patient data & held-out benchmark answer keys (safe for public & private repos)
+# Note: benchmarks/amber_cove_cedar/dataset/ is intentionally tracked (100% synthetic, ~200 KB, zero answer keys).
+benchmarks/kind_fern_shore/dataset/
+benchmarks/kind_fern_shore/gold_rubric.json
+benchmarks/amber_cove_cedar/gold_rubric.json
+benchmarks/oncology_verifiers/src/oncology_verifiers/data/kind_fern_shore_tasks.json
+
+# Secrets, credentials & keys (never commit)
+.env
+.env.*
+!.env.example
+credentials.env
+*.key
+*.pem
+*.p12
+*credentials*.json
+*secret*.json
+*token*.txt
+colab_sessions.json

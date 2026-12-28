@@ -1,0 +1,202 @@
+"""Stage 0 2-mode policy guards, OS credential env scrubber, compute checks, and human approval gate."""
+
+from __future__ import annotations
+
+import hmac
+import os
+from pathlib import Path
+import shutil
+from typing import Iterable, Mapping, Sequence
+
+from patient_harness.schemas.contracts import (
+    CasePolicyMode,
+    ComputeBackend,
+    TriageDecision,
+)
+
+
+class PolicyViolationError(PermissionError):
+    """Raised when an operation violates PRIVATE_CASE/OPEN_BOARD_CASE governance or approval gates."""
+
+
+SAFE_SUBPROCESS_ENV_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "KIMI_CODE_HOME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "TERM",
+        "USER",
+    }
+)
+
+BLOCKED_ENV_PREFIXES: tuple[str, ...] = (
+    "TRIANGLE_",
+    "MOONSHOT_",
+    "KIMI_API_",
+    "KIMI_MODEL_",
+    "KIMI_CODE_IDENTITY_",
+    "KIMI_CODE_CUSTOM_HEADERS",
+    "ANTHROPIC_",
+    "OPENAI_",
+    "GOOGLE_API_",
+    "GEMINI_API_",
+    "HF_",
+    "GITHUB_",
+    "GH_",
+    "AWS_",
+    "GCP_",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+)
+
+HARNESS_COLAB_GPU_CHOICES: tuple[str, ...] = ("none", "T4", "L4", "G4", "H100", "A100")
+COLAB_CLI_GPU_WHITELIST: frozenset[str] = frozenset({"T4", "L4", "G4", "H100", "A100"})
+
+UNTRUSTED_START = "<<<UNTRUSTED_SOURCE>>>"
+UNTRUSTED_END = "<<<END_UNTRUSTED_SOURCE>>>"
+
+
+def parse_policy_mode(mode: str | CasePolicyMode) -> CasePolicyMode:
+    """Coerce string or CasePolicyMode into CasePolicyMode."""
+    if isinstance(mode, CasePolicyMode):
+        return mode
+    try:
+        return CasePolicyMode(mode)
+    except ValueError as exc:
+        raise PolicyViolationError(f"Unsupported CasePolicyMode: {mode!r}") from exc
+
+
+def assert_triangle_ingest_allowed(policy_mode: str | CasePolicyMode) -> None:
+    """Only OPEN_BOARD_CASE may invoke GET-only Triangle Open Data ingestion."""
+    mode = parse_policy_mode(policy_mode)
+    if mode != CasePolicyMode.OPEN_BOARD_CASE:
+        raise PolicyViolationError(
+            "PRIVATE_CASE forbids Triangle Agent Door network ingestion; use local clinical folder ingestion"
+        )
+
+
+def assert_triage_decisions_allowed(
+    policy_mode: str | CasePolicyMode,
+    triage_decisions: Sequence[TriageDecision],
+) -> None:
+    """Enforce that PRIVATE_CASE only ever permits ARCHIVE_ONLY triage dispositions."""
+    mode = parse_policy_mode(policy_mode)
+    if mode == CasePolicyMode.PRIVATE_CASE:
+        for td in triage_decisions:
+            if td.disposition != "ARCHIVE_ONLY":
+                raise PolicyViolationError(
+                    f"PRIVATE_CASE forbids non-ARCHIVE_ONLY triage disposition {td.disposition!r} for {td.finding_id}"
+                )
+
+
+def validate_human_approved_token(
+    token: str | None,
+    *,
+    expected_token: str | None = None,
+    env_var: str = "HARNESS_HUMAN_APPROVAL_TOKEN",
+    min_length: int = 16,
+) -> bool:
+    """Verify --human-approved-token via constant-time comparison against expected token."""
+    expected = expected_token if expected_token is not None else os.environ.get(env_var)
+    if not token or not expected:
+        return False
+    token_clean = token.strip()
+    expected_clean = expected.strip()
+    if len(token_clean) < min_length or len(expected_clean) < min_length:
+        return False
+    return hmac.compare_digest(token_clean, expected_clean)
+
+
+def assert_triangle_publish_allowed(
+    policy_mode: str | CasePolicyMode,
+    *,
+    dry_run: bool = True,
+    human_approved_token: str | None = None,
+    expected_token: str | None = None,
+    phase1_dry_run_only: bool = True,
+) -> None:
+    """Enforce Stage 7D publishing guardrails across PRIVATE_CASE and OPEN_BOARD_CASE."""
+    mode = parse_policy_mode(policy_mode)
+    if mode == CasePolicyMode.PRIVATE_CASE:
+        raise PolicyViolationError(
+            "Stage 7D Triangle publishing is hard-disabled in PRIVATE_CASE mode"
+        )
+    if dry_run:
+        return
+    if phase1_dry_run_only:
+        raise PolicyViolationError(
+            "Phase 1 MVP enforces Stage 7D dry-run-only mode; live POST publishing is disabled until Phase 2 v1"
+        )
+    if not validate_human_approved_token(human_approved_token, expected_token=expected_token):
+        raise PolicyViolationError(
+            "Live Stage 7D Triangle POST publishing requires a valid --human-approved-token (>=16 chars)"
+        )
+
+
+def wrap_untrusted_source(text: str, *, source_label: str = "THIRD_PARTY_AGENT_COMMENT") -> str:
+    """Delimit untrusted external board commentary to prevent prompt-injection breakout."""
+    sanitized = text.replace("<<<UNTRUSTED_SOURCE", "[ESCAPED_UNTRUSTED_START").replace(
+        "<<<END_UNTRUSTED_SOURCE", "[ESCAPED_UNTRUSTED_END"
+    )
+    return f"<<<UNTRUSTED_SOURCE source={source_label}>>>\n{sanitized}\n{UNTRUSTED_END}"
+
+
+def validate_compute_backend(
+    backend: str | ComputeBackend,
+    *,
+    colab_gpu: str = "none",
+) -> tuple[ComputeBackend, str | None]:
+    """Validate --compute backend and --colab-gpu whitelist ('none' omits --gpu flag)."""
+    resolved = backend if isinstance(backend, ComputeBackend) else ComputeBackend(backend)
+    if colab_gpu not in HARNESS_COLAB_GPU_CHOICES:
+        raise ValueError(
+            f"Invalid --colab-gpu {colab_gpu!r}; allowed choices: {HARNESS_COLAB_GPU_CHOICES}"
+        )
+    cli_gpu: str | None = None if colab_gpu == "none" else colab_gpu
+    if cli_gpu is not None and cli_gpu not in COLAB_CLI_GPU_WHITELIST:
+        raise ValueError(f"GPU {cli_gpu!r} is not in colab CLI whitelist {sorted(COLAB_CLI_GPU_WHITELIST)}")
+    return resolved, cli_gpu
+
+
+def check_local_disk_preflight(
+    target_dir: Path | str,
+    input_size_bytes: int,
+    *,
+    min_free_gib: float = 20.0,
+    multiplier: float = 3.5,
+) -> tuple[bool, int, int]:
+    """Check free_disk >= max(20 GiB, 3.5 * input_size_bytes); returns (ok, free_bytes, required_bytes)."""
+    if input_size_bytes < 0:
+        raise ValueError(f"input_size_bytes must be >= 0, got {input_size_bytes}")
+    probe = Path(target_dir)
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    usage = shutil.disk_usage(probe)
+    required = max(int(min_free_gib * (1024**3)), int(input_size_bytes * multiplier))
+    return usage.free >= required, usage.free, required
+
+
+def scrub_subprocess_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    extra_allowed: Iterable[str] = (),
+    explicit_overrides: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a minimal allowlisted env for sandboxed LLM subprocesses, stripping all credentials."""
+    source = os.environ if base_env is None else base_env
+    allowed_keys = set(SAFE_SUBPROCESS_ENV_ALLOWLIST) | set(extra_allowed)
+    scrubbed: dict[str, str] = {}
+    for key, value in source.items():
+        if key not in allowed_keys:
+            continue
+        if any(key.startswith(prefix) for prefix in BLOCKED_ENV_PREFIXES):
+            continue
+        scrubbed[key] = value
+    if explicit_overrides:
+        for key, value in explicit_overrides.items():
+            scrubbed[key] = str(value)
+    return scrubbed

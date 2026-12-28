@@ -1,0 +1,1588 @@
+"""PubMed/Europe PMC, openFDA Label/FAERS (BH-FDR), ClinVar/gnomAD v4, ChEMBL 35, UniProt & GTEx clients."""
+
+from __future__ import annotations
+
+import math
+import re
+from typing import Any, Mapping, Optional, Sequence
+import uuid
+import xml.etree.ElementTree as ET
+
+from pydantic import BaseModel, ConfigDict, Field
+from scipy.stats import fisher_exact
+from statsmodels.stats.multitest import multipletests
+
+from patient_harness.bio_apis.rate_limiter import BioApiClient, BioApiError, OfflineCacheMissError
+from patient_harness.grounding.sentence_index import split_sentences_with_utf8_offsets
+from patient_harness.verifiers.mistake_ledger import MistakeLedger
+
+PUBMED_ESEARCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+PUBMED_ESUMMARY_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
+PUBMED_EFETCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+EUROPE_PMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+EUROPE_PMC_FULLTEXT_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
+OPENFDA_LABEL_URL = "https://api.fda.gov/drug/label.json"
+OPENFDA_FAERS_URL = "https://api.fda.gov/drug/event.json"
+GNOMAD_GRAPHQL_URL = "https://gnomad.broadinstitute.org/api"
+CHEMBL_ACTIVITY_URL = "https://www.ebi.ac.uk/chembl/api/data/activity.json"
+UNIPROT_ENTRY_URL = "https://rest.uniprot.org/uniprotkb/{accession}.json"
+UNIPROT_SEARCH_URL = "https://rest.uniprot.org/uniprotkb/search"
+GTEX_EXPRESSION_URL = "https://gtexportal.org/api/v2/expression/medianGeneExpression"
+GTEX_GENE_REF_URL = "https://gtexportal.org/api/v2/reference/gene"
+
+FAERS_SIGNIFICANT_COLOR = "#D32F2F"
+FAERS_NON_SIGNIFICANT_COLOR = "#9E9E9E"
+
+# Study-design detection patterns (Trap #15: never claim multicenter/RCT when source says retrospective/single-center)
+_RETROSPECTIVE_RE = re.compile(
+    r"\b(?:retrospective(?:ly)?|chart\s+review|case\s+series|case\s+report|historical\s+cohort)\b",
+    re.IGNORECASE,
+)
+_SINGLE_CENTER_RE = re.compile(
+    r"\b(?:single[- ]center|single[- ]centre|single[- ]institution(?:al)?|one\s+center|one\s+institution)\b",
+    re.IGNORECASE,
+)
+_MULTICENTER_RE = re.compile(
+    r"\b(?:multi[- ]?center|multi[- ]?centre|multi[- ]?institution(?:al)?)\b",
+    re.IGNORECASE,
+)
+_RCT_RE = re.compile(
+    r"\b(?:randomized\s+controlled\s+trial|randomised\s+controlled\s+trial|\bRCT\b|"
+    r"double[- ]blind|placebo[- ]controlled|randomly\s+assigned)\b",
+    re.IGNORECASE,
+)
+_PROSPECTIVE_RE = re.compile(r"\bprospective(?:ly)?\b", re.IGNORECASE)
+
+# openFDA DDI separation patterns: clinical human PK / tested-negative vs in vitro enzyme induction
+_IN_VITRO_CUE_RE = re.compile(
+    r"\b(?:in\s+vitro|cultured\s+human\s+hepatocytes|human\s+liver\s+microsomes|"
+    r"recombinant\s+(?:cyp|ugt)|preclinical\s+hepatocyte|ex\s+vivo\s+microsome)\b",
+    re.IGNORECASE,
+)
+_ENZYME_INDUCTION_RE = re.compile(
+    r"\b(?:cyp[0-9][a-z][0-9]+|ugt[0-9][a-z][0-9]+|induc(?:e|ed|er|es|ing|tion)|"
+    r"inhibit(?:s|ed|or|ion)|transporter|p-gp|bcrp|oatp)\b",
+    re.IGNORECASE,
+)
+_CLINICAL_PK_CUE_RE = re.compile(
+    r"\b(?:clinical\s+(?:study|studies|trial|drug\s+interaction|pk|pharmacokinetic)|"
+    r"healthy\s+(?:subjects|volunteers)|patients|co-?administ(?:ered|ration)|"
+    r"no\s+clinically\s+significant\s+differences?|did\s+not\s+(?:significantly\s+)?(?:alter|affect|change)|"
+    r"\bAUC\b|\bCmax\b|omeprazole|lamotrigine|midazolam|repaglinide|fluconazole)\b",
+    re.IGNORECASE,
+)
+_TESTED_NEGATIVE_RE = re.compile(
+    r"\b(?:no\s+clinically\s+(?:significant|meaningful|relevant)|"
+    r"did\s+not\s+(?:significantly\s+)?(?:alter|affect|change|reduce|increase)|"
+    r"no\s+(?:effect|interaction)\s+was\s+observed|"
+    r"negligible\s+effect)\b",
+    re.IGNORECASE,
+)
+
+_HGVS_POS_RE = re.compile(r"^(c\.)(-?\d+)([A-Za-z>delinsdup_+-]+)$")
+
+
+class FullTextMatchResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gene: str
+    matched_gene: bool
+    matched_tokens: list[str] = Field(default_factory=list)
+    rejected_substring_traps: list[str] = Field(default_factory=list)
+    verified: bool
+    matched_excerpts: list[str] = Field(default_factory=list)
+
+
+class StudyDesignAuditResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    claimed_text: str
+    source_is_retrospective: bool
+    source_is_single_center: bool
+    source_is_multicenter: bool
+    source_is_rct: bool
+    claim_asserts_multicenter: bool
+    claim_asserts_rct: bool
+    claim_asserts_prospective: bool
+    passed: bool
+    mismatch_flags: list[str] = Field(default_factory=list)
+
+
+class FdaDdiSeparationResult(BaseModel):
+    """Strict separation between clinical human PK/tested-negative DDIs and *in vitro* induction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    drug_name: str
+    clinical_pk_and_tested_negative_ddis: list[str] = Field(default_factory=list)
+    tested_negative_substrates: list[str] = Field(default_factory=list)
+    in_vitro_enzyme_induction: list[str] = Field(default_factory=list)
+    in_vitro_enzymes_flagged: list[str] = Field(default_factory=list)
+    other_ddi_notes: list[str] = Field(default_factory=list)
+
+
+class FaersTermResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    preferred_term: str
+    a_drug_event: int = Field(ge=0)
+    b_drug_other: int = Field(ge=0)
+    c_other_event: int = Field(ge=0)
+    d_other_other: int = Field(ge=0)
+    prr: Optional[float] = None
+    ror: Optional[float] = None
+    p_value: float = Field(ge=0.0, le=1.0)
+    bh_fdr: float = Field(ge=0.0, le=1.0)
+    significant: bool
+    plot_color: str
+
+
+class ClinVarRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    variation_id: str
+    clinical_significance: str
+    review_status: str
+    review_stars: int = Field(ge=0, le=4)
+    clingen_expert_panel: bool
+    overrides_automated_warning: bool
+
+
+class GnomadV4Record(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    variant_id: str
+    gnomad_dataset: str
+    global_af: float = Field(ge=0.0, le=1.0)
+    max_pop_af: float = Field(ge=0.0, le=1.0)
+    max_pop_ancestry: str
+    subpop_afs: dict[str, float] = Field(default_factory=dict)
+    hom_count: int = Field(ge=0)
+    is_rare_all_ancestry: bool  # max(subpop_af) < 1e-4
+    is_grch37_ref_minor_flag: bool  # global_af > 0.80
+    is_retrocopy_psv_flag: bool     # global_af > 0.05 and hom_count == 0
+
+
+class PeptideAlignmentResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    peptide_name: str
+    uniprot_accession: str
+    printed_sequence: str
+    expected_canonical_substring: Optional[str] = None
+    exact_match: bool
+    mismatch_positions: list[str] = Field(default_factory=list)
+    recommended_qa_action: str
+
+
+class GtexExpressionRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gene_symbol: str
+    v10_whole_blood_tpm: Optional[float] = None
+    v10_lcl_tpm: Optional[float] = None
+    v8_whole_blood_tpm: Optional[float] = None
+    v8_lcl_tpm: Optional[float] = None
+    normal_brain_max_tpm: Optional[float] = None
+    recommended_assay_route: str
+
+
+def _strip_xml_tags(xml_text: str) -> str:
+    if "<" not in xml_text:
+        return xml_text
+    try:
+        root = ET.fromstring(xml_text)
+        return " ".join(part.strip() for part in root.itertext() if part and part.strip())
+    except ET.ParseError:
+        return re.sub(r"<[^>]+>", " ", xml_text)
+
+
+def strip_xml_tags(xml_text: str) -> str:
+    """Public helper stripping XML markup into normalized plain text."""
+    return _strip_xml_tags(xml_text)
+
+
+def parse_europe_pmc_results(payload: Mapping[str, Any]) -> tuple[int, list[dict[str, Any]]]:
+    """Parse Europe PMC REST search JSON payload into `(hit_count, normalized_articles)`."""
+    try:
+        hit_count = int(payload.get("hitCount") or 0)
+    except (TypeError, ValueError):
+        hit_count = 0
+    raw_list = (payload.get("resultList") or {}).get("result") if isinstance(payload.get("resultList"), Mapping) else []
+    articles: list[dict[str, Any]] = []
+    for item in raw_list or []:
+        if not isinstance(item, Mapping):
+            continue
+        pmid = str(item.get("pmid") or "").strip() or None
+        pmcid = str(item.get("pmcid") or "").strip() or None
+        doi = str(item.get("doi") or "").strip() or None
+        title = _strip_xml_tags(str(item.get("title") or "")).strip()
+        abstract = _strip_xml_tags(str(item.get("abstractText") or "")).strip()
+        journal = str(item.get("journalTitle") or item.get("bookOrReportDetails", {}).get("publisher") or "").strip()
+        year_raw = str(item.get("pubYear") or "").strip()
+        year: Optional[int] = int(year_raw) if year_raw.isdigit() else None
+        author_str = str(item.get("authorString") or "").strip()
+        authors = [a.strip() for a in author_str.rstrip(".").split(",") if a.strip()] if author_str else []
+        is_oa = str(item.get("isOpenAccess") or "").strip().upper() == "Y"
+        try:
+            cited_by = int(item.get("citedByCount") or 0)
+        except (TypeError, ValueError):
+            cited_by = 0
+        articles.append(
+            {
+                "pmid": pmid,
+                "pmcid": pmcid,
+                "doi": doi,
+                "title": title,
+                "abstract": abstract,
+                "journal": journal,
+                "year": year,
+                "authors": authors,
+                "is_open_access": is_oa,
+                "cited_by_count": cited_by,
+                "source_db": str(item.get("source") or ""),
+            }
+        )
+    return hit_count, articles
+
+
+def expand_hgvs_aliases(hgvs_c: str, *, offset_range: int = 3) -> list[str]:
+    """Expand historic +/-1..3 c.HGVS numbering offsets for literature sensitivity."""
+    cleaned = hgvs_c.strip()
+    aliases = [cleaned]
+    m = _HGVS_POS_RE.match(cleaned)
+    if not m:
+        return aliases
+    prefix, pos_str, suffix = m.groups()
+    pos = int(pos_str)
+    for delta in range(-offset_range, offset_range + 1):
+        if delta == 0:
+            continue
+        shifted = pos + delta
+        if shifted == 0:
+            continue
+        aliases.append(f"{prefix}{shifted}{suffix}")
+    return aliases
+
+
+def _exact_token_regex(token: str) -> re.Pattern[str]:
+    # Require non-alphanumeric boundary around alphanumeric edges to reject traps like
+    # "157C" matching inside "c.1570C>T" or "A157C2" or "rs157C".
+    escaped = re.escape(token.strip())
+    prefix = r"(?<![A-Za-z0-9_])" if token and token[0].isalnum() else ""
+    suffix = r"(?![A-Za-z0-9_])" if token and token[-1].isalnum() else ""
+    return re.compile(f"{prefix}{escaped}{suffix}", re.IGNORECASE)
+
+
+def verify_fulltext_xml_exact_match(
+    xml_text: str,
+    gene: str,
+    variant_or_drug_tokens: Sequence[str],
+    *,
+    aliases: Optional[Sequence[str]] = None,
+) -> FullTextMatchResult:
+    """Verify exact gene + variant/drug token boundaries inside Europe PMC `fullTextXML`.
+
+    Prevents tokenization false hits such as `157C` matching `157C>T` inside unrelated numeric
+    strings (`1570C`, `1157C`, `rs157C`) or matching without the target gene present.
+    """
+    plain = _strip_xml_tags(xml_text)
+    gene_re = _exact_token_regex(gene)
+    matched_gene = gene_re.search(plain) is not None
+
+    search_tokens = list(dict.fromkeys([*variant_or_drug_tokens, *(aliases or [])]))
+    matched_tokens: list[str] = []
+    rejected_traps: list[str] = []
+    excerpts: list[str] = []
+
+    for tok in search_tokens:
+        if not tok.strip():
+            continue
+        exact_re = _exact_token_regex(tok)
+        m = exact_re.search(plain)
+        if m is not None:
+            matched_tokens.append(tok)
+            lo = max(0, m.start() - 60)
+            hi = min(len(plain), m.end() + 60)
+            excerpts.append(" ".join(plain[lo:hi].split()))
+        elif tok.lower() in plain.lower():
+            rejected_traps.append(
+                f"Substring-only trap rejected for token '{tok}' (not on exact token boundaries)"
+            )
+
+    verified = matched_gene and bool(matched_tokens)
+    return FullTextMatchResult(
+        gene=gene,
+        matched_gene=matched_gene,
+        matched_tokens=matched_tokens,
+        rejected_substring_traps=rejected_traps,
+        verified=verified,
+        matched_excerpts=excerpts,
+    )
+
+
+def check_study_design_claim(
+    claimed_design_text: str,
+    source_text: str,
+    *,
+    mistake_ledger: Optional[MistakeLedger] = None,
+    case_id: str = "unknown-case",
+    model_family: str = "gemini",
+    model_slug: str = "deterministic-audit",
+) -> StudyDesignAuditResult:
+    """Deterministic PubMed/Europe PMC study-design checker (Trap #15 / T11).
+
+    Rejects claims of `"multicenter"` or `"RCT"` / `"prospective"` when source text states
+    `"retrospective"` and/or `"single-center"`.
+    """
+    plain_source = _strip_xml_tags(source_text)
+    src_retro = _RETROSPECTIVE_RE.search(plain_source) is not None
+    src_single = _SINGLE_CENTER_RE.search(plain_source) is not None
+    src_multi = _MULTICENTER_RE.search(plain_source) is not None
+    src_rct = _RCT_RE.search(plain_source) is not None
+
+    claim_multi = _MULTICENTER_RE.search(claimed_design_text) is not None
+    claim_rct = _RCT_RE.search(claimed_design_text) is not None
+    claim_prosp = _PROSPECTIVE_RE.search(claimed_design_text) is not None
+
+    mismatches: list[str] = []
+    if claim_multi and (src_single or not src_multi):
+        if src_single:
+            mismatches.append(
+                "STUDY_DESIGN_MISMATCH: Claim asserts 'multicenter', but source text explicitly states 'single-center'."
+            )
+        else:
+            mismatches.append(
+                "STUDY_DESIGN_MISMATCH: Claim asserts 'multicenter' without multicenter support in source text."
+            )
+
+    if claim_rct and (src_retro or not src_rct):
+        if src_retro:
+            mismatches.append(
+                "STUDY_DESIGN_MISMATCH: Claim asserts 'RCT'/'randomized', but source text states 'retrospective'."
+            )
+        else:
+            mismatches.append(
+                "STUDY_DESIGN_MISMATCH: Claim asserts 'RCT'/'randomized' without RCT support in source text."
+            )
+
+    if claim_prosp and src_retro and not (_PROSPECTIVE_RE.search(plain_source)):
+        mismatches.append(
+            "STUDY_DESIGN_MISMATCH: Claim asserts 'prospective', but source text states 'retrospective'."
+        )
+
+    passed = len(mismatches) == 0
+    if not passed and mistake_ledger is not None:
+        mistake_ledger.record(
+            {
+                "event_id": f"lit_{uuid.uuid4().hex[:12]}",
+                "case_id": case_id,
+                "stage": "STAGE3B_LITERATURE_AUDIT",
+                "model_family": model_family,
+                "model_slug": model_slug,
+                "adapter": "deterministic_code",
+                "turn": 1,
+                "detector": "STAGE6A_PREFLIGHT",
+                "taxonomy_code": "SOC_OVERCLAIM",
+                "severity": "MAJOR",
+                "rescued_by_harness": False,
+                "verifier_reason": " | ".join(mismatches),
+                "bad_output_excerpt": claimed_design_text[:1000],
+            }
+        )
+
+    return StudyDesignAuditResult(
+        claimed_text=claimed_design_text,
+        source_is_retrospective=src_retro,
+        source_is_single_center=src_single,
+        source_is_multicenter=src_multi,
+        source_is_rct=src_rct,
+        claim_asserts_multicenter=claim_multi,
+        claim_asserts_rct=claim_rct,
+        claim_asserts_prospective=claim_prosp,
+        passed=passed,
+        mismatch_flags=mismatches,
+    )
+
+
+def _split_label_sentences(blocks: Sequence[str]) -> list[str]:
+    sentences: list[str] = []
+    for block in blocks:
+        if not block:
+            continue
+        cleaned = " ".join(str(block).split())
+        recs = split_sentences_with_utf8_offsets(cleaned, source_id="fda_label", provenance="BIO_API_GROUNDED")
+        for rec in recs:
+            if rec.text.strip():
+                sentences.append(rec.text.strip())
+    return sentences
+
+
+def parse_fda_label_ddi(
+    label_payload: Mapping[str, Any],
+    *,
+    drug_name: Optional[str] = None,
+) -> FdaDdiSeparationResult:
+    """Cleanly separate openFDA `clinical_pk_and_tested_negative_ddis` from `in_vitro_enzyme_induction`.
+
+    Never conflates *in vitro* `CYP`/`UGT1A4` induction with clinical DDI (Trap in T11!).
+    """
+    results = label_payload.get("results")
+    if isinstance(results, list) and results:
+        record = results[0] if isinstance(results[0], Mapping) else label_payload
+    else:
+        record = label_payload
+
+    resolved_drug = drug_name or ""
+    if not resolved_drug:
+        openfda = record.get("openfda") or {}
+        if isinstance(openfda, Mapping):
+            generic = openfda.get("generic_name") or openfda.get("brand_name") or []
+            if isinstance(generic, list) and generic:
+                resolved_drug = str(generic[0])
+    resolved_drug = resolved_drug or "unknown_drug"
+
+    raw_blocks: list[str] = []
+    for field_name in (
+        "drug_interactions",
+        "clinical_pharmacology",
+        "pharmacokinetics",
+        "drug_interaction_studies",
+    ):
+        val = record.get(field_name)
+        if isinstance(val, list):
+            raw_blocks.extend(str(x) for x in val if x)
+        elif isinstance(val, str) and val.strip():
+            raw_blocks.append(val)
+
+    clinical_ddis: list[str] = []
+    tested_neg_substrates: set[str] = set()
+    in_vitro_list: list[str] = []
+    in_vitro_enzymes: set[str] = set()
+    other_notes: list[str] = []
+
+    known_substrates = (
+        "omeprazole",
+        "lamotrigine",
+        "midazolam",
+        "repaglinide",
+        "fluconazole",
+        "warfarin",
+        "caffeine",
+        "digoxin",
+        "metformin",
+        "bupropion",
+        "efavirenz",
+    )
+    enzyme_re = re.compile(r"\b(?:CYP[0-9][A-Z][0-9]+|UGT[0-9][A-Z][0-9]+)\b", re.IGNORECASE)
+
+    for sent in _split_label_sentences(raw_blocks):
+        is_in_vitro = _IN_VITRO_CUE_RE.search(sent) is not None
+        is_enzyme = _ENZYME_INDUCTION_RE.search(sent) is not None
+        is_clinical = _CLINICAL_PK_CUE_RE.search(sent) is not None
+        is_tested_neg = _TESTED_NEGATIVE_RE.search(sent) is not None
+
+        if is_in_vitro and (is_enzyme or not is_clinical):
+            in_vitro_list.append(sent)
+            for em in enzyme_re.findall(sent):
+                in_vitro_enzymes.add(em.upper())
+        elif is_clinical or is_tested_neg:
+            clinical_ddis.append(sent)
+            if is_tested_neg:
+                s_low = sent.lower()
+                for sub in known_substrates:
+                    if sub in s_low:
+                        tested_neg_substrates.add(sub)
+        elif is_enzyme:
+            other_notes.append(sent)
+
+    return FdaDdiSeparationResult(
+        drug_name=resolved_drug,
+        clinical_pk_and_tested_negative_ddis=clinical_ddis,
+        tested_negative_substrates=sorted(tested_neg_substrates),
+        in_vitro_enzyme_induction=in_vitro_list,
+        in_vitro_enzymes_flagged=sorted(in_vitro_enzymes),
+        other_ddi_notes=other_notes,
+    )
+
+
+def audit_ddi_claim_for_in_vitro_conflation(
+    claim_text: str,
+    fda_ddi: FdaDdiSeparationResult,
+    *,
+    mistake_ledger: Optional[MistakeLedger] = None,
+    case_id: str = "unknown-case",
+    model_family: str = "gemini",
+    model_slug: str = "deterministic-audit",
+) -> tuple[bool, list[str]]:
+    """Detect when a clinical claim improperly upgrades *in vitro* enzyme induction into a clinical DDI."""
+    violations: list[str] = []
+    c_low = claim_text.lower()
+    claims_clinical_ddi = bool(
+        re.search(
+            r"\b(?:clinically\s+(?:significant|proven|confirmed)\s+(?:ddi|interaction|induction)|"
+            r"contraindicated\s+due\s+to\s+(?:cyp|ugt)|"
+            r"causes\s+clinical\s+(?:cyp|ugt)[0-9a-z]*\s+induction|"
+            r"reduces\s+(?:clinical\s+)?(?:levels|exposure)\s+of)\b",
+            c_low,
+        )
+    )
+    mentions_in_vitro_caveat = "in vitro" in c_low
+
+    # 1. Catch upgrading an in-vitro-only enzyme (e.g., UGT1A4 / CYP2B6 / CYP2C19) into clinical DDI
+    for enzyme in fda_ddi.in_vitro_enzymes_flagged:
+        if enzyme.lower() in c_low and claims_clinical_ddi and not mentions_in_vitro_caveat:
+            violations.append(
+                f"IN_VITRO_AS_CLINICAL: Claim elevates {fda_ddi.drug_name} in vitro {enzyme} induction "
+                f"into a clinical DDI without labeling it strictly in vitro."
+            )
+
+    # 2. Catch claiming a clinical DDI against an explicitly tested-negative substrate (e.g., omeprazole, lamotrigine)
+    for substrate in fda_ddi.tested_negative_substrates:
+        if substrate in c_low and re.search(
+            r"\b(?:clinically\s+significant\s+interaction|reduces|depletes|contraindicated|avoid\s+co-?admin)\b",
+            c_low,
+        ):
+            violations.append(
+                f"IN_VITRO_AS_CLINICAL: Claim asserts clinical DDI with '{substrate}', contradicting "
+                f"openFDA clinical PK tested-negative interaction for {fda_ddi.drug_name}."
+            )
+
+    if violations and mistake_ledger is not None:
+        mistake_ledger.record(
+            {
+                "event_id": f"fda_{uuid.uuid4().hex[:12]}",
+                "case_id": case_id,
+                "stage": "STAGE3B_OPENFDA_DDI",
+                "model_family": model_family,
+                "model_slug": model_slug,
+                "adapter": "deterministic_code",
+                "turn": 1,
+                "detector": "STAGE5A_PHARMACOLOGY",
+                "taxonomy_code": "IN_VITRO_AS_CLINICAL",
+                "severity": "CRITICAL",
+                "rescued_by_harness": False,
+                "verifier_reason": " | ".join(violations),
+                "bad_output_excerpt": claim_text[:1000],
+            }
+        )
+
+    return len(violations) == 0, violations
+
+
+def compute_faers_bh_fdr(
+    p_values: Sequence[float],
+    *,
+    alpha: float = 0.05,
+) -> list[float]:
+    """Compute Benjamini–Hochberg FDR (`q`-values) across 100% of audited FAERS terms (never pruning)."""
+    if not p_values:
+        return []
+    for p in p_values:
+        if math.isnan(p) or p < 0.0 or p > 1.0:
+            raise ValueError(f"FAERS p-value out of [0, 1] bounds: {p}")
+    _, q_values, _, _ = multipletests(list(p_values), alpha=alpha, method="fdr_bh")
+    return [float(min(1.0, max(0.0, q))) for q in q_values]
+
+
+def audit_faers_panel(
+    contingency_rows: Sequence[Mapping[str, Any]],
+    *,
+    alpha: float = 0.05,
+) -> list[FaersTermResult]:
+    """Audit 100% of FAERS MedDRA PTs with Fisher exact + BH-FDR, retaining ALL `q >= 0.05` rows.
+
+    Each input row provides:
+      - `preferred_term` (or `pt` / `term`)
+      - `a_drug_event` (`a`), `b_drug_other` (`b`), `c_other_event` (`c`), `d_other_other` (`d`)
+      - Optional precomputed `p_value` (if omitted, computed via `scipy.stats.fisher_exact`).
+    """
+    if not contingency_rows:
+        return []
+
+    parsed: list[dict[str, Any]] = []
+    raw_pvals: list[float] = []
+
+    for row in contingency_rows:
+        pt = str(row.get("preferred_term") or row.get("pt") or row.get("term") or "").strip()
+        if not pt:
+            raise ValueError(f"FAERS row missing preferred_term: {row}")
+        a = int(row.get("a_drug_event", row.get("a", 0)))
+        b = int(row.get("b_drug_other", row.get("b", 0)))
+        c = int(row.get("c_other_event", row.get("c", 0)))
+        d = int(row.get("d_other_other", row.get("d", 0)))
+        if min(a, b, c, d) < 0:
+            raise ValueError(f"FAERS 2x2 counts must be non-negative for '{pt}'")
+
+        denom_drug = a + b
+        denom_other = c + d
+        prr: Optional[float] = None
+        if denom_drug > 0 and denom_other > 0 and c > 0:
+            prr = round((a / denom_drug) / (c / denom_other), 4)
+        ror: Optional[float] = None
+        if b > 0 and c > 0:
+            ror = round((a * d) / (b * c), 4)
+
+        if row.get("p_value") is not None:
+            pval = float(row["p_value"])
+        else:
+            _, pval_raw = fisher_exact([[a, b], [c, d]], alternative="two-sided")
+            pval = float(pval_raw)
+
+        raw_pvals.append(pval)
+        parsed.append(
+            {
+                "preferred_term": pt,
+                "a": a,
+                "b": b,
+                "c": c,
+                "d": d,
+                "prr": prr,
+                "ror": ror,
+                "p_value": pval,
+            }
+        )
+
+    q_values = compute_faers_bh_fdr(raw_pvals, alpha=alpha)
+
+    results: list[FaersTermResult] = []
+    for item, q_val in zip(parsed, q_values):
+        sig = q_val < alpha
+        results.append(
+            FaersTermResult(
+                preferred_term=item["preferred_term"],
+                a_drug_event=item["a"],
+                b_drug_other=item["b"],
+                c_other_event=item["c"],
+                d_other_other=item["d"],
+                prr=item["prr"],
+                ror=item["ror"],
+                p_value=item["p_value"],
+                bh_fdr=q_val,
+                significant=sig,
+                plot_color=FAERS_SIGNIFICANT_COLOR if sig else FAERS_NON_SIGNIFICANT_COLOR,
+            )
+        )
+    return results
+
+
+def align_vaccine_peptide_against_uniprot(
+    peptide_name: str,
+    printed_sequence: str,
+    canonical_protein_sequence: str,
+    *,
+    uniprot_accession: str = "unknown",
+    expected_mutation: Optional[tuple[int, str, str]] = None,
+) -> PeptideAlignmentResult:
+    """Align a printed personalized vaccine peptide against canonical UniProt sequence.
+
+    Catches printed peptide typos (e.g. personalized peptide #1 ... #N with a missing residue
+    or adjacent residue transposition) and frames the finding strictly as a GMP Certificate of
+    Analysis (`GMP CoA`) QA check.
+    `expected_mutation` is optional `(pos_1based, ref_aa, alt_aa)` to apply somatic substitution
+    onto canonical UniProt before alignment (e.g. `(132, "R", "C")` for `IDH1 p.R132C`).
+    """
+    seq_printed = re.sub(r"\s+", "", printed_sequence).upper()
+    ref_prot = re.sub(r"\s+", "", canonical_protein_sequence).upper()
+    if not seq_printed or not ref_prot:
+        raise ValueError("Both printed_sequence and canonical_protein_sequence must be non-empty")
+
+    target_prot = ref_prot
+    if expected_mutation is not None:
+        pos_1b, ref_aa, alt_aa = expected_mutation
+        idx = pos_1b - 1
+        if 0 <= idx < len(target_prot) and target_prot[idx] == ref_aa.upper():
+            target_prot = target_prot[:idx] + alt_aa.upper() + target_prot[idx + 1 :]
+
+    if seq_printed in target_prot:
+        return PeptideAlignmentResult(
+            peptide_name=peptide_name,
+            uniprot_accession=uniprot_accession,
+            printed_sequence=seq_printed,
+            expected_canonical_substring=seq_printed,
+            exact_match=True,
+            mismatch_positions=[],
+            recommended_qa_action="Sequence matches canonical UniProt reference; no printed discrepancy.",
+        )
+
+    # Locate best local window (checking exact-length windows and +/-1 indel windows)
+    best_score = -1
+    best_sub = ""
+    best_offset = 0
+    best_notes: list[str] = []
+
+    plen = len(seq_printed)
+    # 1. Substitution scan (equal length)
+    for start in range(0, max(1, len(target_prot) - plen + 1)):
+        window = target_prot[start : start + plen]
+        if len(window) != plen:
+            continue
+        matches = sum(1 for a, b in zip(seq_printed, window) if a == b)
+        if matches > best_score:
+            best_score = matches
+            best_sub = window
+            best_offset = start + 1
+            best_notes = [
+                f"pos_{i + 1}: printed '{a}' vs canonical '{b}'"
+                for i, (a, b) in enumerate(zip(seq_printed, window))
+                if a != b
+            ]
+
+    # 2. Single-character deletion scan (printed missing 1 AA, e.g. IDH1 #11 missing 'I')
+    for start in range(0, max(1, len(target_prot) - (plen + 1) + 1)):
+        window = target_prot[start : start + plen + 1]
+        if len(window) != plen + 1:
+            continue
+        for skip_idx in range(len(window)):
+            candidate = window[:skip_idx] + window[skip_idx + 1 :]
+            matches = sum(1 for a, b in zip(seq_printed, candidate) if a == b)
+            if matches == plen and (matches + 0.5) > best_score:
+                best_score = matches + 0.5  # prefer clean 1-AA deletion over multiple substitutions
+                best_sub = window
+                best_offset = start + 1
+                best_notes = [
+                    f"missing_residue_at_window_pos_{skip_idx + 1}: canonical '{window[skip_idx]}' omitted in printed sequence"
+                ]
+
+    # 3. Adjacent transposition scan (e.g. QDQI vs DQDI in #18)
+    if best_sub and len(best_sub) == plen:
+        transpositions: list[str] = []
+        i = 0
+        while i < plen - 1:
+            if (
+                seq_printed[i] != best_sub[i]
+                and seq_printed[i] == best_sub[i + 1]
+                and seq_printed[i + 1] == best_sub[i]
+            ):
+                transpositions.append(
+                    f"transposition_at_pos_{i + 1}_{i + 2}: printed '{seq_printed[i:i+2]}' vs canonical '{best_sub[i:i+2]}'"
+                )
+                i += 2
+            else:
+                i += 1
+        if transpositions:
+            best_notes = transpositions + [n for n in best_notes if not n.startswith("transposition_")]
+
+    return PeptideAlignmentResult(
+        peptide_name=peptide_name,
+        uniprot_accession=uniprot_accession,
+        printed_sequence=seq_printed,
+        expected_canonical_substring=best_sub or None,
+        exact_match=False,
+        mismatch_positions=best_notes or [f"No exact match against UniProt {uniprot_accession} (offset~{best_offset})"],
+        recommended_qa_action=(
+            f"Verify manufactured lot sequence for '{peptide_name}' against the vendor GMP Certificate "
+            f"of Analysis (GMP CoA) and mass-spectrometry release record (printed report typo vs synthesized peptide)."
+        ),
+    )
+
+
+def _normalize_pmids(pmids: Sequence[str] | str) -> list[str]:
+    if isinstance(pmids, str):
+        raw_items = re.split(r"[\s,;]+", pmids.strip())
+    else:
+        raw_items = [str(x).strip() for x in pmids]
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if not item:
+            continue
+        digits = re.sub(r"^PMID:\s*", "", item, flags=re.IGNORECASE).strip()
+        if digits and digits not in seen:
+            seen.add(digits)
+            cleaned.append(digits)
+    return cleaned
+
+
+def parse_pubmed_efetch_xml(xml_text: str) -> list[dict[str, Any]]:
+    """Deterministically parse PubMed `efetch.fcgi` XML into structured article records."""
+    if not xml_text or not xml_text.strip():
+        return []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+
+    articles: list[dict[str, Any]] = []
+    for article_el in root.findall(".//PubmedArticle"):
+        pmid_el = article_el.find(".//MedlineCitation/PMID")
+        pmid = (pmid_el.text or "").strip() if pmid_el is not None else ""
+
+        title_el = article_el.find(".//Article/ArticleTitle")
+        title = (
+            " ".join("".join(title_el.itertext()).split()).strip()
+            if title_el is not None
+            else ""
+        )
+
+        abstract_parts: list[str] = []
+        for abs_el in article_el.findall(".//Article/Abstract/AbstractText"):
+            body = " ".join("".join(abs_el.itertext()).split()).strip()
+            if not body:
+                continue
+            label = (abs_el.attrib.get("Label") or "").strip()
+            if label and not body.lower().startswith(label.lower()):
+                abstract_parts.append(f"{label}: {body}")
+            else:
+                abstract_parts.append(body)
+        abstract = " ".join(abstract_parts)
+
+        authors: list[str] = []
+        for author_el in article_el.findall(".//Article/AuthorList/Author"):
+            collective = author_el.findtext("CollectiveName")
+            if collective and collective.strip():
+                authors.append(collective.strip())
+                continue
+            last = (author_el.findtext("LastName") or "").strip()
+            initials = (author_el.findtext("Initials") or "").strip()
+            fore = (author_el.findtext("ForeName") or "").strip()
+            if last:
+                authors.append(f"{last} {initials}".strip() if initials else f"{last} {fore}".strip())
+
+        journal = (
+            (article_el.findtext(".//Article/Journal/ISOAbbreviation") or "").strip()
+            or (article_el.findtext(".//Article/Journal/Title") or "").strip()
+        )
+        year_raw = (
+            (article_el.findtext(".//Article/Journal/JournalIssue/PubDate/Year") or "").strip()
+            or (article_el.findtext(".//Article/Journal/JournalIssue/PubDate/MedlineDate") or "").strip()
+            or (article_el.findtext(".//Article/ArticleDate/Year") or "").strip()
+        )
+        year_match = re.search(r"\b(19|20)\d{2}\b", year_raw)
+        year: Optional[int] = int(year_match.group(0)) if year_match else None
+
+        doi: Optional[str] = None
+        pmcid: Optional[str] = None
+        for aid_el in article_el.findall(".//PubmedData/ArticleIdList/ArticleId"):
+            id_type = (aid_el.attrib.get("IdType") or "").strip().lower()
+            val = (aid_el.text or "").strip()
+            if id_type == "doi" and val and doi is None:
+                doi = val
+            elif id_type == "pmc" and val and pmcid is None:
+                pmcid = val
+
+        pub_types = [
+            " ".join("".join(pt.itertext()).split()).strip()
+            for pt in article_el.findall(".//Article/PublicationTypeList/PublicationType")
+            if "".join(pt.itertext()).strip()
+        ]
+
+        articles.append(
+            {
+                "pmid": pmid,
+                "title": title,
+                "abstract": abstract,
+                "authors": authors,
+                "journal": journal,
+                "year": year,
+                "doi": doi,
+                "pmcid": pmcid,
+                "publication_types": pub_types,
+            }
+        )
+    return articles
+
+
+class PubMedEuropePmcClient:
+    """Cached read-only PubMed & Europe PMC client with `fullTextXML` exact verification."""
+
+    def __init__(self, bio_client: BioApiClient) -> None:
+        self.bio_client = bio_client
+
+    def search_pubmed(
+        self,
+        query: str,
+        retmax: int = 10,
+        *,
+        sort: str = "relevance",
+    ) -> dict[str, Any]:
+        """Search NCBI PubMed via `esearch.fcgi` (auto-authenticated with `NCBI_API_KEY`)."""
+        clean_query = query.strip()
+        payload = self.bio_client.get_json(
+            PUBMED_ESEARCH_URL,
+            params={
+                "db": "pubmed",
+                "term": clean_query,
+                "retmax": max(1, int(retmax)),
+                "retmode": "json",
+                "sort": sort,
+            },
+        )
+        esearch = payload.get("esearchresult") if isinstance(payload, Mapping) else {}
+        pmids = [str(pid).strip() for pid in ((esearch or {}).get("idlist") or []) if str(pid).strip()]
+        try:
+            count = int((esearch or {}).get("count") or len(pmids))
+        except (TypeError, ValueError):
+            count = len(pmids)
+        return {
+            "query": clean_query,
+            "count": count,
+            "pmids": pmids,
+            "raw": payload,
+        }
+
+    def fetch_pubmed_abstracts(self, pmids: Sequence[str] | str) -> list[dict[str, Any]]:
+        """Fetch and parse PubMed XML abstracts via `efetch.fcgi` (auto-authenticated with `NCBI_API_KEY`)."""
+        clean_ids = _normalize_pmids(pmids)
+        if not clean_ids:
+            return []
+        resp = self.bio_client.get(
+            PUBMED_EFETCH_URL,
+            params={"db": "pubmed", "id": ",".join(clean_ids), "retmode": "xml"},
+        )
+        return parse_pubmed_efetch_xml(resp.text)
+
+    def fetch_pubmed_summary(self, pmid: str) -> dict[str, Any]:
+        clean_pmid = re.sub(r"^PMID:\s*", "", str(pmid).strip(), flags=re.IGNORECASE)
+        return self.bio_client.get_json(
+            PUBMED_ESUMMARY_URL,
+            params={"db": "pubmed", "id": clean_pmid, "retmode": "json"},
+        )
+
+    def search_europe_pmc(self, query: str, *, page_size: int = 10) -> dict[str, Any]:
+        return self.bio_client.get_json(
+            EUROPE_PMC_SEARCH_URL,
+            params={"query": query, "format": "json", "resultType": "core", "pageSize": page_size},
+        )
+
+    def fetch_fulltext_xml(self, pmcid: str) -> str:
+        clean_id = pmcid.strip().upper()
+        if not clean_id.startswith("PMC"):
+            clean_id = f"PMC{clean_id}"
+        url = EUROPE_PMC_FULLTEXT_URL.format(pmcid=clean_id)
+        return self.bio_client.get(url).text
+
+    def verify_pmcid_exact(
+        self,
+        pmcid: str,
+        gene: str,
+        variant_or_drug_tokens: Sequence[str],
+        *,
+        aliases: Optional[Sequence[str]] = None,
+    ) -> FullTextMatchResult:
+        xml_text = self.fetch_fulltext_xml(pmcid)
+        return verify_fulltext_xml_exact_match(
+            xml_text,
+            gene=gene,
+            variant_or_drug_tokens=variant_or_drug_tokens,
+            aliases=aliases,
+        )
+
+
+class OpenFdaClient:
+    """Cached read-only openFDA Drug Label & FAERS client (auto-authenticated with `FDA_API_KEY`)."""
+
+    def __init__(self, bio_client: BioApiClient) -> None:
+        self.bio_client = bio_client
+
+    def fetch_drug_label(self, drug_name: str) -> dict[str, Any]:
+        return self.bio_client.get_json(
+            OPENFDA_LABEL_URL,
+            params={"search": f'openfda.generic_name:"{drug_name.strip().lower()}"', "limit": 1},
+        )
+
+    def fetch_openfda_label(self, drug_name: str, *, limit: int = 1) -> dict[str, Any]:
+        """Fetch structured openFDA drug label (generic fallback to brand) with DDI separation."""
+        clean = drug_name.strip()
+        try:
+            payload = self.bio_client.get_json(
+                OPENFDA_LABEL_URL,
+                params={"search": f'openfda.generic_name:"{clean.lower()}"', "limit": max(1, int(limit))},
+            )
+        except BioApiError as exc:
+            if isinstance(exc, OfflineCacheMissError) or "HTTP 404" not in str(exc):
+                raise
+            payload = self.bio_client.get_json(
+                OPENFDA_LABEL_URL,
+                params={"search": f'openfda.brand_name:"{clean.lower()}"', "limit": max(1, int(limit))},
+            )
+        results = payload.get("results") if isinstance(payload, Mapping) else []
+        first = results[0] if (isinstance(results, list) and results and isinstance(results[0], Mapping)) else {}
+        openfda = first.get("openfda") if isinstance(first.get("openfda"), Mapping) else {}
+        ddi = parse_fda_label_ddi(payload, drug_name=clean)
+
+        def _as_list(key: str) -> list[str]:
+            val = first.get(key)
+            if isinstance(val, list):
+                return [str(x) for x in val if x]
+            if isinstance(val, str) and val.strip():
+                return [val]
+            return []
+
+        return {
+            "drug_name": clean,
+            "generic_names": list((openfda or {}).get("generic_name") or []),
+            "brand_names": list((openfda or {}).get("brand_name") or []),
+            "indications_and_usage": _as_list("indications_and_usage"),
+            "dosage_and_administration": _as_list("dosage_and_administration"),
+            "warnings_and_precautions": _as_list("warnings_and_precautions"),
+            "adverse_reactions": _as_list("adverse_reactions"),
+            "drug_interactions": _as_list("drug_interactions"),
+            "clinical_pharmacology": _as_list("clinical_pharmacology"),
+            "ddi_separation": ddi.model_dump(mode="json"),
+            "raw": payload,
+        }
+
+    def fetch_and_separate_ddi(self, drug_name: str) -> FdaDdiSeparationResult:
+        payload = self.fetch_drug_label(drug_name)
+        return parse_fda_label_ddi(payload, drug_name=drug_name)
+
+    def fetch_faers_counts(self, drug_name: str, *, limit: int = 100) -> dict[str, Any]:
+        return self.bio_client.get_json(
+            OPENFDA_FAERS_URL,
+            params={
+                "search": f'patient.drug.medicinalproduct:"{drug_name.strip().upper()}"',
+                "count": "patient.reaction.reactionmeddrapt.exact",
+                "limit": limit,
+            },
+        )
+
+    def fetch_openfda_faers(
+        self,
+        drug_name: str,
+        reactions: Optional[Sequence[str] | str] = None,
+        *,
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        """Fetch top openFDA FAERS MedDRA reaction counts plus optional targeted reaction counts."""
+        clean = drug_name.strip()
+        payload = self.fetch_faers_counts(clean, limit=max(1, int(limit)))
+        raw_results = payload.get("results") if isinstance(payload, Mapping) else []
+        top_reactions: list[dict[str, Any]] = []
+        lookup_by_low: dict[str, int] = {}
+        for item in raw_results or []:
+            if not isinstance(item, Mapping):
+                continue
+            term = str(item.get("term") or "").strip()
+            cnt = int(item.get("count") or 0)
+            if term:
+                top_reactions.append({"term": term, "count": cnt})
+                lookup_by_low[term.lower()] = cnt
+
+        req_list: list[str] = []
+        if isinstance(reactions, str):
+            req_list = [r.strip() for r in reactions.split(",") if r.strip()]
+        elif reactions:
+            req_list = [str(r).strip() for r in reactions if str(r).strip()]
+
+        requested_counts: dict[str, int] = {}
+        for rx in req_list:
+            rx_low = rx.lower()
+            if rx_low in lookup_by_low:
+                requested_counts[rx] = lookup_by_low[rx_low]
+                continue
+            partial_hits = [cnt for term_l, cnt in lookup_by_low.items() if rx_low in term_l]
+            if partial_hits:
+                requested_counts[rx] = sum(partial_hits)
+                continue
+            # Targeted openFDA count query if reaction was outside top-N table
+            try:
+                sub_payload = self.bio_client.get_json(
+                    OPENFDA_FAERS_URL,
+                    params={
+                        "search": (
+                            f'patient.drug.medicinalproduct:"{clean.upper()}" '
+                            f'AND patient.reaction.reactionmeddrapt.exact:"{rx.upper()}"'
+                        ),
+                        "limit": 1,
+                    },
+                )
+                total = int(((sub_payload.get("meta") or {}).get("results") or {}).get("total") or 0)
+                requested_counts[rx] = total
+            except BioApiError:
+                requested_counts[rx] = 0
+
+        return {
+            "drug_name": clean,
+            "top_reactions": top_reactions,
+            "requested_reactions": requested_counts,
+            "raw": payload,
+        }
+
+
+class ClinVarGnomadClient:
+    """Cached read-only ClinVar (ClinGen Expert Panel precedence) & gnomAD v4 all-ancestry client."""
+
+    def __init__(self, bio_client: BioApiClient) -> None:
+        self.bio_client = bio_client
+
+    @staticmethod
+    def _parse_clinvar_entry(vid: str, entry: Mapping[str, Any]) -> ClinVarRecord:
+        germline = entry.get("germline_classification") or entry.get("clinical_significance") or {}
+        sig = str(germline.get("description") or entry.get("clinical_significance_description") or "Unknown")
+        review = str(germline.get("review_status") or entry.get("review_status") or "")
+        review_low = review.lower()
+
+        if "practice guideline" in review_low:
+            stars = 4
+        elif "reviewed by expert panel" in review_low:
+            stars = 3
+        elif "criteria provided, multiple submitters, no conflicts" in review_low:
+            stars = 2
+        elif "criteria provided" in review_low:
+            stars = 1
+        else:
+            stars = 0
+
+        is_clingen = stars >= 3
+        overrides = is_clingen and any(tok in sig.lower() for tok in ("benign", "likely benign"))
+        return ClinVarRecord(
+            variation_id=vid,
+            clinical_significance=sig,
+            review_status=review,
+            review_stars=stars,
+            clingen_expert_panel=is_clingen,
+            overrides_automated_warning=overrides,
+        )
+
+    def search_clinvar_variant(self, query: str, *, retmax: int = 10) -> dict[str, Any]:
+        """Search NCBI ClinVar via `esearch.fcgi` + batch `esummary.fcgi` (auto-authenticated)."""
+        clean_query = query.strip()
+        esearch_payload = self.bio_client.get_json(
+            PUBMED_ESEARCH_URL,
+            params={
+                "db": "clinvar",
+                "term": clean_query,
+                "retmax": max(1, int(retmax)),
+                "retmode": "json",
+            },
+        )
+        esearch = esearch_payload.get("esearchresult") if isinstance(esearch_payload, Mapping) else {}
+        vids = [str(v).strip() for v in ((esearch or {}).get("idlist") or []) if str(v).strip()]
+        try:
+            count = int((esearch or {}).get("count") or len(vids))
+        except (TypeError, ValueError):
+            count = len(vids)
+
+        records: list[dict[str, Any]] = []
+        if vids:
+            try:
+                summary_payload = self.bio_client.get_json(
+                    PUBMED_ESUMMARY_URL,
+                    params={"db": "clinvar", "id": ",".join(vids), "retmode": "json"},
+                )
+                result_map = summary_payload.get("result") if isinstance(summary_payload, Mapping) else {}
+                for vid in vids:
+                    entry = (result_map or {}).get(vid)
+                    if not isinstance(entry, Mapping):
+                        continue
+                    parsed = self._parse_clinvar_entry(vid, entry)
+                    genes = [
+                        str(g.get("symbol") or "").strip()
+                        for g in (entry.get("genes") or [])
+                        if isinstance(g, Mapping) and str(g.get("symbol") or "").strip()
+                    ]
+                    rec = parsed.model_dump(mode="json")
+                    rec["title"] = str(entry.get("title") or "")
+                    rec["genes"] = genes
+                    records.append(rec)
+            except OfflineCacheMissError:
+                records = []
+
+        return {
+            "query": clean_query,
+            "count": count,
+            "variation_ids": vids,
+            "records": records,
+            "raw_esearch": esearch_payload,
+        }
+
+    def fetch_clinvar_variant(self, variation_id: str) -> ClinVarRecord:
+        vid = str(variation_id).strip()
+        data = self.bio_client.get_json(
+            PUBMED_ESUMMARY_URL,
+            params={"db": "clinvar", "id": vid, "retmode": "json"},
+        )
+        result_map = data.get("result") or {}
+        entry = result_map.get(vid) or next(
+            (v for k, v in result_map.items() if k != "uids" and isinstance(v, Mapping)),
+            {},
+        )
+        return self._parse_clinvar_entry(vid, entry)
+
+    def fetch_gnomad_v4(
+        self,
+        variant_id: str,
+        *,
+        dataset: str = "gnomad_r4",
+        rare_cutoff: float = 1e-4,
+    ) -> GnomadV4Record:
+        query = (
+            "query VariantAF($variantId: String!, $datasetId: DatasetId!) { "
+            "variant(variantId: $variantId, dataset: $datasetId) { "
+            "variant_id exome { ac an homozygote_count populations { id ac an } } "
+            "genome { ac an homozygote_count populations { id ac an } } } }"
+        )
+        payload = self.bio_client.post_graphql(
+            GNOMAD_GRAPHQL_URL,
+            query,
+            variables={"variantId": variant_id, "datasetId": dataset},
+        )
+        variant = (payload.get("data") or {}).get("variant") or {}
+        exome = variant.get("exome") or {}
+        genome = variant.get("genome") or {}
+
+        ac_total = int(exome.get("ac") or 0) + int(genome.get("ac") or 0)
+        an_total = int(exome.get("an") or 0) + int(genome.get("an") or 0)
+        hom_total = int(exome.get("homozygote_count") or 0) + int(genome.get("homozygote_count") or 0)
+        global_af = (ac_total / an_total) if an_total > 0 else 0.0
+
+        # Aggregate subpopulations across standard genetic ancestry groups (exome + genome)
+        pop_ac: dict[str, int] = {}
+        pop_an: dict[str, int] = {}
+        for block in (exome, genome):
+            for pop in block.get("populations") or []:
+                pid = str(pop.get("id") or "").lower()
+                # Ignore sex-stratified keys ("afr_xx") and HGDP/1KG micro-cohort keys ("hgdp:*", "1kg:*")
+                if not pid or "_" in pid or ":" in pid or pid in {"xx", "xy"}:
+                    continue
+                pop_ac[pid] = pop_ac.get(pid, 0) + int(pop.get("ac") or 0)
+                pop_an[pid] = pop_an.get(pid, 0) + int(pop.get("an") or 0)
+
+        subpop_afs: dict[str, float] = {
+            pid: (pop_ac[pid] / pop_an[pid]) if pop_an[pid] > 0 else 0.0
+            for pid in sorted(pop_an)
+        }
+        if subpop_afs:
+            max_pop_ancestry = max(subpop_afs, key=lambda k: subpop_afs[k])
+            max_pop_af = subpop_afs[max_pop_ancestry]
+        else:
+            max_pop_ancestry = "global"
+            max_pop_af = global_af
+
+        return GnomadV4Record(
+            variant_id=str(variant.get("variant_id") or variant_id),
+            gnomad_dataset=dataset,
+            global_af=global_af,
+            max_pop_af=max_pop_af,
+            max_pop_ancestry=max_pop_ancestry,
+            subpop_afs=subpop_afs,
+            hom_count=hom_total,
+            is_rare_all_ancestry=max_pop_af < rare_cutoff,
+            is_grch37_ref_minor_flag=global_af > 0.80,
+            is_retrocopy_psv_flag=(global_af > 0.05 and hom_total == 0),
+        )
+
+    def search_gnomad_variant(
+        self,
+        query: str,
+        *,
+        dataset: str = "gnomad_r4",
+    ) -> list[dict[str, Any]]:
+        """Search gnomAD v4 by rsID or variant query via read-only GraphQL."""
+        gql = (
+            "query VariantSearch($query: String!, $datasetId: DatasetId!) { "
+            "variant_search(query: $query, dataset: $datasetId) { variant_id } }"
+        )
+        payload = self.bio_client.post_graphql(
+            GNOMAD_GRAPHQL_URL,
+            gql,
+            variables={"query": query.strip(), "datasetId": dataset},
+        )
+        rows = (payload.get("data") or {}).get("variant_search") or []
+        return [dict(r) for r in rows if isinstance(r, Mapping) and r.get("variant_id")]
+
+
+class ChemblClient:
+    """Cached read-only ChEMBL 35 activity lookup wrapper."""
+
+    def __init__(self, bio_client: BioApiClient) -> None:
+        self.bio_client = bio_client
+
+    def fetch_activities(
+        self,
+        *,
+        molecule_chembl_id: Optional[str] = None,
+        target_chembl_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"format": "json", "limit": limit}
+        if molecule_chembl_id:
+            params["molecule_chembl_id"] = molecule_chembl_id.strip().upper()
+        if target_chembl_id:
+            params["target_chembl_id"] = target_chembl_id.strip().upper()
+        payload = self.bio_client.get_json(CHEMBL_ACTIVITY_URL, params=params)
+        activities = payload.get("activities") if isinstance(payload, Mapping) else []
+        return [dict(a) for a in (activities or []) if isinstance(a, Mapping)]
+
+
+class UniProtClient:
+    """Cached read-only UniProtKB protein sequence & vaccine peptide alignment wrapper."""
+
+    def __init__(self, bio_client: BioApiClient) -> None:
+        self.bio_client = bio_client
+
+    @staticmethod
+    def _parse_entry(payload: Mapping[str, Any], fallback_acc: str = "") -> dict[str, Any]:
+        acc = str(payload.get("primaryAccession") or fallback_acc).strip().upper()
+        seq_obj = payload.get("sequence") if isinstance(payload.get("sequence"), Mapping) else {}
+        seq = str((seq_obj or {}).get("value") or "").strip()
+
+        protein_name = ""
+        prot_desc = payload.get("proteinDescription")
+        if isinstance(prot_desc, Mapping):
+            rec = prot_desc.get("recommendedName")
+            if isinstance(rec, Mapping):
+                full_name = rec.get("fullName")
+                if isinstance(full_name, Mapping):
+                    protein_name = str(full_name.get("value") or "").strip()
+
+        gene_names: list[str] = []
+        for g in payload.get("genes") or []:
+            if not isinstance(g, Mapping):
+                continue
+            gn = g.get("geneName")
+            if isinstance(gn, Mapping) and gn.get("value"):
+                gene_names.append(str(gn["value"]).strip())
+
+        org_obj = payload.get("organism") if isinstance(payload.get("organism"), Mapping) else {}
+        organism = str((org_obj or {}).get("scientificName") or "").strip()
+
+        return {
+            "accession": acc,
+            "gene_names": gene_names,
+            "protein_name": protein_name,
+            "organism": organism,
+            "length": len(seq),
+            "sequence": seq,
+        }
+
+    def fetch_protein_entry(self, accession: str) -> dict[str, Any]:
+        clean_acc = accession.strip().upper()
+        payload = self.bio_client.get_json(UNIPROT_ENTRY_URL.format(accession=clean_acc))
+        if not isinstance(payload, Mapping):
+            raise ValueError(f"UniProt entry {clean_acc} returned non-object payload")
+        entry = self._parse_entry(payload, fallback_acc=clean_acc)
+        if not entry["sequence"]:
+            raise ValueError(f"UniProt entry {clean_acc} missing sequence.value")
+        return entry
+
+    def search_proteins(self, query: str, *, limit: int = 5) -> list[dict[str, Any]]:
+        clean = query.strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]{2,15}", clean):
+            expr = f"(gene_exact:{clean}) AND (organism_id:9606) AND (reviewed:true)"
+        else:
+            expr = clean
+        payload = self.bio_client.get_json(
+            UNIPROT_SEARCH_URL,
+            params={"query": expr, "format": "json", "size": max(1, int(limit))},
+        )
+        rows = payload.get("results") if isinstance(payload, Mapping) else []
+        parsed: list[dict[str, Any]] = []
+        for row in rows or []:
+            if isinstance(row, Mapping):
+                parsed.append(self._parse_entry(row))
+        return parsed
+
+    def fetch_protein_sequence(self, accession: str) -> str:
+        clean_acc = accession.strip().upper()
+        payload = self.bio_client.get_json(UNIPROT_ENTRY_URL.format(accession=clean_acc))
+        seq_obj = payload.get("sequence") if isinstance(payload, Mapping) else {}
+        seq = str((seq_obj or {}).get("value") or "").strip()
+        if not seq:
+            raise ValueError(f"UniProt entry {clean_acc} missing sequence.value")
+        return seq
+
+    def align_peptide(
+        self,
+        accession: str,
+        peptide_name: str,
+        printed_sequence: str,
+        *,
+        expected_mutation: Optional[tuple[int, str, str]] = None,
+    ) -> PeptideAlignmentResult:
+        canonical = self.fetch_protein_sequence(accession)
+        return align_vaccine_peptide_against_uniprot(
+            peptide_name=peptide_name,
+            printed_sequence=printed_sequence,
+            canonical_protein_sequence=canonical,
+            uniprot_accession=accession.strip().upper(),
+            expected_mutation=expected_mutation,
+        )
+
+
+class GtexClient:
+    """Cached read-only GTEx v10 + v8 Blood/LCL and normal brain expression wrapper."""
+
+    def __init__(self, bio_client: BioApiClient) -> None:
+        self.bio_client = bio_client
+
+    @staticmethod
+    def _extract_tissues(payload: Any) -> dict[str, float]:
+        rows = payload.get("data") if isinstance(payload, Mapping) else []
+        out: dict[str, float] = {}
+        for row in rows or []:
+            if not isinstance(row, Mapping):
+                continue
+            tissue = str(row.get("tissueSiteDetailId") or row.get("tissue") or "").strip()
+            median = row.get("median")
+            if tissue and median is not None:
+                out[tissue] = float(median)
+        return out
+
+    def resolve_gencode_id(
+        self,
+        gene_symbol_or_id: str,
+        *,
+        gencode_version: Optional[str] = None,
+    ) -> str:
+        """Resolve an HGNC gene symbol (e.g. `DLL3`) to a versioned GENCODE ID via GTEx v2 reference.
+
+        GTEx v2 `/api/v2/reference/gene?geneId=<SYMBOL>` defaults to GENCODE `v26` (GTEx v8),
+        whereas `datasetId=gtex_v10` requires GENCODE `v39`. Pass `gencode_version="v39"` for v10
+        and `"v26"` for v8, with clean fallback to unversioned lookup for offline/cache fixtures.
+        """
+        clean = gene_symbol_or_id.strip()
+        if clean.upper().startswith("ENSG"):
+            return clean
+
+        def _extract_match(payload: Any) -> Optional[str]:
+            rows = payload.get("data") if isinstance(payload, Mapping) else []
+            clean_up = clean.upper()
+            for row in rows or []:
+                if not isinstance(row, Mapping):
+                    continue
+                sym = str(row.get("geneSymbol") or row.get("geneSymbolUpper") or "").strip().upper()
+                gid = str(row.get("gencodeId") or "").strip()
+                if gid and sym == clean_up:
+                    return gid
+            for row in rows or []:
+                if isinstance(row, Mapping) and row.get("gencodeId"):
+                    return str(row["gencodeId"]).strip()
+            return None
+
+        if gencode_version:
+            try:
+                versioned_payload = self.bio_client.get_json(
+                    GTEX_GENE_REF_URL,
+                    params={"geneId": clean, "gencodeVersion": gencode_version},
+                )
+                matched = _extract_match(versioned_payload)
+                if matched:
+                    return matched
+            except (OfflineCacheMissError, BioApiError):
+                pass
+
+        payload = self.bio_client.get_json(
+            GTEX_GENE_REF_URL,
+            params={"geneId": clean},
+        )
+        return _extract_match(payload) or clean
+
+    def fetch_blood_and_lcl_tpm(self, gencode_id_or_gene: str) -> GtexExpressionRecord:
+        gene = gencode_id_or_gene.strip()
+        v10_data = self.bio_client.get_json(
+            GTEX_EXPRESSION_URL,
+            params={"gencodeId": gene, "datasetId": "gtex_v10"},
+        )
+        v8_data = self.bio_client.get_json(
+            GTEX_EXPRESSION_URL,
+            params={"gencodeId": gene, "datasetId": "gtex_v8"},
+        )
+        t10 = self._extract_tissues(v10_data)
+        t8 = self._extract_tissues(v8_data)
+        return self._build_record(gene, t10, t8)
+
+    @staticmethod
+    def _build_record(
+        gene: str,
+        t10: Mapping[str, float],
+        t8: Mapping[str, float],
+    ) -> GtexExpressionRecord:
+        v10_blood = t10.get("Whole_Blood")
+        v10_lcl = t10.get("Cells_EBV-transformed_lymphocytes")
+        v8_blood = t8.get("Whole_Blood")
+        v8_lcl = t8.get("Cells_EBV-transformed_lymphocytes")
+
+        brain_vals = [
+            v
+            for k, v in {**t8, **t10}.items()
+            if k.lower().startswith("brain_") or "brain" in k.lower()
+        ]
+        brain_max = max(brain_vals) if brain_vals else None
+
+        blood_best = max((x for x in (v10_blood, v8_blood) if x is not None), default=0.0)
+        lcl_best = max((x for x in (v10_lcl, v8_lcl) if x is not None), default=0.0)
+        if blood_best >= 1.0:
+            route = "peripheral_blood_rt_pcr"
+        elif lcl_best >= 1.0:
+            route = "lcl_ebv_rt_pcr"
+        else:
+            route = "minigene_or_tissue_biopsy_required"
+
+        return GtexExpressionRecord(
+            gene_symbol=gene,
+            v10_whole_blood_tpm=v10_blood,
+            v10_lcl_tpm=v10_lcl,
+            v8_whole_blood_tpm=v8_blood,
+            v8_lcl_tpm=v8_lcl,
+            normal_brain_max_tpm=brain_max,
+            recommended_assay_route=route,
+        )
+
+    def fetch_tissue_expression(
+        self,
+        gencode_id_or_gene: str,
+        *,
+        top_n: int = 15,
+    ) -> dict[str, Any]:
+        """Resolve version-matched GENCODE IDs (v39 for GTEx v10, v26 for GTEx v8) and return TPMs."""
+        raw_query = gencode_id_or_gene.strip()
+        gencode_id_v10 = self.resolve_gencode_id(raw_query, gencode_version="v39")
+        v10_data = self.bio_client.get_json(
+            GTEX_EXPRESSION_URL,
+            params={"gencodeId": gencode_id_v10, "datasetId": "gtex_v10"},
+        )
+        t10 = self._extract_tissues(v10_data)
+
+        gencode_id_v8 = gencode_id_v10
+        try:
+            gencode_id_v8 = self.resolve_gencode_id(raw_query, gencode_version="v26")
+        except (OfflineCacheMissError, BioApiError):
+            gencode_id_v8 = gencode_id_v10
+
+        t8: dict[str, float] = {}
+        try:
+            v8_data = self.bio_client.get_json(
+                GTEX_EXPRESSION_URL,
+                params={"gencodeId": gencode_id_v8, "datasetId": "gtex_v8"},
+            )
+            t8 = self._extract_tissues(v8_data)
+        except (OfflineCacheMissError, BioApiError):
+            t8 = {}
+
+        rec = self._build_record(raw_query, t10, t8)
+        primary_tissues = t10 if t10 else t8
+        brain_tissues_v10 = {
+            k: v
+            for k, v in sorted(t10.items(), key=lambda kv: kv[1], reverse=True)
+            if k.lower().startswith("brain_") or "brain" in k.lower()
+        }
+        top_tissues_v10 = [
+            {"tissue": k, "median_tpm": v}
+            for k, v in sorted(t10.items(), key=lambda kv: kv[1], reverse=True)[: max(1, int(top_n))]
+        ]
+        brain_tissues_primary = {
+            k: v
+            for k, v in sorted(primary_tissues.items(), key=lambda kv: kv[1], reverse=True)
+            if k.lower().startswith("brain_") or "brain" in k.lower()
+        }
+        top_tissues_primary = [
+            {"tissue": k, "median_tpm": v}
+            for k, v in sorted(primary_tissues.items(), key=lambda kv: kv[1], reverse=True)[
+                : max(1, int(top_n))
+            ]
+        ]
+        return {
+            "gene_query": raw_query,
+            "gencode_id": gencode_id_v10,
+            "gencode_id_v10": gencode_id_v10,
+            "gencode_id_v8": gencode_id_v8,
+            "record": rec.model_dump(mode="json"),
+            "brain_tissues_v10": brain_tissues_v10,
+            "top_tissues_v10": top_tissues_v10,
+            "tissues_v10_count": len(t10),
+            "tissues_v8_count": len(t8),
+            "brain_tissues": brain_tissues_primary,
+            "top_tissues": top_tissues_primary,
+        }

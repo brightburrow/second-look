@@ -1,0 +1,126 @@
+name: CI (Offline Verification)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core-ci:
+    name: Core Harness Offline CI (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }} and install .[dev]
+        run: |
+          uv venv --python ${{ matrix.python-version }} .venv
+          uv pip install --python .venv/bin/python -e ".[dev]"
+
+      - name: Run offline pytest suite
+        env:
+          NO_NETWORK: "1"
+          PYTHONHASHSEED: "0"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          .venv/bin/pytest -q
+
+      - name: Run harness zero-leak verification
+        env:
+          NO_NETWORK: "1"
+          PYTHONHASHSEED: "0"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          .venv/bin/harness verify --root . --skip-pytest
+
+      - name: Lint YAML configuration files
+        env:
+          NO_NETWORK: "1"
+          PYTHONHASHSEED: "0"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          .venv/bin/python - <<'PY'
+          from pathlib import Path
+          import yaml
+
+          configs = sorted(Path("config").glob("*.yaml"))
+          assert configs, "No YAML configs found under config/"
+          for cfg in configs:
+              data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+              assert isinstance(data, dict) and data, f"Empty or invalid YAML config: {cfg}"
+          print(f"All {len(configs)} YAML configs parsed cleanly.")
+          PY
+
+      - name: Run negative-control mutation suite (M01-M12)
+        env:
+          NO_NETWORK: "1"
+          PYTHONHASHSEED: "0"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          .venv/bin/python tests/run_mutations.py
+
+  oncology-verifiers-ci:
+    name: Oncology Verifiers Offline CI (Python 3.12)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install oncology-verifiers in isolated venv
+        working-directory: benchmarks/oncology_verifiers
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python \
+            "verifiers @ git+https://github.com/PrimeIntellect-ai/verifiers.git@1a23ea73ddedfa14861e4ea7a0ddcbcbd1a86918" \
+            "pytest>=8.0.0" \
+            "pytest-asyncio>=0.24.0"
+          uv pip install --python .venv/bin/python --no-deps -e .
+
+      - name: Check full type annotations
+        working-directory: benchmarks/oncology_verifiers
+        env:
+          NO_NETWORK: "1"
+          PYTHONHASHSEED: "0"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          .venv/bin/python scripts/check_annotations.py src scripts tests
+
+      - name: Run oncology_verifiers offline pytest suite
+        working-directory: benchmarks/oncology_verifiers
+        env:
+          NO_NETWORK: "1"
+          PYTHONHASHSEED: "0"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          .venv/bin/pytest -q
+
+      - name: Validate Taskset via vf-validate
+        working-directory: benchmarks/oncology_verifiers
+        env:
+          NO_NETWORK: "1"
+          PYTHONHASHSEED: "0"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          .venv/bin/vf-validate oncology_verifiers --runtime.type subprocess --clean -o /tmp/vf-validate-oncology

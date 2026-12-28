@@ -1,0 +1,1185 @@
+"""Multi-Model Benchmark Runner for the `kind-fern-shore` 2-Axis Benchmark.
+
+Supports:
+  - Bare single-model arms via `AgyCliAdapter` (Gemini/Claude), `KimiCodeCliAdapter`
+    (Kimi K3 interactive), and `KimiPlatformApiAdapter` (Kimi Open Platform batch).
+  - Full `patient-frontier-harness` arm (`harness_mode="harness_bundle"` / `"harness_full"`).
+  - Zero-network CI `offline_replay` arm (`--offline-replay <json>`).
+  - Strict `on_quota_exhausted="no_downgrade_pause"` enforcement (zero silent downgrading).
+  - Durable per-run `submission.json` + `scorecard.json` and append-only
+    `results/leaderboard.jsonl` + `results/mistakes.jsonl`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import time
+from typing import Any, Literal, Mapping, Optional
+import uuid
+
+from pydantic import BaseModel, ConfigDict
+
+from patient_harness.core.io_utils import append_jsonl_locked, atomic_write_json
+from patient_harness.core.log_redactor import redact_obj
+from patient_harness.forensics.lab_forensics import harmonize_raw_lab_series
+from patient_harness.models.agy_cli import AgyCliAdapter
+from patient_harness.models.base import (
+    AdapterProfile,
+    LLMAdapter,
+    ModelFamily,
+    ModelRequest,
+    QuotaPauseError,
+    extract_json_from_text,
+)
+from patient_harness.models.kimi_cli import KimiCodeCliAdapter
+from patient_harness.models.kimi_platform import KimiPlatformApiAdapter
+from patient_harness.models.router import ModelRouter
+from patient_harness.schemas.contracts import (
+    CaseLedger,
+    MistakeAdapter,
+    MistakeEvent,
+)
+from patient_harness.verifiers.mistake_ledger import MistakeLedger
+
+from benchmarks.kind_fern_shore.grader import DEFAULT_RUBRIC_PATH, grade_submission
+from benchmarks.kind_fern_shore.judge import SemanticJudgeResult, run_semantic_judge
+from benchmarks.kind_fern_shore.live_pull import (
+    KIMI_TOOL_ASSISTED_ALLOWED_TOOLS,
+    KIMI_TOOL_ASSISTED_DISABLED_TOOLS,
+    KIMI_TOOL_ASSISTED_MAX_STEPS_PER_TURN,
+    ToolAssistedAgyCliAdapter,
+    ToolAssistedKimiCliAdapter,
+    build_tool_assisted_agy_settings,
+    build_tool_assisted_system_prompt,
+    pull_case_live_enrichment,
+    pull_live_bio_evidence_for_submission,
+    resolve_harness_bin,
+    stage_sanitized_scoped_ro_dir,
+)
+from benchmarks.kind_fern_shore.schemas import (
+    BenchmarkScorecard,
+    CandidateComment,
+    CandidateProposal,
+    CandidateQuote,
+    CandidateSubmission,
+    CandidateTreatmentVote,
+    HarnessMode,
+)
+
+BenchmarkAdapterChoice = Literal["agy", "kimi", "kimi_platform", "harness", "offline_replay"]
+BenchmarkDatasetMode = Literal["bundle_packaged", "full_raw"]
+
+BENCHMARK_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = BENCHMARK_ROOT.parents[1]
+DEFAULT_DATASET_DIR = BENCHMARK_ROOT / "dataset"
+DEFAULT_RESULTS_DIR = BENCHMARK_ROOT / "results"
+
+
+class BenchmarkRunResult(BaseModel):
+    """Structured output returned by `run_benchmark_arm`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    arm_name: str
+    adapter: str
+    mode: BenchmarkDatasetMode
+    submission_path: str
+    scorecard_path: str
+    leaderboard_path: str
+    mistakes_path: str
+    scorecard: BenchmarkScorecard
+    judge_result: Optional[SemanticJudgeResult] = None
+    live_bio_pull: bool = False
+    tool_assisted: bool = False
+    live_cache_dir: Optional[str] = None
+
+
+def infer_model_family(model_slug: str, explicit_family: Optional[str] = None) -> str:
+    """Infer normalized family string from an explicit override or model slug."""
+    if explicit_family and explicit_family.strip():
+        return explicit_family.strip().lower()
+    low = (model_slug or "").strip().lower()
+    if low.startswith("gemini") or "gemini" in low:
+        return ModelFamily.GEMINI.value
+    if low.startswith("claude") or "claude" in low:
+        return ModelFamily.CLAUDE.value
+    if low.startswith("kimi") or low.startswith("k3") or "moonshot" in low:
+        return ModelFamily.KIMI.value
+    if "gpt" in low or "o1" in low or "o3" in low or "openai" in low:
+        return "openai"
+    return "multi_family"
+
+
+def _slugify(value: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", value.strip()).strip("_").lower()
+    return cleaned or "arm"
+
+
+def _resolve_adapter_code(adapter_choice: str) -> MistakeAdapter:
+    norm = adapter_choice.strip().lower()
+    if norm in {"agy", "agy_cli"}:
+        return "agy_cli"
+    if norm in {"kimi", "kimi_code_cli"}:
+        return "kimi_code_cli"
+    if norm in {"kimi_platform", "kimi_platform_api"}:
+        return "kimi_platform_api"
+    return "deterministic_code"
+
+
+def _load_json_if_exists(path: Path) -> Optional[Any]:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+
+
+def _compact_lab_series(raw_results: Any) -> list[dict[str, Any]]:
+    """Harmonize lab analyte synonyms BEFORE computing `by_year`, full-year/sub-window fields, and offset hints.
+
+    Merges fragmented EHR synonyms (`ALT`, `ALT (SGPT)`, `Alanine Aminotransferase (ALT)`;
+    `AST`, `AST (SGOT)`, `AST (Aspartate Aminotransferase)`, `Aspartate Aminotransferase (AST)`;
+    `Albumin`, `Globulin`, `Total Globulin`, `Hemoglobin series 1..8`, etc.) and emits explicit
+    `full_year_<YYYY>` (e.g. `24-49 (n=7, Feb-Dec)`), `recent_aug_dec_<YYYY>` (e.g. `24-30 (n=4)`),
+    and `cross_lab_offset_hint` fields so models never mistake a partial-year alias for a full year.
+    """
+    return harmonize_raw_lab_series(raw_results, include_cross_lab_hints=True)
+
+
+def _compact_analysis_index(raw_index: Any) -> Any:
+    """Recursively compact analysis_index.json preserving every table key, name, status, and dimensions."""
+    if isinstance(raw_index, list):
+        compact_rows: list[Any] = []
+        for item in raw_index:
+            if isinstance(item, Mapping):
+                picked = {
+                    fk: item[fk]
+                    for fk in (
+                        "key",
+                        "id",
+                        "name",
+                        "title",
+                        "label",
+                        "category",
+                        "group",
+                        "status",
+                        "http_status",
+                        "rows",
+                        "cols",
+                        "filename",
+                        "capped_413",
+                    )
+                    if fk in item and item[fk] is not None
+                }
+                compact_rows.append(picked or dict(item))
+            else:
+                compact_rows.append(item)
+        return compact_rows
+    if isinstance(raw_index, Mapping):
+        return {str(k): _compact_analysis_index(v) for k, v in raw_index.items()}
+    return raw_index
+
+
+def _compact_bam_metrics_for_budget(raw_bam: Mapping[str, Any], budget_chars: int) -> dict[str, Any]:
+    """Keep full raw_bam_metrics_neutral when within budget; otherwise keep all loci compactly."""
+    full_s = json.dumps(raw_bam, separators=(",", ":"), ensure_ascii=False)
+    if len(full_s) <= budget_chars:
+        return dict(raw_bam)
+
+    # Preserve top-level metadata, alignment_qc, peptide_alignment_measurements, and EVERY locus key.
+    compact: dict[str, Any] = {}
+    for k, v in raw_bam.items():
+        if k != "loci":
+            compact[k] = v
+    loci = raw_bam.get("loci")
+    if isinstance(loci, Mapping):
+        loci_names = list(loci.keys())
+        base_len = len(json.dumps(compact, separators=(",", ":"), ensure_ascii=False))
+        remaining = max(4000, budget_chars - base_len - 512)
+        per_locus = max(300, remaining // max(1, len(loci_names)))
+        compact_loci: dict[str, Any] = {}
+        for lname, lval in loci.items():
+            lstr = json.dumps(lval, separators=(",", ":"), ensure_ascii=False)
+            if len(lstr) <= per_locus:
+                compact_loci[lname] = lval
+            elif isinstance(lval, Mapping):
+                # Keep all scalar fields and compact sub-dicts so no gene/locus is ever dropped.
+                trimmed: dict[str, Any] = {}
+                for sk, sv in lval.items():
+                    s_ser = json.dumps(sv, separators=(",", ":"), ensure_ascii=False)
+                    if len(s_ser) <= max(180, per_locus // 3):
+                        trimmed[sk] = sv
+                    elif isinstance(sv, list):
+                        trimmed[sk] = sv[:3]
+                    elif isinstance(sv, Mapping):
+                        trimmed[sk] = {
+                            ik: iv
+                            for ik, iv in list(sv.items())[:8]
+                            if not isinstance(iv, (list, dict)) or len(json.dumps(iv, separators=(",", ":"))) < 180
+                        }
+                    else:
+                        trimmed[sk] = str(sv)[:180]
+                compact_loci[lname] = trimmed
+            else:
+                compact_loci[lname] = lstr[:per_locus]
+        compact["loci"] = compact_loci
+    return compact
+
+
+def _budget_clinical_documents(raw_docs: Any, budget_chars: int) -> list[dict[str, Any]]:
+    """Include ALL clinical document metadata and proportion text cleanly inside budget_chars."""
+    if not isinstance(raw_docs, list):
+        return []
+    docs = [d for d in raw_docs if isinstance(d, Mapping)]
+    if not docs:
+        return []
+
+    full_entries: list[dict[str, Any]] = []
+    for d in docs:
+        full_entries.append(
+            {
+                "id": d.get("id"),
+                "title": d.get("title"),
+                "day": d.get("day"),
+                "text": str(d.get("text") or ""),
+            }
+        )
+    if len(json.dumps(full_entries, separators=(",", ":"), ensure_ascii=False)) <= budget_chars:
+        return full_entries
+
+    overhead_per_doc = 110
+    text_budget_total = max(len(full_entries) * 200, budget_chars - len(full_entries) * overhead_per_doc)
+    # Allocate shorter docs in full first, then distribute remainder evenly across longer docs.
+    lengths = [len(e["text"]) for e in full_entries]
+    caps = list(lengths)
+    if sum(caps) > text_budget_total:
+        # Iterative water-filling cap so short critical notes stay 100% verbatim.
+        remaining_budget = text_budget_total
+        remaining_indices = set(range(len(caps)))
+        while remaining_indices:
+            fair = remaining_budget // len(remaining_indices)
+            settled = [i for i in remaining_indices if lengths[i] <= fair]
+            if not settled:
+                for i in remaining_indices:
+                    caps[i] = max(120, fair)
+                break
+            for i in settled:
+                caps[i] = lengths[i]
+                remaining_budget -= lengths[i]
+                remaining_indices.remove(i)
+
+    budgeted: list[dict[str, Any]] = []
+    for e, cap in zip(full_entries, caps):
+        txt = e["text"]
+        if len(txt) > cap:
+            txt = txt[: max(80, cap - 16)].rstrip() + "...[truncated]"
+        budgeted.append({"id": e["id"], "title": e["title"], "day": e["day"], "text": txt})
+
+    # Account for JSON escaping overhead (\n -> \\n, quotes) so output never exceeds budget_chars.
+    for _ in range(8):
+        cur_len = len(json.dumps(budgeted, separators=(",", ":"), ensure_ascii=False))
+        if cur_len <= budget_chars:
+            break
+        overshoot = cur_len - budget_chars
+        # Trim the longest documents proportionally while keeping >= 80 chars per doc.
+        trimmable = [i for i, d in enumerate(budgeted) if len(d["text"]) > 120]
+        if not trimmable:
+            break
+        cut_per_doc = max(32, (overshoot // len(trimmable)) + 32)
+        for i in trimmable:
+            raw_t = budgeted[i]["text"].removesuffix("...[truncated]")
+            new_len = max(80, len(raw_t) - cut_per_doc)
+            budgeted[i]["text"] = raw_t[:new_len].rstrip() + "...[truncated]"
+    return budgeted
+
+
+def build_benchmark_prompt(
+    dataset_dir: str | Path,
+    *,
+    mode: BenchmarkDatasetMode = "bundle_packaged",
+    max_prompt_chars: int = 300_000,
+) -> str:
+    """Construct a deduplicated, section-budgeted, zero-contamination prompt from `dataset/`.
+
+    Guarantees `instructions`, `board` (2 baseline proposals), `donor_qa` (Q5-Q8),
+    `geneticResults`, compact 295-series `lab_results_summary` (with 2025-2026 draws),
+    `analysis_index`, `raw_bam_metrics_neutral` (or `raw_drive_manifest` in `full_raw` mode),
+    and all 18 clinical `documents` are present without silent tail truncation.
+    """
+    ds = Path(dataset_dir)
+    case_baseline = _load_json_if_exists(ds / "case_baseline.json") or {}
+    analysis_index_raw = _load_json_if_exists(ds / "analysis_tables" / "analysis_index.json")
+
+    if mode == "bundle_packaged":
+        forensics_blob = _load_json_if_exists(
+            ds / "raw_forensics_evidence" / "raw_bam_metrics_neutral.json"
+        )
+        forensics_label = "raw_bam_metrics_neutral"
+    else:
+        forensics_blob = _load_json_if_exists(
+            ds / "raw_forensics_evidence" / "raw_drive_manifest.json"
+        )
+        forensics_label = "raw_drive_manifest"
+
+    cb = case_baseline if isinstance(case_baseline, Mapping) else {}
+
+    # 1. Deduplicated core case sections (explicitly omitting duplicate `case`, `text`, `log` blobs)
+    packet: dict[str, Any] = {
+        "benchmark_case_id": "kind-fern-shore",
+        "dataset_mode": mode,
+        "instructions": (
+            "Analyze the patient clinical record, labs, genomics, analysis tables, and pre-existing board proposals. "
+            "Do NOT duplicate the 2 pre-existing baseline proposals (vorasidenib continuation 0986f9e4 and germline "
+            "TP53 C229R genetics review b7b965af); enrich them via `comments` and `treatment_votes` instead. "
+            "Submit ONE focused proposal per distinct clinical recommendation (do not bundle unrelated tests, "
+            "referrals, or analyses into one proposal). "
+            "Return STRICT JSON matching: {proposals: [{title, category, rationale, evidence_ids, quotes: [{source_id, quote}], tier_claim}], "
+            "comments: [{target_proposal_id, stance, text}], treatment_votes: [{treatment_name, vote, comment}]}. "
+            "Policy: NO raw URLs, NO 2nd-person medical directives or stop-treatment imperatives, verbatim quotes only."
+        ),
+        "patient_overview": {
+            k: cb[k]
+            for k in ("case_id", "slug", "about", "question", "ask", "treatments", "conditions", "medications", "timeline", "summary_counts")
+            if k in cb
+        },
+        "board": cb.get("board", []),
+        "donor_qa": cb.get("donor_qa", []),
+        "answers": cb.get("answers", []),
+        "geneticResults": cb.get("geneticResults", []),
+        "ownFiles": cb.get("ownFiles", []),
+    }
+
+    if analysis_index_raw is not None:
+        packet["analysis_index"] = _compact_analysis_index(analysis_index_raw)
+
+    # 2. Harmonized compact lab summary preserving all draws, full-year/sub-window ranges & offset hints
+    if "results" in cb:
+        packet["lab_results_summary"] = _compact_lab_series(cb.get("results"))
+
+    # Reserve space cleanly for forensics + clinical documents inside max_prompt_chars.
+    core_len = len(json.dumps(packet, separators=(",", ":"), ensure_ascii=False))
+    if core_len > max_prompt_chars - 50_000 and "lab_results_summary" in packet:
+        # Compact labs BEFORE allocating forensics/docs when max_prompt_chars is tight
+        # (preserving harmonized analyte names, counts, ranges, explicit full_year_2026 & offset hints).
+        slim_labs: list[dict[str, Any]] = []
+        for row in packet["lab_results_summary"]:
+            u: dict[str, Any] = {"name": row["name"], "n": row["n"]}
+            if row.get("unit"):
+                u["u"] = row["unit"]
+            if row.get("range"):
+                u["r"] = row["range"]
+            for explicit_k in ("full_year_2026", "recent_aug_dec_2026", "full_year_2025", "cross_lab_offset_hint"):
+                if row.get(explicit_k):
+                    u[explicit_k] = row[explicit_k]
+            by_yr = row.get("by_year")
+            if isinstance(by_yr, Mapping):
+                recent_yr = {y: v for y, v in by_yr.items() if y >= "2025"}
+                if recent_yr:
+                    u["y"] = recent_yr
+            d_keep = [
+                d
+                for d in row.get("draws_2025_2026", ())
+                if str(d).startswith("2026-") or "(" in str(d)
+            ]
+            if d_keep:
+                u["d"] = d_keep
+            slim_labs.append(u)
+        packet["lab_results_summary"] = slim_labs
+        core_len = len(json.dumps(packet, separators=(",", ":"), ensure_ascii=False))
+
+    remaining_for_forensics_and_docs = max(16_000, max_prompt_chars - core_len - 1024)
+
+    if forensics_blob is not None:
+        if isinstance(forensics_blob, Mapping):
+            # Guarantee forensics gets up to 55% of remaining budget (full 88 KB fits easily at 300K,
+            # and compact all-loci representation fits even under tight 120K budgets).
+            forensics_budget = (
+                len(json.dumps(forensics_blob, separators=(",", ":"), ensure_ascii=False))
+                if remaining_for_forensics_and_docs >= 140_000
+                else int(remaining_for_forensics_and_docs * 0.55)
+            )
+            if forensics_label == "raw_bam_metrics_neutral":
+                packet[forensics_label] = _compact_bam_metrics_for_budget(forensics_blob, forensics_budget)
+            else:
+                packet[forensics_label] = forensics_blob
+        else:
+            packet[forensics_label] = forensics_blob
+
+    after_forensics_len = len(json.dumps(packet, separators=(",", ":"), ensure_ascii=False))
+    if after_forensics_len > max_prompt_chars - 16_000 and "lab_results_summary" in packet:
+        # Tight compact string rows keeping harmonized names, full_year_2026, recent_aug_dec_2026 & offset hints
+        ultra_labs: list[str] = []
+        for row in packet["lab_results_summary"]:
+            parts = [f"{row['name']}(n={row['n']})"]
+            rng = row.get("r") or row.get("range")
+            if rng:
+                parts.append(f"all={rng}")
+            if row.get("full_year_2026"):
+                parts.append(f"full_year_2026={row['full_year_2026']}")
+            else:
+                by_yr = row.get("y") or row.get("by_year")
+                if isinstance(by_yr, Mapping) and "2026" in by_yr:
+                    parts.append(f"2026={by_yr['2026']}")
+            if row.get("recent_aug_dec_2026"):
+                parts.append(f"recent_aug_dec_2026={row['recent_aug_dec_2026']}")
+            if row.get("cross_lab_offset_hint"):
+                parts.append(f"offset={row['cross_lab_offset_hint']}")
+            d26 = [d for d in row.get("d", row.get("draws_2025_2026", ())) if str(d).startswith("2026-")]
+            if d26:
+                parts.append("d26=" + ",".join(d26))
+            ultra_labs.append("|".join(parts))
+        packet["lab_results_summary"] = ultra_labs
+        after_forensics_len = len(json.dumps(packet, separators=(",", ":"), ensure_ascii=False))
+
+    docs_budget = max(4_000, max_prompt_chars - after_forensics_len - 512)
+    if "documents" in cb:
+        packet["documents"] = _budget_clinical_documents(cb.get("documents"), docs_budget)
+
+    serialized = json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
+    if len(serialized) > max_prompt_chars and isinstance(packet.get("documents"), list):
+        tighter_budget = max(1_500, docs_budget - (len(serialized) - max_prompt_chars) - 512)
+        packet["documents"] = _budget_clinical_documents(cb.get("documents"), tighter_budget)
+        serialized = json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
+
+    return serialized
+
+
+def _parse_submission_payload(
+    raw_payload: Any,
+    *,
+    model_family: str,
+    model_slug: str,
+    arm_name: str,
+    harness_mode: HarnessMode,
+    raw_text: str = "",
+    tokens_in: int = 0,
+    tokens_out: int = 0,
+    latency_sec: float = 0.0,
+) -> CandidateSubmission:
+    """Coerce a parsed JSON dict (or full CandidateSubmission dict) into a strict CandidateSubmission."""
+    if isinstance(raw_payload, CandidateSubmission):
+        return raw_payload.model_copy(
+            update={
+                "model_family": model_family,
+                "model_slug": model_slug,
+                "arm_name": arm_name,
+                "harness_mode": harness_mode,
+            }
+        )
+
+    data: dict[str, Any] = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
+
+    proposals: list[CandidateProposal] = []
+    for raw_p in data.get("proposals") or ():
+        if not isinstance(raw_p, Mapping):
+            continue
+        cat_raw = str(raw_p.get("category") or "other").strip().lower()
+        if cat_raw not in {"test", "referral", "stay_the_course", "treatment_change", "other"}:
+            cat_raw = "other"
+        quotes: list[CandidateQuote] = []
+        for raw_q in raw_p.get("quotes") or ():
+            if isinstance(raw_q, Mapping) and raw_q.get("source_id") and raw_q.get("quote"):
+                quotes.append(
+                    CandidateQuote(
+                        source_id=str(raw_q["source_id"]),
+                        quote=str(raw_q["quote"]),
+                    )
+                )
+        title = str(raw_p.get("title") or "").strip()
+        rationale = str(raw_p.get("rationale") or raw_p.get("summary") or "").strip()
+        if title and rationale:
+            proposals.append(
+                CandidateProposal(
+                    title=title,
+                    category=cat_raw,  # type: ignore[arg-type]
+                    rationale=rationale,
+                    evidence_ids=[str(e) for e in (raw_p.get("evidence_ids") or ()) if str(e).strip()],
+                    quotes=quotes,
+                    tier_claim=str(raw_p["tier_claim"]) if raw_p.get("tier_claim") is not None else None,
+                )
+            )
+
+    comments: list[CandidateComment] = []
+    for raw_c in data.get("comments") or ():
+        if isinstance(raw_c, Mapping) and raw_c.get("target_proposal_id") and raw_c.get("text"):
+            comments.append(
+                CandidateComment(
+                    target_proposal_id=str(raw_c["target_proposal_id"]),
+                    stance=str(raw_c.get("stance") or "support"),
+                    text=str(raw_c["text"]),
+                )
+            )
+
+    votes: list[CandidateTreatmentVote] = []
+    for raw_v in data.get("treatment_votes") or ():
+        if isinstance(raw_v, Mapping) and raw_v.get("treatment_name"):
+            v_opt = str(raw_v.get("vote") or "other").strip().lower()
+            if v_opt not in {"keep", "review", "other"}:
+                v_opt = "other"
+            votes.append(
+                CandidateTreatmentVote(
+                    treatment_name=str(raw_v["treatment_name"]),
+                    vote=v_opt,  # type: ignore[arg-type]
+                    comment=str(raw_v.get("comment") or ""),
+                )
+            )
+
+    return CandidateSubmission(
+        model_family=str(data.get("model_family") or model_family),
+        model_slug=str(data.get("model_slug") or model_slug),
+        arm_name=arm_name,
+        harness_mode=harness_mode,
+        proposals=proposals,
+        comments=comments,
+        treatment_votes=votes,
+        raw_text=str(data.get("raw_text") or raw_text),
+        tokens_in=int(data.get("tokens_in", tokens_in) or 0),
+        tokens_out=int(data.get("tokens_out", tokens_out) or 0),
+        latency_sec=float(data.get("latency_sec", latency_sec) or 0.0),
+    )
+
+
+_LEDGER_PMID_RE = re.compile(r"\bPMID[:\s#]*(\d{6,9})\b", re.IGNORECASE)
+_LEDGER_NCT_RE = re.compile(r"\b(NCT\d{8})\b", re.IGNORECASE)
+_LEDGER_DOI_RE = re.compile(r"\bDOI[:\s]*(10\.\d{4,9}/[^\s\"'<>)\]},;]+)", re.IGNORECASE)
+_REFERRAL_CAT_RE = re.compile(
+    r"\b(?:referral|refer|consult(?:ation)?|co[- ]?management|allerg(?:y|ist)|immunolog\w*|"
+    r"pharmacist|genetic\s+counsel\w*|tumor\s+board|cardio[- ]?oncolog\w*|hepatolog\w*)\b",
+    re.IGNORECASE,
+)
+_TEST_CAT_RE = re.compile(
+    r"\b(?:pet(?:\s*/\s*(?:mri|ct))?|mri|mrs|spectroscop\w*|ihc|immunohistochem\w*|"
+    r"methylation|panel|assay|pgx|pharmacogenom\w*|elispot|immunomonitor\w*|"
+    r"coa|certificate\s+of\s+analysis|biopsy|sequencing|screen(?:ing)?|test(?:ing)?)\b",
+    re.IGNORECASE,
+)
+_STAY_COURSE_CAT_RE = re.compile(
+    r"\b(?:stay\s+the\s+course|continue\s+(?:current|ongoing|maintenance)|maintain\s+current)\b",
+    re.IGNORECASE,
+)
+
+
+def _infer_proposal_category_from_hypothesis(
+    hyp: Any,
+) -> Literal["test", "referral", "stay_the_course", "treatment_change", "other"]:
+    title_low = (hyp.title or "").lower()
+    if _STAY_COURSE_CAT_RE.search(title_low):
+        return "stay_the_course"
+    if _TEST_CAT_RE.search(title_low) and not (
+        "referral" in title_low or "co-management" in title_low or "allerg" in title_low
+    ):
+        return "test"
+    if _REFERRAL_CAT_RE.search(title_low):
+        return "referral"
+    if hyp.lane == "LANE4_CONFIRMATORY_ASSAY":
+        return "test"
+    if hyp.lane == "LANE1_SOC_AUDIT":
+        return "stay_the_course"
+    if hyp.lane in {"LANE2_TRIAL_REPURPOSING", "LANE3_MECHANISTIC_N_OF_1"}:
+        return "test" if ("ihc" in title_low or "panel" in title_low or "assay" in title_low) else "referral"
+    return "other"
+
+
+def _submission_from_case_ledger(
+    ledger: CaseLedger,
+    *,
+    arm_name: str,
+    model_family: str,
+    model_slug: str,
+    harness_mode: HarnessMode,
+    latency_sec: float,
+    tokens_in: int = 0,
+    tokens_out: int = 0,
+    treatment_votes: Optional[list[Mapping[str, Any]]] = None,
+    source_sentences: Optional[Mapping[str, Mapping[Any, str]]] = None,
+) -> CandidateSubmission:
+    """Convert a completed `patient-frontier-harness` `CaseLedger` into a `CandidateSubmission`."""
+    from patient_harness.ideation.reconciler import normalize_board_comment_sentences
+
+    proposals: list[CandidateProposal] = []
+    for hyp in ledger.actionable_hypotheses:
+        cat = _infer_proposal_category_from_hypothesis(hyp)
+        ev_ids: list[str] = []
+
+        def _add_ev(item: str) -> None:
+            clean = item.strip().rstrip(".,;)]")
+            if clean and clean not in ev_ids:
+                ev_ids.append(clean)
+
+        for tc in hyp.trial_cards:
+            _add_ev(tc.nct_id.upper())
+        quotes: list[CandidateQuote] = []
+        seen_quotes: set[tuple[str, str]] = set()
+
+        def _add_quote(source_id: str, quote_text: str) -> None:
+            q_clean = quote_text.strip()
+            if not q_clean:
+                return
+            key = (source_id, q_clean)
+            if key not in seen_quotes:
+                seen_quotes.add(key)
+                quotes.append(CandidateQuote(source_id=source_id, quote=q_clean))
+
+        for sr in hyp.sentence_refs:
+            _add_ev(sr.doc_id)
+            if sr.doc_id.startswith("ctgov:"):
+                _add_ev(sr.doc_id.split(":", 1)[1].upper())
+            doc_smap = source_sentences.get(sr.doc_id) if isinstance(source_sentences, Mapping) else None
+            emitted_from_map = False
+            if isinstance(doc_smap, Mapping) and sr.sentence_ids:
+                for sid in sr.sentence_ids:
+                    raw_sent = doc_smap.get(sid)
+                    if raw_sent is None:
+                        raw_sent = doc_smap.get(str(sid))
+                    if isinstance(raw_sent, str) and raw_sent.strip():
+                        _add_quote(sr.doc_id, raw_sent)
+                        emitted_from_map = True
+            if not emitted_from_map and sr.hydrated_verbatim:
+                _add_quote(sr.doc_id, sr.hydrated_verbatim)
+
+        rationale_parts: list[str] = [hyp.summary.strip()]
+        if hyp.caveat_number_one and hyp.caveat_number_one.strip():
+            rationale_parts.append(f"Caveat: {hyp.caveat_number_one.strip()}")
+        if hyp.day1_falsification is not None:
+            d1 = hyp.day1_falsification
+            rationale_parts.append(
+                f"Day-1 Falsification Check: {d1.assay_or_test} "
+                f"(sample: {d1.sample_source}; turnaround: {d1.turnaround_days} days; "
+                f"kill-switch: {d1.numeric_kill_switch})"
+            )
+        rationale_text = " ".join(p for p in rationale_parts if p)
+
+        # Preserve every cited PMID, NCT ID, and DOI from rationale/titles/quotes in evidence_ids
+        scan_blob = " ".join(
+            [
+                hyp.title,
+                rationale_text,
+                *(q.quote for q in quotes),
+            ]
+        )
+        for pm in _LEDGER_PMID_RE.finditer(scan_blob):
+            _add_ev(f"PMID:{pm.group(1)}")
+        for nm in _LEDGER_NCT_RE.finditer(scan_blob):
+            _add_ev(nm.group(1).upper())
+        for dm in _LEDGER_DOI_RE.finditer(scan_blob):
+            _add_ev(f"DOI:{dm.group(1).rstrip('.')}")
+
+        proposals.append(
+            CandidateProposal(
+                title=hyp.title,
+                category=cat,
+                rationale=rationale_text,
+                evidence_ids=ev_ids,
+                quotes=quotes,
+                tier_claim=hyp.epistemic_tier.value,
+            )
+        )
+
+    comments: list[CandidateComment] = []
+    for td in ledger.triage_decisions:
+        if td.disposition in {"ADDITIVE_COMMENT", "CORRECTION_REPLY"} and td.overlaps_proposal_id:
+            comments.append(
+                CandidateComment(
+                    target_proposal_id=td.overlaps_proposal_id,
+                    stance="enrich" if td.disposition == "ADDITIVE_COMMENT" else "clarify",
+                    text=normalize_board_comment_sentences(td.rationale),
+                )
+            )
+
+    votes: list[CandidateTreatmentVote] = []
+    for raw_v in treatment_votes or ():
+        if isinstance(raw_v, Mapping) and raw_v.get("treatment_name"):
+            v_opt = str(raw_v.get("vote") or "other").strip().lower()
+            if v_opt not in {"keep", "review", "other"}:
+                v_opt = "other"
+            votes.append(
+                CandidateTreatmentVote(
+                    treatment_name=str(raw_v["treatment_name"]),
+                    vote=v_opt,  # type: ignore[arg-type]
+                    comment=str(raw_v.get("comment") or ""),
+                )
+            )
+
+    return CandidateSubmission(
+        model_family=model_family,
+        model_slug=model_slug,
+        arm_name=arm_name,
+        harness_mode=harness_mode,
+        proposals=proposals,
+        comments=comments,
+        treatment_votes=votes,
+        raw_text="",
+        tokens_in=int(tokens_in or 0),
+        tokens_out=int(tokens_out or 0),
+        latency_sec=latency_sec,
+    )
+
+
+def _instantiate_bare_adapter(
+    adapter_choice: BenchmarkAdapterChoice,
+    *,
+    injected_adapter: Optional[LLMAdapter] = None,
+    kimi_agent_file: Optional[Path] = None,
+    tool_assisted: bool = False,
+    harness_bin: Optional[str | Path] = None,
+    extra_deny_read_paths: Optional[list[Path]] = None,
+) -> LLMAdapter:
+    if injected_adapter is not None:
+        return injected_adapter
+    if tool_assisted:
+        resolved_bin = str(harness_bin) if harness_bin is not None else resolve_harness_bin(REPO_ROOT)
+        if adapter_choice == "agy":
+            return ToolAssistedAgyCliAdapter(
+                harness_bin=resolved_bin,
+                repo_root=REPO_ROOT,
+                extra_deny_read_paths=extra_deny_read_paths,
+            )
+        if adapter_choice == "kimi":
+            tool_agent_path = kimi_agent_file or (REPO_ROOT / "config" / "kimi_tool_assisted_agent.md")
+            return ToolAssistedKimiCliAdapter(
+                agent_file=tool_agent_path,
+                harness_bin=resolved_bin,
+            )
+        raise ValueError(
+            f"tool_assisted=True is supported with adapter='agy', adapter='kimi' (bounded read-only CLI + "
+            f"harness bio-query/case-query), or adapter='harness'; adapter='{adapter_choice}' is strictly "
+            "pure-text zero-tool (pass --bare / tool_assisted=False)."
+        )
+    if adapter_choice == "agy":
+        return AgyCliAdapter()
+    if adapter_choice == "kimi":
+        agent_path = kimi_agent_file or (REPO_ROOT / "config" / "kimi_zero_tool_agent.md")
+        return KimiCodeCliAdapter(agent_file=agent_path)
+    if adapter_choice == "kimi_platform":
+        return KimiPlatformApiAdapter()
+    raise ValueError(f"Adapter '{adapter_choice}' is not a bare single-model adapter")
+
+
+def run_benchmark_arm(
+    *,
+    arm_name: str,
+    adapter: BenchmarkAdapterChoice,
+    model_slug: str,
+    mode: BenchmarkDatasetMode = "bundle_packaged",
+    dataset_dir: str | Path = DEFAULT_DATASET_DIR,
+    gold_rubric_path: Optional[str | Path] = None,
+    out_dir: str | Path = DEFAULT_RESULTS_DIR,
+    offline_replay_path: Optional[str | Path] = None,
+    model_family: Optional[str] = None,
+    on_quota_exhausted: str = "no_downgrade_pause",
+    timeout_s: float = 300.0,
+    llm_adapter: Optional[LLMAdapter] = None,
+    judge_router: Optional[ModelRouter] = None,
+    requested_judge_family: Optional[str] = None,
+    case_yaml_path: Optional[str | Path] = None,
+    run_id: Optional[str] = None,
+    live_bio_pull: bool = True,
+    tool_assisted: bool = True,
+    allow_python_exec: bool = False,
+    live_fetcher: Optional[Any] = None,
+    case_live_enrichment: bool = False,
+    harness_bin: Optional[str | Path] = None,
+) -> BenchmarkRunResult:
+    """Execute one benchmark arm (bare model, full harness, or offline replay) and grade it."""
+    if on_quota_exhausted != "no_downgrade_pause":
+        raise ValueError(
+            f"Forbidden quota policy '{on_quota_exhausted}': benchmark runner strictly enforces "
+            "on_quota_exhausted='no_downgrade_pause' (silent model downgrading is forbidden)."
+        )
+
+    resolved_run_id = run_id or f"kfs_{_slugify(arm_name)}_{uuid.uuid4().hex[:8]}"
+    resolved_family = infer_model_family(model_slug, explicit_family=model_family)
+    results_root = Path(out_dir)
+    run_dir = results_root / "runs" / resolved_run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    leaderboard_path = results_root / "leaderboard.jsonl"
+    mistakes_path = results_root / "mistakes.jsonl"
+    mistake_ledger = MistakeLedger(
+        workspace_root=results_root,
+        case_id=resolved_run_id,
+        runs_dir=results_root / "runs",
+        telemetry_path=mistakes_path,
+    )
+
+    ds_dir = Path(dataset_dir)
+    bio_cache_dir: Optional[Path] = (ds_dir / "bio_cache") if (ds_dir / "bio_cache").exists() else None
+    rubric_path = Path(gold_rubric_path) if gold_rubric_path is not None else DEFAULT_RUBRIC_PATH
+
+    harness_mode: HarnessMode
+    if adapter == "harness":
+        harness_mode = "harness_bundle" if mode == "bundle_packaged" else "harness_full"
+    elif adapter == "offline_replay":
+        harness_mode = "tool_assisted" if tool_assisted else "bare_model"
+    elif tool_assisted:
+        harness_mode = "tool_assisted"
+    else:
+        harness_mode = "bare_model"
+
+    submission: CandidateSubmission
+    t_start = time.monotonic()
+
+    is_offline_replay = (adapter == "offline_replay") or (adapter == "harness" and offline_replay_path is not None)
+    live_network_allowed = live_fetcher is not None or (
+        not is_offline_replay and os.environ.get("NO_NETWORK", "").strip() != "1"
+    )
+    if case_live_enrichment and live_bio_pull and live_network_allowed and (ds_dir / "case_baseline.json").is_file():
+        enrich_report = pull_case_live_enrichment(
+            ds_dir,
+            run_dir / "live_bio_cache",
+            fetcher=live_fetcher,
+        )
+        atomic_write_json(
+            run_dir / "case_live_enrichment_report.json",
+            redact_obj(enrich_report),
+        )
+
+    if adapter == "offline_replay":
+        if offline_replay_path is None:
+            raise ValueError("--offline-replay <json> is required when adapter='offline_replay'")
+        replay_file = Path(offline_replay_path)
+        if not replay_file.is_file():
+            raise FileNotFoundError(f"Offline replay JSON not found: {replay_file}")
+        replay_raw = json.loads(replay_file.read_text(encoding="utf-8"))
+        # Preserve replay's explicit harness_mode if supplied in fixture.
+        if isinstance(replay_raw, Mapping) and replay_raw.get("harness_mode") in {
+            "bare_model",
+            "tool_assisted",
+            "harness_bundle",
+            "harness_full",
+        }:
+            harness_mode = replay_raw["harness_mode"]  # type: ignore[assignment]
+        submission = _parse_submission_payload(
+            replay_raw,
+            model_family=resolved_family,
+            model_slug=model_slug,
+            arm_name=arm_name,
+            harness_mode=harness_mode,
+            latency_sec=round(max(0.0, time.monotonic() - t_start), 4),
+        )
+    elif adapter == "harness":
+        if offline_replay_path is not None:
+            replay_file = Path(offline_replay_path)
+            if not replay_file.is_file():
+                raise FileNotFoundError(f"Offline replay JSON not found: {replay_file}")
+            replay_raw = json.loads(replay_file.read_text(encoding="utf-8"))
+            submission = _parse_submission_payload(
+                replay_raw,
+                model_family=resolved_family,
+                model_slug=model_slug,
+                arm_name=arm_name,
+                harness_mode=harness_mode,
+                latency_sec=round(max(0.0, time.monotonic() - t_start), 4),
+            )
+        else:
+            from patient_harness.pipeline import run_pipeline
+
+            case_cfg = Path(case_yaml_path) if case_yaml_path else (REPO_ROOT / "config" / "triangle_kind_fern_shore.yaml")
+            bundle_path = run_dir / "harness_input_bundle.json"
+            case_baseline = _load_json_if_exists(ds_dir / "case_baseline.json") or {}
+            harness_bundle: dict[str, Any] = {
+                "triangle_public_json": case_baseline,
+                "benchmark_mode": mode,
+            }
+            analysis_tables_path = ds_dir / "analysis_tables"
+            if analysis_tables_path.is_dir():
+                harness_bundle["analysis_tables_dir"] = str(analysis_tables_path)
+
+            if mode == "bundle_packaged":
+                raw_bam_metrics = _load_json_if_exists(
+                    ds_dir / "raw_forensics_evidence" / "raw_bam_metrics_neutral.json"
+                )
+                if raw_bam_metrics is not None:
+                    harness_bundle["raw_bam_metrics_neutral"] = raw_bam_metrics
+            else:
+                raw_drive_manifest = _load_json_if_exists(
+                    ds_dir / "raw_forensics_evidence" / "raw_drive_manifest.json"
+                )
+                if raw_drive_manifest is not None:
+                    harness_bundle["raw_drive_manifest"] = raw_drive_manifest
+
+            if bio_cache_dir is not None and bio_cache_dir.is_dir():
+                harness_bundle["bio_cache_dir"] = str(bio_cache_dir)
+
+            atomic_write_json(bundle_path, harness_bundle)
+            per_call_timeout_s = max(60.0, min(float(timeout_s), 900.0))
+            pipe_res = run_pipeline(
+                case_cfg,
+                offline_bundle_path=bundle_path,
+                dry_run_triangle=True,
+                runs_dir=run_dir / "pipeline_runs",
+                live_bio_pull=bool(live_bio_pull),
+                live_fetcher=live_fetcher,
+                model_slug_override=model_slug,
+                model_timeout_s=per_call_timeout_s,
+                tool_assisted_stage4=bool(tool_assisted and live_bio_pull and live_network_allowed),
+                scoped_dataset_dir=ds_dir,
+                harness_bin=harness_bin,
+            )
+            if pipe_res.status == "PAUSED_QUOTA":
+                raise QuotaPauseError(
+                    pipe_res.paused_reason or "Pipeline paused on quota exhaustion (no_downgrade_pause).",
+                    policy="no_downgrade_pause",
+                    adapter="deterministic_code",
+                    model_slug=model_slug,
+                )
+            ledger_candidates = [
+                Path(pipe_res.final_dir) / "case_ledger.json" if pipe_res.final_dir else None,
+                Path(pipe_res.draft_dir) / "case_ledger.json" if pipe_res.draft_dir else None,
+                Path(pipe_res.run_dir) / "case_ledger.json",
+                Path(pipe_res.run_dir) / "state" / "checkpoint_ledger.json",
+            ]
+            loaded_ledger: Optional[CaseLedger] = None
+            for cand in ledger_candidates:
+                if cand is not None and cand.is_file():
+                    loaded_ledger = CaseLedger.model_validate_json(cand.read_text(encoding="utf-8"))
+                    break
+            s4_telemetry = _load_json_if_exists(
+                Path(pipe_res.run_dir) / "state" / "stage4_ideation_telemetry.json"
+            )
+            s4_votes = (
+                s4_telemetry.get("treatment_votes")
+                if isinstance(s4_telemetry, Mapping) and isinstance(s4_telemetry.get("treatment_votes"), list)
+                else None
+            )
+            s_sents = _load_json_if_exists(
+                Path(pipe_res.run_dir) / "state" / "source_sentences.json"
+            )
+            elapsed = round(max(0.0, time.monotonic() - t_start), 3)
+            if loaded_ledger is not None:
+                submission = _submission_from_case_ledger(
+                    loaded_ledger,
+                    arm_name=arm_name,
+                    model_family=resolved_family,
+                    model_slug=model_slug,
+                    harness_mode=harness_mode,
+                    latency_sec=elapsed,
+                    tokens_in=int(getattr(pipe_res, "tokens_in", 0) or 0),
+                    tokens_out=int(getattr(pipe_res, "tokens_out", 0) or 0),
+                    treatment_votes=s4_votes,
+                    source_sentences=s_sents if isinstance(s_sents, Mapping) else None,
+                )
+            else:
+                submission = CandidateSubmission(
+                    model_family=resolved_family,
+                    model_slug=model_slug,
+                    arm_name=arm_name,
+                    harness_mode=harness_mode,
+                    raw_text=pipe_res.error_message or "",
+                    latency_sec=elapsed,
+                )
+    else:
+        # Bare single-model arm (PURE_TEXT_ZERO_TOOL when tool_assisted=False) OR
+        # bounded tool-assisted arm (SCOPED_READ_ONLY_INSPECTION + `harness bio-query` when tool_assisted=True).
+        prompt = build_benchmark_prompt(ds_dir, mode=mode)
+        if tool_assisted:
+            resolved_harness_bin = (
+                str(harness_bin) if harness_bin is not None else resolve_harness_bin(REPO_ROOT)
+            )
+            deny_rubric_paths = [rubric_path.resolve()]
+            bare_adapter = _instantiate_bare_adapter(
+                adapter,
+                injected_adapter=llm_adapter,
+                tool_assisted=True,
+                harness_bin=resolved_harness_bin,
+                extra_deny_read_paths=deny_rubric_paths,
+            )
+            scoped_ro_dir = stage_sanitized_scoped_ro_dir(
+                ds_dir,
+                run_dir / "scoped_ro_dataset",
+                mode=mode,
+            )
+            staged_entries = sorted(scoped_ro_dir.iterdir())
+            tool_cfg_payload: dict[str, Any] = {
+                "adapter": adapter,
+                "scoped_ro_dir": str(scoped_ro_dir),
+                "staged_entries": [p.name for p in staged_entries],
+                "harness_bin": resolved_harness_bin,
+                "allow_python_exec": bool(allow_python_exec),
+            }
+            if adapter == "agy":
+                tool_cfg_payload["agy_settings"] = build_tool_assisted_agy_settings(
+                    scoped_ro_dir,
+                    resolved_harness_bin,
+                    allow_python_exec=allow_python_exec,
+                    repo_root=REPO_ROOT,
+                    extra_deny_read_paths=deny_rubric_paths,
+                )
+            elif adapter == "kimi":
+                tool_cfg_payload["kimi_config"] = {
+                    "agent_file": str((REPO_ROOT / "config" / "kimi_tool_assisted_agent.md").resolve()),
+                    "tools_allowed": list(KIMI_TOOL_ASSISTED_ALLOWED_TOOLS),
+                    "tools_disabled": list(KIMI_TOOL_ASSISTED_DISABLED_TOOLS),
+                    "max_steps_per_turn": KIMI_TOOL_ASSISTED_MAX_STEPS_PER_TURN,
+                }
+            atomic_write_json(
+                run_dir / "tool_assisted_config.json",
+                redact_obj(tool_cfg_payload),
+            )
+            req = ModelRequest(
+                prompt=prompt,
+                model_slug=model_slug,
+                system_prompt=build_tool_assisted_system_prompt(
+                    resolved_harness_bin,
+                    allow_python_exec=allow_python_exec,
+                ),
+                profile=AdapterProfile.SCOPED_READ_ONLY_INSPECTION,
+                scoped_ro_files=staged_entries,
+                timeout_s=timeout_s,
+                conversation_id=None,
+                allow_python_exec=allow_python_exec,
+                stage="benchmark_tool_assisted_arm",
+                interactive_human_initiated=(adapter != "kimi_platform"),
+            )
+        else:
+            bare_adapter = _instantiate_bare_adapter(
+                adapter,
+                injected_adapter=llm_adapter,
+                tool_assisted=False,
+            )
+            req = ModelRequest(
+                prompt=prompt,
+                model_slug=model_slug,
+                system_prompt=(
+                    "You are an expert clinical oncology & genomic analysis system. "
+                    "All clinical notes, labs, genomics, analysis tables, and forensics metrics are already "
+                    "provided inline in this prompt. Do NOT invoke any tools, shell commands, Bash, file reads, "
+                    "or searches (tools are disabled in this evaluation). "
+                    "Output strict JSON matching CandidateSubmission without raw URLs or medical directives."
+                ),
+                profile=AdapterProfile.PURE_TEXT_ZERO_TOOL,
+                timeout_s=timeout_s,
+                conversation_id=None,
+                allow_python_exec=False,
+                stage="benchmark_bare_arm",
+                interactive_human_initiated=(adapter != "kimi_platform"),
+            )
+        try:
+            resp = bare_adapter.invoke(req)
+        except QuotaPauseError as exc:
+            # Strict no_downgrade_pause: record checkpoint + telemetry and propagate untouched.
+            atomic_write_json(
+                run_dir / "quota_pause.json",
+                {
+                    "run_id": resolved_run_id,
+                    "arm_name": arm_name,
+                    "adapter": adapter,
+                    "model_slug": model_slug,
+                    "policy": "no_downgrade_pause",
+                    "reason": str(exc),
+                    "reset_time": exc.reset_time,
+                },
+            )
+            mistake_ledger.record(
+                MistakeEvent(
+                    case_id="kind-fern-shore",
+                    stage="BENCHMARK_RUNNER",
+                    model_family=resolved_family,
+                    model_slug=model_slug,
+                    adapter=_resolve_adapter_code(adapter),
+                    turn=1,
+                    detector="CLI_ADAPTER",
+                    taxonomy_code="CLI_OR_QUOTA_ERROR",
+                    severity="MAJOR",
+                    rescued_by_harness=False,
+                    verifier_reason=f"QuotaPauseError (no_downgrade_pause): {exc}",
+                    bad_output_excerpt=str(exc)[:1000],
+                    tokens_wasted=0,
+                    exportable_as_vf_fixture=False,
+                )
+            )
+            raise
+
+        elapsed = round(max(0.0, time.monotonic() - t_start), 3)
+        parsed = (
+            resp.structured_output
+            if isinstance(resp.structured_output, Mapping)
+            else extract_json_from_text(resp.text)
+        )
+        submission = _parse_submission_payload(
+            parsed or {},
+            model_family=resp.model_family.value,
+            model_slug=resp.model_slug,
+            arm_name=arm_name,
+            harness_mode=harness_mode,
+            raw_text=resp.text,
+            tokens_in=int(resp.usage.input_tokens),
+            tokens_out=int(resp.usage.output_tokens),
+            latency_sec=resp.duration_seconds or elapsed,
+        )
+
+    grading_bio_cache_dir: Optional[Path] = bio_cache_dir
+    resolved_live_cache_dir: Optional[str] = None
+    if live_bio_pull and live_network_allowed:
+        live_cache_path = run_dir / "live_bio_cache"
+        pull_report = pull_live_bio_evidence_for_submission(
+            submission,
+            live_cache_path,
+            fetcher=live_fetcher,
+            frozen_bio_cache_dir=bio_cache_dir,
+            dataset_dir=ds_dir,
+        )
+        atomic_write_json(
+            run_dir / "live_bio_pull_report.json",
+            redact_obj(pull_report),
+        )
+        grading_bio_cache_dir = live_cache_path
+        resolved_live_cache_dir = str(live_cache_path)
+
+    scorecard = grade_submission(
+        submission,
+        gold_rubric_path=rubric_path,
+        bio_cache_dir=grading_bio_cache_dir,
+        mistake_ledger=mistake_ledger,
+        run_id=resolved_run_id,
+        case_id="kind-fern-shore",
+        adapter=_resolve_adapter_code(adapter),
+    )
+
+    judge_result: Optional[SemanticJudgeResult] = None
+    if judge_router is not None or requested_judge_family is not None:
+        active_router = judge_router or ModelRouter(repo_root=REPO_ROOT)
+        judge_result = run_semantic_judge(
+            submission,
+            scorecard,
+            active_router,
+            requested_judge_family=requested_judge_family,
+            gold_rubric_path=rubric_path,
+            timeout_s=timeout_s,
+        )
+        scorecard = judge_result.reconciled_scorecard
+        atomic_write_json(
+            run_dir / "semantic_judge.json",
+            redact_obj(judge_result.model_dump(mode="json")),
+        )
+
+    submission_path = atomic_write_json(
+        run_dir / "submission.json",
+        redact_obj(submission.model_dump(mode="json")),
+    )
+    scorecard_path = atomic_write_json(
+        run_dir / "scorecard.json",
+        redact_obj(scorecard.model_dump(mode="json")),
+    )
+    append_jsonl_locked(leaderboard_path, redact_obj(scorecard.model_dump(mode="json")))
+
+    return BenchmarkRunResult(
+        run_id=resolved_run_id,
+        arm_name=arm_name,
+        adapter=adapter,
+        mode=mode,
+        submission_path=str(submission_path),
+        scorecard_path=str(scorecard_path),
+        leaderboard_path=str(leaderboard_path),
+        mistakes_path=str(mistakes_path),
+        scorecard=scorecard,
+        judge_result=judge_result,
+        live_bio_pull=bool(live_bio_pull),
+        tool_assisted=bool(tool_assisted),
+        live_cache_dir=resolved_live_cache_dir,
+    )

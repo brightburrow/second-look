@@ -1,0 +1,344 @@
+"""Global secret and local-path redactor plus zero-leak workspace/text/git scanner."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+import os
+from pathlib import Path
+import re
+import subprocess
+import threading
+from typing import Any, Iterable, Sequence
+from urllib.parse import quote
+
+
+_RUNTIME_SECRETS_LOCK = threading.Lock()
+_RUNTIME_SECRETS: set[str] = set()
+
+
+SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("triangle_api_key", re.compile(r"\btak_[A-Za-z0-9_-]{6,}\b")),
+    ("kimi_secret_key", re.compile(r"\bsk-kimi-[A-Za-z0-9_-]{6,}\b")),
+    ("anthropic_secret_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{6,}\b")),
+    ("openai_or_moonshot_key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
+    ("google_api_key", re.compile(r"\b(?:AIza[0-9A-Za-z_-]{20,}|AIzaSy[0-9A-Za-z_-]{10,})\b")),
+    ("github_pat", re.compile(r"\b(?:ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,})\b")),
+    ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{10,}\b")),
+    ("bearer_token", re.compile(r"(?i)\bBearer\s+(?!\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\])[A-Za-z0-9._~+/=-]{8,}")),
+    (
+        "query_string_api_key",
+        re.compile(
+            r"(?i)(?<![(\w])(?:api_key|apikey)="
+            r"(?!self\.|None\b|True\b|False\b|\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\])"
+            r"[^&\s\"',)]+"
+        ),
+    ),
+    (
+        "secret_env_assignment",
+        re.compile(
+            r"\b(?:FDA|ALPHAGENOME|ALPHA_GENOME|NCBI|OPENALEX|MOONSHOT|TRIANGLE|KIMI|ANTHROPIC|OPENAI)_API_KEY"
+            r"\s*[:=]\s*(?!\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\])['\"]?[A-Za-z0-9._~+/=-]{4,}['\"]?"
+        ),
+    ),
+)
+
+PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("macos_home_path", re.compile(r"/Users/[A-Za-z0-9._-]+(?:/[^\s\"'`<>|)\],;]*)?")),
+    ("linux_home_path", re.compile(r"/home/[A-Za-z0-9._-]+(?:/[^\s\"'`<>|)\],;]*)?")),
+)
+
+DEFAULT_EXCLUDE_DIRS: frozenset[str] = frozenset(
+    {".venv", "venv", ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules"}
+)
+
+BINARY_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".pdf",
+        ".bam",
+        ".bai",
+        ".cram",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".zip",
+        ".tar",
+        ".pyc",
+        ".so",
+        ".dylib",
+        ".whl",
+    }
+)
+
+
+@dataclass(frozen=True)
+class LeakFinding:
+    """Single secret or local-path leak finding with masked excerpt."""
+
+    source: str
+    line_number: int
+    pattern_name: str
+    masked_excerpt: str
+
+
+def _mask_match(raw: str) -> str:
+    if len(raw) <= 8:
+        return "[REDACTED]"
+    return f"{raw[:4]}...[REDACTED:{len(raw)}chars]"
+
+
+def register_runtime_secret(value: str | None) -> bool:
+    """Register a loaded secret value so it is dynamically scrubbed from logs, text, and leak scans."""
+    if not value or not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if len(cleaned) < 6:
+        return False
+    with _RUNTIME_SECRETS_LOCK:
+        is_new = cleaned not in _RUNTIME_SECRETS
+        _RUNTIME_SECRETS.add(cleaned)
+    return is_new
+
+
+def clear_runtime_secrets() -> None:
+    """Clear dynamically registered runtime secrets (primarily for isolated unit tests)."""
+    with _RUNTIME_SECRETS_LOCK:
+        _RUNTIME_SECRETS.clear()
+
+
+def get_runtime_secrets() -> tuple[str, ...]:
+    """Return registered runtime secrets sorted longest-first for deterministic redaction."""
+    with _RUNTIME_SECRETS_LOCK:
+        return tuple(sorted(_RUNTIME_SECRETS, key=len, reverse=True))
+
+
+def register_loaded_credentials(store: Any | None = None) -> int:
+    """Register all active credential values from a CredentialStore with the global redactor."""
+    active_store = store
+    if active_store is None:
+        from patient_harness.core.credentials import CredentialStore
+
+        active_store = CredentialStore(auto_register_redactor=False)
+    values = active_store.get_all_loaded_secret_values()
+    count = 0
+    for val in values:
+        if register_runtime_secret(val):
+            count += 1
+    return count
+
+
+def _home_path_pattern() -> re.Pattern[str] | None:
+    home = os.path.expanduser("~")
+    if not home or home in {"/", "~"}:
+        return None
+    return re.compile(re.escape(home) + r"(?:/[^\s\"'`<>|)\],;]*)?")
+
+
+def redact_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
+    """Strip secrets, API tokens, Bearer headers, query-string keys, env assignments, and local HOME paths."""
+    if not text:
+        return text
+    redacted = text
+    combined_secrets: list[str] = []
+    seen_secrets: set[str] = set()
+    for secret in (*get_runtime_secrets(), *extra_secrets):
+        if secret and len(secret) >= 4 and secret not in seen_secrets:
+            seen_secrets.add(secret)
+            combined_secrets.append(secret)
+    combined_secrets.sort(key=len, reverse=True)
+    for secret in combined_secrets:
+        redacted = redacted.replace(secret, "[REDACTED_SECRET]")
+        encoded = quote(secret, safe="")
+        if encoded != secret and len(encoded) >= 6:
+            redacted = redacted.replace(encoded, "[REDACTED_SECRET]")
+    for name, pattern in SECRET_PATTERNS:
+        if name == "bearer_token":
+            redacted = pattern.sub("Bearer [REDACTED]", redacted)
+        elif name == "query_string_api_key":
+            redacted = pattern.sub(
+                lambda m: m.group(0).split("=", 1)[0] + "=[REDACTED]",
+                redacted,
+            )
+        elif name == "secret_env_assignment":
+            redacted = pattern.sub(
+                lambda m: m.group(0).split("=")[0].split(":")[0].strip() + "=[REDACTED]",
+                redacted,
+            )
+        else:
+            redacted = pattern.sub(f"[REDACTED:{name}]", redacted)
+    home_pat = _home_path_pattern()
+    if home_pat is not None:
+        redacted = home_pat.sub("[REDACTED_HOME]", redacted)
+    for _, pattern in PATH_PATTERNS:
+        redacted = pattern.sub("[REDACTED_HOME]", redacted)
+    return redacted
+
+
+def redact_obj(obj: Any, extra_secrets: Sequence[str] = ()) -> Any:
+    """Recursively redact strings inside dicts, lists, and tuples."""
+    if isinstance(obj, str):
+        return redact_text(obj, extra_secrets=extra_secrets)
+    if isinstance(obj, dict):
+        return {k: redact_obj(v, extra_secrets=extra_secrets) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact_obj(v, extra_secrets=extra_secrets) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(redact_obj(v, extra_secrets=extra_secrets) for v in obj)
+    return obj
+
+
+class RedactingLogFilter(logging.Filter):
+    """Logging filter that redacts secrets and HOME paths from every log record."""
+
+    def __init__(self, extra_secrets: Sequence[str] = ()) -> None:
+        super().__init__()
+        self._extra_secrets = tuple(s for s in extra_secrets if s)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+            record.msg = redact_text(rendered, extra_secrets=self._extra_secrets)
+            record.args = ()
+        except Exception:
+            record.msg = redact_text(str(record.msg), extra_secrets=self._extra_secrets)
+            record.args = ()
+        if record.exc_text:
+            record.exc_text = redact_text(record.exc_text, extra_secrets=self._extra_secrets)
+        return True
+
+
+def install_global_log_redactor(
+    logger: logging.Logger | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> RedactingLogFilter:
+    """Attach RedactingLogFilter to the target logger (root logger by default) and its handlers."""
+    target = logger if logger is not None else logging.getLogger()
+    log_filter = RedactingLogFilter(extra_secrets=extra_secrets)
+    target.addFilter(log_filter)
+    for handler in target.handlers:
+        handler.addFilter(log_filter)
+    return log_filter
+
+
+def scan_text_for_leaks(
+    text: str,
+    source: str = "<text>",
+    *,
+    check_paths: bool = True,
+) -> list[LeakFinding]:
+    """Scan a text blob for leaked secrets, bearer headers, and local HOME paths."""
+    findings: list[LeakFinding] = []
+    patterns: list[tuple[str, re.Pattern[str]]] = list(SECRET_PATTERNS)
+    if check_paths:
+        patterns.extend(PATH_PATTERNS)
+        home_pat = _home_path_pattern()
+        if home_pat is not None:
+            patterns.append(("current_home_path", home_pat))
+
+    runtime_secrets = get_runtime_secrets()
+    seen: set[tuple[int, str, int]] = set()
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        for secret in runtime_secrets:
+            pos = line.find(secret)
+            if pos != -1:
+                key = (lineno, "registered_runtime_secret", pos)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append(
+                        LeakFinding(
+                            source=source,
+                            line_number=lineno,
+                            pattern_name="registered_runtime_secret",
+                            masked_excerpt="[REDACTED_RUNTIME_SECRET]",
+                        )
+                    )
+        for pat_name, pattern in patterns:
+            for match in pattern.finditer(line):
+                key = (lineno, pat_name, match.start())
+                if key in seen:
+                    continue
+                seen.add(key)
+                findings.append(
+                    LeakFinding(
+                        source=source,
+                        line_number=lineno,
+                        pattern_name=pat_name,
+                        masked_excerpt=_mask_match(match.group(0)),
+                    )
+                )
+    return findings
+
+
+def scan_workspace_for_leaks(
+    root: Path | str,
+    *,
+    exclude_dirs: Iterable[str] = DEFAULT_EXCLUDE_DIRS,
+    include_paths: Sequence[str] | None = None,
+    check_paths: bool = True,
+) -> list[LeakFinding]:
+    """Scan text files in a workspace directory for secret or local-path leaks."""
+    base = Path(root)
+    excluded = set(exclude_dirs)
+    findings: list[LeakFinding] = []
+
+    if include_paths:
+        targets = [base / rel for rel in include_paths if (base / rel).exists()]
+    else:
+        targets = [base]
+
+    def _scan_file(file_path: Path) -> None:
+        if file_path.suffix.lower() in BINARY_EXTENSIONS:
+            return
+        try:
+            raw = file_path.read_bytes()
+        except OSError:
+            return
+        if b"\x00" in raw[:4096]:
+            return
+        text = raw.decode("utf-8", errors="replace")
+        rel = str(file_path.relative_to(base)) if file_path.is_relative_to(base) else str(file_path)
+        findings.extend(scan_text_for_leaks(text, source=rel, check_paths=check_paths))
+
+    for target in targets:
+        if target.is_file():
+            _scan_file(target)
+        elif target.is_dir():
+            for dirpath, dirnames, filenames in os.walk(target):
+                dirnames[:] = sorted(d for d in dirnames if d not in excluded)
+                for fname in sorted(filenames):
+                    _scan_file(Path(dirpath) / fname)
+    return findings
+
+
+def scan_git_history_for_leaks(
+    repo_root: Path | str,
+    *,
+    pathspecs: Sequence[str] | None = None,
+    check_paths: bool = True,
+) -> list[LeakFinding]:
+    """Scan git log -p diffs for leaked secrets or local HOME paths (safe on unborn repos)."""
+    root = Path(repo_root)
+    if not (root / ".git").exists():
+        return []
+    head_check = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if head_check.returncode != 0:
+        return []
+    cmd = ["git", "-C", str(root), "log", "-p", "--no-color"]
+    if pathspecs:
+        cmd.append("--")
+        cmd.extend(pathspecs)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return []
+    return scan_text_for_leaks(proc.stdout, source="git-log-p", check_paths=check_paths)

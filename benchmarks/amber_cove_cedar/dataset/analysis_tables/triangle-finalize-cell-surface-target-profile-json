@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0.0",
+  "gene_tpm_source": "salmon_gencode_v44",
+  "targets": [
+    {
+      "target_id": "CLDN18",
+      "display_name": "CLDN18",
+      "genes": [
+        "CLDN18"
+      ],
+      "tumor_tpm": 412.4,
+      "normal_pancreas_median_tpm": "0.24-0.27",
+      "fold_over_normal_pancreas": ">1,500x",
+      "ihc_status": "Not performed (2024 FFPE blocks B1-B6 stored)"
+    },
+    {
+      "target_id": "ERBB2",
+      "display_name": "ERBB2 (HER2)",
+      "genes": [
+        "ERBB2"
+      ],
+      "tumor_tpm": 11.2,
+      "pdac_cohort_median_tpm": 24.0,
+      "copy_number": "chr17q CN=3",
+      "ihc_status": "HER2 IHC 0 (negative)"
+    },
+    {
+      "target_id": "FGFR2",
+      "display_name": "FGFR2",
+      "genes": [
+        "FGFR2"
+      ],
+      "tumor_tpm": 39.4,
+      "fusion_status": "No fusion call in RNA-fusion table"
+    }
+  ],
+  "top_targets": [
+    {
+      "target_id": "CLDN18",
+      "display_name": "CLDN18",
+      "genes": [
+        "CLDN18"
+      ],
+      "tumor_tpm": 412.4,
+      "normal_pancreas_median_tpm": "0.24-0.27"
+    }
+  ],
+  "source_observations": []
+}

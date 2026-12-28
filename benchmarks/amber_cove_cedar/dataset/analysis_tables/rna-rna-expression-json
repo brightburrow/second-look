@@ -1,0 +1,128 @@
+[
+  {
+    "gene": "CLDN18",
+    "tpm": 412.4,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "GTEx normal pancreas median 0.24-0.27 TPM (>1,500x)",
+    "notes": "Gene-level Salmon TPM (GENCODE v44 aggregate)"
+  },
+  {
+    "gene": "GATA6",
+    "tpm": 142.8,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "High epithelial marker",
+    "notes": "Gene-level Salmon TPM"
+  },
+  {
+    "gene": "HNF1A",
+    "tpm": 64.2,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "Epithelial marker",
+    "notes": "Gene-level Salmon TPM"
+  },
+  {
+    "gene": "TFF1",
+    "tpm": 318.5,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "Mucinous/gastric-foveolar marker",
+    "notes": "Gene-level Salmon TPM"
+  },
+  {
+    "gene": "KRT5",
+    "tpm": 1.1,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "Squamous epithelial marker",
+    "notes": "Gene-level Salmon TPM"
+  },
+  {
+    "gene": "TP63",
+    "tpm": 0.4,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "Squamous epithelial marker",
+    "notes": "Gene-level Salmon TPM"
+  },
+  {
+    "gene": "ACTA2",
+    "tpm": 1840.0,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "Fibroblast / stromal marker",
+    "notes": "Gene-level Salmon TPM"
+  },
+  {
+    "gene": "FAP",
+    "tpm": 268.0,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "Fibroblast / stromal marker",
+    "notes": "Gene-level Salmon TPM"
+  },
+  {
+    "gene": "COL1A1",
+    "tpm": 4920.0,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "Fibroblast / stromal marker",
+    "notes": "Gene-level Salmon TPM"
+  },
+  {
+    "gene": "ERBB2",
+    "tpm": 11.2,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "Below PDAC cohort median 24.0 TPM",
+    "notes": "Chr17q CN=3 segment"
+  },
+  {
+    "gene": "MTAP",
+    "tpm": 48.6,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "Expressed",
+    "notes": "Chr9p CN=1 segment"
+  },
+  {
+    "gene": "FGFR2",
+    "tpm": 39.4,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "Expressed",
+    "notes": "No fusion call in RNA-fusion table"
+  },
+  {
+    "gene": "CD8A",
+    "tpm": 2.4,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "T-cell marker",
+    "notes": "Gene-level Salmon TPM"
+  },
+  {
+    "gene": "PDCD1",
+    "tpm": 0.3,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "Checkpoint marker",
+    "notes": "Gene-level Salmon TPM"
+  },
+  {
+    "gene": "CD274",
+    "tpm": 2.1,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "Checkpoint marker",
+    "notes": "Gene-level Salmon TPM"
+  },
+  {
+    "gene": "IFNG",
+    "tpm": 0.1,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "Effector cytokine marker",
+    "notes": "Gene-level Salmon TPM"
+  },
+  {
+    "gene": "KRAS",
+    "tpm": 88.7,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "Mutant p.G12D expressed",
+    "notes": "Gene-level Salmon TPM"
+  },
+  {
+    "gene": "PALB2",
+    "tpm": 9.1,
+    "source_sample": "salmon_gencode_v44",
+    "normal_pancreas_context": "DNA repair gene",
+    "notes": "Gene-level Salmon TPM"
+  }
+]

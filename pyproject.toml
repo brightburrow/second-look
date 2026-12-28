@@ -1,0 +1,81 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "patient-frontier-harness"
+version = "0.1.0"
+description = "Multi-LLM patient oncology multi-omic and frontier-treatment analysis harness"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+authors = [
+    { name = "BrightBurrow Labs" },
+]
+keywords = [
+    "oncology",
+    "genomics",
+    "precision-medicine",
+    "multi-omic",
+    "bioinformatics",
+    "llm-harness",
+    "clinical-verification",
+    "benchmark",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Healthcare Industry",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
+dependencies = [
+    "pydantic>=2.10",
+    "httpx>=0.28",
+    "pyyaml>=6.0",
+    "jinja2>=3.1",
+    "reportlab>=4.2",
+    "matplotlib>=3.9",
+    "scipy>=1.14",
+    "statsmodels>=0.14",
+    "pymupdf>=1.25",
+    "openai>=1.50",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "pillow>=11.0",
+]
+alphagenome = [
+    "alphagenome>=2.1.0",
+]
+all = [
+    "alphagenome>=2.1.0",
+    "pillow>=11.0",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[project.urls]
+Homepage = "https://github.com/brightburrow/patient-frontier-harness"
+Repository = "https://github.com/brightburrow/patient-frontier-harness"
+Issues = "https://github.com/brightburrow/patient-frontier-harness/issues"
+Security = "https://github.com/brightburrow/patient-frontier-harness/blob/main/SECURITY.md"
+
+[project.scripts]
+harness = "patient_harness.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/patient_harness"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

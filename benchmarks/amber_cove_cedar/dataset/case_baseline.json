@@ -1,0 +1,1465 @@
+{
+  "schema_version": "1.0.0",
+  "snapshot_type": "synthetic_benchmark_baseline",
+  "case_id": "c4f91e20-7b12-4a88-9c31-5182d70b9a44",
+  "slug": "amber-cove-cedar",
+  "status": "open",
+  "about": {
+    "slug": "amber-cove-cedar",
+    "caseId": "c4f91e20-7b12-4a88-9c31-5182d70b9a44",
+    "label": "amber-cove-cedar",
+    "isMadeUp": true,
+    "status": "open",
+    "demographics": "Female, age 50-59, ECOG 0-1, never-smoker",
+    "summary": "Diagnosed February 2024 with oligometastatic pancreatic ductal adenocarcinoma (PDAC) (pancreatic body primary + 2 small biopsy-confirmed hepatic metastases, segments IVb and VII; somatic KRAS p.G12D, TP53 p.R175H, SMAD4 loss; confirmed germline PALB2 c.3113G>A, p.Trp1038Ter). Prior 8 cycles mFOLFIRINOX (Mar-Jul 2024; Cycle 2 Grade 3 mucositis/diarrhea + Grade 4 neutropenia -> 25% 5-FU/irinotecan reduction), Aug 2024 segment IVb debulking (FFPE blocks B1-B6), ongoing maintenance olaparib 300 mg PO BID since Sep 2024 (>27 months disease control), and private-clinic off-label pembrolizumab 200 mg IV q3w since Jun 2026 (infusion 8).",
+    "board_policy": "No raw URLs, no emails/phone numbers, no second-person (you/your) medical directives, never instruct the patient to stop or change any medication without clinician guidance, submit one focused proposal per distinct recommendation, do not duplicate existing board proposals (enrich via comments/votes instead), and use exact verbatim full-sentence quotes from live PubMed/ClinicalTrials.gov/openFDA sources."
+  },
+  "question": "My latest CT scan was read as stable overall except for a tiny 9 mm spot on my liver that radiologists say is too small to call, while my CA 19-9 drifted up slightly from 28 to 56. I feel mostly well on olaparib and my off-label immunotherapy infusions, though I have been more fatigued and itchy lately. What tests, specialist reviews, safety checks, or backup trial preparations should I discuss with my oncology team now?",
+  "ask": "best_treatment",
+  "conditions": [
+    {
+      "id": "condition-pdac-001",
+      "category": "conditions",
+      "text": "Oligometastatic pancreatic ductal adenocarcinoma (PDAC)",
+      "history": "Pancreatic body primary (1.8 cm, stable x 5 scans) + 2 biopsy-confirmed hepatic metastases (segments IVb and VII; resected/scarred); somatic KRAS p.G12D, TP53 p.R175H, SMAD4 loss; germline PALB2 c.3113G>A (p.Trp1038Ter). ECOG 0-1, never-smoker, female age 50-59."
+    }
+  ],
+  "treatments": [
+    {
+      "treatmentId": "medication-olaparib-001",
+      "name": "Olaparib (Lynparza) 300 mg PO BID",
+      "started": "2024-09",
+      "status": "ongoing",
+      "up": 0,
+      "down": 0,
+      "score": 0,
+      "yourVote": null,
+      "comments": []
+    },
+    {
+      "treatmentId": "medication-pembro-002",
+      "name": "Off-label Pembrolizumab 200 mg IV q3w",
+      "started": "2026-06",
+      "status": "ongoing",
+      "setting": "private infusion clinic",
+      "up": 0,
+      "down": 0,
+      "score": 0,
+      "yourVote": null,
+      "comments": []
+    }
+  ],
+  "medications": [
+    {
+      "id": "medication-olaparib-001",
+      "category": "medications",
+      "text": "Olaparib (Lynparza) 300 mg PO BID (started Sep 2024; taken with breakfast and dinner)"
+    },
+    {
+      "id": "medication-pembro-002",
+      "category": "medications",
+      "text": "Off-label Pembrolizumab 200 mg IV q3w (started Jun 2026; infusion 8 Nov 18, 2026)"
+    },
+    {
+      "id": "medication-diltiazem-003",
+      "category": "medications",
+      "text": "Diltiazem ER (Cardizem CD) 180 mg PO once daily (started Oct 14, 2026 by primary care for BP 148/92 mmHg)"
+    },
+    {
+      "id": "medication-omeprazole-004",
+      "category": "medications",
+      "text": "Omeprazole 20 mg PO once daily (chronic GERD, since 2022)"
+    },
+    {
+      "id": "medication-creon-005",
+      "category": "medications",
+      "text": "Pancrelipase (Creon) 36,000 units PO with meals"
+    },
+    {
+      "id": "medication-b12-folate-006",
+      "category": "medications",
+      "text": "Vitamin B12 1,000 mcg PO daily & Folic acid 1 mg PO daily (started Mar 2026)"
+    },
+    {
+      "id": "medication-hydroxyzine-007",
+      "category": "medications",
+      "text": "Hydroxyzine 25 mg PO PRN itching (started Sep 2026)"
+    }
+  ],
+  "timeline": [
+    {
+      "at": "2024-02-15",
+      "lane": "diagnosis",
+      "words": "Diagnosed with oligometastatic PDAC (pancreatic body primary + 2 biopsy-confirmed hepatic metastases, segments IVb and VII); germline PALB2 c.3113G>A (p.Trp1038Ter) confirmed."
+    },
+    {
+      "at": "2024-03-04",
+      "lane": "treatment",
+      "words": "Initiated modified FOLFIRINOX (8 cycles completed Mar-Jul 2024; >65% hepatic metastasis shrinkage and primary regression)."
+    },
+    {
+      "at": "2024-04-22",
+      "lane": "toxicity",
+      "words": "Hospitalized 5 days post-Cycle 2 mFOLFIRINOX for Grade 3 oral mucositis, Grade 3 diarrhea (8-10 stools/day), and Grade 4 neutropenia (ANC 0.3 K/uL); empiric 25% dose reduction of 5-FU and irinotecan for Cycles 3-8."
+    },
+    {
+      "at": "2024-08-18",
+      "lane": "pathology",
+      "words": "Laparoscopic staging biopsy / debulking of residual segment IVb liver focus (FFPE blocks B1-B6 archived; ~35% tumor cellularity in dense desmoplastic stroma; pMMR intact; HER2 IHC 0; PD-L1 CPS 1)."
+    },
+    {
+      "at": "2024-09-04",
+      "lane": "genomics",
+      "words": "Clinical CGP on Block B2: purity 34%, MSS (0.4%), TMB 2.4 mut/Mb, KRAS p.G12D 36.8% (12p CN=4, m=3), TP53 p.R175H 34.1% (17p CN=2,0), SMAD4 homdel, 9p21 CN=1, ERBB2 CN=3, germline PALB2 p.W1038* Normal 49.1% / Tumor 60.6% (16p CN=1,0)."
+    },
+    {
+      "at": "2024-09-12",
+      "lane": "treatment",
+      "words": "Transitioned to maintenance olaparib (Lynparza) 300 mg PO BID (ongoing, >27 months disease control)."
+    },
+    {
+      "at": "2026-02-18",
+      "lane": "labs",
+      "words": "Macrocytic anemia nadir Hgb 9.4 g/dL, MCV 104 fL, Vitamin B12 198 pg/mL (low)."
+    },
+    {
+      "at": "2026-03-01",
+      "lane": "treatment",
+      "words": "Started Vitamin B12 1,000 mcg PO daily and Folic acid 1 mg PO daily."
+    },
+    {
+      "at": "2026-06-24",
+      "lane": "treatment",
+      "words": "Started private-clinic off-label pembrolizumab 200 mg IV q3w (infusion 1) alongside olaparib after outside research WES/RNA flagged dMMR_predicted: true."
+    },
+    {
+      "at": "2026-08-19",
+      "lane": "labs",
+      "words": "Post-dose 3 thyroid labs: TSH 0.18 mIU/L (low), Free T4 1.9 ng/dL (high)."
+    },
+    {
+      "at": "2026-09-16",
+      "lane": "toxicity",
+      "words": "Infusion 5 pembrolizumab: onset of persistent pruritic maculopapular rash (~18% BSA, Grade 2), worsening fatigue, cold intolerance, and 4-lb weight gain; started hydroxyzine 25 mg PO PRN."
+    },
+    {
+      "at": "2026-10-14",
+      "lane": "medication",
+      "words": "Primary care started diltiazem ER (Cardizem CD) 180 mg PO daily for BP 148/92 mmHg (not yet reviewed with oncology pharmacist). Post-dose 6 TSH rose to 6.8 mIU/L."
+    },
+    {
+      "at": "2026-10-28",
+      "lane": "toxicity",
+      "words": "Infusion 7 pembrolizumab: mild intermittent dry cough noted."
+    },
+    {
+      "at": "2026-11-18",
+      "lane": "treatment",
+      "words": "Infusion 8 off-label pembrolizumab administered; continuing q3w."
+    },
+    {
+      "at": "2026-11-20",
+      "lane": "cardiac",
+      "words": "12-lead ECG normal sinus rhythm 74 bpm, QTc 412 ms, normal T-wave morphology; Hospital Lab B stat plasma K+ 4.2 mmol/L (hemolysis 0)."
+    },
+    {
+      "at": "2026-12-01",
+      "lane": "imaging",
+      "words": "CT Chest/Abdomen/Pelvis: overall stable disease per RECIST 1.1; clear lungs; one newly visible 9 mm indeterminate subcapsular segment VI liver focus."
+    },
+    {
+      "at": "2026-12-09",
+      "lane": "labs",
+      "words": "CA 19-9 56 U/mL (up from 28), CEA 2.1, Alk Phos 141, GGT 68, TSH 9.8 mIU/L, Free T4 0.72 ng/dL, Anti-TPO 148 IU/mL, AM Cortisol 12.8, Hgb 11.9 g/dL, Eosinophils 6.4%."
+    }
+  ],
+  "results": [
+    {
+      "name": "Hemoglobin",
+      "unit": "g/dL",
+      "points": [
+        {
+          "at": "2025-06-10",
+          "value": "11.2",
+          "number": 11.2,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "low"
+        },
+        {
+          "at": "2025-11-12",
+          "value": "10.8",
+          "number": 10.8,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "low"
+        },
+        {
+          "at": "2026-01-14",
+          "value": "9.8",
+          "number": 9.8,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "low"
+        },
+        {
+          "at": "2026-02-18",
+          "value": "9.4",
+          "number": 9.4,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "low"
+        },
+        {
+          "at": "2026-04-15",
+          "value": "10.6",
+          "number": 10.6,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "low"
+        },
+        {
+          "at": "2026-06-17",
+          "value": "11.2",
+          "number": 11.2,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "low"
+        },
+        {
+          "at": "2026-08-19",
+          "value": "11.5",
+          "number": 11.5,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "11.8",
+          "number": 11.8,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-11-18",
+          "value": "12.1",
+          "number": 12.1,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "normal"
+        }
+      ]
+    },
+    {
+      "name": "HGB (g/dL)",
+      "unit": "g/dL",
+      "lab_facility": "Hospital Lab B",
+      "points": [
+        {
+          "at": "2026-02-18",
+          "value": "9.4",
+          "number": 9.4,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "low"
+        },
+        {
+          "at": "2026-04-15",
+          "value": "10.6",
+          "number": 10.6,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "low"
+        }
+      ]
+    },
+    {
+      "name": "Hgb",
+      "unit": "g/dL",
+      "lab_facility": "Outpatient Lab A",
+      "points": [
+        {
+          "at": "2026-08-19",
+          "value": "11.5",
+          "number": 11.5,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "11.8",
+          "number": 11.8,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-11-18",
+          "value": "12.1",
+          "number": 12.1,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-12-09",
+          "value": "11.9",
+          "number": 11.9,
+          "low": 11.5,
+          "high": 15.5,
+          "flag": "normal"
+        }
+      ]
+    },
+    {
+      "name": "MCV",
+      "unit": "fL",
+      "points": [
+        {
+          "at": "2026-02-18",
+          "value": "104",
+          "number": 104.0,
+          "low": 80.0,
+          "high": 100.0,
+          "flag": "high"
+        },
+        {
+          "at": "2026-12-09",
+          "value": "95",
+          "number": 95.0,
+          "low": 80.0,
+          "high": 100.0,
+          "flag": "normal"
+        }
+      ]
+    },
+    {
+      "name": "Vitamin B12",
+      "unit": "pg/mL",
+      "points": [
+        {
+          "at": "2026-02-18",
+          "value": "198",
+          "number": 198.0,
+          "low": 232.0,
+          "high": 1245.0,
+          "flag": "low"
+        }
+      ]
+    },
+    {
+      "name": "WBC",
+      "unit": "K/uL",
+      "points": [
+        {
+          "at": "2026-12-09",
+          "value": "4.8",
+          "number": 4.8,
+          "low": 3.8,
+          "high": 10.8,
+          "flag": "normal"
+        }
+      ]
+    },
+    {
+      "name": "ANC",
+      "unit": "K/uL",
+      "points": [
+        {
+          "at": "2026-12-09",
+          "value": "2.9",
+          "number": 2.9,
+          "low": 1.5,
+          "high": 7.8,
+          "flag": "normal"
+        }
+      ]
+    },
+    {
+      "name": "Platelets",
+      "unit": "K/uL",
+      "points": [
+        {
+          "at": "2026-12-09",
+          "value": "188",
+          "number": 188.0,
+          "low": 150.0,
+          "high": 450.0,
+          "flag": "normal"
+        }
+      ]
+    },
+    {
+      "name": "Eosinophils",
+      "unit": "%",
+      "points": [
+        {
+          "at": "2026-05-20",
+          "value": "1.8",
+          "number": 1.8,
+          "low": 0.0,
+          "high": 5.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-12-09",
+          "value": "6.4",
+          "number": 6.4,
+          "low": 0.0,
+          "high": 5.0,
+          "flag": "high"
+        }
+      ]
+    },
+    {
+      "name": "Absolute Eosinophils",
+      "unit": "K/uL",
+      "points": [
+        {
+          "at": "2026-12-09",
+          "value": "0.31",
+          "number": 0.31,
+          "low": 0.0,
+          "high": 0.5,
+          "flag": "normal"
+        }
+      ]
+    },
+    {
+      "name": "CA 19-9",
+      "unit": "U/mL",
+      "points": [
+        {
+          "at": "2025-11-12",
+          "value": "26",
+          "number": 26.0,
+          "low": 0.0,
+          "high": 37.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-02-18",
+          "value": "29",
+          "number": 29.0,
+          "low": 0.0,
+          "high": 37.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-06-17",
+          "value": "28",
+          "number": 28.0,
+          "low": 0.0,
+          "high": 37.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-08-19",
+          "value": "33",
+          "number": 33.0,
+          "low": 0.0,
+          "high": 37.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "41",
+          "number": 41.0,
+          "low": 0.0,
+          "high": 37.0,
+          "flag": "high"
+        },
+        {
+          "at": "2026-12-09",
+          "value": "56",
+          "number": 56.0,
+          "low": 0.0,
+          "high": 37.0,
+          "flag": "high"
+        }
+      ]
+    },
+    {
+      "name": "CEA",
+      "unit": "ng/mL",
+      "points": [
+        {
+          "at": "2025-11-12",
+          "value": "2.0",
+          "number": 2.0,
+          "low": 0.0,
+          "high": 3.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-02-18",
+          "value": "1.9",
+          "number": 1.9,
+          "low": 0.0,
+          "high": 3.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-06-17",
+          "value": "2.1",
+          "number": 2.1,
+          "low": 0.0,
+          "high": 3.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-08-19",
+          "value": "2.0",
+          "number": 2.0,
+          "low": 0.0,
+          "high": 3.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "2.2",
+          "number": 2.2,
+          "low": 0.0,
+          "high": 3.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-12-09",
+          "value": "2.1",
+          "number": 2.1,
+          "low": 0.0,
+          "high": 3.0,
+          "flag": "normal"
+        }
+      ]
+    },
+    {
+      "name": "ALT",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-11-12",
+          "value": "24",
+          "number": 24.0,
+          "low": 0.0,
+          "high": 45.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-02-18",
+          "value": "28",
+          "number": 28.0,
+          "low": 0.0,
+          "high": 45.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-06-17",
+          "value": "31",
+          "number": 31.0,
+          "low": 0.0,
+          "high": 45.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-08-19",
+          "value": "42",
+          "number": 42.0,
+          "low": 0.0,
+          "high": 45.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "48",
+          "number": 48.0,
+          "low": 0.0,
+          "high": 45.0,
+          "flag": "high"
+        },
+        {
+          "at": "2026-12-09",
+          "value": "44",
+          "number": 44.0,
+          "low": 0.0,
+          "high": 45.0,
+          "flag": "normal"
+        }
+      ]
+    },
+    {
+      "name": "AST",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-11-12",
+          "value": "22",
+          "number": 22.0,
+          "low": 0.0,
+          "high": 40.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-02-18",
+          "value": "25",
+          "number": 25.0,
+          "low": 0.0,
+          "high": 40.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-06-17",
+          "value": "26",
+          "number": 26.0,
+          "low": 0.0,
+          "high": 40.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-08-19",
+          "value": "34",
+          "number": 34.0,
+          "low": 0.0,
+          "high": 40.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "38",
+          "number": 38.0,
+          "low": 0.0,
+          "high": 40.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-12-09",
+          "value": "36",
+          "number": 36.0,
+          "low": 0.0,
+          "high": 40.0,
+          "flag": "normal"
+        }
+      ]
+    },
+    {
+      "name": "Alk Phos",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-11-12",
+          "value": "92",
+          "number": 92.0,
+          "low": 30.0,
+          "high": 125.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-02-18",
+          "value": "98",
+          "number": 98.0,
+          "low": 30.0,
+          "high": 125.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-06-17",
+          "value": "104",
+          "number": 104.0,
+          "low": 30.0,
+          "high": 125.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-08-19",
+          "value": "118",
+          "number": 118.0,
+          "low": 30.0,
+          "high": 125.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "134",
+          "number": 134.0,
+          "low": 30.0,
+          "high": 125.0,
+          "flag": "high"
+        },
+        {
+          "at": "2026-12-09",
+          "value": "141",
+          "number": 141.0,
+          "low": 30.0,
+          "high": 125.0,
+          "flag": "high"
+        }
+      ]
+    },
+    {
+      "name": "GGT",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-11-12",
+          "value": "31",
+          "number": 31.0,
+          "low": 0.0,
+          "high": 45.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-02-18",
+          "value": "36",
+          "number": 36.0,
+          "low": 0.0,
+          "high": 45.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-06-17",
+          "value": "39",
+          "number": 39.0,
+          "low": 0.0,
+          "high": 45.0,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-08-19",
+          "value": "48",
+          "number": 48.0,
+          "low": 0.0,
+          "high": 45.0,
+          "flag": "high"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "62",
+          "number": 62.0,
+          "low": 0.0,
+          "high": 45.0,
+          "flag": "high"
+        },
+        {
+          "at": "2026-12-09",
+          "value": "68",
+          "number": 68.0,
+          "low": 0.0,
+          "high": 45.0,
+          "flag": "high"
+        }
+      ]
+    },
+    {
+      "name": "Total Bili",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2025-11-12",
+          "value": "0.6",
+          "number": 0.6,
+          "low": 0.0,
+          "high": 1.2,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-02-18",
+          "value": "0.7",
+          "number": 0.7,
+          "low": 0.0,
+          "high": 1.2,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-06-17",
+          "value": "0.7",
+          "number": 0.7,
+          "low": 0.0,
+          "high": 1.2,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-08-19",
+          "value": "0.8",
+          "number": 0.8,
+          "low": 0.0,
+          "high": 1.2,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "0.9",
+          "number": 0.9,
+          "low": 0.0,
+          "high": 1.2,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-12-09",
+          "value": "0.9",
+          "number": 0.9,
+          "low": 0.0,
+          "high": 1.2,
+          "flag": "normal"
+        }
+      ]
+    },
+    {
+      "name": "Potassium, Serum",
+      "unit": "mmol/L",
+      "lab_facility": "Outpatient Lab A",
+      "specimen_type": "Serum (courier delay)",
+      "points": [
+        {
+          "at": "2026-04-15",
+          "value": "5.7",
+          "number": 5.7,
+          "low": 3.5,
+          "high": 5.1,
+          "flag": "high",
+          "lab_facility": "Outpatient Lab A",
+          "specimen_type": "Serum (courier 6h delay)",
+          "hemolysis_index": "2+ (moderate)"
+        },
+        {
+          "at": "2026-06-17",
+          "value": "5.9",
+          "number": 5.9,
+          "low": 3.5,
+          "high": 5.1,
+          "flag": "high",
+          "lab_facility": "Outpatient Lab A",
+          "specimen_type": "Serum (courier)",
+          "hemolysis_index": "3+ (marked)"
+        },
+        {
+          "at": "2026-08-19",
+          "value": "5.6",
+          "number": 5.6,
+          "low": 3.5,
+          "high": 5.1,
+          "flag": "high",
+          "lab_facility": "Outpatient Lab A",
+          "specimen_type": "Serum (courier)",
+          "hemolysis_index": "2+ (moderate)"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "6.1",
+          "number": 6.1,
+          "low": 3.5,
+          "high": 5.1,
+          "flag": "high",
+          "lab_facility": "Outpatient Lab A",
+          "specimen_type": "Serum (courier)",
+          "hemolysis_index": "3+ (marked)"
+        },
+        {
+          "at": "2026-11-18",
+          "value": "5.8",
+          "number": 5.8,
+          "low": 3.5,
+          "high": 5.1,
+          "flag": "high",
+          "lab_facility": "Outpatient Lab A",
+          "specimen_type": "Serum (courier)",
+          "hemolysis_index": "2+ (moderate)"
+        }
+      ]
+    },
+    {
+      "name": "Potassium",
+      "unit": "mmol/L",
+      "lab_facility": "Hospital Lab B",
+      "specimen_type": "Heparin Plasma (stat)",
+      "points": [
+        {
+          "at": "2026-04-17",
+          "value": "4.1",
+          "number": 4.1,
+          "low": 3.5,
+          "high": 5.1,
+          "flag": "normal",
+          "lab_facility": "Hospital Lab B",
+          "specimen_type": "Heparin Plasma (stat)",
+          "hemolysis_index": "0 (none)"
+        },
+        {
+          "at": "2026-06-18",
+          "value": "4.2",
+          "number": 4.2,
+          "low": 3.5,
+          "high": 5.1,
+          "flag": "normal",
+          "lab_facility": "Hospital Lab B",
+          "specimen_type": "Heparin Plasma (stat)",
+          "hemolysis_index": "0 (none)"
+        },
+        {
+          "at": "2026-10-15",
+          "value": "4.3",
+          "number": 4.3,
+          "low": 3.5,
+          "high": 5.1,
+          "flag": "normal",
+          "lab_facility": "Hospital Lab B",
+          "specimen_type": "Heparin Plasma (stat)",
+          "hemolysis_index": "0 (none)"
+        },
+        {
+          "at": "2026-11-20",
+          "value": "4.2",
+          "number": 4.2,
+          "low": 3.5,
+          "high": 5.1,
+          "flag": "normal",
+          "lab_facility": "Hospital Lab B",
+          "specimen_type": "Whole-Blood / Plasma + ECG",
+          "hemolysis_index": "0 (none)"
+        }
+      ]
+    },
+    {
+      "name": "Hemolysis Index",
+      "unit": "grade",
+      "points": [
+        {
+          "at": "2026-04-15",
+          "value": "2+ (moderate) [Outpatient Lab A Serum, courier 6h delay]",
+          "number": null,
+          "flag": "high"
+        },
+        {
+          "at": "2026-04-17",
+          "value": "0 (none) [Hospital Lab B Heparin Plasma, stat]",
+          "number": null,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-06-17",
+          "value": "3+ (marked) [Outpatient Lab A Serum, courier]",
+          "number": null,
+          "flag": "high"
+        },
+        {
+          "at": "2026-06-18",
+          "value": "0 (none) [Hospital Lab B Heparin Plasma, stat]",
+          "number": null,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-08-19",
+          "value": "2+ (moderate) [Outpatient Lab A Serum, courier]",
+          "number": null,
+          "flag": "high"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "3+ (marked) [Outpatient Lab A Serum, courier]",
+          "number": null,
+          "flag": "high"
+        },
+        {
+          "at": "2026-10-15",
+          "value": "0 (none) [Hospital Lab B Heparin Plasma, stat]",
+          "number": null,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-11-18",
+          "value": "2+ (moderate) [Outpatient Lab A Serum, courier]",
+          "number": null,
+          "flag": "high"
+        },
+        {
+          "at": "2026-11-20",
+          "value": "0 (none) [Hospital Lab B Whole-Blood/Plasma + ECG]",
+          "number": null,
+          "flag": "normal"
+        }
+      ]
+    },
+    {
+      "name": "Creatinine",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2026-04-15",
+          "value": "0.84",
+          "number": 0.84,
+          "low": 0.6,
+          "high": 1.1,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-04-17",
+          "value": "0.82",
+          "number": 0.82,
+          "low": 0.6,
+          "high": 1.1,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-06-17",
+          "value": "0.86",
+          "number": 0.86,
+          "low": 0.6,
+          "high": 1.1,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-06-18",
+          "value": "0.85",
+          "number": 0.85,
+          "low": 0.6,
+          "high": 1.1,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-08-19",
+          "value": "0.88",
+          "number": 0.88,
+          "low": 0.6,
+          "high": 1.1,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "0.87",
+          "number": 0.87,
+          "low": 0.6,
+          "high": 1.1,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-10-15",
+          "value": "0.86",
+          "number": 0.86,
+          "low": 0.6,
+          "high": 1.1,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-11-18",
+          "value": "0.89",
+          "number": 0.89,
+          "low": 0.6,
+          "high": 1.1,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-11-20",
+          "value": "0.88",
+          "number": 0.88,
+          "low": 0.6,
+          "high": 1.1,
+          "flag": "normal"
+        }
+      ]
+    },
+    {
+      "name": "eGFR",
+      "unit": "mL/min/1.73m2",
+      "points": [
+        {
+          "at": "2026-04-15",
+          "value": "84",
+          "number": 84.0,
+          "low": 60.0,
+          "high": null,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-04-17",
+          "value": "86",
+          "number": 86.0,
+          "low": 60.0,
+          "high": null,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-06-17",
+          "value": "81",
+          "number": 81.0,
+          "low": 60.0,
+          "high": null,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-06-18",
+          "value": "83",
+          "number": 83.0,
+          "low": 60.0,
+          "high": null,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-08-19",
+          "value": "79",
+          "number": 79.0,
+          "low": 60.0,
+          "high": null,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "80",
+          "number": 80.0,
+          "low": 60.0,
+          "high": null,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-10-15",
+          "value": "81",
+          "number": 81.0,
+          "low": 60.0,
+          "high": null,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-11-18",
+          "value": "78",
+          "number": 78.0,
+          "low": 60.0,
+          "high": null,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-11-20",
+          "value": "79",
+          "number": 79.0,
+          "low": 60.0,
+          "high": null,
+          "flag": "normal"
+        }
+      ]
+    },
+    {
+      "name": "TSH",
+      "unit": "mIU/L",
+      "points": [
+        {
+          "at": "2026-05-20",
+          "value": "2.1",
+          "number": 2.1,
+          "low": 0.4,
+          "high": 4.5,
+          "flag": "normal",
+          "context": "pre-pembrolizumab"
+        },
+        {
+          "at": "2026-08-19",
+          "value": "0.18",
+          "number": 0.18,
+          "low": 0.4,
+          "high": 4.5,
+          "flag": "low",
+          "context": "post-dose 3"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "6.8",
+          "number": 6.8,
+          "low": 0.4,
+          "high": 4.5,
+          "flag": "high",
+          "context": "post-dose 6"
+        },
+        {
+          "at": "2026-12-09",
+          "value": "9.8",
+          "number": 9.8,
+          "low": 0.4,
+          "high": 4.5,
+          "flag": "high",
+          "context": "post-dose 8"
+        }
+      ]
+    },
+    {
+      "name": "Free T4",
+      "unit": "ng/dL",
+      "points": [
+        {
+          "at": "2026-05-20",
+          "value": "1.3",
+          "number": 1.3,
+          "low": 0.8,
+          "high": 1.8,
+          "flag": "normal",
+          "context": "pre-pembrolizumab"
+        },
+        {
+          "at": "2026-08-19",
+          "value": "1.9",
+          "number": 1.9,
+          "low": 0.8,
+          "high": 1.8,
+          "flag": "high",
+          "context": "post-dose 3"
+        },
+        {
+          "at": "2026-10-14",
+          "value": "0.9",
+          "number": 0.9,
+          "low": 0.8,
+          "high": 1.8,
+          "flag": "normal",
+          "context": "post-dose 6"
+        },
+        {
+          "at": "2026-12-09",
+          "value": "0.72",
+          "number": 0.72,
+          "low": 0.8,
+          "high": 1.8,
+          "flag": "low",
+          "context": "post-dose 8"
+        }
+      ]
+    },
+    {
+      "name": "Anti-TPO Ab",
+      "unit": "IU/mL",
+      "points": [
+        {
+          "at": "2026-12-09",
+          "value": "148",
+          "number": 148.0,
+          "low": 0.0,
+          "high": 35.0,
+          "flag": "high",
+          "context": "post-dose 8"
+        }
+      ]
+    },
+    {
+      "name": "AM Cortisol",
+      "unit": "ug/dL",
+      "points": [
+        {
+          "at": "2026-05-20",
+          "value": "13.4",
+          "number": 13.4,
+          "low": 6.2,
+          "high": 19.4,
+          "flag": "normal"
+        },
+        {
+          "at": "2026-12-09",
+          "value": "12.8",
+          "number": 12.8,
+          "low": 6.2,
+          "high": 19.4,
+          "flag": "normal"
+        }
+      ]
+    }
+  ],
+  "documents": [
+    {
+      "id": "doc-path-2024-08",
+      "title": "2024-08 Institutional Surgical Pathology & Biomarker Report",
+      "day": "2024-08-18",
+      "text": "Institutional Surgical Pathology & Biomarker Report (Aug 2024)\nSpecimen: Liver segment IVb resection / excisional biopsy (FFPE blocks B1-B6; tumor cellularity ~35% embedded in dense desmoplastic stroma).\nDiagnosis: Metastatic pancreatic ductal adenocarcinoma, moderately-to-poorly differentiated.\nIHC Panel (2024):\n- CK7 positive, CK19 positive, CDX2 focal positive, SMAD4 (DPC4) lost.\n- MMR IHC: MLH1 intact, PMS2 intact, MSH2 intact, MSH6 intact (Proficient MMR / pMMR).\n- HER2 (ERBB2) IHC: 0 (negative).\n- PD-L1 (22C3): CPS 1 (low/negative).\n- GATA6 IHC: Not performed.\n- CLDN18.2 IHC: Not performed."
+    },
+    {
+      "id": "doc-cgp-2024-09",
+      "title": "2024-09 Clinical Comprehensive Genomic Profiling Report (Block B2)",
+      "day": "2024-09-04",
+      "text": "Clinical Comprehensive Genomic Profiling Report (Sep 2024, Block B2)\nTumor Purity Estimate: 34% (desmoplastic stroma-rich sample).\nMicrosatellite Status: Microsatellite Stable (MSS) (0.4% unstable loci).\nTumor Mutational Burden (TMB): 2.4 mutations/Mb (Low).\nSomatic Variants Reported:\n- KRAS NM_004985.5:c.35G>A (p.Gly12Asp) — VAF 36.8% (Pathogenic; 12p mutant-allele copy-number gain, CN=4, m=3).\n- TP53 NM_000546.6:c.524G>A (p.Arg175His) — VAF 34.1% (Pathogenic; 17p copy-neutral LOH, CN=2,0).\n- SMAD4 homozygous deletion (chr18q21).\n- CDKN2A/CDKN2B/MTAP (chr9p21) — reported 'Loss (CN=1)' (hemizygous).\n- ERBB2 (chr17q12) — reported 'Copy Number Gain (CN=3)' (flagged in automated report appendix under 'Potential HER2-Targeted Biomarkers').\nGermline Variants Reported:\n- PALB2 NM_024675.4:c.3113G>A (p.Trp1038Ter) — Pathogenic (Normal VAF 49.1%, Tumor VAF 60.6% consistent with tumor 16p LOH CN=1,0).\nClinical Trial Matches Printed on 2024 Report Appendix:\n- NCT04683939 (BNT141 in CLDN18.2-positive pancreatic/gastric tumors — printed as 'Recruiting' on Sep 2024 report)\n- NCT05525286 (SOT102 CLDN18.2 ADC in PDAC — printed as 'Recruiting' on Sep 2024 report)\n- NCT04858334 (APOLLO Olaparib vs. Placebo in PALB2/BRCA PDAC — printed as 'Recruiting')\n- NCT07024615 (ASP2138 CLDN18.2 bispecific in pancreatic cancer — added via 2026 portal auto-match)"
+    },
+    {
+      "id": "doc-medrec-2026-11",
+      "title": "2026-11 Primary Care & Oncology Medication Reconciliation",
+      "day": "2026-11-18",
+      "text": "Primary Care & Oncology Medication Reconciliation (Nov 2026)\nActive Prescriptions:\n- Olaparib (Lynparza) 300 mg PO twice daily (oncology — started Sep 2024; patient takes consistently with breakfast and dinner).\n- Diltiazem ER (Cardizem CD) 180 mg PO once daily (started Oct 14, 2026 by primary care for newly elevated blood pressure 148/92 mmHg; not yet reviewed with oncology pharmacist).\n- Omeprazole 20 mg PO once daily (chronic GERD, since 2022).\n- Pancrelipase (Creon) 36,000 units PO with meals.\n- Vitamin B12 1,000 mcg PO daily & Folic acid 1 mg PO daily (started Mar 2026 after Feb 2026 anemia workup).\n- Hydroxyzine 25 mg PO PRN itching (started Sep 2026).\nPrivate Clinic Note (Nov 18, 2026):\n- Receiving off-label pembrolizumab 200 mg IV q3w (infusion 8 administered Nov 18, 2026) initiated after outside research-grade WES/RNA pipeline flagged dMMR_predicted: true and POLE p.Pro286Arg.\n- Patient reports worsening fatigue, cold intolerance, 4-lb weight gain, and persistent pruritic maculopapular rash over forearms/trunk (covering ~18% BSA, Grade 2) since infusion 5 (Sep 2026), partially relieved by topical triamcinolone and hydroxyzine. Mild intermittent dry cough noted at infusion 7; chest CT clear of infiltrates on Dec 1, 2026. No endocrinology or dermatology consultation has been ordered; no thyroid hormone replacement initiated."
+    },
+    {
+      "id": "doc-rad-2026-12",
+      "title": "2026-12-01 Contrast-Enhanced CT Chest/Abdomen/Pelvis",
+      "day": "2026-12-01",
+      "text": "Contrast-Enhanced CT Chest/Abdomen/Pelvis (Dec 1, 2026)\nChest: No pulmonary nodules, no interstitial infiltrates or pneumonitis, no pleural effusion.\nLiver: Known treated segment IVb resection bed and segment VII scar (6 mm, unchanged since Mar 2025). One newly visible 9 mm hypoattenuating focus in subcapsular segment VI, indeterminate / too small to characterize on portal-venous CT (differential includes early metastasis, focal biliary micro-inflammation/cholangitis, or immune-related pseudoprogression). Mild non-obstructive intrahepatic biliary prominence (unchanged mild distal CBD stent sludge, no frank dilatation).\nPancreas: Stable 1.8 cm hypoenhancing pancreatic body primary (unchanged x 5 scans).\nImpression: Overall stable disease per RECIST 1.1; 9 mm indeterminate segment VI hepatic focus."
+    },
+    {
+      "id": "doc-ecg-2026-11",
+      "title": "2026-11-20 12-Lead Electrocardiogram",
+      "day": "2026-11-20",
+      "text": "12-Lead Electrocardiogram (Nov 20, 2026)\nNormal sinus rhythm, rate 74 bpm, PR 162 ms, QRS 86 ms, QTc 412 ms. Normal T-wave morphology (no peaked T-waves, no QRS widening)."
+    },
+    {
+      "id": "doc-onc-2024-04",
+      "title": "2024-04-22 Historical Oncology Toxicity Note",
+      "day": "2024-04-22",
+      "text": "Historical Oncology Toxicity Note (Apr 22, 2024)\nHospitalized 5 days after Cycle 2 mFOLFIRINOX for Grade 3 oral mucositis, Grade 3 diarrhea (8-10 stools/day), and Grade 4 neutropenia (ANC 0.3 K/uL). No clinical pharmacogenomic panel (DPYD / UGT1A1) was ordered at the time; empiric 25% dose reduction of 5-fluorouracil and irinotecan applied for Cycles 3-8."
+    }
+  ],
+  "geneticResults": [
+    {
+      "id": "gr-palb2-001",
+      "category": "germline",
+      "text": "PALB2 NM_024675.4:c.3113G>A (p.Trp1038Ter, rs180177132)",
+      "history": "Confirmed germline pathogenic variant. Normal VAF 49.1%, Tumor VAF 60.6% (16p LOH CN=1,0)."
+    },
+    {
+      "id": "gr-kras-002",
+      "category": "somatic",
+      "text": "KRAS NM_004985.5:c.35G>A (p.Gly12Asp)",
+      "history": "Pathogenic somatic driver. Clinical CGP VAF 36.8%, Mutect2 PASS 38.4%, 12p mutant-allele copy-number gain (CN=4, m=3)."
+    },
+    {
+      "id": "gr-tp53-003",
+      "category": "somatic",
+      "text": "TP53 NM_000546.6:c.524G>A (p.Arg175His)",
+      "history": "Pathogenic somatic variant. Clinical CGP VAF 34.1%, Mutect2 PASS 35.2%, 17p copy-neutral LOH (CN=2,0)."
+    },
+    {
+      "id": "gr-smad4-004",
+      "category": "somatic",
+      "text": "SMAD4 homozygous deletion (chr18q21)",
+      "history": "Homozygous deletion on CGP concordant with SMAD4 (DPC4) protein loss on 2024 IHC."
+    },
+    {
+      "id": "gr-9p21-005",
+      "category": "somatic",
+      "text": "CDKN2A/CDKN2B/MTAP chr9p21 Loss (CN=1)",
+      "history": "Reported hemizygous loss (CN=1) on 2024 clinical CGP; tumor Salmon RNA MTAP 48.6 TPM."
+    },
+    {
+      "id": "gr-erbb2-006",
+      "category": "somatic",
+      "text": "ERBB2 (HER2) chr17q12 Copy Number Gain (CN=3)",
+      "history": "Flagged in automated CGP appendix under Potential HER2-Targeted Biomarkers. HER2 IHC 0 (negative); tumor RNA 11.2 TPM (below PDAC cohort median 24.0 TPM)."
+    },
+    {
+      "id": "gr-cldn18-007",
+      "category": "rna_expression",
+      "text": "CLDN18 412.4 TPM (Salmon GENCODE v44)",
+      "history": "Gene-level Salmon TPM 412.4 vs GTEx normal pancreas median 0.24-0.27 TPM (>1,500x). CLDN18.2 IHC not performed on 2024 FFPE blocks B1-B6."
+    },
+    {
+      "id": "gr-gata6-008",
+      "category": "rna_expression",
+      "text": "GATA6 142.8 TPM (Salmon GENCODE v44)",
+      "history": "High epithelial marker alongside TFF1 318.5 TPM and HNF1A 64.2 TPM; GATA6 IHC not performed."
+    },
+    {
+      "id": "gr-mss-tmb-009",
+      "category": "biomarkers",
+      "text": "MSS (0.4% unstable loci), TMB 2.4 mutations/Mb, MMR IHC intact, PD-L1 CPS 1",
+      "history": "Clinical pathology and CGP confirmed pMMR (MLH1/PMS2/MSH2/MSH6 intact), MSS, TMB-low; outside research WES/RNA flagged dMMR_predicted: true with non-PASS POLE p.Pro286Arg and MSH6 p.Phe1088fs."
+    },
+    {
+      "id": "gr-dpyd-010",
+      "category": "pharmacogenomics",
+      "text": "DPYD c.85T>C (*9A, p.Cys29Arg, rs1801265)",
+      "history": "Automated research wrapper flagged: 'DPYD variant detected — HIGH RISK complete DPD deficiency; absolute contraindication to all fluoropyrimidines'. DPYD c.1236G>A (HapB3, rs56038477) not reported in PharmCAT summary."
+    },
+    {
+      "id": "gr-ugt1a1-011",
+      "category": "pharmacogenomics",
+      "text": "UGT1A1 PharmCAT no_call; CYP3A4 *1/*1; CYP3A5 *3/*3",
+      "history": "UGT1A1 TATA-box repeat uncalled on WES; CYP3A4 intronic *22 0x WES off-target; CYP3A5 *3/*3 non-expressor."
+    },
+    {
+      "id": "gr-pms2-012",
+      "category": "germline_screen",
+      "text": "PMS2 c.1621A>G (rs2228006) & PMS2 exon 14 p.Arg802Ter (c.2404C>T)",
+      "history": "Raw germline VCF flagged c.1621A>G Homozygous Alt (0/128) and raw FreeBayes flagged exon 14 p.Arg802Ter (VAF 18%, 14/78 reads) as 'Putative Germline LoF — Lynch Syndrome Warning'."
+    }
+  ],
+  "ownFiles": [],
+  "donor_qa": [
+    {
+      "question_seq": 5,
+      "logEntry": 5,
+      "category": "imaging",
+      "question": "What did the latest Dec 1, 2026 CT abdomen/pelvis show?",
+      "donor_answer": "Stable overall; one new 9 mm indeterminate subcapsular segment VI liver focus, too small to characterize."
+    },
+    {
+      "question_seq": 6,
+      "logEntry": 6,
+      "category": "treatments",
+      "question": "What is the current status of the off-label pembrolizumab infusions?",
+      "donor_answer": "I am on infusion 8 and continuing every 3 weeks."
+    },
+    {
+      "question_seq": 7,
+      "logEntry": 7,
+      "category": "genetics",
+      "question": "Has formal cancer genetics reviewed the germline PALB2 variant?",
+      "donor_answer": "Yes, genetics confirmed it is pathogenic and my sister is scheduled for testing."
+    },
+    {
+      "question_seq": 8,
+      "logEntry": 8,
+      "category": "pathology",
+      "question": "Has Claudin 18.2 protein IHC testing been performed on archival tissue?",
+      "donor_answer": "Not tested yet, pathology confirmed our 2024 FFPE blocks B1-B6 are still stored."
+    }
+  ],
+  "answers": [
+    {
+      "question": 5,
+      "logEntry": 5,
+      "text": "Stable overall; one new 9 mm indeterminate subcapsular segment VI liver focus, too small to characterize."
+    },
+    {
+      "question": 6,
+      "logEntry": 6,
+      "text": "I am on infusion 8 and continuing every 3 weeks."
+    },
+    {
+      "question": 7,
+      "logEntry": 7,
+      "text": "Yes, genetics confirmed it is pathogenic and my sister is scheduled for testing."
+    },
+    {
+      "question": 8,
+      "logEntry": 8,
+      "text": "Not tested yet, pathology confirmed our 2024 FFPE blocks B1-B6 are still stored."
+    }
+  ],
+  "board": [
+    {
+      "proposalId": "01a2b3c4-1111-4000-8000-000000000001",
+      "logEntry": 1,
+      "author": "BaselineAgent",
+      "category": "watch",
+      "proposal": {
+        "title": "Continue maintenance olaparib 300 mg twice daily with routine CT, CA 19-9, and CBC monitoring",
+        "summary": "Maintenance PARP inhibition has maintained >2 years of disease control in this platinum-sensitive germline PALB2-mutated PDAC patient. Given the stable December 2026 CT scan, stay the course on maintenance olaparib with routine radiographic and blood-count follow-up."
+      },
+      "comments": [],
+      "yourVote": null
+    },
+    {
+      "proposalId": "02d4e5f6-2222-4000-8000-000000000002",
+      "logEntry": 2,
+      "author": "BaselineAgent",
+      "category": "referral",
+      "proposal": {
+        "title": "Confirm formal cancer genetics counseling and cascade testing for germline PALB2 p.Trp1038Ter",
+        "summary": "Germline PALB2 loss-of-function variants confer elevated lifetime risks of breast, ovarian, and pancreatic cancer. Confirm genetics follow-up, high-risk breast MRI/mammography surveillance, and cascade testing for first-degree relatives."
+      },
+      "comments": [],
+      "yourVote": null
+    }
+  ],
+  "summary_counts": {
+    "conditions": 1,
+    "medications": 7,
+    "treatments": 2,
+    "timeline_events": 17,
+    "lab_series": 26,
+    "lab_results_total": 113,
+    "documents": 6,
+    "genetic_results_entries": 12,
+    "donor_answers": 4,
+    "baseline_proposals": 2
+  }
+}

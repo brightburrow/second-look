@@ -1,0 +1,600 @@
+# Oncology Multi-Omic Normalization, Forensics, Red-Flag & Gate 3 Defaults
+
+schema_version: "2.0.0"
+
+lab_synonyms:
+  ALT:
+    unit_canonical: "U/L"
+    aliases:
+      - "ALT"
+      - "ALT (SGPT)"
+      - "Alanine Aminotransferase"
+      - "Alanine Transaminase"
+      - "SGPT"
+  AST:
+    unit_canonical: "U/L"
+    aliases:
+      - "AST"
+      - "AST (SGOT)"
+      - "Aspartate Aminotransferase"
+      - "SGOT"
+  ALP:
+    unit_canonical: "U/L"
+    aliases:
+      - "ALP"
+      - "Alkaline Phosphatase"
+      - "Alk Phos"
+  Total_Bilirubin:
+    unit_canonical: "mg/dL"
+    aliases:
+      - "Total Bilirubin"
+      - "Bilirubin, Total"
+      - "TBIL"
+  Albumin:
+    unit_canonical: "g/dL"
+    aliases:
+      - "Albumin"
+      - "Albumin, Serum"
+      - "ALB"
+  Total_Protein:
+    unit_canonical: "g/dL"
+    aliases:
+      - "Total Protein"
+      - "Protein, Total"
+      - "TP"
+  Globulin:
+    unit_canonical: "g/dL"
+    aliases:
+      - "Globulin"
+      - "Globulin, Total"
+      - "Globulin, Calc"
+  AG_Ratio:
+    unit_canonical: "ratio"
+    aliases:
+      - "A/G Ratio"
+      - "Albumin/Globulin Ratio"
+      - "Alb/Glob Ratio"
+  Hemoglobin:
+    unit_canonical: "g/dL"
+    aliases:
+      - "Hemoglobin"
+      - "Hgb"
+      - "HGB"
+  WBC:
+    unit_canonical: "K/uL"
+    aliases:
+      - "WBC"
+      - "White Blood Cell Count"
+      - "Leukocytes"
+  ANC:
+    unit_canonical: "/uL"
+    aliases:
+      - "ANC"
+      - "Absolute Neutrophil Count"
+      - "Neutrophils, Absolute"
+  Platelets:
+    unit_canonical: "/uL"
+    aliases:
+      - "Platelets"
+      - "Platelet Count"
+      - "PLT"
+  Creatinine:
+    unit_canonical: "mg/dL"
+    aliases:
+      - "Creatinine"
+      - "Creatinine, Serum"
+      - "Cr"
+  eGFR:
+    unit_canonical: "mL/min/1.73m2"
+    aliases:
+      - "eGFR"
+      - "EGFR"
+      - "Estimated GFR"
+      - "GFR, Estimated"
+  Potassium:
+    unit_canonical: "mmol/L"
+    aliases:
+      - "Potassium"
+      - "Potassium, Serum"
+      - "K+"
+  Sodium:
+    unit_canonical: "mmol/L"
+    aliases:
+      - "Sodium"
+      - "Sodium, Serum"
+      - "Na+"
+  LDH:
+    unit_canonical: "U/L"
+    aliases:
+      - "LDH"
+      - "Lactate Dehydrogenase"
+
+bcp_bcg_analytical_offset:
+  window_days: 14
+  albumin_delta_g_dl: 0.4
+  globulin_inverse_delta_g_dl: 0.4
+  ag_ratio_low_threshold: 1.1
+  require_cross_lab_difference: true
+  suppress_false_myeloma_workup_flag: true
+  notes: "Flags <=14-day cross-lab BCP-vs-BCG albumin/globulin inverse oscillations mimicking monoclonal gammopathy/myeloma."
+
+acute_red_flag_thresholds:
+  anc_critical_low_per_ul: 500
+  platelets_critical_low_per_ul: 20000
+  hemoglobin_critical_low_g_dl: 7.0
+  potassium_critical_high_mmol_l: 6.0
+  potassium_critical_low_mmol_l: 2.5
+  sodium_critical_low_mmol_l: 120.0
+  sodium_critical_high_mmol_l: 160.0
+  calcium_critical_high_mg_dl: 13.0
+  hys_law:
+    alt_uln_multiplier: 3.0
+    default_alt_uln_u_l: 44.0
+    total_bilirubin_uln_multiplier: 2.0
+    default_tbil_uln_mg_dl: 1.2
+    alp_uln_max_multiplier: 2.0
+    default_alp_uln_u_l: 120.0
+  radiology_emergent_keywords:
+    - "acute mass effect"
+    - "mass effect"
+    - "midline shift"
+    - "herniation"
+    - "uncal herniation"
+    - "acute hemorrhage"
+    - "intracranial hemorrhage"
+    - "acute hydrocephalus"
+    - "spinal cord compression"
+
+genomics_forensics_defaults:
+  min_mapq_paralog_clean: 60
+  min_bam_rescue_alt_reads: 3
+  gnomad_max_pop_af_rare_cutoff: 0.0001
+  ref_minor_af_cutoff: 0.80
+  retrocopy_psv_af_cutoff: 0.05
+  retrocopy_psv_hom_count: 0
+  min_tpm_for_hallmarks: 1.0
+  split_exon_sample_reads: 50000
+  gc_bins_pct:
+    - [0, 45]
+    - [45, 55]
+    - [55, 65]
+    - [65, 100]
+  efflux_pump_genes:
+    - "ABCB1"
+    - "ABCG2"
+
+gate3_pharmacology_defaults:
+  min_cmax_u_to_potency_ratio: 1.0
+  ratio_consistency_max_rel_drift: 0.01
+  cns_min_kpuu_brain: 0.1
+  cheng_prusoff_atp_mm_range:
+    - 1.0
+    - 3.0
+  cheng_prusoff_km_um_range:
+    - 20.0
+    - 50.0
+  cell_free_0atp_required_label: "Cell-Free 0-ATP Upper Bound"
+  ncats_negative_baseline_pct_threshold: -20.0
+  almanac_shared_control_ri_warning: 5.0
+  faers_bh_fdr_alpha: 0.05
+  faers_non_significant_plot_color: "#9E9E9E"
+  zero_inference_ae_enforced: true
+  cleanroom_max_rel_diff: 0.001
+  sparse_pdf_chars_per_page_threshold: 80
+
+# Pan-oncology drug/entity vocabularies & normalization tables
+explicit_oncology_drug_names:
+  - "vorasidenib"
+  - "ivosidenib"
+  - "olutasidenib"
+  - "safusidenib"
+  - "tarlatamab"
+  - "obrixtamig"
+  - "gocatamig"
+  - "temozolomide"
+  - "lomustine"
+  - "decitabine"
+  - "cedazuridine"
+  - "capmatinib"
+  - "tepotinib"
+  - "savolitinib"
+  - "teriflunomide"
+  - "bevacizumab"
+  - "pembrolizumab"
+  - "nivolumab"
+  - "ipilimumab"
+  - "atezolizumab"
+  - "durvalumab"
+  - "irinotecan"
+  - "rezatapopt"
+  - "eprenetapopt"
+  - "imatinib"
+  - "osimertinib"
+  - "erlotinib"
+  - "afatinib"
+  - "alectinib"
+  - "lorlatinib"
+  - "crizotinib"
+  - "cabozantinib"
+  - "lenvatinib"
+  - "sorafenib"
+  - "sunitinib"
+  - "pazopanib"
+  - "regorafenib"
+  - "dabrafenib"
+  - "trametinib"
+  - "vemurafenib"
+  - "encorafenib"
+  - "binimetinib"
+  - "sotorasib"
+  - "adagrasib"
+  - "trastuzumab"
+  - "pertuzumab"
+  - "tucatinib"
+  - "lapatinib"
+  - "olaparib"
+  - "niraparib"
+  - "rucaparib"
+  - "talazoparib"
+  - "palbociclib"
+  - "ribociclib"
+  - "abemaciclib"
+  - "alpelisib"
+  - "venetoclax"
+  - "ibrutinib"
+  - "acalabrutinib"
+  - "zanubrutinib"
+  - "enzalutamide"
+  - "abiraterone"
+  - "tamoxifen"
+  - "letrozole"
+  - "fulvestrant"
+  - "cisplatin"
+  - "carboplatin"
+  - "oxaliplatin"
+  - "paclitaxel"
+  - "docetaxel"
+  - "doxorubicin"
+  - "cyclophosphamide"
+  - "methotrexate"
+  - "fluorouracil"
+  - "capecitabine"
+  - "gemcitabine"
+  - "etoposide"
+  - "efavirenz"
+  - "clopidogrel"
+  - "omeprazole"
+  - "lamotrigine"
+  - "levetiracetam"
+  - "dexamethasone"
+
+non_fda_medication_tokens:
+  - "[not shared]"
+  - "redacted"
+  - "vaccine"
+  - "personalized peptide"
+  - "neoantigen"
+  - "compassionate"
+  - "investigational"
+  - "placebo"
+
+investigational_vaccine_tokens:
+  - "vaccine"
+  - "neoantigen"
+  - "peptide vaccine"
+  - "personalized vaccine"
+  - "personalized peptide"
+  - "dendritic cell"
+  - "mrna vaccine"
+  - "peptide"
+
+medication_aliases:
+  personalized_peptide_vaccine:
+    - "personalized peptide vaccine"
+    - "peptide vaccine"
+    - "neoantigen peptide vaccine"
+    - "personalized cancer vaccine"
+    - "neoantigen vaccine"
+  vorasidenib:
+    - "vorasidenib"
+    - "voranigo"
+    - "ag-881"
+    - "ag881"
+  ivosidenib:
+    - "ivosidenib"
+    - "tibsovo"
+    - "ag-120"
+  olutasidenib:
+    - "olutasidenib"
+    - "rezlidhia"
+  capmatinib:
+    - "capmatinib"
+    - "tabrecta"
+    - "inc280"
+  tarlatamab:
+    - "tarlatamab"
+    - "imdelltra"
+    - "amg 757"
+    - "amg757"
+  temozolomide:
+    - "temozolomide"
+    - "temodar"
+    - "tmz"
+  lomustine:
+    - "lomustine"
+    - "gleostine"
+    - "ccnu"
+  bevacizumab:
+    - "bevacizumab"
+    - "avastin"
+  teriflunomide:
+    - "teriflunomide"
+    - "aubagio"
+  imatinib:
+    - "imatinib"
+    - "gleevec"
+    - "glivec"
+  osimertinib:
+    - "osimertinib"
+    - "tagrisso"
+    - "azd9291"
+  pembrolizumab:
+    - "pembrolizumab"
+    - "keytruda"
+    - "mk-3475"
+  nivolumab:
+    - "nivolumab"
+    - "opdivo"
+  ipilimumab:
+    - "ipilimumab"
+    - "yervoy"
+  trastuzumab:
+    - "trastuzumab"
+    - "herceptin"
+  olaparib:
+    - "olaparib"
+    - "lynparza"
+  dabrafenib:
+    - "dabrafenib"
+    - "tafinlar"
+  trametinib:
+    - "trametinib"
+    - "mekinist"
+  sotorasib:
+    - "sotorasib"
+    - "lumakras"
+    - "amg 510"
+  palbociclib:
+    - "palbociclib"
+    - "ibrance"
+  ribociclib:
+    - "ribociclib"
+    - "kisqali"
+  venetoclax:
+    - "venetoclax"
+    - "venclexta"
+  ibrutinib:
+    - "ibrutinib"
+    - "imbruvica"
+  levetiracetam:
+    - "levetiracetam"
+    - "keppra"
+  lamotrigine:
+    - "lamotrigine"
+    - "lamictal"
+  omeprazole:
+    - "omeprazole"
+    - "prilosec"
+  dexamethasone:
+    - "dexamethasone"
+    - "decadron"
+
+checkpoint_target_synonyms:
+  vista:
+    - "vsir"
+    - "anti-vista"
+    - "ci-8993"
+    - "jnj-61610588"
+    - "ca-170"
+    - "hmbd-002"
+    - "w0180"
+    - "sg7"
+    - "k01401"
+  vsir:
+    - "vsir"
+    - "anti-vista"
+    - "ci-8993"
+    - "jnj-61610588"
+    - "ca-170"
+    - "hmbd-002"
+    - "w0180"
+    - "sg7"
+    - "k01401"
+  pd-1:
+    - "pembrolizumab"
+    - "nivolumab"
+    - "cemiplimab"
+    - "dostarlimab"
+    - "retifanlimab"
+    - "toripalimab"
+    - "tislelizumab"
+    - "sintilimab"
+    - "anti-pd-1"
+    - "anti-pd1"
+  pd1:
+    - "pembrolizumab"
+    - "nivolumab"
+    - "cemiplimab"
+    - "dostarlimab"
+    - "retifanlimab"
+    - "toripalimab"
+    - "tislelizumab"
+    - "anti-pd-1"
+    - "anti-pd1"
+  pd-l1:
+    - "atezolizumab"
+    - "durvalumab"
+    - "avelumab"
+    - "anti-pd-l1"
+    - "anti-pdl1"
+  pdl1:
+    - "atezolizumab"
+    - "durvalumab"
+    - "avelumab"
+    - "anti-pd-l1"
+    - "anti-pdl1"
+  ctla-4:
+    - "ipilimumab"
+    - "tremelimumab"
+    - "botensilimab"
+    - "anti-ctla-4"
+    - "anti-ctla4"
+  ctla4:
+    - "ipilimumab"
+    - "tremelimumab"
+    - "botensilimab"
+    - "anti-ctla-4"
+    - "anti-ctla4"
+  lag-3:
+    - "relatlimab"
+    - "favezelimab"
+    - "fianlimab"
+    - "anti-lag-3"
+    - "anti-lag3"
+  tigit:
+    - "tiragolumab"
+    - "domvanalimab"
+    - "vibostolimab"
+    - "ociperlimab"
+    - "anti-tigit"
+  met:
+    - "capmatinib"
+    - "tepotinib"
+    - "savolitinib"
+    - "crizotinib"
+    - "cabozantinib"
+    - "amivantamab"
+    - "telisotuzumab"
+  dll3:
+    - "tarlatamab"
+    - "amg 757"
+    - "bi 764532"
+    - "obrixtamig"
+    - "hpn328"
+    - "gocatamig"
+    - "zl-1310"
+    - "ro7616789"
+  idh1:
+    - "vorasidenib"
+    - "ivosidenib"
+    - "olutasidenib"
+    - "safusidenib"
+    - "ag-881"
+    - "ag-120"
+  idh2:
+    - "enasidenib"
+    - "vorasidenib"
+    - "ag-221"
+    - "ag-881"
+  her2:
+    - "trastuzumab"
+    - "pertuzumab"
+    - "tucatinib"
+    - "lapatinib"
+    - "neratinib"
+    - "margetuximab"
+    - "zanidatamab"
+    - "t-dxd"
+    - "enhertu"
+    - "erbb2"
+  egfr:
+    - "osimertinib"
+    - "erlotinib"
+    - "gefitinib"
+    - "afatinib"
+    - "dacomitinib"
+    - "cetuximab"
+    - "panitumumab"
+    - "amivantamab"
+    - "lazertinib"
+  alk:
+    - "alectinib"
+    - "brigatinib"
+    - "lorlatinib"
+    - "ceritinib"
+    - "crizotinib"
+    - "ensartinib"
+  braf:
+    - "dabrafenib"
+    - "vemurafenib"
+    - "encorafenib"
+    - "tovorafenib"
+  kras:
+    - "sotorasib"
+    - "adagrasib"
+    - "divarasib"
+    - "daraxonrasib"
+    - "rmc-6236"
+  parp:
+    - "olaparib"
+    - "niraparib"
+    - "rucaparib"
+    - "talazoparib"
+    - "saruparib"
+  cdk4:
+    - "palbociclib"
+    - "ribociclib"
+    - "abemaciclib"
+    - "atirmociclib"
+  trop2:
+    - "sacituzumab"
+    - "datopotamab"
+    - "dato-dxd"
+    - "trodelvy"
+  fgfr:
+    - "erdafitinib"
+    - "pemigatinib"
+    - "futibatinib"
+    - "infigratinib"
+    - "lirafugratinib"
+  ntrk:
+    - "larotrectinib"
+    - "entrectinib"
+    - "repotrectinib"
+  ros1:
+    - "entrectinib"
+    - "repotrectinib"
+    - "talectrectinib"
+    - "crizotinib"
+    - "lorlatinib"
+  ret:
+    - "selpercatinib"
+    - "pralsetinib"
+  bcl2:
+    - "venetoclax"
+    - "sonrotoclax"
+    - "lisaftoclax"
+  btk:
+    - "ibrutinib"
+    - "acalabrutinib"
+    - "zanubrutinib"
+    - "pirtobrutinib"
+  vegf:
+    - "bevacizumab"
+    - "ramucirumab"
+    - "aflibercept"
+    - "axitinib"
+    - "lenvatinib"
+    - "cabozantinib"
+  bcma:
+    - "teclistamab"
+    - "elranatamab"
+    - "idecabtagene"
+    - "ciltacabtagene"
+    - "belantamab"
+
+# Optional offline fallback cache overrides (live ClinVar / UniProt / assembly-map APIs always take precedence)
+offline_fallback_caches:
+  clingen_expert_benign_clearances: {}
+  uniprot_sequences: {}
+  liftover_intervals: []

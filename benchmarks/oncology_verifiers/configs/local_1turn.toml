@@ -1,0 +1,28 @@
+# 1-turn baseline against a local OpenAI-compatible server / proxy (llama-server, vLLM, LM Studio)
+model = "local-oncology-model"
+num_rollouts = 1
+max_concurrent = 1
+
+[client]
+base_url = "http://127.0.0.1:8083/v1"
+api_key_var = "LOCAL_LLM_API_KEY"
+
+[env.taskset]
+id = "oncology_verifiers"
+subset = "all15"
+
+[env.taskset.task]
+max_repair_turns = 0
+
+[env.agent]
+max_turns = 1
+
+[env.agent.harness]
+id = "null"
+
+[env.agent.runtime]
+type = "subprocess"
+
+[env.agent.sampling]
+temperature = 0.0
+max_tokens = 4096
