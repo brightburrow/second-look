@@ -2565,7 +2565,7 @@ class DailyMedClient(_PrecisionOncologyHttpBase):
             raise ValueError(f"Invalid DailyMed SPL setid: {setid!r}")
         return self._get_text(
             f"{DAILYMED_BASE_URL}/spls/{clean_sid}.xml",
-            headers={"Accept": "application/xml, text/xml"},
+            headers={"Accept": "application/xml, text/xml, */*;q=0.8"},
             use_cache=use_cache,
             max_response_bytes=MAX_SPL_XML_BYTES,
         )
@@ -3015,12 +3015,30 @@ class NciTrialsClient(_PrecisionOncologyHttpBase):
         clean_id = trial_id.strip().upper()
         if not (_NCT_ID_RE.fullmatch(clean_id) or _NCI_ID_RE.fullmatch(clean_id)):
             raise ValueError(f"Invalid NCI/NCT trial identifier: {trial_id!r}")
-        payload, from_cache = self._get_json(
-            f"{NCI_TRIALS_BASE_URL}/{clean_id}",
-            headers={"Accept": "application/json"},
-            auth_headers=self._auth_headers(),
-            use_cache=use_cache,
-        )
+        try:
+            payload, from_cache = self._get_json(
+                f"{NCI_TRIALS_BASE_URL}/{clean_id}",
+                headers={"Accept": "application/json"},
+                auth_headers=self._auth_headers(),
+                use_cache=use_cache,
+            )
+        except BioApiError as exc:
+            if not self._api_key and "HTTP 401" in str(exc):
+                return {
+                    "source": "nci_trials",
+                    "mode": "trial",
+                    "status": "SKIPPED_NO_KEY",
+                    "enabled": False,
+                    "query": clean_id,
+                    "nct_id": clean_id,
+                    "trial_card": None,
+                    "from_cache": False,
+                    "note": (
+                        "NCI Clinical Trials Search API v2 returned HTTP 401 without an API key; "
+                        "set NCI_TRIALS_API_KEY via `second-look keys set NCI_TRIALS_API_KEY` to enable live NCI queries."
+                    ),
+                }
+            raise
         if not isinstance(payload, Mapping):
             raise BioApiError(f"NCI Trials API returned non-object payload for {clean_id}")
         card = nci_trial_to_eligibility_card(
@@ -3094,13 +3112,35 @@ class NciTrialsClient(_PrecisionOncologyHttpBase):
         if lead_org and lead_org.strip():
             params["lead_org"] = lead_org.strip()
 
-        payload, from_cache = self._get_json(
-            NCI_TRIALS_BASE_URL,
-            params=params,
-            headers={"Accept": "application/json"},
-            auth_headers=self._auth_headers(),
-            use_cache=use_cache,
-        )
+        try:
+            payload, from_cache = self._get_json(
+                NCI_TRIALS_BASE_URL,
+                params=params,
+                headers={"Accept": "application/json"},
+                auth_headers=self._auth_headers(),
+                use_cache=use_cache,
+            )
+        except BioApiError as exc:
+            if not self._api_key and "HTTP 401" in str(exc):
+                return {
+                    "source": "nci_trials",
+                    "mode": "search",
+                    "status": "SKIPPED_NO_KEY",
+                    "enabled": False,
+                    "query": query or biomarker or disease or drug or lead_org or "",
+                    "biomarker": biomarker,
+                    "disease": disease,
+                    "drug": drug,
+                    "total": 0,
+                    "count": 0,
+                    "trial_cards": [],
+                    "from_cache": False,
+                    "note": (
+                        "NCI Clinical Trials Search API v2 returned HTTP 401 without an API key; "
+                        "set NCI_TRIALS_API_KEY via `second-look keys set NCI_TRIALS_API_KEY` to enable live NCI queries."
+                    ),
+                }
+            raise
         if not isinstance(payload, Mapping):
             raise BioApiError("NCI Trials API returned non-object search payload")
 

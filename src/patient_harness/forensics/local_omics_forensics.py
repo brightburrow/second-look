@@ -2794,6 +2794,117 @@ def _has_positive_regex_hit(text: str, pattern: re.Pattern[str]) -> Optional[re.
     return None
 
 
+_BIOMARKER_SENT_BOUNDARY_RE = re.compile(r"(?:\r?\n|(?<!\d)[.!?;](?=\s|$)|(?<=\d)[!?;](?=\s|$))")
+_BIOMARKER_CONTRAST_PIVOT_RE = re.compile(r"\b(?:but|however|although|yet|whereas|instead|except)\b", re.IGNORECASE)
+_BIOMARKER_BOILERPLATE_SENTENCE_RE = re.compile(
+    r"(?:"
+    r"\bfda[- ]?approved\s+for\b|"
+    r"\bapproved\s+by\s+the\s+fda\s+for\b|"
+    r"\bfda\s+(?:has\s+)?approved\b|"
+    r"\bfor\s+the\s+treatment\s+of\s+(?:patients?\s+with\s+)?[^.\n]{0,70}\b(?:solid\s+tumors?|cancers?|malignancies|tumors?)\b|"
+    r"\bindicated\s+for\s+the\s+treatment\s+of\b|"
+    r"\b(?:are|is)\s+(?:rare|uncommon|common)\s*\([^)\n]{0,40}\b(?:incidence|prevalence|%|percent)\b|"
+    r"\bis\s+(?:detected|observed|present|found|seen|reported)\s+in\s+(?:~|approximately\s+|about\s+)?\d+(?:\.\d+)?\s*%|"
+    r"\bgenes?\s+encode\b|\bencode[sd]?\s+(?:protein\s+)?kinases?\b|"
+    r"\bdefines?\s+a\s+(?:subset|subgroup|phenotype|molecular)\b|"
+    r"\bhave\s+shown\s+(?:enhanced|improved|favorable|durable|clinical)\s+responses?\b|"
+    r"\bcompared\s+to\s+a\s+cohort\s+of\s+patients\b|"
+    r"\bbiallelic\s+inactivation\s+of\s+hrd[- ]?related\s+genes\b|"
+    r"\b(?:the\s+following\s+)?genes\s+are\s+(?:being\s+)?assessed\b|"
+    r"\bindication\s+of\s+hrd\s*(?:>=|>|≥)\s*\d+|"
+    r"\bpatients?\s+with\s+(?:msi[- ]?h|dmmr|tmb[- ]?h|ntrk|ret|nrg1|hrd|braf)[^.\n]{0,80}\b(?:may\s+benefit|are\s+eligible|respond\s+to|sensitivity\s+to|therapy\s+options?|approved\s+for)\b|"
+    r"\bsolid\s+tumors?\s+harboring[^.\n]{0,60}\b(?:may\s+benefit|approved|eligible|respond)\b|"
+    r"\b(?:biomarker\s+description|clinical\s+significance\s+overview|assay\s+limitations?\s*:)\b"
+    r")",
+    re.IGNORECASE,
+)
+_BIOMARKER_PRE_LIST_NEGATION_RE = re.compile(
+    r"\b(?:"
+    r"negative\s+results?\s+for|"
+    r"negative\s+for|"
+    r"no\s+evidence\s+(?:of|for)|"
+    r"relevant\s+genes?\s+without|"
+    r"genes?\s+without\s+(?:oncogenic|pathogenic|reportable|clinically\s+significant)?\s*(?:alterations?|mutations?|variants?|fusions?)|"
+    r"no\s+(?:reportable\s+|clinically\s+significant\s+|actionable\s+|oncogenic\s+)?(?:fusions?|rearrangements?|mutations?|variants?|alterations?)\s+(?:were\s+)?(?:detected|identified|observed|found)(?:\s+in)?|"
+    r"absence\s+of|"
+    r"wild[- ]?type\s+(?:for|in)|"
+    r"not\s+detected\s+in|"
+    r"none\s+detected\s*[:\-]"
+    r")\b",
+    re.IGNORECASE,
+)
+_BIOMARKER_POST_NEGATION_RE = re.compile(
+    r"^\s*(?:[:=\-–—|]\s*)?(?:is\s+)?(?:negative|not\s+detected|none\s+detected|absent|wild[- ]?type|no\s+evidence|normal\b|unremarkable\b)",
+    re.IGNORECASE,
+)
+_BIOMARKER_GENERIC_FUSION_HEADER_RE = re.compile(
+    r"^(?:ntrk\s*1(?:/2(?:/3)?)?|ret|nrg1)\s+fusions?$",
+    re.IGNORECASE,
+)
+_BIOMARKER_POSITIVE_CUE_RE = re.compile(
+    r"\b(?:positive|detected|identified|present|found|confirmed|observed|harbor(?:s|ing)?|express(?:ed|ing)|rearranged)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_biomarker_sentence_context(text: str, start: int, end: int) -> tuple[str, str, str]:
+    """Return `(sentence, pre_match_in_sentence, post_match_in_sentence)` around a regex span."""
+    seg_start = 0
+    for bm in _BIOMARKER_SENT_BOUNDARY_RE.finditer(text, 0, start):
+        seg_start = bm.end()
+    m_end = _BIOMARKER_SENT_BOUNDARY_RE.search(text, end)
+    seg_end = m_end.start() if m_end else len(text)
+    return text[seg_start:seg_end], text[seg_start:start], text[end:seg_end]
+
+
+def _has_biomarker_positive_hit(
+    text: str,
+    pattern: re.Pattern[str],
+    *,
+    require_cue_for_generic_fusion_header: bool = False,
+) -> Optional[re.Match[str]]:
+    """Return the first clinical positive biomarker match in `text`, excluding boilerplate and negated lists."""
+    if not text:
+        return None
+    for m in pattern.finditer(text):
+        if _is_phrase_negated(text, m.start()):
+            continue
+        sent, pre_sent, post_sent = _extract_biomarker_sentence_context(text, m.start(), m.end())
+        if _BIOMARKER_BOILERPLATE_SENTENCE_RE.search(sent):
+            continue
+        pre_clause = _BIOMARKER_CONTRAST_PIVOT_RE.split(pre_sent)[-1]
+        if _BIOMARKER_PRE_LIST_NEGATION_RE.search(pre_clause):
+            continue
+        if _BIOMARKER_POST_NEGATION_RE.search(post_sent[:60]):
+            continue
+        if require_cue_for_generic_fusion_header and _BIOMARKER_GENERIC_FUSION_HEADER_RE.fullmatch(m.group(0).strip()):
+            # Generic class labels like "NTRK1/2/3 fusions" in headings/tables need an affirmative finding cue
+            # on the same line (not just a section header or assay panel label).
+            if not _BIOMARKER_POSITIVE_CUE_RE.search(sent):
+                continue
+        return m
+    return None
+
+
+def _has_biomarker_pre_list_negative_hit(
+    text: str,
+    entity_pattern: re.Pattern[str],
+) -> Optional[re.Match[str]]:
+    """Return a match when `entity_pattern` appears inside an explicit negative list/clause in `text`."""
+    if not text:
+        return None
+    for m in entity_pattern.finditer(text):
+        sent, pre_sent, post_sent = _extract_biomarker_sentence_context(text, m.start(), m.end())
+        if _BIOMARKER_BOILERPLATE_SENTENCE_RE.search(sent):
+            continue
+        pre_clause = _BIOMARKER_CONTRAST_PIVOT_RE.split(pre_sent)[-1]
+        if _BIOMARKER_PRE_LIST_NEGATION_RE.search(pre_clause):
+            return m
+        if _BIOMARKER_POST_NEGATION_RE.search(post_sent[:45]):
+            return m
+    return None
+
+
 def _extract_codon_number(hgvs_p: Optional[str]) -> Optional[int]:
     """Extract 1-based amino acid position from HGVS protein notation (e.g., p.Arg286His, p.P286R, V600E)."""
     if not hgvs_p:
@@ -4615,21 +4726,38 @@ def build_pan_tumor_biomarker_matrix(
         else:
             msi_status = "NOT_TESTED"
     elif notes:
-        if _has_positive_regex_hit(
-            notes,
-            re.compile(
-                r"\b(?:msi[- ]?h(?:igh)?|dmmr|mmr[- ]?deficient)\b(?!\s*(?:is\s+|:\s*)?(?:negative|not\s+detected|absent))",
-                re.IGNORECASE,
-            ),
-        ):
-            msi_status = "TESTED_POSITIVE"
-            msi_obs = "MSI-H/dMMR (notes)"
-            msi_ev = "MSI-H or dMMR documented in clinical notes."
-        elif _has_positive_regex_hit(notes, re.compile(r"\b(?:msi\s+(?:indeterminate|cannot\s+be\s+determined|equivocal))\b", re.IGNORECASE)):
+        msi_indet_re = re.compile(r"\b(?:msi\s+(?:indeterminate|cannot\s+be\s+determined|equivocal))\b", re.IGNORECASE)
+        msi_neg_re = re.compile(
+            r"\b(?:mss\b|msi[- ]?stable|microsatellite\s+stable|pmmr|mmr[- ]?proficient|mmr\s+intact|"
+            r"no\s+evidence\s+(?:of|for)\s+(?:msi|microsatellite\s+instability)|"
+            r"(?:msi[- ]?h(?:igh)?|dmmr)\s*(?:is\s+|:\s*)?(?:negative|not\s+detected|absent))\b",
+            re.IGNORECASE,
+        )
+        msi_pos_re = re.compile(
+            r"\b(?:msi[- ]?h(?:igh)?|dmmr|mmr[- ]?deficient)\b(?!\s*(?:is\s+|:\s*)?(?:negative|not\s+detected|absent))",
+            re.IGNORECASE,
+        )
+        msi_direct_pos_re = re.compile(
+            r"\b(?:msi(?:\s+status)?\s*[:=]\s*msi[- ]?h(?:igh)?|"
+            r"(?:msi[- ]?h(?:igh)?|dmmr|mmr[- ]?deficient)\s+(?:detected|present|positive|confirmed)|"
+            r"(?:mlh1|msh2|msh6|pms2)\s+(?:loss|absent|deficient))\b",
+            re.IGNORECASE,
+        )
+        msi_neg_hit = _has_positive_regex_hit(notes, msi_neg_re)
+        msi_pos_hit = _has_biomarker_positive_hit(notes, msi_pos_re)
+        if _has_biomarker_positive_hit(notes, msi_indet_re):
             msi_status = "INADEQUATE_ASSAY"
             msi_obs = "MSI indeterminate (notes)"
             msi_ev = "MSI reported as indeterminate/unassessable in clinical notes."
-        elif _has_positive_regex_hit(notes, re.compile(r"\b(?:mss\b|msi[- ]?stable|pmmr|mmr[- ]?proficient|mmr\s+intact)\b", re.IGNORECASE)):
+        elif msi_neg_hit and not _has_biomarker_positive_hit(notes, msi_direct_pos_re):
+            msi_status = "TESTED_NEGATIVE"
+            msi_obs = "MSS/pMMR (notes)"
+            msi_ev = "MSS or pMMR documented in clinical notes."
+        elif msi_pos_hit:
+            msi_status = "TESTED_POSITIVE"
+            msi_obs = "MSI-H/dMMR (notes)"
+            msi_ev = "MSI-H or dMMR documented in clinical notes."
+        elif msi_neg_hit:
             msi_status = "TESTED_NEGATIVE"
             msi_obs = "MSS/pMMR (notes)"
             msi_ev = "MSS or pMMR documented in clinical notes."
@@ -4715,7 +4843,7 @@ def build_pan_tumor_biomarker_matrix(
             tmb_obs = raw_str
             tmb_ev = f"TMB-Low/Non-High documented ({raw_str})."
     elif notes:
-        m_tmb_txt = _has_positive_regex_hit(
+        m_tmb_txt = _has_biomarker_positive_hit(
             notes,
             re.compile(
                 r"\btmb\b[^.;\n]{0,20}?(?P<op><=|<|>=|>)?\s*(?P<num>\d+(?:\.\d+)?)\s*(?:mut(?:ations)?\s*/\s*mb|mut/mb)",
@@ -4736,18 +4864,18 @@ def build_pan_tumor_biomarker_matrix(
                 else:
                     tmb_status = "TESTED_POSITIVE" if tmb_num >= 10.0 else "TESTED_NEGATIVE"
                     tmb_ev = f"TMB {tmb_num:g} mut/Mb documented in clinical notes."
-        elif _has_positive_regex_hit(notes, re.compile(r"\btmb\s+(?:indeterminate|cannot\s+be\s+determined|unassessable)\b", re.IGNORECASE)):
+        elif _has_biomarker_positive_hit(notes, re.compile(r"\btmb\s+(?:indeterminate|cannot\s+be\s+determined|unassessable)\b", re.IGNORECASE)):
             tmb_status = "INADEQUATE_ASSAY"
             tmb_obs = "TMB indeterminate (notes)"
             tmb_ev = "TMB reported as indeterminate in clinical notes."
-        elif _has_positive_regex_hit(notes, re.compile(r"\btmb[- ]?h(?:igh)?\b", re.IGNORECASE)):
-            tmb_status = "TESTED_POSITIVE"
-            tmb_obs = "TMB-H (notes)"
-            tmb_ev = "TMB-H documented in clinical notes."
         elif _has_positive_regex_hit(notes, re.compile(r"\btmb[- ]?l(?:ow)?\b", re.IGNORECASE)):
             tmb_status = "TESTED_NEGATIVE"
             tmb_obs = "TMB-Low (notes)"
             tmb_ev = "TMB-Low documented in clinical notes."
+        elif _has_biomarker_positive_hit(notes, re.compile(r"\btmb[- ]?h(?:igh)?\b", re.IGNORECASE)):
+            tmb_status = "TESTED_POSITIVE"
+            tmb_obs = "TMB-H (notes)"
+            tmb_ev = "TMB-H documented in clinical notes."
 
     tmb_caveats: list[str] = []
     if _tumor_is_glioma(resolved_tumor_type):
@@ -4805,6 +4933,13 @@ def build_pan_tumor_biomarker_matrix(
             if _is_phrase_negated(notes, hm.start()):
                 continue
             if re.search(r"\b(?:negative(?:\s+for)?|not|no|without|absent|ruled\s+out)\b", hm.group(1), re.IGNORECASE):
+                continue
+            sent, pre_sent, post_sent = _extract_biomarker_sentence_context(notes, hm.start(), hm.end())
+            if _BIOMARKER_BOILERPLATE_SENTENCE_RE.search(sent):
+                continue
+            if _BIOMARKER_PRE_LIST_NEGATION_RE.search(_BIOMARKER_CONTRAST_PIVOT_RE.split(pre_sent)[-1]):
+                continue
+            if _BIOMARKER_POST_NEGATION_RE.search(post_sent[:60]):
                 continue
             ihc_from_notes_pos = hm
             break
@@ -4998,8 +5133,21 @@ def build_pan_tumor_biomarker_matrix(
                     )
             elif _is_explicit_not_tested_result(raw_val):
                 f_status = "INADEQUATE_ASSAY" if (dna_ngs_done and not rna_fusion_done and _assay_is_dna_only(rec_assay)) else "NOT_TESTED"
-        elif notes and _has_positive_regex_hit(notes, notes_neg_re):
-            m_n = _has_positive_regex_hit(notes, notes_neg_re)
+        elif notes and (
+            (m_n := _has_positive_regex_hit(notes, notes_neg_re)) is not None
+            or (
+                m_n := _has_biomarker_pre_list_negative_hit(
+                    notes,
+                    re.compile(
+                        r"\b(?:" + "|".join(sorted(re.escape(g) for g in genes)) + r"|ntrk\s*1(?:/2(?:/3)?)?)\b"
+                        if "NTRK1" in genes
+                        else r"\b(?:" + "|".join(sorted(re.escape(g) for g in genes)) + r")\b",
+                        re.IGNORECASE,
+                    ),
+                )
+            )
+            is not None
+        ):
             f_obs = m_n.group(0) if m_n else "negative (notes)"
             if rna_fusion_done:
                 f_status = "TESTED_NEGATIVE"
@@ -5009,8 +5157,13 @@ def build_pan_tumor_biomarker_matrix(
                 f_status = "INADEQUATE_ASSAY"
                 f_assay = "DNA-only NGS (no RNA fusion coverage)"
                 f_ev = f"{biomarker_name} noted negative without documented RNA fusion coverage ({f_obs})."
-        elif notes and _has_positive_regex_hit(notes, notes_pos_re):
-            m_p = _has_positive_regex_hit(notes, notes_pos_re)
+        elif notes and (
+            m_p := _has_biomarker_positive_hit(
+                notes,
+                notes_pos_re,
+                require_cue_for_generic_fusion_header=True,
+            )
+        ) is not None:
             f_status = "TESTED_POSITIVE"
             f_obs = m_p.group(0) if m_p else "positive (notes)"
             f_ev = f"{biomarker_name} positive documented in clinical notes ({f_obs})."
@@ -5130,11 +5283,14 @@ def build_pan_tumor_biomarker_matrix(
         elif _is_explicit_negative_result(raw_val) or re.search(r"\b(?:v600k|v600r|v600d|non[- ]?v600|g469|d594|k601)\b", raw_val, re.IGNORECASE):
             braf_status = "TESTED_NEGATIVE"
             braf_ev = f"BRAF V600E negative ({raw_val})."
-    elif notes and _has_positive_regex_hit(notes, re.compile(r"\bbraf\s*(?:(?:p\.)?(?:v600e|val600glu)\s+)?(?:is\s+|:\s*)?(?:negative|wild[- ]?type|not\s+detected|absent)\b", re.IGNORECASE)):
+    elif notes and (
+        _has_positive_regex_hit(notes, re.compile(r"\bbraf\s*(?:(?:p\.)?(?:v600e|val600glu)\s+)?(?:is\s+|:\s*)?(?:negative|wild[- ]?type|not\s+detected|absent)\b", re.IGNORECASE))
+        or _has_biomarker_pre_list_negative_hit(notes, re.compile(r"\bbraf(?:\s*(?:p\.)?(?:v600e|val600glu))?\b", re.IGNORECASE))
+    ):
         braf_status = "TESTED_NEGATIVE"
         braf_obs = "BRAF V600E negative (notes)"
         braf_ev = "BRAF V600E negative / wild-type documented in clinical notes."
-    elif notes and _has_positive_regex_hit(notes, re.compile(r"\bbraf\s*(?:p\.)?(?:v600e|val600glu)\b(?!\s*(?:is\s+|:\s*)?(?:negative|wild[- ]?type|not\s+detected|absent))", re.IGNORECASE)):
+    elif notes and _has_biomarker_positive_hit(notes, re.compile(r"\bbraf\s*(?:p\.)?(?:v600e|val600glu)\b(?!\s*(?:is\s+|:\s*)?(?:negative|wild[- ]?type|not\s+detected|absent))", re.IGNORECASE)):
         braf_status = "TESTED_POSITIVE"
         braf_obs = "BRAF V600E (notes)"
         braf_ev = "BRAF V600E documented in clinical notes."
@@ -5276,18 +5432,25 @@ def build_pan_tumor_biomarker_matrix(
         hrd_status = "INADEQUATE_ASSAY"
         hrd_obs = "HRD indeterminate (notes)"
         hrd_ev = "HRD assay reported as indeterminate/failed in clinical notes."
-    elif notes and _has_positive_regex_hit(
-        notes,
-        re.compile(
-            r"\b(?:hrd[- ]?negative|hr[- ]?proficient|"
-            r"brca(?:1/2|[12])\s+(?:(?:mutations?\s+)?(?:is\s+|:\s*)?(?:negative|wild[- ]?type|not\s+detected|absent)))\b",
-            re.IGNORECASE,
-        ),
+    elif notes and (
+        _has_positive_regex_hit(
+            notes,
+            re.compile(
+                r"\b(?:hrd[- ]?negative|hr[- ]?proficient|"
+                r"no\s+evidence\s+(?:of|for)\s+(?:hrd|homologous\s+recombination\s+deficien\w*)|"
+                r"brca(?:1/2|[12])\s+(?:(?:mutations?\s+)?(?:is\s+|:\s*)?(?:negative|wild[- ]?type|not\s+detected|absent)))\b",
+                re.IGNORECASE,
+            ),
+        )
+        or _has_biomarker_pre_list_negative_hit(
+            notes,
+            re.compile(r"\b(?:hrd|homologous\s+recombination\s+deficien\w*|brca(?:1/2|[12]))\b", re.IGNORECASE),
+        )
     ):
         hrd_status = "TESTED_NEGATIVE"
         hrd_obs = "HRD/BRCA negative (notes)"
         hrd_ev = "HRD-negative / BRCA1/2 negative documented in clinical notes."
-    elif notes and _has_positive_regex_hit(
+    elif notes and _has_biomarker_positive_hit(
         notes,
         re.compile(
             r"\b(?:hrd[- ]?positive|homologous\s+recombination\s+deficien\w*|"
@@ -5480,6 +5643,14 @@ def build_pan_tumor_biomarker_matrix(
                 )
                 if not _is_phrase_negated(notes, pm.start())
                 and not re.search(r"\b(?:negative(?:\s+for)?|not|no|without|absent|ruled\s+out)\b", pm.group(1), re.IGNORECASE)
+                and not _BIOMARKER_BOILERPLATE_SENTENCE_RE.search(
+                    _extract_biomarker_sentence_context(notes, pm.start(), pm.end())[0]
+                )
+                and not _BIOMARKER_PRE_LIST_NEGATION_RE.search(
+                    _BIOMARKER_CONTRAST_PIVOT_RE.split(
+                        _extract_biomarker_sentence_context(notes, pm.start(), pm.end())[1]
+                    )[-1]
+                )
             ),
             None,
         )

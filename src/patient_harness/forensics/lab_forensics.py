@@ -4112,7 +4112,14 @@ def grade_ctcae_lab_series(
             draw_grades=[],
         )
 
-    worst = max(graded, key=lambda r: (r.grade, r.draw_date or date.min))
+    def _ctcae_extremity(rec: CtcaeDrawGrade) -> float:
+        if rec.direction == "HIGH":
+            return float(rec.effective_value)
+        if rec.direction == "LOW":
+            return -float(rec.effective_value)
+        return 0.0
+
+    worst = max(graded, key=lambda r: (r.grade, _ctcae_extremity(r), r.draw_date or date.min))
     latest = graded[-1]
     return CtcaeSeriesSummary(
         analyte=canon,

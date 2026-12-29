@@ -59,9 +59,29 @@ _REJECT_REASON_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PDF_SUPERSCRIPT_MAP: dict[str, str] = {
+    "\u2070": "0",
+    "\u00b9": "1",
+    "\u00b2": "2",
+    "\u00b3": "3",
+    "\u2074": "4",
+    "\u2075": "5",
+    "\u2076": "6",
+    "\u2077": "7",
+    "\u2078": "8",
+    "\u2079": "9",
+    "\u207a": "+",
+    "\u207b": "-",
+}
+_PDF_SUPERSCRIPT_RUN_RE = re.compile(r"[\u2070\u00b9\u00b2\u00b3\u2074-\u207b]+")
+
 _PDF_UNICODE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("\u2010", "-"),   # hyphen
+    ("\u2011", "-"),   # non-breaking hyphen
+    ("\u2012", "-"),   # figure dash
     ("\u2013", "-"),   # en dash
     ("\u2014", "--"),  # em dash
+    ("\u2212", "-"),   # minus sign
     ("\u2018", "'"),   # left single quote
     ("\u2019", "'"),   # right single quote
     ("\u201c", '"'),   # left double quote
@@ -70,30 +90,44 @@ _PDF_UNICODE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("\u2265", ">="),  # >=
     ("\u2264", "<="),  # <=
     ("\u2260", "!="),  # !=
+    ("\u2261", "="),   # identical to
     ("\u2248", "~="),  # approx
     ("\u221e", "Inf"), # infinity
     ("\u2192", "->"),  # ->
     ("\u2190", "<-"),  # <-
+    ("\u2194", "<->"), # <->
+    ("\u00ae", "(R)"), # registered trademark
+    ("\u2122", "(TM)"),# trademark
+    ("\u00a9", "(C)"), # copyright
     ("\u00b5", "u"),   # micro sign
     ("\u03bc", "u"),   # Greek small letter mu
     ("\u03b1", "alpha"),
     ("\u03b2", "beta"),
     ("\u03b3", "gamma"),
     ("\u03b4", "delta"),
+    ("\u03b5", "epsilon"),
+    ("\u03b7", "eta"),
+    ("\u03b8", "theta"),
     ("\u03ba", "kappa"),
     ("\u03bb", "lambda"),
     ("\u03c3", "sigma"),
     ("\u03c4", "tau"),
     ("\u03c9", "omega"),
+    ("\u0393", "Gamma"),
     ("\u0394", "Delta"),
+    ("\u03a3", "Sigma"),
+    ("\u03a9", "Omega"),
     ("\u00b0", " deg"),
     ("\u00b1", "+/-"),
-    ("\u00b2", "^2"),
-    ("\u00b3", "^3"),
     ("\u00d7", "x"),
+    ("\u00b7", "*"),
+    ("\u22c5", "*"),
     ("\u00df", "ss"),
     ("\u2022", "*"),
     ("\u00a0", " "),
+    ("\u202f", " "),
+    ("\u2009", " "),
+    ("\u200b", ""),
 )
 
 _CHANNEL_A_TIER_LEAK_RE = re.compile(
@@ -203,6 +237,18 @@ _IN_PROPOSAL_PAREN_RE = re.compile(
     r"\s*\([^()]{0,90}(?-i:\bin\s+P\d{1,2}\b)[^()]{0,40}\)",
     re.IGNORECASE,
 )
+_BOARD_UUID_PROPOSAL_RE = re.compile(
+    r"\b(?:existing\s+)?(?:board\s+)?proposal\s+[0-9a-f]{8}(?:-[0-9a-f]{4}){0,3}(?:-[0-9a-f]{12})?(?:\.{3}|\u2026)?\b",
+    re.IGNORECASE,
+)
+_BARE_UUID_PAREN_RE = re.compile(
+    r"\s*\(\s*(?:(?:existing\s+)?proposal\s+|id[:\s]+)?[0-9a-f]{8}(?:-[0-9a-f]{4}){1,3}(?:-[0-9a-f]{12})?(?:\.{3}|\u2026)?\s*\)",
+    re.IGNORECASE,
+)
+_INTERNAL_ENUM_SLUG_RE = re.compile(
+    r"\s*\(\s*(?:DOMAIN\d+_[A-Z0-9_]+|LANE\d+_[A-Z0-9_]+|HYP_\d{3}(?:_[A-Z0-9_]+)?)\s*\)|"
+    r"\b(?:DOMAIN\d+_[A-Z0-9_]+|LANE\d+_[A-Z0-9_]+|HYP_\d{3}(?:_[A-Z0-9_]+)?)\b"
+)
 _NCT_ID_RE = re.compile(r"\b(NCT\d{8})\b", re.IGNORECASE)
 
 _PATIENT_PLAIN_GLOSS_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -242,6 +288,8 @@ def _clean_clinician_text(value: Any) -> str:
     text = _LANE_PROPOSAL_TAG_RE.sub("", text)
     text = _IN_PROPOSAL_PAREN_RE.sub("", text)
     text = _BOARD_COMMENTS_TAIL_RE.sub("", text)
+    text = _BARE_UUID_PAREN_RE.sub("", text)
+    text = _BOARD_UUID_PROPOSAL_RE.sub("an existing care-board item", text)
     text = re.sub(r"\s{2,}", " ", text).strip()
     text = re.sub(r"\s+([,;:.])", r"\1", text)
     return text
@@ -379,9 +427,11 @@ def _clean_patient_flag(value: Any) -> str:
 
 def _plain_language_patient_gloss(text: str) -> str:
     out = _clean_clinician_text(text)
+    out = _INTERNAL_ENUM_SLUG_RE.sub("", out)
     for pat, repl in _PATIENT_PLAIN_GLOSS_SUBS:
         out = pat.sub(repl, out)
     out = re.sub(r"\barchival\s+archived\b", "archived", out, flags=re.IGNORECASE)
+    out = re.sub(r"\s+([,;:.])", r"\1", out)
     return re.sub(r"\s{2,}", " ", out).strip()
 
 
@@ -466,6 +516,11 @@ def _pdf_safe_text(text: str) -> str:
     out = re.sub(r"\\(&[a-zA-Z#0-9]+;)", r"\1", text)
     out = html.unescape(out)
     out = re.sub(r"\\([\[\]<>_=*+~`])", r"\1", out)
+    # Preserve superscript exponents (e.g. 10⁶ -> 10^6, mm² -> mm^2, 10⁻³ -> 10^-3) BEFORE NFKD flattens digits
+    out = _PDF_SUPERSCRIPT_RUN_RE.sub(
+        lambda m: "^" + "".join(_PDF_SUPERSCRIPT_MAP.get(ch, ch) for ch in m.group(0)),
+        out,
+    )
     for src, dst in _PDF_UNICODE_REPLACEMENTS:
         out = out.replace(src, dst)
     # Transliterate Latin diacritics (e.g., Sjöberg -> Sjoberg, café -> cafe) cleanly via NFKD
@@ -1872,13 +1927,41 @@ def _build_default_channel_c_questions(ledger: CaseLedger) -> list[str]:
             "clarified as benign or technical artifacts?"
         )
 
+    ruled_out_ncts: set[str] = set()
+    for row in ledger.ruled_out:
+        if not isinstance(row, Mapping):
+            continue
+        blob = " ".join(str(v) for v in row.values() if v is not None)
+        for m in _NCT_ID_RE.finditer(blob):
+            ruled_out_ncts.add(m.group(1).upper())
+
+    def _trial_has_clinical_conflict(tc: Any) -> bool:
+        conflicts = list(getattr(tc, "exclusion_conflicts_with_patient", None) or ())
+        return any("ZERO_US_RECRUITING_SITES" not in str(c).upper() for c in conflicts)
+
+    def _trial_has_active_us_site(tc: Any) -> bool:
+        us_rec = getattr(tc, "us_recruiting_sites_count", None)
+        if us_rec is not None:
+            return int(us_rec) > 0
+        return int(getattr(tc, "us_sites_count", 0) or 0) > 0 and not bool(
+            getattr(tc, "global_recruiting_zero_us_sites", False)
+        )
+
+    def _trial_has_closed_us_sites(tc: Any) -> bool:
+        return bool(getattr(tc, "global_recruiting_zero_us_sites", False)) and int(
+            getattr(tc, "us_sites_count", 0) or 0
+        ) > 0
+
     active_trials = [
         tc
         for tc in ledger.trial_cards
         if tc.verdict in {"ELIGIBLE_DISCUSSION", "CONDITIONAL_AT_PROGRESSION"}
         and tc.overall_status.upper() == "RECRUITING"
+        and tc.nct_id.upper() not in ruled_out_ncts
+        and not _trial_has_clinical_conflict(tc)
+        and not _trial_has_closed_us_sites(tc)
     ]
-    us_active_trials = [tc for tc in active_trials if tc.us_sites_count > 0]
+    us_active_trials = [tc for tc in active_trials if _trial_has_active_us_site(tc)]
     chosen_trials = us_active_trials if us_active_trials else active_trials
     if chosen_trials:
         nct_list = ", ".join(tc.nct_id for tc in chosen_trials[:2])

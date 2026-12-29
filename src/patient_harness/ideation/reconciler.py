@@ -1338,9 +1338,35 @@ def canonicalize_action_dedup_key(prop: RawModelProposal) -> str:
     if re.search(r"\b(?:12[- ]?lead\s+)?(?:ecg|ekg|electrocardiogram)\b", header, re.IGNORECASE):
         return "action:resting_12_lead_ecg"
 
-    # 9. Standalone archival FFPE block retrieval/inventory
+    # 9. Standalone archival FFPE block retrieval/inventory & subspecialty pathology re-review
     if _FFPE_BLOCK_INVENTORY_RE.search(title):
         return "action:ffpe_block_inventory"
+    if (
+        re.search(
+            r"\b(?:outside|external|community|academic|subspecialty|tertiary|nci[- ]?ccc|"
+            r"neuropatholog\w*|hematopatholog\w*|sarcoma\s+patholog\w*)\b",
+            header,
+            re.IGNORECASE,
+        )
+        and re.search(
+            r"\b(?:re-?review|second\s+opinion|patholog\w*\s+review|slide\s+(?:and\s+block\s+)?review|"
+            r"central\s+patholog\w*|consult\w*\s+review)\b",
+            header,
+            re.IGNORECASE,
+        )
+        and not re.search(r"\b(?:ihc|immunohistochem\w*|methylation|rna[- ]?seq|fusion)\b", header, re.IGNORECASE)
+    ):
+        return "action:subspecialty_pathology_rereview"
+
+    # 9b. Hereditary cancer genetics / familial cascade testing & surveillance referral
+    if re.search(
+        r"\b(?:cascade\s+(?:genetic\s+)?test\w*|familial\s+(?:cascade|genetic|surveillance|risk)|"
+        r"hereditary\s+(?:cancer\s+)?genetic\w*\s+(?:counsel\w*|consult\w*|clinic|evaluat\w*|referral)|"
+        r"cancer\s+genetic\w*\s+(?:counsel\w*|consult\w*|clinic|referral))\b",
+        header,
+        re.IGNORECASE,
+    ) and not re.search(r"\b(?:pgx|pharmacogenom\w*|cyp\d|ugt1a1|dpyd)\b", header, re.IGNORECASE):
+        return "action:hereditary_genetics_cascade_counseling"
 
     # 10. Direct NCT trial referral / enrollment
     nct_hdr = _first_affirmative_nct(header)
@@ -1348,6 +1374,97 @@ def canonicalize_action_dedup_key(prop: RawModelProposal) -> str:
         return f"trial:{nct_hdr}"
 
     return canonicalize_entity_key(entity or title)
+
+
+_SEMANTIC_DEDUP_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "with", "from", "into", "that", "this", "over", "under", "about",
+        "discuss", "consider", "coordinate", "obtain", "perform", "order", "request", "review",
+        "evaluate", "assess", "confirm", "check", "monitor", "plan", "refer", "referral",
+        "care", "team", "oncology", "patient", "clinical", "management", "protocol", "strategy",
+        "approach", "evaluation", "assessment", "testing", "test", "workup", "prior", "future",
+        "ongoing", "current", "archived", "archival", "tissue", "tumor", "cancer",
+    }
+)
+_SPECIFIC_GENE_BIOMARKER_RE = re.compile(
+    r"\b(?:IDH1|IDH2|TP53|ATRX|CDKN2A|CDKN2B|MTAP|DLL3|EGFR|MET|BRAF|KRAS|NRAS|ALK|ROS1|RET|"
+    r"NTRK1|NTRK2|NTRK3|NRG1|HER2|ERBB2|BRCA1|BRCA2|PALB2|MGMT|TERT|POLE|POLD1|MLH1|MSH2|MSH6|PMS2|"
+    r"CYP2B6|CYP2C19|CYP2D6|CYP1A2|CYP3A4|UGT1A1|DPYD|SLCO1B1|TPMT|NUDT15|G6PD|RYR1|FLT3|NPM1|BCMA|CD19|CD20)\b"
+)
+
+
+def _proposal_semantic_tokens(prop: RawModelProposal) -> frozenset[str]:
+    text = f"{prop.title} {prop.entity_name or ''}".lower()
+    raw_tokens = re.findall(r"[a-z0-9]{3,}", text)
+    return frozenset(t for t in raw_tokens if t not in _SEMANTIC_DEDUP_STOPWORDS and not t.isdigit())
+
+
+def _proposal_entity_anchors(prop: RawModelProposal) -> tuple[frozenset[str], frozenset[str]]:
+    header = f"{prop.title} {prop.entity_name or ''}"
+    ncts = frozenset(m.group(0).upper() for m in _NCT_RE.finditer(header))
+    genes = frozenset(m.group(0).upper() for m in _SPECIFIC_GENE_BIOMARKER_RE.finditer(header))
+    return (ncts, genes)
+
+
+def _collapse_near_duplicate_groups(
+    grouped: dict[str, list[RawModelProposal]],
+) -> dict[str, list[RawModelProposal]]:
+    """Conservatively collapse fallback proposal buckets that express the same clinical action."""
+    if len(grouped) <= 1:
+        return grouped
+
+    # Order deterministic keys richest-first so canonical buckets absorb near-duplicate phrasing
+    keys = sorted(
+        grouped.keys(),
+        key=lambda k: (
+            0 if k.startswith(("action:", "trial:", "stay_the_course:")) else 1,
+            tuple(-x for x in max((_proposal_richness_score(p) for p in grouped[k]), default=(0, 0, 0, 0, 0))),
+            k,
+        ),
+    )
+    merged: dict[str, list[RawModelProposal]] = {}
+    meta: dict[str, tuple[frozenset[str], frozenset[str], frozenset[str], str]] = {}
+
+    for k in keys:
+        props = grouped[k]
+        rep = sorted(props, key=_proposal_richness_score, reverse=True)[0]
+        toks = _proposal_semantic_tokens(rep)
+        ncts, genes = _proposal_entity_anchors(rep)
+        chan = rep.target_channel
+
+        target_key: Optional[str] = None
+        # Only collapse fallback free-text buckets (never collapse distinct explicit action: or trial: keys!)
+        if not k.startswith(("action:", "trial:", "stay_the_course:")) and len(toks) >= 3:
+            for existing_k, (ex_toks, ex_ncts, ex_genes, ex_chan) in meta.items():
+                if ex_chan != chan:
+                    continue
+                if existing_k.startswith(("trial:", "stay_the_course:")):
+                    continue
+                # Never merge proposals referring to different specific trials or different specific genes
+                if ncts != ex_ncts:
+                    continue
+                if genes and ex_genes and genes != ex_genes:
+                    continue
+                if _stances_conflict(merged[existing_k] + props):
+                    continue
+                if not ex_toks:
+                    continue
+                inter = len(toks & ex_toks)
+                union = len(toks | ex_toks)
+                jaccard = inter / float(union) if union else 0.0
+                smaller = min(len(toks), len(ex_toks))
+                containment = inter / float(smaller) if smaller else 0.0
+                if jaccard >= 0.62 or (smaller >= 4 and containment >= 0.78 and inter >= 4):
+                    target_key = existing_k
+                    break
+
+        if target_key is not None:
+            merged[target_key].extend(props)
+        else:
+            merged[k] = list(props)
+            meta[k] = (toks, ncts, genes, chan)
+
+    return merged
 
 
 def _merge_evidence_ids(proposals: Sequence[RawModelProposal]) -> list[str]:
@@ -1720,6 +1837,7 @@ def reconcile_hypotheses(
     for prop in surviving_proposals:
         action_key = canonicalize_action_dedup_key(prop)
         grouped.setdefault(action_key, []).append(prop)
+    grouped = _collapse_near_duplicate_groups(grouped)
 
     hypotheses: list[FrontierHypothesis] = []
     disagreement_map: list[dict[str, object]] = []

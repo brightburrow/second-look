@@ -403,11 +403,16 @@ def build_surgical_repair_prompt(
             "and \"day1_falsification\" subfields (\"assay_or_test\", \"turnaround_days\" [positive int], \"sample_source\", \"numeric_kill_switch\"). "
             "NEVER add new/unknown keys (such as \"caveat\", \"caveats\", \"rationale\", \"clinical_rationale\", "
             "\"patient_facing_summary\", or \"patient_question\") and NEVER invent new hypothesis_ids. "
+            "STRICT TOPIC PRESERVATION: NEVER repurpose, overwrite, or replace an existing hypothesis_id's core "
+            "clinical action or topic with a different clinical topic when repairing a localized field defect; "
+            "keep every hypothesis_id anchored to its original clinical order/topic. "
+            "For /ruled_out/<_index>/reason, ONLY \"reason\" prose may be edited via op=\"replace\" while preserving the exact "
+            "list length, candidate name, and all deterministic REJECT_*/SUSPECTED_*/SILENT_* tokens. "
             "Deterministic patient-record and governance fields (patient_safety_profile, lab_audits, "
             "verified_variants, medications, imaging_and_pathology_findings, trial_cards, "
             "pharmacology_gate, sentence_refs text/provenance, epistemic_tier, access_tier, "
             "evidence_stratum, lane, proposing_model_families, consensus_status, policy_mode, "
-            "preflight_report, ruled_out, mistakes) are strictly immutable and patches modifying "
+            "preflight_report, mistakes) are strictly immutable and patches modifying "
             "them will be rejected."
         ),
         "failing_fields": failing_slice,

@@ -2171,8 +2171,9 @@ def test_p0_repair_lock_rejects_root_wildcard_malformed_pointers_and_preserves_s
 def test_p0_repair_lock_blocks_all_immutable_top_level_fields_both_paths_and_date_trial_diagnostics(
     tmp_path: Path,
 ) -> None:
-    # Guard covers 100% of CaseLedger top-level fields outside actionable_hypotheses & triage_decisions
-    expected_immutable = set(CaseLedger.model_fields.keys()) - {"actionable_hypotheses", "triage_decisions"}
+    # Guard covers 100% of CaseLedger top-level fields outside actionable_hypotheses, triage_decisions & ruled_out
+    # (ruled_out entries are length/candidate/token-locked while allowing reason prose repair)
+    expected_immutable = set(CaseLedger.model_fields.keys()) - {"actionable_hypotheses", "triage_decisions", "ruled_out"}
     assert _IMMUTABLE_CASE_LEDGER_TOP_LEVEL_FIELDS == expected_immutable
 
     # _classify_repair_diagnostic NEVER unlocks /lab_audits or /trial_cards
@@ -2223,7 +2224,6 @@ def test_p0_repair_lock_blocks_all_immutable_top_level_fields_both_paths_and_dat
         "workup_completeness_gaps": [{"gap_id": "FAKE_GAP", "category": "staging", "title": "Forged"}],
         "pan_tumor_biomarker_audit": [{"biomarker": "FAKE_BM", "status": "TESTED_POSITIVE"}],
         "trial_cards": [],
-        "ruled_out": [],
         "attrition_funnel": [{"step_name": "forged", "n_in": 1, "n_dropped": 0, "n_out": 1}],
         "disagreement_map": [{"forged": True}],
         "provenance_attributions": [{"source": "forged"}],
@@ -2279,6 +2279,22 @@ def test_p0_repair_lock_blocks_all_immutable_top_level_fields_both_paths_and_dat
         tag="top_remove_hyps",
     )
     assert rep_q2 is None and rep_r2 is None
+
+    # ruled_out deletion, candidate mutation, and REJECT_* token erasure remain strictly blocked
+    for ro_tag, ro_mut in (
+        ("ro_empty", []),
+        ("ro_cand", [{"candidate": "tampered-drug", "reason": "REJECT_PK_EXPOSURE"}]),
+        ("ro_drop_tok", [{"candidate": "failed-drug", "reason": "Looks fine actually"}]),
+    ):
+        mut_ro = copy.deepcopy(base_json)
+        mut_ro["ruled_out"] = ro_mut
+        assert validate_case_ledger_repair_immutability(base_json, mut_ro), f"Expected block for {ro_tag}"
+    # While pure prose refinement in ruled_out[0].reason preserving candidate & REJECT_PK_EXPOSURE is allowed
+    mut_ro_ok = copy.deepcopy(base_json)
+    mut_ro_ok["ruled_out"] = [
+        {"candidate": "failed-drug", "reason": "REJECT_PK_EXPOSURE (canonical 2026 ALT 24-49 U/L)"}
+    ]
+    assert validate_case_ledger_repair_immutability(base_json, mut_ro_ok) == []
 
 
 def test_p0_repair_lock_blocks_hypothesis_and_triage_subfield_tampering(tmp_path: Path) -> None:

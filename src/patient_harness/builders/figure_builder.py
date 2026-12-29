@@ -230,56 +230,146 @@ def build_lab_trajectory_figure(
                 )
 
             # Annotate min, max, and most recent points with single-step Decimal.ROUND_HALF_UP
-            # preserving 2-dp precision where clinically needed and preventing collision on closely spaced draws
+            # preserving 2-dp precision where clinically needed and preventing border clipping or dot/label collisions
             y_min = min(vals)
             y_max = max(vals)
             y_span = max(y_max - y_min, 0.2 if y_max < 2.0 else 1.0)
+            ax.margins(x=0.06, y=0.14)
             dec_places = _select_annotation_decimals(audit, vals)
             key_indices = sorted({0, len(vals) - 1, vals.index(y_max), vals.index(y_min)})
             total_days = max((dates[-1] - dates[0]).days, 1)
 
-            placed_annots: list[tuple[date, float, int]] = []
+            all_pt_fracs = [
+                ((dt_i - dates[0]).days / float(total_days), (val_i - y_min) / float(y_span))
+                for dt_i, val_i in zip(dates, vals)
+            ]
+            placed_boxes: list[tuple[float, float, float, float]] = []
             start_dates_set = {sd for sd, _ in start_events}
+
+            def _annot_box_frac(
+                fx: float,
+                fy: float,
+                ox_pt: int,
+                oy_pt: int,
+                ha: str,
+                lbl_len: int,
+            ) -> tuple[float, float, float, float]:
+                # Approximate label footprint in axis-fraction units (panel ~9.5 in wide, ~2.3 in tall)
+                dx_frac = ox_pt / 600.0
+                dy_frac = oy_pt / 145.0
+                w_frac = max(0.036, 0.0115 * lbl_len + 0.012)
+                h_frac = 0.115
+                cx = fx + dx_frac
+                cy = fy + dy_frac
+                if ha == "right":
+                    x0, x1 = cx - w_frac, cx
+                elif ha == "left":
+                    x0, x1 = cx, cx + w_frac
+                else:
+                    x0, x1 = cx - 0.5 * w_frac, cx + 0.5 * w_frac
+                y0, y1 = (cy, cy + h_frac) if oy_pt >= 0 else (cy - h_frac, cy)
+                return (x0, x1, y0, y1)
+
+            def _box_overlap_penalty(
+                box: tuple[float, float, float, float],
+                own_idx: int,
+            ) -> float:
+                x0, x1, y0, y1 = box
+                pen = 0.0
+                # Penalize protruding past the padded plot edges
+                if x0 < -0.045:
+                    pen += 50.0 * (-0.045 - x0)
+                if x1 > 1.045:
+                    pen += 50.0 * (x1 - 1.045)
+                # Penalize overlap with already-placed annotation boxes
+                for px0, px1, py0, py1 in placed_boxes:
+                    ox = min(x1, px1) - max(x0, px0)
+                    oy = min(y1, py1) - max(y0, py0)
+                    if ox > -0.008 and oy > -0.012:
+                        pen += 20.0 + max(ox, 0.0) * max(oy, 0.0) * 100.0
+                # Penalize colliding with neighboring scatter dots (prevents labels covering adjacent markers)
+                for j_idx, (pfx, pfy) in enumerate(all_pt_fracs):
+                    if j_idx == own_idx:
+                        continue
+                    if (x0 - 0.015) <= pfx <= (x1 + 0.015) and (y0 - 0.035) <= pfy <= (y1 + 0.035):
+                        pen += 6.0
+                return pen
+
             for k_idx in key_indices:
                 v_str = _fmt_annotation(vals[k_idx], decimals=dec_places)
                 dt_k = dates[k_idx]
                 val_k = vals[k_idx]
                 frac_x = (dt_k - dates[0]).days / float(total_days)
-                # Place peaks above the dot (clear of rising/falling trend lines below) unless near top-left offset callout
+                frac_y = (val_k - y_min) / float(y_span)
                 in_callout_zone = bool(
                     audit.suspected_analytical_lab_offset and frac_x < 0.65 and val_k >= y_max - 0.25 * y_span
                 )
-                if in_callout_zone:
-                    offset_y = -14
-                elif val_k <= y_min + 0.08 * y_span and k_idx > 0 and k_idx < len(vals) - 1:
-                    offset_y = -13
+                prefer_below = in_callout_zone or (
+                    val_k <= y_min + 0.08 * y_span and 0 < k_idx < len(vals) - 1
+                )
+                if frac_x >= 0.88:
+                    # Keep rightmost labels strictly inside the right spine
+                    cands = [
+                        (-6, 8, "right"),
+                        (-6, -14, "right"),
+                        (-12, 12, "right"),
+                        (-12, -16, "right"),
+                    ]
+                    if prefer_below:
+                        cands = [cands[1], cands[0], cands[3], cands[2]]
+                elif frac_x <= 0.12:
+                    # Keep leftmost labels strictly inside the left spine
+                    cands = [
+                        (6, 8, "left"),
+                        (6, -14, "left"),
+                        (12, 12, "left"),
+                        (12, -16, "left"),
+                    ]
+                    if prefer_below:
+                        cands = [cands[1], cands[0], cands[3], cands[2]]
+                elif dt_k in start_dates_set:
+                    cands = [
+                        (-8, -14 if prefer_below else 8, "right"),
+                        (-8, 10 if prefer_below else -14, "right"),
+                        (8, -14 if prefer_below else 8, "left"),
+                        (8, 10 if prefer_below else -14, "left"),
+                    ]
                 else:
-                    offset_y = 8
-                offset_x = 0
-                ha_align = "center"
-                # Nudge horizontally clear of any vertical medication start line on the exact same date
-                if dt_k in start_dates_set:
-                    offset_x = -8
-                    ha_align = "right"
-                for prev_dt, prev_val, prev_oy in placed_annots:
-                    frac_dx = abs((dt_k - prev_dt).days) / float(total_days)
-                    frac_dy = abs(val_k - prev_val) / float(y_span)
-                    if frac_dx < 0.09 and frac_dy < 0.35:
-                        offset_y = -14 if prev_oy > 0 else 10
-                        offset_x = 12 if dt_k >= prev_dt else -12
-                        ha_align = "left" if offset_x > 0 else "right"
+                    y_pri = -14 if prefer_below else 8
+                    y_alt = 10 if prefer_below else -14
+                    cands = [
+                        (0, y_pri, "center"),
+                        (0, y_alt, "center"),
+                        (-10, y_pri, "right"),
+                        (10, y_pri, "left"),
+                        (-10, y_alt, "right"),
+                        (10, y_alt, "left"),
+                    ]
+
+                best_ox, best_oy, best_ha = cands[0]
+                best_box = _annot_box_frac(frac_x, frac_y, best_ox, best_oy, best_ha, len(v_str))
+                best_pen = _box_overlap_penalty(best_box, k_idx)
+                for ox, oy, ha in cands[1:]:
+                    if best_pen == 0.0:
                         break
+                    cand_box = _annot_box_frac(frac_x, frac_y, ox, oy, ha, len(v_str))
+                    cand_pen = _box_overlap_penalty(cand_box, k_idx)
+                    if cand_pen < best_pen:
+                        best_ox, best_oy, best_ha = ox, oy, ha
+                        best_box = cand_box
+                        best_pen = cand_pen
+
                 ax.annotate(
                     v_str,
                     (dt_k, val_k),
                     textcoords="offset points",
-                    xytext=(offset_x, offset_y),
-                    ha=ha_align,
+                    xytext=(best_ox, best_oy),
+                    ha=best_ha,
                     fontsize=8,
                     fontweight="bold",
                     color="#263238",
                 )
-                placed_annots.append((dt_k, val_k, offset_y))
+                placed_boxes.append(best_box)
 
             # Overlay medication start, hold, and restart markers within axis date span (label once per med)
             min_d, max_d = min(dates), max(dates)
@@ -561,8 +651,8 @@ def build_faers_volcano_figure(
     fig, (ax_volc, ax_bar) = plt.subplots(
         1,
         2,
-        figsize=(14.0, fig_height),
-        gridspec_kw={"width_ratios": [1.15, 1.10], "wspace": 0.48},
+        figsize=(14.4, fig_height),
+        gridspec_kw={"width_ratios": [1.18, 1.08], "wspace": 0.54},
     )
     try:
         title_drug = f" — {drug_label.title()}" if drug_label else ""
@@ -584,9 +674,10 @@ def build_faers_volcano_figure(
 
         # Expand x and y limits tightly enough to avoid dead whitespace while keeping full PT labels strictly inside frame
         fdr_line = -math.log10(FAERS_BH_FDR_ALPHA)
-        x_right_lim = x_max_v + 0.65 * x_span_v
-        ax_volc.set_xlim(x_min_v - 0.12 * x_span_v, x_right_lim)
-        ax_volc.set_ylim(-0.10 * y_span_v, y_max_v + 0.15 * y_span_v)
+        x_left_lim = x_min_v - 0.18 * x_span_v
+        x_right_lim = x_max_v + 0.72 * x_span_v
+        ax_volc.set_xlim(x_left_lim, x_right_lim)
+        ax_volc.set_ylim(-0.10 * y_span_v, y_max_v + 0.16 * y_span_v)
 
         for r in ordered:
             if r["significant"]:
@@ -635,24 +726,60 @@ def build_faers_volcano_figure(
                     if ys_placed[i] > ys_placed[i + 1] - gap:
                         ys_placed[i] = ys_placed[i + 1] - gap
 
+        placed_volc_boxes: list[tuple[float, float, float, float]] = []
+        volc_half_h = 0.038 * y_span_v
+        x_pad_inner = 0.03 * x_span_v
         for r, ly in zip(labeled_pts, ys_placed):
             px = float(r["log2_ror"])
             py = float(r["neg_log10_q"])
-            pt_lbl = _abbreviate_volcano_pt(r["pt"], max_len=32)
-            # Estimate approximate label width in data x units so rightmost long labels align cleanly inside frame
-            est_w = len(pt_lbl) * 0.025 * x_span_v
-            lx = px + 0.08 * x_span_v
-            ha_lbl = "left"
-            if lx + est_w > x_right_lim - 0.04 * x_span_v:
-                lx = px - 0.08 * x_span_v
-                ha_lbl = "right"
-            else:
+            pt_lbl = _abbreviate_volcano_pt(r["pt"], max_len=28)
+            # Conservative label width in data x units so labels NEVER collide with Panel A spines or sibling labels
+            est_w = (len(pt_lbl) + 2) * 0.031 * x_span_v
+            lx_right = px + 0.08 * x_span_v
+            lx_left = px - 0.08 * x_span_v
+            if lx_right + est_w <= x_right_lim - x_pad_inner:
+                lx = lx_right
+                ha_lbl = "left"
                 # Push horizontally clear of any nearby scatter dot sitting in the label band
                 for ox, oy in all_coords:
                     if abs(ox - px) < 1e-6 and abs(oy - py) < 1e-6:
                         continue
                     if abs(oy - ly) < 0.065 * y_span_v and px < ox <= lx + 0.14 * x_span_v:
-                        lx = max(lx, ox + 0.10 * x_span_v)
+                        cand_lx = max(lx, ox + 0.10 * x_span_v)
+                        if cand_lx + est_w <= x_right_lim - x_pad_inner:
+                            lx = cand_lx
+            elif lx_left - est_w >= x_left_lim + x_pad_inner:
+                lx = lx_left
+                ha_lbl = "right"
+            else:
+                # Clamp cleanly inside frame on whichever side has more room
+                room_right = (x_right_lim - x_pad_inner) - px
+                room_left = px - (x_left_lim + x_pad_inner)
+                if room_right >= room_left:
+                    ha_lbl = "left"
+                    lx = min(lx_right, max(x_left_lim + x_pad_inner, x_right_lim - x_pad_inner - est_w))
+                else:
+                    ha_lbl = "right"
+                    lx = max(lx_left, min(x_right_lim - x_pad_inner, x_left_lim + x_pad_inner + est_w))
+
+            # Pairwise 2D overlap guard across already-placed volcano labels
+            bx0 = lx if ha_lbl == "left" else lx - est_w
+            bx1 = lx + est_w if ha_lbl == "left" else lx
+            by0, by1 = ly - volc_half_h, ly + volc_half_h
+            for px0, px1, py0, py1 in placed_volc_boxes:
+                if min(bx1, px1) > max(bx0, px0) and min(by1, py1) > max(by0, py0):
+                    # Try flipping side inside frame if non-overlapping
+                    if ha_lbl == "left" and (lx_left - est_w >= x_left_lim + x_pad_inner):
+                        lx = lx_left
+                        ha_lbl = "right"
+                        bx0, bx1 = lx - est_w, lx
+                    elif ha_lbl == "right" and (lx_right + est_w <= x_right_lim - x_pad_inner):
+                        lx = lx_right
+                        ha_lbl = "left"
+                        bx0, bx1 = lx, lx + est_w
+                    break
+
+            placed_volc_boxes.append((bx0, bx1, by0, by1))
             displaced = abs(ly - py) > 0.015 * y_span_v or abs(lx - px) > 0.11 * x_span_v
             ax_volc.annotate(
                 pt_lbl,
@@ -661,8 +788,9 @@ def build_faers_volcano_figure(
                 textcoords="data",
                 ha=ha_lbl,
                 va="center",
-                fontsize=6.9,
+                fontsize=6.8,
                 color="#263238" if r["significant"] else "#616161",
+                clip_on=True,
                 arrowprops=(
                     {"arrowstyle": "-", "color": "#78909C", "lw": 0.65, "shrinkA": 2, "shrinkB": 4}
                     if displaced
@@ -746,7 +874,7 @@ def build_faers_volcano_figure(
             color="#455A64",
             wrap=True,
         )
-        fig.subplots_adjust(left=0.06, right=0.98, top=0.81, bottom=0.12, wspace=0.48)
+        fig.subplots_adjust(left=0.06, right=0.985, top=0.81, bottom=0.12, wspace=0.54)
         return _save_figure_atomic(fig, Path(output_path), dpi=dpi)
     except BaseException:
         plt.close(fig)

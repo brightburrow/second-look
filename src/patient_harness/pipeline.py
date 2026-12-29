@@ -8883,7 +8883,6 @@ _IMMUTABLE_CASE_LEDGER_TOP_LEVEL_FIELDS: frozenset[str] = frozenset(
         "workup_completeness_gaps",
         "pan_tumor_biomarker_audit",
         "trial_cards",
-        "ruled_out",
         "attrition_funnel",
         "disagreement_map",
         "provenance_attributions",
@@ -8895,7 +8894,10 @@ _IMMUTABLE_CASE_LEDGER_TOP_LEVEL_FIELDS: frozenset[str] = frozenset(
     }
 )
 _EDITABLE_CASE_LEDGER_TOP_LEVEL_FIELDS: frozenset[str] = frozenset(
-    {"actionable_hypotheses", "triage_decisions"}
+    {"actionable_hypotheses", "triage_decisions", "ruled_out"}
+)
+_RULED_OUT_LOCKED_TOKEN_RE = re.compile(
+    r"\b(?:REJECT_[A-Z0-9_]+|SUSPECTED_[A-Z0-9_]+|SILENT_[A-Z0-9_]+|FALSE_POSITIVE|INACTIVE_TRIAL|TERMINATED)\b"
 )
 _IMMUTABLE_HYPOTHESIS_FIELDS: frozenset[str] = frozenset(
     {
@@ -9261,6 +9263,48 @@ def validate_case_ledger_repair_immutability(
                         f"triage_decisions[{idx}] rationale must remain a string"
                     )
 
+    # Validate ruled_out: length, keys, candidate, non-reason fields, and deterministic REJECT/flag tokens are strictly locked;
+    # ONLY prose text inside ruled_out[idx].reason may be repaired.
+    if "ruled_out" in before or "ruled_out" in after:
+        before_ro = before.get("ruled_out")
+        after_ro = after.get("ruled_out")
+        if not isinstance(before_ro, list) or not isinstance(after_ro, list):
+            violations.append("'ruled_out' must remain a list")
+        elif len(after_ro) != len(before_ro):
+            violations.append(
+                f"'ruled_out' length changed ({len(before_ro)} -> {len(after_ro)}); entries cannot be added or removed"
+            )
+        else:
+            for idx, (b_ro, a_ro) in enumerate(zip(before_ro, after_ro)):
+                if not isinstance(b_ro, Mapping) or not isinstance(a_ro, Mapping):
+                    violations.append(f"ruled_out[{idx}] must remain a mapping")
+                    continue
+                if set(a_ro.keys()) != set(b_ro.keys()):
+                    violations.append(
+                        f"ruled_out[{idx}] keys changed ({sorted(b_ro.keys())} -> {sorted(a_ro.keys())})"
+                    )
+                    continue
+                for k in sorted(b_ro.keys()):
+                    if k == "reason":
+                        continue
+                    if not _strict_json_equal(b_ro[k], a_ro[k]):
+                        violations.append(
+                            f"Immutable ruled_out[{idx}] field '{k}' was modified"
+                        )
+                b_reason = b_ro.get("reason")
+                a_reason = a_ro.get("reason")
+                if "reason" in b_ro:
+                    if not isinstance(a_reason, str) or not a_reason.strip():
+                        violations.append(f"ruled_out[{idx}].reason must remain a non-empty string")
+                    elif isinstance(b_reason, str):
+                        locked_tokens = set(_RULED_OUT_LOCKED_TOKEN_RE.findall(b_reason))
+                        after_tokens = set(_RULED_OUT_LOCKED_TOKEN_RE.findall(a_reason))
+                        dropped = sorted(locked_tokens - after_tokens)
+                        if dropped:
+                            violations.append(
+                                f"ruled_out[{idx}].reason dropped immutable rejection token(s): {dropped}"
+                            )
+
     return violations
 
 
@@ -9330,24 +9374,87 @@ def _attempt_surgical_patch_repair(
     prioritized_reasons = [*non_gap_reasons[:8], *gap_reasons[:5]]
 
     diagnostics: list[PatchDiagnostic] = []
+    ro_truth_index: Any = None
     for reason in prioritized_reasons:
-        fpath, tax_code = _classify_repair_diagnostic(str(reason))
-        diagnostics.append(
-            PatchDiagnostic(
-                field_path=fpath,
-                taxonomy_code=tax_code,
-                severity="MAJOR",
-                reason=str(reason),
-                excerpt=str(reason)[:300],
+        reason_str = str(reason)
+        fpath, tax_code = _classify_repair_diagnostic(reason_str)
+        ro_paths: list[str] = []
+        if ledger.ruled_out and tax_code in {
+            "DATE_WINDOW_ERROR",
+            "NUMERIC_DRIFT",
+            "DIRECTIVE_LEAK",
+            "SECRET_OR_PATH_LEAK",
+        }:
+            if tax_code in {"DATE_WINDOW_ERROR", "NUMERIC_DRIFT"} and ro_truth_index is None:
+                from patient_harness.verifiers.audit_prose_numbers import build_canonical_truth_index
+
+                ro_truth_index = build_canonical_truth_index(ledger)
+            for ro_idx, ro_item in enumerate(ledger.ruled_out):
+                ro_reason = str(ro_item.get("reason") or "") if isinstance(ro_item, Mapping) else ""
+                if not ro_reason:
+                    continue
+                matched_ro = False
+                if tax_code in {"DATE_WINDOW_ERROR", "NUMERIC_DRIFT"}:
+                    from patient_harness.verifiers.audit_prose_numbers import audit_prose_numbers
+
+                    ro_audit = audit_prose_numbers(
+                        ledger,
+                        ro_reason,
+                        channel="A",
+                        truth_index=ro_truth_index,
+                    )
+                    if any(
+                        f.taxonomy_code == tax_code
+                        or f.category == tax_code
+                        or (tax_code == "NUMERIC_DRIFT" and f.category != "DATE_WINDOW_ERROR")
+                        for f in ro_audit.findings
+                    ):
+                        matched_ro = True
+                elif tax_code == "DIRECTIVE_LEAK":
+                    from patient_harness.verifiers.preflight_gate import (
+                        _DIRECTIVE_PATTERNS,
+                        _is_negated_or_safe_directive_context,
+                    )
+
+                    for pat_item in _DIRECTIVE_PATTERNS:
+                        pat = pat_item[1] if isinstance(pat_item, tuple) else pat_item
+                        for m in pat.finditer(ro_reason):
+                            if not _is_negated_or_safe_directive_context(ro_reason, m.start(), m.end()):
+                                matched_ro = True
+                                break
+                        if matched_ro:
+                            break
+                if matched_ro:
+                    ro_paths.append(f"/ruled_out/{ro_idx}/reason")
+
+        if ro_paths:
+            for ro_path in ro_paths[:4]:
+                diagnostics.append(
+                    PatchDiagnostic(
+                        field_path=ro_path,
+                        taxonomy_code=tax_code,
+                        severity="MAJOR",
+                        reason=reason_str,
+                        excerpt=reason_str[:300],
+                    )
+                )
+        else:
+            diagnostics.append(
+                PatchDiagnostic(
+                    field_path=fpath,
+                    taxonomy_code=tax_code,
+                    severity="MAJOR",
+                    reason=reason_str,
+                    excerpt=reason_str[:300],
+                )
             )
-        )
     if not diagnostics:
         return None
 
     initial_json = ledger.model_dump(mode="json")
     checked = {"count": 0}
     fallback_field_path = diagnostics[0].field_path if diagnostics else "/actionable_hypotheses"
-    if fallback_field_path not in {"/actionable_hypotheses", "/triage_decisions"}:
+    if not fallback_field_path.startswith(("/actionable_hypotheses", "/triage_decisions", "/ruled_out")):
         fallback_field_path = "/actionable_hypotheses"
 
     def _validator(payload: dict[str, Any]) -> list[PatchDiagnostic]:
