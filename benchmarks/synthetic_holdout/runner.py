@@ -193,7 +193,39 @@ def build_benchmark_prompt(
     docs_budget = max(4_000, max_prompt_chars - after_f - 512)
     if "documents" in cb:
         packet["documents"] = _budget_clinical_documents(cb.get("documents"), docs_budget)
-    return json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
+    serialized = json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
+    if len(serialized) > max_prompt_chars and isinstance(packet.get("documents"), list):
+        tighter_d = max(1_200, docs_budget - (len(serialized) - max_prompt_chars) - 512)
+        packet["documents"] = _budget_clinical_documents(cb.get("documents"), tighter_d)
+        serialized = json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
+    if len(serialized) > max_prompt_chars and isinstance(forensics_blob, Mapping):
+        cur_f_len = len(json.dumps(packet.get("raw_bam_metrics_neutral"), separators=(",", ":"), ensure_ascii=False))
+        tighter_f = max(4_000, cur_f_len - (len(serialized) - max_prompt_chars) - 512)
+        packet["raw_bam_metrics_neutral"] = _compact_bam_metrics_for_budget(forensics_blob, tighter_f)
+        serialized = json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
+    if len(serialized) > max_prompt_chars and isinstance(packet.get("analysis_tables"), Mapping):
+        excess = len(serialized) - max_prompt_chars + 256
+        trimmed_tables: dict[str, Any] = {}
+        remaining_cut = excess
+        for tk, tv in packet["analysis_tables"].items():
+            t_ser = json.dumps(tv, separators=(",", ":"), ensure_ascii=False)
+            if remaining_cut > 0 and len(t_ser) > 512:
+                keep_len = max(256, len(t_ser) - remaining_cut)
+                trimmed_tables[tk] = t_ser[:keep_len] + "...[truncated]"
+                remaining_cut -= max(0, len(t_ser) - keep_len)
+            else:
+                trimmed_tables[tk] = tv
+        packet["analysis_tables"] = trimmed_tables
+        serialized = json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
+    if len(serialized) > max_prompt_chars and isinstance(packet.get("lab_results_summary"), list):
+        packet["lab_results_summary"] = [
+            f"{r.get('name', '')}(n={r.get('n', 0)})|{r.get('range', '')}"
+            if isinstance(r, Mapping)
+            else str(r)[:110]
+            for r in packet["lab_results_summary"]
+        ]
+        serialized = json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
+    return serialized
 
 
 def _instantiate_adapter(
@@ -288,10 +320,19 @@ def run_holdout_arm(
         not is_offline and os.environ.get("NO_NETWORK", "").strip() != "1"
     )
 
+    pre_pulled_live_cache: Optional[Path] = None
+    pre_pull_submission_dump: Optional[dict[str, Any]] = None
     if adapter == "offline_replay":
         if offline_replay_path is None:
             raise ValueError("offline_replay_path is required for adapter='offline_replay'")
         replay_raw = json.loads(Path(offline_replay_path).read_text(encoding="utf-8"))
+        if isinstance(replay_raw, Mapping) and replay_raw.get("harness_mode") in {
+            "bare_model",
+            "tool_assisted",
+            "harness_bundle",
+            "harness_full",
+        }:
+            harness_mode = replay_raw["harness_mode"]  # type: ignore[assignment]
         submission = _parse_submission_payload(
             replay_raw,
             model_family=resolved_family,
@@ -390,6 +431,60 @@ def run_holdout_arm(
                 )
             try:
                 resp = active_adapter.invoke(req)
+            except QuotaPauseError as exc:
+                atomic_write_json(
+                    run_dir / "quota_pause.json",
+                    redact_obj(
+                        {
+                            "run_id": resolved_run_id,
+                            "case_slug": case_slug,
+                            "arm_name": arm_name,
+                            "adapter": adapter,
+                            "model_slug": model_slug,
+                            "policy": "no_downgrade_pause",
+                            "reason": str(exc),
+                            "reset_time": exc.reset_time,
+                        }
+                    ),
+                )
+                atomic_write_json(
+                    run_dir / "run_status.json",
+                    redact_obj(
+                        {
+                            "run_id": resolved_run_id,
+                            "case_slug": case_slug,
+                            "arm_name": arm_name,
+                            "adapter": adapter,
+                            "model_slug": model_slug,
+                            "model_family": resolved_family,
+                            "harness_mode": harness_mode,
+                            "replicate_index": replicate_index,
+                            "status": "quota_paused",
+                            "error_type": "QuotaPauseError",
+                            "error_message": str(exc)[:1000],
+                            "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                        }
+                    ),
+                )
+                mistake_ledger.record(
+                    MistakeEvent(
+                        case_id=resolved_run_id,
+                        stage="BENCHMARK_RUNNER",
+                        model_family=resolved_family,
+                        model_slug=model_slug,
+                        adapter=_resolve_adapter_code(adapter),
+                        turn=1,
+                        detector="CLI_ADAPTER",
+                        taxonomy_code="CLI_OR_QUOTA_ERROR",
+                        severity="MAJOR",
+                        rescued_by_harness=False,
+                        verifier_reason=f"QuotaPauseError (no_downgrade_pause): {exc}",
+                        bad_output_excerpt=str(exc)[:1000],
+                        tokens_wasted=0,
+                        exportable_as_vf_fixture=False,
+                    )
+                )
+                raise
             except Exception as exc:
                 atomic_write_json(
                     run_dir / "run_status.json",
@@ -403,18 +498,36 @@ def run_holdout_arm(
                             "model_family": resolved_family,
                             "harness_mode": harness_mode,
                             "replicate_index": replicate_index,
-                            "status": "quota_paused" if isinstance(exc, QuotaPauseError) else "failed",
+                            "status": "failed",
                             "error_type": type(exc).__name__,
                             "error_message": str(exc)[:1000],
                             "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
                         }
                     ),
                 )
+                mistake_ledger.record(
+                    MistakeEvent(
+                        case_id=resolved_run_id,
+                        stage="BENCHMARK_RUNNER",
+                        model_family=resolved_family,
+                        model_slug=model_slug,
+                        adapter=_resolve_adapter_code(adapter),
+                        turn=1,
+                        detector="CLI_ADAPTER",
+                        taxonomy_code="CLI_OR_QUOTA_ERROR",
+                        severity="MAJOR",
+                        rescued_by_harness=False,
+                        verifier_reason=f"{type(exc).__name__}: {exc}",
+                        bad_output_excerpt=str(exc)[:1000],
+                        tokens_wasted=0,
+                        exportable_as_vf_fixture=False,
+                    )
+                )
                 raise
             elapsed = round(max(0.0, time.monotonic() - t_start), 3)
             parsed = (
                 resp.structured_output
-                if isinstance(resp.structured_output, Mapping)
+                if isinstance(resp.structured_output, Mapping) and bool(resp.structured_output)
                 else extract_json_from_text(resp.text)
             )
             submission = _parse_submission_payload(
@@ -449,28 +562,88 @@ def run_holdout_arm(
                     )
                     atomic_write_json(run_dir / "live_bio_pull_report.json", redact_obj(pre_pull))
                     audit_bio_cache = live_cache_path
+                    pre_pulled_live_cache = live_cache_path
+                    pre_pull_submission_dump = submission.model_dump(mode="json")
 
-                submission, _audit_report = execute_verification_audit_turn(
-                    draft_submission=submission,
-                    adapter_instance=active_adapter,
-                    model_slug=model_slug,
-                    system_prompt=req.system_prompt or "",
-                    profile=req.profile,
-                    scoped_ro_files=staged_entries if tool_assisted else (),
-                    timeout_s=timeout_s,
-                    allow_python_exec=allow_python_exec,
-                    interactive_human_initiated=(adapter != "kimi_platform"),
-                    effort=effort,
-                    dataset_dir=ds_dir,
-                    run_dir=run_dir,
-                    bio_cache_dir=audit_bio_cache,
-                    live_fetcher=live_fetcher,
-                    live_network_allowed=live_network_allowed,
-                    require_quotes_per_proposal=require_quotes_per_proposal,
-                    parse_submission_fn=_parse_submission_payload,
-                    arm_name=arm_name,
-                    harness_mode=harness_mode,
-                )
+                try:
+                    submission, _audit_report = execute_verification_audit_turn(
+                        draft_submission=submission,
+                        adapter_instance=active_adapter,
+                        model_slug=model_slug,
+                        system_prompt=req.system_prompt or "",
+                        profile=req.profile,
+                        scoped_ro_files=staged_entries if tool_assisted else (),
+                        timeout_s=timeout_s,
+                        allow_python_exec=allow_python_exec,
+                        interactive_human_initiated=(adapter != "kimi_platform"),
+                        effort=effort,
+                        dataset_dir=ds_dir,
+                        run_dir=run_dir,
+                        bio_cache_dir=audit_bio_cache,
+                        live_fetcher=live_fetcher,
+                        live_network_allowed=live_network_allowed,
+                        require_quotes_per_proposal=require_quotes_per_proposal,
+                        parse_submission_fn=_parse_submission_payload,
+                        arm_name=arm_name,
+                        harness_mode=harness_mode,
+                    )
+                except QuotaPauseError as exc:
+                    atomic_write_json(
+                        run_dir / "quota_pause.json",
+                        redact_obj(
+                            {
+                                "run_id": resolved_run_id,
+                                "case_slug": case_slug,
+                                "arm_name": arm_name,
+                                "adapter": adapter,
+                                "model_slug": model_slug,
+                                "policy": "no_downgrade_pause",
+                                "reason": str(exc),
+                                "reset_time": exc.reset_time,
+                            }
+                        ),
+                    )
+                    atomic_write_json(
+                        run_dir / "run_status.json",
+                        redact_obj(
+                            {
+                                "run_id": resolved_run_id,
+                                "case_slug": case_slug,
+                                "arm_name": arm_name,
+                                "adapter": adapter,
+                                "model_slug": model_slug,
+                                "model_family": resolved_family,
+                                "harness_mode": harness_mode,
+                                "replicate_index": replicate_index,
+                                "status": "quota_paused",
+                                "error_type": "QuotaPauseError",
+                                "error_message": str(exc)[:1000],
+                                "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                            }
+                        ),
+                    )
+                    raise
+                except Exception as exc:
+                    atomic_write_json(
+                        run_dir / "run_status.json",
+                        redact_obj(
+                            {
+                                "run_id": resolved_run_id,
+                                "case_slug": case_slug,
+                                "arm_name": arm_name,
+                                "adapter": adapter,
+                                "model_slug": model_slug,
+                                "model_family": resolved_family,
+                                "harness_mode": harness_mode,
+                                "replicate_index": replicate_index,
+                                "status": "failed",
+                                "error_type": type(exc).__name__,
+                                "error_message": str(exc)[:1000],
+                                "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                            }
+                        ),
+                    )
+                    raise
         finally:
             if isolated_ro_ctx is not None:
                 isolated_ro_ctx.cleanup()
@@ -486,49 +659,113 @@ def run_holdout_arm(
     resolved_live_cache_dir: Optional[str] = None
     if live_bio_pull and live_network_allowed:
         live_cache_path = run_dir / "live_bio_cache"
-        pull_report = pull_live_bio_evidence_for_submission(
-            submission,
-            live_cache_path,
-            fetcher=live_fetcher,
-            frozen_bio_cache_dir=None,
-            dataset_dir=ds_dir,
+        unchanged_after_audit = (
+            pre_pulled_live_cache == live_cache_path
+            and pre_pull_submission_dump is not None
+            and submission.model_dump(mode="json") == pre_pull_submission_dump
         )
-        atomic_write_json(run_dir / "live_bio_pull_report.json", redact_obj(pull_report))
+        if not unchanged_after_audit:
+            pull_report = pull_live_bio_evidence_for_submission(
+                submission,
+                live_cache_path,
+                fetcher=live_fetcher,
+                frozen_bio_cache_dir=None,
+                dataset_dir=ds_dir,
+            )
+            atomic_write_json(run_dir / "live_bio_pull_report.json", redact_obj(pull_report))
         grading_bio_cache_dir = live_cache_path
         resolved_live_cache_dir = str(live_cache_path)
 
-    scorecard = grade_submission(
-        submission,
-        gold_rubric_path=rubric_path,
-        bio_cache_dir=grading_bio_cache_dir,
-        mistake_ledger=mistake_ledger,
-        dataset_dir=ds_dir,
-        run_id=resolved_run_id,
-        case_id=resolved_run_id,
-        adapter=_resolve_adapter_code(adapter),
-        require_quotes_per_proposal=require_quotes_per_proposal,
-        replicate_index=replicate_index,
-        run_status=run_status_val,
-    )
-
     judge_result: Optional[SemanticJudgeResult] = None
-    if judge_router is not None or requested_judge_family is not None:
-        active_router = judge_router or ModelRouter(repo_root=REPO_ROOT)
-        judge_result = run_semantic_judge(
+    try:
+        scorecard = grade_submission(
             submission,
-            scorecard,
-            active_router,
-            requested_judge_family=requested_judge_family,
             gold_rubric_path=rubric_path,
-            timeout_s=timeout_s,
-            benchmark_name=case_slug.replace("_", "-"),
-            rubric_loader=load_gold_rubric,
+            bio_cache_dir=grading_bio_cache_dir,
+            mistake_ledger=mistake_ledger,
+            dataset_dir=ds_dir,
+            run_id=resolved_run_id,
+            case_id=resolved_run_id,
+            adapter=_resolve_adapter_code(adapter),
+            require_quotes_per_proposal=require_quotes_per_proposal,
+            replicate_index=replicate_index,
+            run_status=run_status_val,
         )
-        scorecard = judge_result.reconciled_scorecard
+
+        if judge_router is not None or requested_judge_family is not None:
+            active_router = judge_router or ModelRouter(repo_root=REPO_ROOT)
+            judge_result = run_semantic_judge(
+                submission,
+                scorecard,
+                active_router,
+                requested_judge_family=requested_judge_family,
+                gold_rubric_path=rubric_path,
+                timeout_s=timeout_s,
+                benchmark_name=case_slug.replace("_", "-"),
+                rubric_loader=load_gold_rubric,
+            )
+            scorecard = judge_result.reconciled_scorecard
+            atomic_write_json(
+                run_dir / "semantic_judge.json",
+                redact_obj(judge_result.model_dump(mode="json")),
+            )
+    except QuotaPauseError as exc:
         atomic_write_json(
-            run_dir / "semantic_judge.json",
-            redact_obj(judge_result.model_dump(mode="json")),
+            run_dir / "quota_pause.json",
+            redact_obj(
+                {
+                    "run_id": resolved_run_id,
+                    "case_slug": case_slug,
+                    "arm_name": arm_name,
+                    "adapter": adapter,
+                    "model_slug": model_slug,
+                    "policy": "no_downgrade_pause",
+                    "reason": str(exc),
+                    "reset_time": exc.reset_time,
+                }
+            ),
         )
+        atomic_write_json(
+            run_dir / "run_status.json",
+            redact_obj(
+                {
+                    "run_id": resolved_run_id,
+                    "case_slug": case_slug,
+                    "arm_name": arm_name,
+                    "adapter": adapter,
+                    "model_slug": submission.model_slug,
+                    "model_family": submission.model_family,
+                    "harness_mode": harness_mode,
+                    "replicate_index": replicate_index,
+                    "status": "quota_paused",
+                    "error_type": "QuotaPauseError",
+                    "error_message": str(exc)[:1000],
+                    "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                }
+            ),
+        )
+        raise
+    except Exception as exc:
+        atomic_write_json(
+            run_dir / "run_status.json",
+            redact_obj(
+                {
+                    "run_id": resolved_run_id,
+                    "case_slug": case_slug,
+                    "arm_name": arm_name,
+                    "adapter": adapter,
+                    "model_slug": submission.model_slug,
+                    "model_family": submission.model_family,
+                    "harness_mode": harness_mode,
+                    "replicate_index": replicate_index,
+                    "status": "failed",
+                    "error_type": type(exc).__name__,
+                    "error_message": str(exc)[:1000],
+                    "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                }
+            ),
+        )
+        raise
 
     atomic_write_json(
         run_dir / "run_status.json",
@@ -571,21 +808,45 @@ def run_holdout_arm(
     )
 
 
+def _derive_holdout_trap_headers(rubric_path: Path) -> Optional[list[str]]:
+    if not rubric_path.is_file():
+        return None
+    try:
+        rubric = load_gold_rubric(rubric_path)
+    except (OSError, ValueError):
+        return None
+    traps = rubric.get("traps") or []
+    if not isinstance(traps, list) or len(traps) != 8:
+        return None
+    headers: list[str] = []
+    for t in traps:
+        if not isinstance(t, Mapping):
+            return None
+        tid = str(t.get("id") or "").strip().removeprefix("TRAP_")
+        raw_title = str(t.get("title") or t.get("name") or tid).strip()
+        short_title = raw_title if len(raw_title) <= 22 else (raw_title[:19].rstrip() + "...")
+        headers.append(f"{tid} ({short_title})" if tid else short_title)
+    return headers
+
+
 def write_holdout_leaderboard_reports(
     case_slug: str,
     results_dir: Optional[str | Path] = None,
     *,
     out_md: Optional[str | Path] = None,
     out_json: Optional[str | Path] = None,
+    gold_rubric_path: Optional[str | Path] = None,
 ) -> tuple[dict[str, Any], str]:
     """Render Markdown/JSON leaderboard for a synthetic holdout case via shared `report.py`."""
     c_dir = case_dir_for(case_slug)
     res_dir = Path(results_dir) if results_dir is not None else (c_dir / "results")
+    rubric_path = Path(gold_rubric_path) if gold_rubric_path is not None else (c_dir / "gold_rubric.json")
     return write_leaderboard_reports(
         res_dir,
         out_md=out_md,
         out_json=out_json,
         benchmark_name=case_slug.replace("_", "-"),
+        trap_headers=_derive_holdout_trap_headers(rubric_path),
     )
 
 

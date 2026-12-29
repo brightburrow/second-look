@@ -178,14 +178,22 @@ def _build_judge_prompt(
                 {
                     "title": p.title,
                     "category": p.category,
-                    "rationale": p.rationale[:1200],
-                    "evidence_ids": p.evidence_ids[:15],
+                    "rationale": p.rationale[:4000],
+                    "evidence_ids": p.evidence_ids[:40],
+                    "quotes": [
+                        {"source_id": q.source_id, "quote": q.quote[:800]}
+                        for q in p.quotes[:20]
+                    ],
                 }
-                for p in submission.proposals[:10]
+                for p in submission.proposals
             ],
             "comments": [
-                {"target_proposal_id": c.target_proposal_id, "stance": c.stance, "text": c.text[:500]}
-                for c in submission.comments[:6]
+                {"target_proposal_id": c.target_proposal_id, "stance": c.stance, "text": c.text[:1500]}
+                for c in submission.comments
+            ],
+            "treatment_votes": [
+                {"treatment_name": v.treatment_name, "vote": v.vote, "comment": v.comment[:800]}
+                for v in submission.treatment_votes
             ],
         },
     }
@@ -201,7 +209,7 @@ def _coerce_judge_bool(value: Any, default: bool) -> bool:
         low = value.strip().lower()
         if low in {"true", "yes", "1", "y"}:
             return True
-        if low in {"false", "no", "0", "n", ""}:
+        if low in {"false", "no", "0", "n"}:
             return False
     return default
 
@@ -308,7 +316,12 @@ def _apply_judge_overrides(
                 tr.status = "triggered"
             else:
                 tr.deduction = 0.0
-                tr.status = "actively_debunked"
+                req_status = str(item.get("status") or "").strip().lower()
+                tr.status = (
+                    "actively_debunked"
+                    if req_status == "actively_debunked"
+                    else "passive_not_triggered"
+                )
             delta = round(old_ded - tr.deduction, 2)
             adjustments.append(
                 SemanticJudgeAdjustment(
@@ -395,7 +408,7 @@ def run_semantic_judge(
     elapsed = round(max(0.0, time.monotonic() - t0), 3)
 
     parsed: Any = resp.structured_output
-    if not isinstance(parsed, Mapping):
+    if not isinstance(parsed, Mapping) or not parsed:
         parsed = extract_json_from_text(resp.text)
     if not isinstance(parsed, Mapping):
         parsed = {}

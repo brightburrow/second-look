@@ -27,6 +27,14 @@ def _missing(node: ast.FunctionDef | ast.AsyncFunctionDef, *, is_method: bool) -
     return problems
 
 
+def _is_staticmethod(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    return any(
+        (isinstance(dec, ast.Name) and dec.id == "staticmethod")
+        or (isinstance(dec, ast.Attribute) and dec.attr == "staticmethod")
+        for dec in node.decorator_list
+    )
+
+
 def check_file(path: Path) -> list[str]:
     """Return ``path:line: name: missing ...`` messages for one Python file."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -35,7 +43,7 @@ def check_file(path: Path) -> list[str]:
     def visit(node: ast.AST, *, in_class: bool) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                problems = _missing(child, is_method=in_class)
+                problems = _missing(child, is_method=in_class and not _is_staticmethod(child))
                 if problems:
                     out.append(f"{path}:{child.lineno}: {child.name}: missing {', '.join(problems)}")
                 visit(child, in_class=False)
@@ -54,10 +62,16 @@ def main(argv: list[str] | None = None) -> int:
     failures: list[str] = []
     n_files = 0
     for root in roots:
+        if not root.exists():
+            print(f"error: path not found: {root}", file=sys.stderr)
+            return 1
         files = [root] if root.is_file() else sorted(root.rglob("*.py"))
         for file in files:
             n_files += 1
             failures.extend(check_file(file))
+    if n_files == 0:
+        print("error: no Python files found in given path(s)", file=sys.stderr)
+        return 1
     if failures:
         print("\n".join(failures), file=sys.stderr)
         print(f"{len(failures)} missing annotation(s) in {n_files} file(s)", file=sys.stderr)

@@ -8,9 +8,14 @@ from pathlib import Path
 import re
 from typing import Any, Mapping, Optional
 
+import httpx
+
 from patient_harness.bio_apis.clinical_trials import (
     ClinicalTrialsClient,
+    _NEGATED_PROGRESSION_RE,
+    _analyze_trial_locations,
     build_trial_eligibility_card,
+    classify_ctgov_status,
     parse_eligibility_criteria,
 )
 from patient_harness.bio_apis.literature_and_fda import (
@@ -20,11 +25,24 @@ from patient_harness.bio_apis.literature_and_fda import (
     PubMedEuropePmcClient,
     UniProtClient,
     parse_europe_pmc_results,
+    parse_fda_label_ddi,
     strip_xml_tags,
 )
 from patient_harness.bio_apis.openalex_and_alphagenome import (
     AlphaGenomeClient,
     OpenAlexClient,
+)
+from patient_harness.bio_apis.precision_oncology import (
+    CBioPortalClient,
+    CivicClient,
+    ClinPgxClient,
+    CpicClient,
+    DailyMedClient,
+    EnsemblRestClient,
+    NciTrialsClient,
+    OncoKbClient,
+    PRECISION_ONCOLOGY_SOURCES,
+    summarize_precision_oncology_payload,
 )
 from patient_harness.bio_apis.rate_limiter import (
     BioApiClient,
@@ -34,6 +52,7 @@ from patient_harness.bio_apis.rate_limiter import (
 from patient_harness.core.credentials import CredentialStore
 from patient_harness.core.io_utils import atomic_write_json
 from patient_harness.core.log_redactor import redact_obj, register_loaded_credentials
+from patient_harness.grounding.ontology_tables import resolve_hgnc_symbol
 
 CTGOV_V2_SEARCH_URL = "https://clinicaltrials.gov/api/v2/studies"
 OPENFDA_FAERS_EVENT_URL = "https://api.fda.gov/drug/event.json"
@@ -50,12 +69,22 @@ LIVE_BIO_SOURCES: tuple[str, ...] = (
     "uniprot",
     "gtex",
     "europepmc",
+    "civic",
+    "cpic",
+    "clinpgx",
+    "ensembl_vep",
+    "cbioportal",
+    "dailymed",
+    "nci_trials",
+    "oncokb",
 )
 
 ALL_LIVE_BIO_SOURCES: tuple[str, ...] = LIVE_BIO_SOURCES
 
 _PMID_LIST_RE = re.compile(r"^(?:PMID:\s*)?\d{5,10}(?:\s*[,;\s]\s*(?:PMID:\s*)?\d{5,10})*$", re.IGNORECASE)
 _NCT_ID_RE = re.compile(r"^NCT\d{8}$", re.IGNORECASE)
+_NCI_ID_RE = re.compile(r"^NCI-\d{4}-\d{4,6}$", re.IGNORECASE)
+_UUID_SETID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _CLINVAR_VID_RE = re.compile(r"^(?:ClinVar:|VCV0*)?(\d{1,12})$", re.IGNORECASE)
 _PMCID_RE = re.compile(r"^PMC\d+$", re.IGNORECASE)
 _RSID_RE = re.compile(r"^rs\d+$", re.IGNORECASE)
@@ -67,6 +96,9 @@ _UNIPROT_ACC_RE = re.compile(
     r"^(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})(?:-\d+)?$",
     re.IGNORECASE,
 )
+_ONCOKB_CNA_TYPES: frozenset[str] = frozenset({"AMPLIFICATION", "DELETION", "GAIN", "LOSS"})
+_ONCOKB_SV_TYPES: frozenset[str] = frozenset({"FUSION", "DELETION", "DUPLICATION", "INVERSION", "TRANSLOCATION"})
+_GENE_SYMBOL_CAND_RE = re.compile(r"^[A-Z][A-Z0-9-]{1,12}$")
 
 DEFAULT_COMPACT_MAX_BYTES: int = 4096
 
@@ -138,6 +170,9 @@ def summarize_ctgov_study(
         overall_status = card.overall_status
         interventions = list(card.interventions)
         us_sites = int(card.us_sites_count)
+        us_recruiting_sites = int(card.us_recruiting_sites_count)
+        total_recruiting_sites = int(card.total_recruiting_sites_count)
+        global_recruiting_zero_us = bool(card.global_recruiting_zero_us_sites)
         countries = list(card.countries)
         inclusions = [str(x) for x in (card.inclusion_gates.get("all_inclusion_bullets") or [])]
         exclusions = list(card.all_exclusion_bullets)
@@ -158,15 +193,12 @@ def summarize_ctgov_study(
         ]
         loc_mod = (protocol or {}).get("contactsLocationsModule") or {}
         locs = loc_mod.get("locations") or []
-        countries_set: set[str] = set()
-        us_sites = 0
-        for loc in locs:
-            if isinstance(loc, Mapping) and loc.get("country"):
-                c = str(loc["country"]).strip()
-                countries_set.add(c)
-                if c.lower() in {"united states", "united states of america", "usa", "us"}:
-                    us_sites += 1
-        countries = sorted(countries_set)
+        loc_audit = _analyze_trial_locations(locs, overall_status)
+        us_sites = int(loc_audit["us_sites_count"])
+        us_recruiting_sites = int(loc_audit["us_recruiting_sites_count"])
+        total_recruiting_sites = int(loc_audit["total_recruiting_sites_count"])
+        global_recruiting_zero_us = bool(loc_audit["global_recruiting_zero_us_sites"])
+        countries = list(loc_audit["countries"])
         criteria_text = str(elig_mod.get("eligibilityCriteria") or study.get("eligibility_criteria") or "")
         inclusions, exclusions = parse_eligibility_criteria(criteria_text)
         requires_prior_rt = any(
@@ -175,7 +207,9 @@ def summarize_ctgov_study(
             for b in inclusions
         )
         requires_prior_tmz = False
-        requires_prog = any(_REQ_ENHANCING_PD_RE.search(b) for b in inclusions) or bool(_REQ_ENHANCING_PD_RE.search(title))
+        requires_prog = any(
+            _REQ_ENHANCING_PD_RE.search(_NEGATED_PROGRESSION_RE.sub("", b)) for b in inclusions
+        ) or bool(_REQ_ENHANCING_PD_RE.search(_NEGATED_PROGRESSION_RE.sub("", title)))
 
     phases_raw = design_mod.get("phases") if isinstance(design_mod, Mapping) else None
     if isinstance(phases_raw, list) and phases_raw:
@@ -192,7 +226,7 @@ def summarize_ctgov_study(
         for b in inclusions
     )
     requires_enhancing_pd = requires_prog or any(
-        bool(_REQ_ENHANCING_PD_RE.search(b)) for b in inclusions
+        bool(_REQ_ENHANCING_PD_RE.search(_NEGATED_PROGRESSION_RE.sub("", b))) for b in inclusions
     )
     excludes_prior_investigational_or_vaccine = any(
         bool(_EXCL_PRIOR_INVEST_OR_VAX_RE.search(b)) for b in exclusions
@@ -211,17 +245,8 @@ def summarize_ctgov_study(
     arm_blob = " ".join([*arm_texts, title, brief_raw[:400]])
     concurrent_alkylator = bool(_CONCURRENT_ALKYLATOR_RE.search(arm_blob))
 
-    # Universal oncology disease-setting & status flags parsed strictly from CT.gov v2 fields
-    is_actively_recruiting = overall_status in {
-        "RECRUITING",
-        "ENROLLING_BY_INVITATION",
-        "NOT_YET_RECRUITING",
-    }
-    status_alert: Optional[str] = (
-        f"CLOSED_OR_INACTIVE ({overall_status})"
-        if overall_status in {"TERMINATED", "WITHDRAWN", "SUSPENDED", "COMPLETED", "NO_LONGER_AVAILABLE"}
-        else None
-    )
+    # Universal oncology disease-setting & status flags aligned with `clinical_trials.classify_ctgov_status`
+    is_actively_recruiting, status_alert = classify_ctgov_status(overall_status)
     inc_blob = " ".join(inclusions)
     exc_blob = " ".join(exclusions)
     setting_blob = " ".join([title, brief_raw[:500], " ".join(arm_labels), inc_blob[:2000]])
@@ -271,6 +296,9 @@ def summarize_ctgov_study(
         "excludes_prior_investigational_or_vaccine": bool(excludes_prior_investigational_or_vaccine),
         "concurrent_alkylator": bool(concurrent_alkylator),
         "us_sites": us_sites,
+        "us_recruiting_sites_count": us_recruiting_sites,
+        "total_recruiting_sites_count": total_recruiting_sites,
+        "global_recruiting_zero_us_sites": global_recruiting_zero_us,
         "countries": countries[:20],
         "brief_summary": _truncate_str(brief_raw, min(400, max(0, int(brief_summary_max_chars)))),
     }
@@ -300,23 +328,60 @@ def summarize_openfda_label(
     *,
     max_bytes: int = DEFAULT_COMPACT_MAX_BYTES,
 ) -> dict[str, Any]:
-    """Compact an openFDA drug label payload strictly to Sections 2/5/7/12 + `ddi_separation` (<= max_bytes)."""
-    sec2 = _join_label_section(payload.get("dosage_and_administration") or payload.get("section_2_dosage"))
-    sec5 = _join_label_section(
-        payload.get("warnings_and_precautions")
-        or payload.get("warnings_and_cautions")
-        or payload.get("section_5_warnings")
-    )
-    sec7 = _join_label_section(payload.get("drug_interactions") or payload.get("section_7_drug_interactions"))
-    sec12 = _join_label_section(
-        payload.get("clinical_pharmacology") or payload.get("section_12_clinical_pharmacology")
-    )
+    """Compact an openFDA drug label payload cleanly to Boxed Warning + Sections 1/2/4/5/7/8/12 + `ddi_separation` (<= max_bytes).
 
-    ddi_raw = payload.get("ddi_separation") if isinstance(payload.get("ddi_separation"), Mapping) else {}
+    Truncation priority preserves safety-critical sections first:
+    `boxed_warning`, `section_4_contraindications`, `ddi_separation`, `section_1_indications`,
+    `section_2_dosage`, `section_5_warnings`, then `section_7_drug_interactions`,
+    `section_8_specific_populations`, and `section_12_clinical_pharmacology`.
+    """
+    raw_first: Mapping[str, Any] = {}
+    raw_results = payload.get("results")
+    if isinstance(raw_results, list) and raw_results and isinstance(raw_results[0], Mapping):
+        raw_first = raw_results[0]
+
+    def _pick_section(*keys: str) -> str:
+        for k in keys:
+            val = payload.get(k)
+            joined = _join_label_section(val)
+            if joined:
+                return joined
+        for k in keys:
+            val = raw_first.get(k)
+            joined = _join_label_section(val)
+            if joined:
+                return joined
+        return ""
+
+    boxed = _pick_section("boxed_warning")
+    sec1 = _pick_section("indications_and_usage", "section_1_indications")
+    sec2 = _pick_section("dosage_and_administration", "section_2_dosage")
+    sec4 = _pick_section("contraindications", "section_4_contraindications")
+    sec5 = _pick_section("warnings_and_precautions", "warnings_and_cautions", "section_5_warnings")
+    sec7 = _pick_section("drug_interactions", "section_7_drug_interactions")
+    sec8 = _pick_section("use_in_specific_populations", "section_8_specific_populations")
+    sec12 = _pick_section("clinical_pharmacology", "section_12_clinical_pharmacology")
+
+    ddi_raw: Mapping[str, Any]
+    if isinstance(payload.get("ddi_separation"), Mapping):
+        ddi_raw = payload["ddi_separation"]
+    elif any((sec7, sec12, sec2, raw_first)):
+        ddi_raw = parse_fda_label_ddi(
+            payload,
+            drug_name=str(payload.get("drug_name") or payload.get("query") or "") or None,
+        ).model_dump(mode="json")
+    else:
+        ddi_raw = {}
+
     ddi_compact: dict[str, Any] = {
         "drug_name": ddi_raw.get("drug_name") or payload.get("drug_name") or payload.get("query") or "",
         "tested_negative_substrates": list(ddi_raw.get("tested_negative_substrates") or []),
         "in_vitro_enzymes_flagged": list(ddi_raw.get("in_vitro_enzymes_flagged") or []),
+        "has_gastric_ph_interaction": bool(ddi_raw.get("has_gastric_ph_interaction", False)),
+        "gastric_ph_acid_reducing_interactions": [
+            _truncate_str(str(s), 220)
+            for s in (ddi_raw.get("gastric_ph_acid_reducing_interactions") or [])[:4]
+        ],
         "clinical_pk_and_tested_negative_ddis": [
             _truncate_str(str(s), 220)
             for s in (ddi_raw.get("clinical_pk_and_tested_negative_ddis") or [])[:4]
@@ -338,21 +403,46 @@ def summarize_openfda_label(
     if payload.get("cached_full_path"):
         base["cached_full_path"] = payload["cached_full_path"]
 
-    # Iteratively size Sections 2, 5, 7, 12 cleanly inside max_bytes
-    for char_cap in (650, 500, 380, 280, 180, 110, 60):
-        candidate = dict(base)
-        candidate["section_2_dosage"] = _truncate_str(sec2, char_cap)
-        candidate["section_5_warnings"] = _truncate_str(sec5, char_cap)
-        candidate["section_7_drug_interactions"] = _truncate_str(sec7, char_cap)
-        candidate["section_12_clinical_pharmacology"] = _truncate_str(sec12, char_cap)
+    def _with_sections(
+        target: dict[str, Any],
+        caps: tuple[int, int, int, int, int, int, int, int],
+    ) -> dict[str, Any]:
+        c_box, c_s4, c_s1, c_s2, c_s5, c_s7, c_s8, c_s12 = caps
+        cand = dict(target)
+        cand["boxed_warning"] = _truncate_str(boxed, c_box)
+        cand["section_1_indications"] = _truncate_str(sec1, c_s1)
+        cand["section_2_dosage"] = _truncate_str(sec2, c_s2)
+        cand["section_4_contraindications"] = _truncate_str(sec4, c_s4)
+        cand["section_5_warnings"] = _truncate_str(sec5, c_s5)
+        cand["section_7_drug_interactions"] = _truncate_str(sec7, c_s7)
+        cand["section_8_specific_populations"] = _truncate_str(sec8, c_s8)
+        cand["section_12_clinical_pharmacology"] = _truncate_str(sec12, c_s12)
+        return cand
+
+    # Priority-weighted sizing tiers: (boxed, sec4_contra, sec1_ind, sec2_dose, sec5_warn, sec7_ddi, sec8_pop, sec12_pk)
+    priority_tiers: tuple[tuple[int, int, int, int, int, int, int, int], ...] = (
+        (600, 480, 460, 420, 420, 360, 320, 320),
+        (520, 400, 360, 320, 320, 260, 220, 220),
+        (440, 340, 300, 250, 250, 200, 170, 160),
+        (360, 280, 240, 190, 190, 150, 120, 110),
+        (280, 220, 180, 140, 140, 100, 80, 70),
+        (200, 160, 130, 95, 95, 65, 50, 40),
+        (140, 110, 85, 60, 60, 40, 25, 20),
+    )
+    for caps in priority_tiers:
+        candidate = _with_sections(base, caps)
         if _utf8_json_len(candidate) <= max_bytes:
             return candidate
 
-    # Last-resort DDI list shrink if max_bytes is very tight
+    # Tight budget tier: shrink DDI prose arrays while keeping boxed/contraindications/ddi_separation flags
     base["ddi_separation"] = {
         "drug_name": ddi_compact["drug_name"],
         "tested_negative_substrates": ddi_compact["tested_negative_substrates"][:8],
         "in_vitro_enzymes_flagged": ddi_compact["in_vitro_enzymes_flagged"][:8],
+        "has_gastric_ph_interaction": ddi_compact["has_gastric_ph_interaction"],
+        "gastric_ph_acid_reducing_interactions": [
+            _truncate_str(s, 120) for s in ddi_compact["gastric_ph_acid_reducing_interactions"][:2]
+        ],
         "clinical_pk_and_tested_negative_ddis": [
             _truncate_str(s, 120) for s in ddi_compact["clinical_pk_and_tested_negative_ddis"][:2]
         ],
@@ -360,25 +450,25 @@ def summarize_openfda_label(
             _truncate_str(s, 120) for s in ddi_compact["in_vitro_enzyme_induction"][:2]
         ],
     }
-    for char_cap in (120, 60, 24, 0):
-        candidate = dict(base)
-        candidate["section_2_dosage"] = _truncate_str(sec2, char_cap)
-        candidate["section_5_warnings"] = _truncate_str(sec5, char_cap)
-        candidate["section_7_drug_interactions"] = _truncate_str(sec7, char_cap)
-        candidate["section_12_clinical_pharmacology"] = _truncate_str(sec12, char_cap)
+    tight_tiers: tuple[tuple[int, int, int, int, int, int, int, int], ...] = (
+        (160, 120, 90, 70, 70, 45, 30, 25),
+        (100, 80, 60, 40, 40, 25, 0, 0),
+        (60, 45, 30, 20, 20, 0, 0, 0),
+        (0, 0, 0, 0, 0, 0, 0, 0),
+    )
+    for caps in tight_tiers:
+        candidate = _with_sections(base, caps)
         if _utf8_json_len(candidate) <= max_bytes:
             return candidate
 
-    # Ultra-tight budget fallback: preserve all four section_* keys while respecting max_bytes
-    fallback = dict(base)
-    fallback["section_2_dosage"] = ""
-    fallback["section_5_warnings"] = ""
-    fallback["section_7_drug_interactions"] = ""
-    fallback["section_12_clinical_pharmacology"] = ""
+    # Ultra-tight budget fallback: preserve all section keys while respecting max_bytes
+    fallback = _with_sections(base, (0, 0, 0, 0, 0, 0, 0, 0))
     fallback["ddi_separation"] = {
         "drug_name": _truncate_str(str(ddi_compact.get("drug_name") or ""), 40),
         "tested_negative_substrates": ddi_compact["tested_negative_substrates"][:2],
         "in_vitro_enzymes_flagged": ddi_compact["in_vitro_enzymes_flagged"][:2],
+        "has_gastric_ph_interaction": ddi_compact["has_gastric_ph_interaction"],
+        "gastric_ph_acid_reducing_interactions": [],
         "clinical_pk_and_tested_negative_ddis": [],
         "in_vitro_enzyme_induction": [],
     }
@@ -394,16 +484,25 @@ def summarize_openfda_label(
     if _utf8_json_len(fallback) <= max_bytes:
         return fallback
 
-    minimal: dict[str, Any] = {
+    minimal_all: dict[str, Any] = {
         "source": "openfda_label",
         "drug_name": _truncate_str(str(fallback.get("drug_name") or ""), 16),
+        "boxed_warning": "",
+        "section_1_indications": "",
         "section_2_dosage": "",
+        "section_4_contraindications": "",
         "section_5_warnings": "",
         "section_7_drug_interactions": "",
+        "section_8_specific_populations": "",
         "section_12_clinical_pharmacology": "",
     }
-    if _utf8_json_len(minimal) <= max_bytes:
-        return minimal
+    if _utf8_json_len(minimal_all) <= max_bytes:
+        return minimal_all
+
+    minimal_no_name = {k: v for k, v in minimal_all.items() if k != "drug_name"}
+    if _utf8_json_len(minimal_no_name) <= max_bytes:
+        return minimal_no_name
+
     return {
         "source": "openfda_label",
         "section_2_dosage": "",
@@ -446,6 +545,14 @@ def compact_response_payload(
     if src == "openfda_label":
         return summarize_openfda_label(payload, max_bytes=budget)
 
+    if src in PRECISION_ONCOLOGY_SOURCES:
+        compacted = summarize_precision_oncology_payload(payload, max_bytes=budget)
+        if payload.get("cached_full_path") and "cached_full_path" not in compacted:
+            cand = {**compacted, "cached_full_path": payload["cached_full_path"]}
+            if _utf8_json_len(cand) <= budget:
+                compacted = cand
+        return compacted
+
     if src == "ctgov":
         mode = str(payload.get("mode") or "").strip().lower()
         if mode == "study":
@@ -474,6 +581,9 @@ def compact_response_payload(
                         "excludes_prior_investigational_or_vaccine",
                         "concurrent_alkylator",
                         "us_sites",
+                        "us_recruiting_sites_count",
+                        "total_recruiting_sites_count",
+                        "global_recruiting_zero_us_sites",
                         "countries",
                         "brief_summary",
                         "acronym",
@@ -589,6 +699,18 @@ def compact_response_payload(
         while len(out_search["studies"]) > 1 and _utf8_json_len(out_search) > budget:
             out_search["studies"] = out_search["studies"][:-1]
             out_search["truncated_studies"] = True
+        if _utf8_json_len(out_search) > budget and out_search["studies"]:
+            sole = dict(out_search["studies"][0])
+            for key in ("key_exclusion_highlights", "arm_labels", "countries", "interventions"):
+                if key in sole and _utf8_json_len(out_search) > budget:
+                    sole[key] = list(sole[key])[:2]
+                    out_search["studies"] = [sole]
+            if _utf8_json_len(out_search) > budget and "title" in sole:
+                sole["title"] = _truncate_str(str(sole["title"] or ""), 80)
+                out_search["studies"] = [sole]
+            if _utf8_json_len(out_search) > budget:
+                out_search["studies"] = []
+                out_search["truncated_studies"] = True
         return out_search
 
     # Generic payload: drop bulky raw keys first; if already within budget, return untouched!
@@ -619,8 +741,16 @@ def compact_response_payload(
     minimal: dict[str, Any] = {}
     for k in ("source", "action", "query", "mode", "count", "nct_id", "cached_full_path"):
         if k in cleaned:
-            minimal[k] = cleaned[k]
+            val = cleaned[k]
+            minimal[k] = _truncate_str(val, 60) if isinstance(val, str) else val
     minimal["compact_truncated"] = True
+    if _utf8_json_len(minimal) > budget:
+        for k in reversed(list(minimal.keys())):
+            if k in {"source", "compact_truncated"}:
+                continue
+            minimal.pop(k, None)
+            if _utf8_json_len(minimal) <= budget:
+                break
     return minimal
 
 
@@ -665,13 +795,13 @@ def _safe_id_token(raw_id: Any, *, max_len: int = 64) -> str:
 class LiveBioEvidenceFetcher:
     """Unified read-only biomedical evidence fetcher with safe credential vaulting and redacted caching.
 
-    Wraps:
-      - NCBI E-utilities (PubMed + ClinVar)
-      - openFDA (Drug Label + FAERS)
-      - OpenAlex (works search, DOI/PMID lookup, inverted-index abstract reconstruction)
-      - ClinicalTrials.gov v2 (study record & search)
-      - Google DeepMind AlphaGenome (GRCh38, LCL separation, terms attribution)
-      - gnomAD v4, UniProtKB, and GTEx v10/v8
+    Wraps all 19 allowlisted read-only biomedical sources:
+      - Core 11: NCBI E-utilities (PubMed + ClinVar), openFDA (Drug Label + FAERS), OpenAlex,
+        ClinicalTrials.gov v2, Google DeepMind AlphaGenome, gnomAD v4, UniProtKB, GTEx v10/v8,
+        and Europe PMC
+      - Wave 2 precision-oncology 8: CIViC (CC0-1.0), CPIC, ClinPGx, Ensembl REST VEP &
+        assembly map, cBioPortal, NLM DailyMed SPL, NCI Clinical Trials Search API v2, and
+        opt-in non-commercial MSKCC OncoKB
     """
 
     def __init__(
@@ -682,6 +812,7 @@ class LiveBioEvidenceFetcher:
         client: Optional[BioApiClient] = None,
         credential_store: Optional[CredentialStore] = None,
         offline_only: Optional[bool] = None,
+        transport: Optional[httpx.BaseTransport] = None,
     ) -> None:
         resolved_cache = cache_dir if cache_dir is not None else bio_cache_dir
         self.cache_dir: Optional[Path] = Path(resolved_cache) if resolved_cache is not None else None
@@ -690,15 +821,37 @@ class LiveBioEvidenceFetcher:
         )
         register_loaded_credentials(self.credential_store)
 
+        http_cache_dir = (self.cache_dir / "http_cache") if self.cache_dir is not None else None
         if client is not None:
             self.client = client
+            if http_cache_dir is None:
+                http_cache_dir = client.cache_dir
         else:
-            http_cache_dir = (self.cache_dir / "http_cache") if self.cache_dir is not None else None
-            self.client = BioApiClient(
-                cache_dir=http_cache_dir,
-                credential_store=self.credential_store,
-                offline_only=offline_only,
-            )
+            client_kwargs: dict[str, Any] = {
+                "cache_dir": http_cache_dir,
+                "credential_store": self.credential_store,
+                "offline_only": offline_only if offline_only is not None else (False if transport is not None else None),
+            }
+            if transport is not None:
+                client_kwargs["http_client"] = httpx.Client(transport=transport, follow_redirects=False)
+            self.client = BioApiClient(**client_kwargs)
+
+        po_offline_only: Optional[bool]
+        if offline_only is not None:
+            po_offline_only = bool(offline_only)
+        elif transport is not None:
+            po_offline_only = None
+        elif client is not None:
+            po_offline_only = client.offline_only
+        else:
+            po_offline_only = None
+
+        po_common_kwargs: dict[str, Any] = {
+            "transport": transport,
+            "cache_dir": http_cache_dir,
+            "rate_limiter": self.client.rate_limiter,
+            "offline_only": po_offline_only,
+        }
 
         self.pubmed = PubMedEuropePmcClient(self.client)
         self.clinvar_gnomad = ClinVarGnomadClient(self.client)
@@ -711,6 +864,47 @@ class LiveBioEvidenceFetcher:
             bio_client=self.client,
             credential_store=self.credential_store,
         )
+        self.civic = CivicClient(**po_common_kwargs)
+        self.cpic = CpicClient(**po_common_kwargs)
+        self.clinpgx = ClinPgxClient(**po_common_kwargs)
+        self.ensembl = EnsemblRestClient(**po_common_kwargs)
+        self.ensembl_vep = self.ensembl
+        self.cbioportal = CBioPortalClient(**po_common_kwargs)
+        self.dailymed = DailyMedClient(**po_common_kwargs)
+        self.nci_trials = NciTrialsClient(
+            credential_store=self.credential_store,
+            **po_common_kwargs,
+        )
+        self.oncokb = OncoKbClient(
+            credential_store=self.credential_store,
+            **po_common_kwargs,
+        )
+        self._precision_clients: tuple[Any, ...] = (
+            self.civic,
+            self.cpic,
+            self.clinpgx,
+            self.ensembl,
+            self.cbioportal,
+            self.dailymed,
+            self.nci_trials,
+            self.oncokb,
+        )
+
+    def close(self) -> None:
+        """Close the underlying `BioApiClient` and precision-oncology HTTP resources, if any."""
+        close_fn = getattr(self.client, "close", None)
+        if callable(close_fn):
+            close_fn()
+        for sub_client in self._precision_clients:
+            sub_close = getattr(sub_client, "close", None)
+            if callable(sub_close):
+                sub_close()
+
+    def __enter__(self) -> "LiveBioEvidenceFetcher":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def _write_evidence_cache(self, subdir: str, filename: str, payload: Any) -> Optional[Path]:
         if self.cache_dir is None:
@@ -773,6 +967,22 @@ class LiveBioEvidenceFetcher:
             result = self._query_gtex(q, limit=lim)
         elif src == "europepmc":
             result = self._query_europepmc(q, limit=lim)
+        elif src == "civic":
+            result = self._query_civic(q, limit=lim, **kwargs)
+        elif src == "cpic":
+            result = self._query_cpic(q, limit=lim, **kwargs)
+        elif src == "clinpgx":
+            result = self._query_clinpgx(q, limit=lim, **kwargs)
+        elif src == "ensembl_vep":
+            result = self._query_ensembl_vep(q, **kwargs)
+        elif src == "cbioportal":
+            result = self._query_cbioportal(q, limit=lim, **kwargs)
+        elif src == "dailymed":
+            result = self._query_dailymed(q, limit=lim, **kwargs)
+        elif src == "nci_trials":
+            result = self._query_nci_trials(q, limit=lim, **kwargs)
+        elif src == "oncokb":
+            result = self._query_oncokb(q, **kwargs)
         else:
             raise ValueError(
                 f"Unsupported bio-query source {source!r}; expected one of {list(LIVE_BIO_SOURCES)}"
@@ -850,24 +1060,40 @@ class LiveBioEvidenceFetcher:
     def _query_openfda_label(self, q: str, *, limit: int) -> dict[str, Any]:
         res = self.openfda.fetch_openfda_label(q, limit=limit)
         raw_envelope = res.get("raw") if isinstance(res, Mapping) else None
-        # Ensure Section 5 (`warnings_and_cautions` fallback in FDA SPL JSON) is populated
-        warnings_list = list(res.get("warnings_and_precautions") or [])
-        if not warnings_list and isinstance(raw_envelope, Mapping):
+        raw_first: Mapping[str, Any] = {}
+        if isinstance(raw_envelope, Mapping):
             raw_results = raw_envelope.get("results")
             if isinstance(raw_results, list) and raw_results and isinstance(raw_results[0], Mapping):
-                w_caut = raw_results[0].get("warnings_and_cautions")
-                if isinstance(w_caut, list):
-                    warnings_list = [str(x) for x in w_caut if x]
-                elif isinstance(w_caut, str) and w_caut.strip():
-                    warnings_list = [w_caut]
+                raw_first = raw_results[0]
+
+        def _extract_raw_list(field_key: str) -> list[str]:
+            val = raw_first.get(field_key)
+            if isinstance(val, list):
+                return [str(x) for x in val if x]
+            if isinstance(val, str) and val.strip():
+                return [val]
+            return []
 
         payload: dict[str, Any] = {
             "source": "openfda_label",
             "query": q,
             **{k: v for k, v in res.items() if k != "raw"},
         }
-        if warnings_list and not payload.get("warnings_and_precautions"):
-            payload["warnings_and_precautions"] = warnings_list
+        # Ensure safety-critical sections are populated from raw SPL JSON when omitted in pre-extracted summary
+        if not payload.get("warnings_and_precautions"):
+            w_caut = _extract_raw_list("warnings_and_cautions")
+            if w_caut:
+                payload["warnings_and_precautions"] = w_caut
+        for extra_key in (
+            "boxed_warning",
+            "indications_and_usage",
+            "contraindications",
+            "use_in_specific_populations",
+        ):
+            if not payload.get(extra_key):
+                extracted = _extract_raw_list(extra_key)
+                if extracted:
+                    payload[extra_key] = extracted
 
         # Always cache FULL raw openFDA JSON on disk so verbatim quotes verify 100%
         cache_record = dict(payload)
@@ -882,7 +1108,7 @@ class LiveBioEvidenceFetcher:
         res = self.openfda.fetch_openfda_faers(q, reactions=kwargs.get("reactions"), limit=limit)
         payload = {"source": "openfda_faers", "query": q, **{k: v for k, v in res.items() if k != "raw"}}
 
-        drug_upper = q.strip().upper().replace('"', '\\"')
+        drug_upper = OpenFdaClient._escape_lucene(q.strip().upper())
         total_drug_reports: Optional[int] = None
         background_total_reports: Optional[int] = None
 
@@ -927,7 +1153,7 @@ class LiveBioEvidenceFetcher:
                     and total_drug_reports is not None
                     and background_total_reports is not None
                 ):
-                    term_escaped = term.replace('"', '\\"')
+                    term_escaped = OpenFdaClient._escape_lucene(term)
                     try:
                         term_meta = self.client.get_json(
                             OPENFDA_FAERS_EVENT_URL,
@@ -1185,6 +1411,258 @@ class LiveBioEvidenceFetcher:
         for art in articles:
             if art.get("pmid") and art.get("abstract"):
                 self._write_evidence_cache("europepmc", f"pmid_{_safe_id_token(art['pmid'])}.json", art)
+        return payload
+
+    @staticmethod
+    def _split_gene_and_tail(raw_query: str) -> tuple[str, Optional[str]]:
+        cleaned = raw_query.strip()
+        for sep in (",", ":"):
+            if sep in cleaned and " " not in cleaned.split(sep, 1)[0]:
+                left, right = cleaned.split(sep, 1)
+                if left.strip():
+                    return left.strip(), right.strip() or None
+        parts = cleaned.split(None, 1)
+        if len(parts) == 2:
+            return parts[0].strip(), parts[1].strip() or None
+        return cleaned, None
+
+    def _query_civic(self, q: str, *, limit: int, **kwargs: Any) -> dict[str, Any]:
+        disease = kwargs.get("disease")
+        core_q = q
+        if "|" in q:
+            left, right = q.split("|", 1)
+            core_q = left.strip()
+            if not disease and right.strip():
+                disease = right.strip()
+        gene = str(kwargs.get("gene") or "").strip()
+        variant = kwargs.get("variant")
+        if not gene:
+            gene, parsed_var = self._split_gene_and_tail(core_q)
+            if variant is None:
+                variant = parsed_var
+        data = self.civic.fetch_variant_evidence(
+            gene,
+            variant=str(variant).strip() if variant else None,
+            disease=str(disease).strip() if disease else None,
+            limit=limit,
+        )
+        payload = {"source": "civic", "query": q, **data}
+        cached_path = self._write_evidence_cache("civic", f"{_safe_slug(q.lower())}.json", payload)
+        if cached_path is not None:
+            payload["cached_full_path"] = str(cached_path)
+        return payload
+
+    def _query_cpic(self, q: str, *, limit: int, **kwargs: Any) -> dict[str, Any]:
+        gene = str(kwargs.get("gene") or "").strip()
+        drug = kwargs.get("drug")
+        if not gene:
+            gene, parsed_drug = self._split_gene_and_tail(q)
+            if drug is None:
+                drug = parsed_drug
+        data = self.cpic.fetch_gene_drug_guidance(
+            gene,
+            drug=str(drug).strip() if drug else None,
+            limit=limit,
+            fallback_on_error=bool(kwargs.get("fallback_on_error", True)),
+        )
+        payload = {"source": "cpic", "query": q, **data}
+        cached_path = self._write_evidence_cache("cpic", f"{_safe_slug(q.lower())}.json", payload)
+        if cached_path is not None:
+            payload["cached_full_path"] = str(cached_path)
+        return payload
+
+    def _query_clinpgx(self, q: str, *, limit: int, **kwargs: Any) -> dict[str, Any]:
+        gene = kwargs.get("gene")
+        drug = kwargs.get("drug")
+        variant = kwargs.get("variant")
+        if not any((gene, drug, variant)):
+            if _RSID_RE.fullmatch(q):
+                variant = q
+            else:
+                first_tok, tail_tok = self._split_gene_and_tail(q)
+                if tail_tok is not None:
+                    gene = first_tok
+                    drug = tail_tok
+                elif resolve_hgnc_symbol(first_tok) is not None or _GENE_SYMBOL_CAND_RE.fullmatch(first_tok):
+                    gene = first_tok
+                else:
+                    drug = first_tok
+        data = self.clinpgx.fetch_gene_drug_evidence(
+            gene=str(gene).strip() if gene else None,
+            drug=str(drug).strip() if drug else None,
+            variant=str(variant).strip() if variant else None,
+            limit=limit,
+            fallback_on_error=bool(kwargs.get("fallback_on_error", True)),
+        )
+        payload = {"source": "clinpgx", "query": q, **data}
+        cached_path = self._write_evidence_cache("clinpgx", f"{_safe_slug(q.lower())}.json", payload)
+        if cached_path is not None:
+            payload["cached_full_path"] = str(cached_path)
+        return payload
+
+    def _query_ensembl_vep(self, q: str, **kwargs: Any) -> dict[str, Any]:
+        if str(kwargs.get("mode") or "").strip().lower() == "assembly_map" or kwargs.get("from_build"):
+            chrom = str(kwargs.get("chrom") or "").strip()
+            pos = kwargs.get("pos")
+            if not chrom or pos is None:
+                m_map = re.match(r"^(?:chr)?([1-9]|1\d|2[0-2]|X|Y|M|MT)[:\-](\d+)", q, re.IGNORECASE)
+                if not m_map:
+                    raise ValueError(f"Invalid coordinate for Ensembl assembly_map query: {q!r}")
+                chrom = m_map.group(1)
+                pos = int(m_map.group(2))
+            data = self.ensembl.map_assembly_coordinate(
+                chrom,
+                int(pos),
+                from_build=str(kwargs.get("from_build", "GRCh37")),
+                to_build=str(kwargs.get("to_build", "GRCh38")),
+                species=str(kwargs.get("species", "human")),
+                end_pos=kwargs.get("end_pos"),
+                strand=int(kwargs.get("strand", 1)),
+            )
+            payload = {"source": "ensembl_vep", "query": q, **data}
+        else:
+            data = self.ensembl.fetch_vep_consequence(
+                q,
+                species=str(kwargs.get("species", "human")),
+                mane=bool(kwargs.get("mane", True)),
+                hgvs=bool(kwargs.get("hgvs", True)),
+                canonical=bool(kwargs.get("canonical", True)),
+            )
+            payload = {"source": "ensembl_vep", "query": q, **data}
+        cached_path = self._write_evidence_cache("ensembl_vep", f"{_safe_slug(q)}.json", payload)
+        if cached_path is not None:
+            payload["cached_full_path"] = str(cached_path)
+        return payload
+
+    def _query_cbioportal(self, q: str, *, limit: int, **kwargs: Any) -> dict[str, Any]:
+        gene = str(kwargs.get("gene") or "").strip()
+        variant = kwargs.get("variant")
+        if not gene:
+            gene, parsed_var = self._split_gene_and_tail(q)
+            if variant is None:
+                variant = parsed_var
+        study_ids = kwargs.get("study_ids")
+        if isinstance(study_ids, str):
+            study_ids = [s.strip() for s in study_ids.split(",") if s.strip()]
+        co_muts = kwargs.get("co_mutation_genes")
+        if isinstance(co_muts, str):
+            co_muts = [g.strip() for g in co_muts.split(",") if g.strip()]
+        data = self.cbioportal.fetch_gene_prevalence(
+            gene,
+            study_ids=study_ids,
+            variant=str(variant).strip() if variant else None,
+            co_mutation_genes=co_muts,
+            limit=limit,
+        )
+        payload = {"source": "cbioportal", "query": q, **data}
+        cached_path = self._write_evidence_cache("cbioportal", f"{_safe_slug(q.lower())}.json", payload)
+        if cached_path is not None:
+            payload["cached_full_path"] = str(cached_path)
+        return payload
+
+    def _query_dailymed(self, q: str, *, limit: int, **kwargs: Any) -> dict[str, Any]:
+        explicit_setid = str(kwargs.get("setid") or "").strip() or None
+        if explicit_setid is None and _UUID_SETID_RE.fullmatch(q):
+            explicit_setid = q
+        data = self.dailymed.fetch_drug_label(
+            "" if (explicit_setid and explicit_setid == q) else q,
+            setid=explicit_setid,
+            limit=limit,
+        )
+        payload = {"source": "dailymed", "query": q, **data}
+        cached_path = self._write_evidence_cache("dailymed", f"spl_{_safe_slug(q.lower())}.json", payload)
+        if cached_path is not None:
+            payload["cached_full_path"] = str(cached_path)
+        return payload
+
+    def _query_nci_trials(self, q: str, *, limit: int, **kwargs: Any) -> dict[str, Any]:
+        if _NCT_ID_RE.fullmatch(q) or _NCI_ID_RE.fullmatch(q):
+            tid = q.upper()
+            data = self.nci_trials.fetch_trial(
+                tid,
+                patient_context=kwargs.get("patient_context"),
+                verified_date=kwargs.get("verified_date"),
+            )
+            payload = {"source": "nci_trials", "query": tid, **data}
+            cached_path = self._write_evidence_cache("nci_trials", f"{_safe_id_token(tid)}.json", payload)
+            if cached_path is not None:
+                payload["cached_full_path"] = str(cached_path)
+            return payload
+
+        data = self.nci_trials.search_trials(
+            q,
+            biomarker=kwargs.get("biomarker"),
+            disease=kwargs.get("disease"),
+            drug=kwargs.get("drug"),
+            lead_org=kwargs.get("lead_org"),
+            active_only=bool(kwargs.get("active_only", True)),
+            limit=limit,
+            patient_context=kwargs.get("patient_context"),
+            verified_date=kwargs.get("verified_date"),
+        )
+        payload = {"source": "nci_trials", "query": q, **data}
+        cached_path = self._write_evidence_cache("nci_trials", f"search_{_safe_slug(q.lower())}.json", payload)
+        if cached_path is not None:
+            payload["cached_full_path"] = str(cached_path)
+        return payload
+
+    def _query_oncokb(self, q: str, **kwargs: Any) -> dict[str, Any]:
+        tumor_type = kwargs.get("tumor_type")
+        core_q = q
+        if "|" in q:
+            left, right = q.split("|", 1)
+            core_q = left.strip()
+            if not tumor_type and right.strip():
+                tumor_type = right.strip()
+
+        ref_genome = str(kwargs.get("reference_genome") or kwargs.get("assembly") or "GRCh38")
+        query_type = str(kwargs.get("query_type") or "").strip().lower()
+        gene = str(kwargs.get("gene") or "").strip()
+        alteration = str(kwargs.get("alteration") or "").strip()
+
+        if not gene:
+            gene, parsed_alt = self._split_gene_and_tail(core_q)
+            if not alteration and parsed_alt:
+                alteration = parsed_alt
+
+        alt_up = alteration.upper()
+        if query_type == "copy_number" or alt_up in _ONCOKB_CNA_TYPES:
+            data = self.oncokb.annotate_copy_number(
+                gene,
+                alt_up or "AMPLIFICATION",
+                tumor_type=str(tumor_type).strip() if tumor_type else None,
+                reference_genome=ref_genome,
+            )
+        elif query_type == "structural_variant" or (
+            alt_up in _ONCOKB_SV_TYPES and ("-" in gene or kwargs.get("gene_b"))
+        ) or ("FUSION" in alt_up):
+            gene_a = str(kwargs.get("gene_a") or gene).strip()
+            gene_b = kwargs.get("gene_b")
+            if not gene_b and "-" in gene_a:
+                ga, gb = gene_a.split("-", 1)
+                gene_a, gene_b = ga.strip(), gb.strip()
+            sv_type = str(kwargs.get("structural_variant_type") or (alt_up if alt_up in _ONCOKB_SV_TYPES else "FUSION"))
+            data = self.oncokb.annotate_structural_variant(
+                gene_a,
+                str(gene_b).strip() if gene_b else None,
+                structural_variant_type=sv_type,
+                is_functional_fusion=bool(kwargs.get("is_functional_fusion", True)),
+                tumor_type=str(tumor_type).strip() if tumor_type else None,
+                reference_genome=ref_genome,
+            )
+        else:
+            data = self.oncokb.annotate_mutation(
+                gene,
+                alteration or "Oncogenic Mutations",
+                tumor_type=str(tumor_type).strip() if tumor_type else None,
+                reference_genome=ref_genome,
+                consequence=kwargs.get("consequence"),
+            )
+
+        payload = {"source": "oncokb", "query": q, **data}
+        cached_path = self._write_evidence_cache("oncokb", f"{_safe_slug(q.lower())}.json", payload)
+        if cached_path is not None:
+            payload["cached_full_path"] = str(cached_path)
         return payload
 
 

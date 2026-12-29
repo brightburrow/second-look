@@ -16,6 +16,7 @@ import io
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 from typing import Any, Literal, Optional, Sequence
 
@@ -23,6 +24,17 @@ from pydantic import BaseModel, Field
 import yaml
 
 from patient_harness.core.io_utils import compute_md5, compute_sha256, verify_checksum
+from patient_harness.ingest.clinical_parsers import (
+    DicomMetadataRecord,
+    NotCcdaDocumentError,
+    build_imaging_timeline_and_comparability,
+    extract_ngs_pdf_metadata,
+    is_dicom_magic,
+    parse_ccda_xml,
+    parse_dicom_metadata,
+    parse_docx_file,
+    parse_xlsx_file,
+)
 from patient_harness.ingest.pdf_ocr import (
     DEFAULT_OCR_DPI,
     DEFAULT_OCR_MAX_PAGES,
@@ -68,8 +80,9 @@ MANIFEST_FILENAMES: frozenset[str] = frozenset(
     {"md5sums", "md5sums.txt", "sha256sums", "sha256sums.txt"}
 )
 CLINICAL_EXTENSIONS: frozenset[str] = frozenset(
-    {".pdf", ".json", ".csv", ".tsv", ".txt", ".md"}
+    {".pdf", ".json", ".csv", ".tsv", ".txt", ".md", ".xml", ".docx", ".xlsx", ".dcm", ".dicom"}
 )
+DICOM_EXTENSIONS: frozenset[str] = frozenset({".dcm", ".dicom"})
 
 _BSD_CHECKSUM_RE = re.compile(
     r"^(?:MD5|SHA256)\s*\((.+?)\)\s*=\s*([0-9a-fA-F]{32}|[0-9a-fA-F]{64})\s*$"
@@ -78,10 +91,14 @@ _HEX_RE = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{64})$")
 
 
 def _normalize_manifest_entry_path(raw_name: str) -> str:
-    """Normalize a manifest path entry (`*`, backslashes, leading `./`) into POSIX form."""
+    """Normalize a manifest path entry (`*`, backslashes, leading `./`, `..`) into POSIX form."""
     cleaned = raw_name.strip().lstrip("*").replace("\\", "/")
-    parts = [p for p in cleaned.split("/") if p not in {"", "."}]
-    return "/".join(parts)
+    if not cleaned:
+        return ""
+    norm = posixpath.normpath(cleaned)
+    if norm in {"", "."}:
+        return ""
+    return norm
 
 
 def is_junk_file(path: Path) -> bool:
@@ -157,10 +174,18 @@ def merge_manifest_digests(
     for entry_name, digest_info in parsed.items():
         if not entry_name:
             continue
-        scoped_key = entry_name if is_root else f"{rel_dir}/{entry_name}"
+        scoped_raw = entry_name if is_root else f"{rel_dir}/{entry_name}"
+        scoped_key = posixpath.normpath(scoped_raw)
+        if (
+            not scoped_key
+            or scoped_key in {".", ".."}
+            or scoped_key.startswith("/")
+            or scoped_key.startswith("../")
+        ):
+            continue
         scoped_digests[scoped_key] = digest_info
-        if is_root and "/" not in entry_name:
-            root_basename_digests[entry_name] = digest_info
+        if is_root and "/" not in scoped_key:
+            root_basename_digests[scoped_key] = digest_info
 
 
 def extract_pdf_with_density(
@@ -224,7 +249,7 @@ class ExtractedClinicalDocument(BaseModel):
 
     doc_id: str
     rel_path: str
-    file_type: Literal["pdf", "json", "csv", "tsv", "txt", "md"]
+    file_type: Literal["pdf", "json", "csv", "tsv", "txt", "md", "ccda", "docx", "xlsx", "dicom"]
     text: str = ""
     page_count: int = Field(default=1, ge=0)
     char_count: int = Field(default=0, ge=0)
@@ -238,6 +263,8 @@ class ExtractedClinicalDocument(BaseModel):
     checksum_status: Literal["PASS", "FAIL", "UNCHECKED"] = "UNCHECKED"
     structured_json: Optional[Any] = None
     tabular_rows: list[dict[str, str]] = Field(default_factory=list)
+    sheet_tables: dict[str, list[dict[str, str]]] = Field(default_factory=dict)
+    ngs_pdf_metadata: Optional[dict[str, Any]] = None
 
 
 class ClinicalFolderIngestionResult(BaseModel):
@@ -252,6 +279,22 @@ class ClinicalFolderIngestionResult(BaseModel):
     ocr_warnings: list[str] = Field(default_factory=list)
     excluded_junk_files: list[str] = Field(default_factory=list)
     checksum_failures: list[str] = Field(default_factory=list)
+    ccda_files_parsed: int = 0
+    docx_files_parsed: int = 0
+    xlsx_files_parsed: int = 0
+    dicom_headers_parsed: int = 0
+    ngs_pdf_metadata_extracted: int = 0
+    ccda_records: list[dict[str, Any]] = Field(default_factory=list)
+    ccda_lab_rows: list[dict[str, Any]] = Field(default_factory=list)
+    ccda_medications: list[dict[str, Any]] = Field(default_factory=list)
+    ccda_problems: list[dict[str, Any]] = Field(default_factory=list)
+    ccda_allergies: list[dict[str, Any]] = Field(default_factory=list)
+    ccda_procedures: list[dict[str, Any]] = Field(default_factory=list)
+    ccda_vitals: list[dict[str, Any]] = Field(default_factory=list)
+    latest_vitals: dict[str, Any] = Field(default_factory=dict)
+    dicom_imaging_timeline: list[dict[str, Any]] = Field(default_factory=list)
+    dicom_comparability_hints: list[dict[str, Any]] = Field(default_factory=list)
+    ngs_pdf_metadata: list[dict[str, Any]] = Field(default_factory=list)
     coverage_manifest: CoverageManifest
 
 
@@ -311,6 +354,7 @@ def ingest_clinical_folder(
     root = Path(folder_path)
     if not root.is_dir():
         raise FileNotFoundError(f"Clinical case folder not found: {root}")
+    root_resolved = root.resolve()
 
     sparse_threshold = (
         float(min_chars_per_page)
@@ -323,6 +367,22 @@ def ingest_clinical_folder(
     manifest_digests: dict[str, tuple[str, Literal["md5", "sha256"]]] = {}
     root_basename_digests: dict[str, tuple[str, Literal["md5", "sha256"]]] = {}
     candidate_files: list[Path] = []
+    unread_items: list[str] = []
+
+    def _is_safe_case_file(fpath: Path, rel: str) -> bool:
+        if fpath.is_symlink():
+            try:
+                resolved = fpath.resolve(strict=False)
+            except OSError as exc:
+                unread_items.append(f"symlink_error:{rel}:{type(exc).__name__}:{exc}")
+                return False
+            if not resolved.is_relative_to(root_resolved):
+                unread_items.append(f"symlink_escape:{rel}")
+                return False
+            if not fpath.exists():
+                unread_items.append(f"broken_symlink:{rel}")
+                return False
+        return True
 
     # Collect files deterministically in sorted order
     if recursive:
@@ -334,6 +394,8 @@ def ingest_clinical_folder(
                 if is_junk_file(fpath) or fname.lower() in extra_excl:
                     excluded_junk.append(rel)
                     continue
+                if not _is_safe_case_file(fpath, rel):
+                    continue
                 if fname.lower() in MANIFEST_FILENAMES:
                     merge_manifest_digests(fpath, root, manifest_digests, root_basename_digests)
                     continue
@@ -342,9 +404,11 @@ def ingest_clinical_folder(
                 candidate_files.append(fpath)
     else:
         for fpath in sorted(root.iterdir()):
+            rel = fpath.relative_to(root).as_posix()
+            if fpath.is_symlink() and not _is_safe_case_file(fpath, rel):
+                continue
             if not fpath.is_file():
                 continue
-            rel = fpath.relative_to(root).as_posix()
             if is_junk_file(fpath) or fpath.name.lower() in extra_excl:
                 excluded_junk.append(rel)
                 continue
@@ -363,34 +427,143 @@ def ingest_clinical_folder(
     checksum_failures: list[str] = []
     raw_archives_md5_verified: dict[str, Literal["PASS", "FAIL", "UNCHECKED"]] = {}
     fallback_mappings: dict[str, str] = {}
-    unread_items: list[str] = []
     modalities_seen: set[str] = set()
 
     docs_total = 0
     docs_extracted = 0
+    ccda_files_parsed = 0
+    docx_files_parsed = 0
+    xlsx_files_parsed = 0
+    dicom_headers_parsed = 0
+    ngs_pdf_metadata_extracted = 0
+    ccda_records: list[dict[str, Any]] = []
+    ccda_lab_rows: list[dict[str, Any]] = []
+    ccda_medications: list[dict[str, Any]] = []
+    ccda_problems: list[dict[str, Any]] = []
+    ccda_allergies: list[dict[str, Any]] = []
+    ccda_procedures: list[dict[str, Any]] = []
+    ccda_vitals: list[dict[str, Any]] = []
+    latest_vitals: dict[str, Any] = {}
+    latest_vital_dates: dict[str, str] = {}
+    dicom_raw_records: list[DicomMetadataRecord] = []
+    ngs_pdf_metadata_list: list[dict[str, Any]] = []
 
     for fpath in candidate_files:
         rel = fpath.relative_to(root).as_posix()
         suffix = fpath.suffix.lower()
-        chk_status = _verify_file_checksums(fpath, rel, manifest_digests, root_basename_digests)
+        is_dicom_file = (
+            suffix in DICOM_EXTENSIONS
+            or fpath.name.upper() == "DICOMDIR"
+            or (suffix == "" and is_dicom_magic(fpath))
+        )
+        is_clinical_candidate = suffix in CLINICAL_EXTENSIONS or is_dicom_file
+
+        counted_in_docs_total = is_clinical_candidate and suffix != ".xml"
+        if counted_in_docs_total:
+            docs_total += 1
+        try:
+            chk_status = _verify_file_checksums(fpath, rel, manifest_digests, root_basename_digests)
+        except OSError as exc:
+            if not counted_in_docs_total and is_clinical_candidate:
+                docs_total += 1
+            unread_items.append(f"extract_error:{rel}:{type(exc).__name__}:{exc}")
+            continue
         if chk_status != "UNCHECKED":
             raw_archives_md5_verified[rel] = chk_status
             if chk_status == "FAIL":
                 checksum_failures.append(rel)
                 unread_items.append(f"checksum_fail:{rel}")
 
-        if suffix not in CLINICAL_EXTENSIONS:
+        if not is_clinical_candidate:
             # Track non-clinical companion files (e.g., BAM/VCF) in checksum map if checked, else unread
             if chk_status == "UNCHECKED":
                 raw_archives_md5_verified[rel] = "UNCHECKED"
             continue
 
-        docs_total += 1
-        doc_id = f"doc_{docs_total:03d}_{fpath.stem}"
-        file_sha = compute_sha256(fpath)
-        file_md5 = compute_md5(fpath)
+        doc_id = f"doc_{docs_total + (1 if suffix == '.xml' else 0):03d}_{fpath.stem}"
 
         try:
+            if is_dicom_file:
+                # CRITICAL PRIVACY & SAFETY RULE: Never hash or read full .dcm files (would read pixel data)!
+                dicom_res = parse_dicom_metadata(fpath, source_label=rel)
+                dicom_headers_parsed += 1
+                dicom_raw_records.extend(dicom_res.records)
+                modalities_seen.add("dicom_imaging_metadata")
+                documents.append(
+                    ExtractedClinicalDocument(
+                        doc_id=doc_id,
+                        rel_path=rel,
+                        file_type="dicom",
+                        text=dicom_res.rendered_text,
+                        page_count=1,
+                        char_count=len(dicom_res.rendered_text),
+                        chars_per_page=float(len(dicom_res.rendered_text)),
+                        ocr_fallback_required=False,
+                        sha256=dicom_res.header_sha256,
+                        md5="",
+                        checksum_status=chk_status,
+                        structured_json=dicom_res.to_dict(),
+                    )
+                )
+                docs_extracted += 1
+                continue
+
+            if suffix == ".xml":
+                try:
+                    ccda_res = parse_ccda_xml(fpath, source_label=rel)
+                except NotCcdaDocumentError:
+                    # Safe, well-formed non-C-CDA XML: skip without failing clinical extraction
+                    if chk_status == "UNCHECKED":
+                        raw_archives_md5_verified[rel] = "UNCHECKED"
+                    unread_items.append(f"non_ccda_xml:{rel}")
+                    continue
+                docs_total += 1
+                counted_in_docs_total = True
+                doc_id = f"doc_{docs_total:03d}_{fpath.stem}"
+                file_sha = compute_sha256(fpath)
+                file_md5 = compute_md5(fpath)
+                ccda_dict = ccda_res.to_dict()
+                ccda_files_parsed += 1
+                ccda_records.append(ccda_dict)
+                ccda_lab_rows.extend(ccda_res.labs)
+                ccda_medications.extend(ccda_res.medications)
+                ccda_problems.extend(ccda_res.problems)
+                ccda_allergies.extend(ccda_res.allergies)
+                ccda_procedures.extend(ccda_res.procedures)
+                ccda_vitals.extend(ccda_res.vitals)
+                for v in ccda_res.vitals:
+                    ckey = v.get("canonical_key")
+                    cval = v.get("canonical_value")
+                    if ckey and cval is not None:
+                        vdt = str(v.get("date") or "")
+                        if ckey not in latest_vitals or vdt >= latest_vital_dates.get(ckey, ""):
+                            latest_vitals[ckey] = cval
+                            latest_vital_dates[ckey] = vdt
+                for k, v in ccda_res.latest_vitals.items():
+                    if k not in latest_vitals:
+                        latest_vitals[k] = v
+                modalities_seen.add("ccda_xml")
+                documents.append(
+                    ExtractedClinicalDocument(
+                        doc_id=doc_id,
+                        rel_path=rel,
+                        file_type="ccda",
+                        text=ccda_res.rendered_text,
+                        page_count=1,
+                        char_count=len(ccda_res.rendered_text),
+                        chars_per_page=float(len(ccda_res.rendered_text)),
+                        ocr_fallback_required=False,
+                        sha256=file_sha,
+                        md5=file_md5,
+                        checksum_status=chk_status,
+                        structured_json=ccda_dict,
+                    )
+                )
+                docs_extracted += 1
+                continue
+
+            file_sha = compute_sha256(fpath)
+            file_md5 = compute_md5(fpath)
             if suffix == ".pdf":
                 text, page_count, cpp, ocr_req = extract_pdf_with_density(
                     fpath, min_chars_per_page=sparse_threshold, enable_ocr=False
@@ -435,6 +608,15 @@ def ingest_clinical_folder(
                 elif ocr_req:
                     ocr_fallback_files.append(rel)
                     fallback_mappings[rel] = f"ocr_fallback_required:chars_per_page={cpp}"
+
+                ngs_meta_dict: Optional[dict[str, Any]] = None
+                if text.strip():
+                    ngs_meta = extract_ngs_pdf_metadata(text, source_label=rel)
+                    if ngs_meta.is_ngs_report:
+                        ngs_meta_dict = ngs_meta.to_dict()
+                        ngs_pdf_metadata_list.append(ngs_meta_dict)
+                        ngs_pdf_metadata_extracted += 1
+
                 documents.append(
                     ExtractedClinicalDocument(
                         doc_id=doc_id,
@@ -451,6 +633,62 @@ def ingest_clinical_folder(
                         sha256=file_sha,
                         md5=file_md5,
                         checksum_status=chk_status,
+                        ngs_pdf_metadata=ngs_meta_dict,
+                    )
+                )
+                docs_extracted += 1
+
+            elif suffix == ".docx":
+                docx_res = parse_docx_file(fpath)
+                docx_files_parsed += 1
+                modalities_seen.add("clinical_docx")
+                documents.append(
+                    ExtractedClinicalDocument(
+                        doc_id=doc_id,
+                        rel_path=rel,
+                        file_type="docx",
+                        text=docx_res.full_text,
+                        page_count=1,
+                        char_count=len(docx_res.full_text),
+                        chars_per_page=float(len(docx_res.full_text)),
+                        ocr_fallback_required=False,
+                        sha256=file_sha,
+                        md5=file_md5,
+                        checksum_status=chk_status,
+                        structured_json=docx_res.to_dict(),
+                    )
+                )
+                docs_extracted += 1
+
+            elif suffix == ".xlsx":
+                xlsx_res = parse_xlsx_file(fpath)
+                xlsx_files_parsed += 1
+                modalities_seen.add("tabular_labs_or_clinical")
+                modalities_seen.add("tabular_xlsx")
+                sheet_tables = {
+                    sheet.name: sheet.tabular_rows
+                    for sheet in xlsx_res.sheets
+                    if sheet.tabular_rows
+                }
+                primary_rows = (
+                    next(iter(sheet_tables.values()), []) if sheet_tables else []
+                )
+                documents.append(
+                    ExtractedClinicalDocument(
+                        doc_id=doc_id,
+                        rel_path=rel,
+                        file_type="xlsx",
+                        text=xlsx_res.full_text,
+                        page_count=max(1, len(xlsx_res.sheets)),
+                        char_count=len(xlsx_res.full_text),
+                        chars_per_page=float(len(xlsx_res.full_text)),
+                        ocr_fallback_required=False,
+                        sha256=file_sha,
+                        md5=file_md5,
+                        checksum_status=chk_status,
+                        structured_json=xlsx_res.to_dict(),
+                        tabular_rows=primary_rows,
+                        sheet_tables=sheet_tables,
                     )
                 )
                 docs_extracted += 1
@@ -532,7 +770,13 @@ def ingest_clinical_folder(
                 docs_extracted += 1
 
         except Exception as exc:
+            if not counted_in_docs_total and is_clinical_candidate:
+                docs_total += 1
             unread_items.append(f"extract_error:{rel}:{type(exc).__name__}:{exc}")
+
+    dicom_imaging_timeline, dicom_comparability_hints = build_imaging_timeline_and_comparability(
+        dicom_raw_records
+    )
 
     expected_modalities = (
         "clinical_pdf",
@@ -569,5 +813,21 @@ def ingest_clinical_folder(
         ocr_warnings=ocr_warnings,
         excluded_junk_files=excluded_junk,
         checksum_failures=checksum_failures,
+        ccda_files_parsed=ccda_files_parsed,
+        docx_files_parsed=docx_files_parsed,
+        xlsx_files_parsed=xlsx_files_parsed,
+        dicom_headers_parsed=dicom_headers_parsed,
+        ngs_pdf_metadata_extracted=ngs_pdf_metadata_extracted,
+        ccda_records=ccda_records,
+        ccda_lab_rows=ccda_lab_rows,
+        ccda_medications=ccda_medications,
+        ccda_problems=ccda_problems,
+        ccda_allergies=ccda_allergies,
+        ccda_procedures=ccda_procedures,
+        ccda_vitals=ccda_vitals,
+        latest_vitals=latest_vitals,
+        dicom_imaging_timeline=dicom_imaging_timeline,
+        dicom_comparability_hints=dicom_comparability_hints,
+        ngs_pdf_metadata=ngs_pdf_metadata_list,
         coverage_manifest=manifest,
     )

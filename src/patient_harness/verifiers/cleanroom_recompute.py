@@ -13,6 +13,16 @@ trusting cached prose or upstream summary numbers:
       ``docs_ocr_fallback <= docs_total``, ``tables_downloaded <= tables_total``,
       ``tables_downloaded + unique(tables_413_capped) <= tables_total``, and
       explicit accounting of all checksum failures.
+  (e) Clinical calculators (Wave 1): independent blind recomputation of
+      Albumin-corrected Calcium, Cockcroft-Gault CrCl, Mosteller BSA,
+      Carboplatin Calvert AUC dose (with 125 mL/min FDA/GOG GFR cap),
+      NCI-ODWG Hepatic Dysfunction Group (exact categorical match), and
+      Child-Pugh score/class when present in CaseLedger or calculator payloads.
+  (f) Serial radiologic response criteria (Wave 3): independent blind recomputation
+      of RECIST 1.1, iRECIST (iUPD/iCPD), RANO 2.0, and Lugano SLD/SPD,
+      ``pct_change_from_baseline``, ``pct_change_from_nadir``,
+      ``abs_change_from_nadir_mm``, and categorical ``response_call`` directly from
+      raw ``CaseLedger.lesion_measurements``.
 
 Enforces strict <= 0.1% relative tolerance (``0.001``) matching
 ``PreflightReport.cleanroom_max_rel_diff <= 0.001`` in ``contracts.py``.
@@ -27,6 +37,9 @@ from typing import Any, Literal, Mapping, Optional, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from patient_harness.forensics.response_criteria import (
+    compute_serial_response_assessments,
+)
 from patient_harness.ingest.lab_normalizer import (
     LabNormalizer,
     NormalizedLabBundle,
@@ -37,13 +50,21 @@ from patient_harness.schemas.contracts import (
     CaseLedger,
     LabSeriesAudit,
     PharmacologyGateResult,
+    ResponseAssessmentRecord,
 )
 
 DEFAULT_CLEANROOM_TOLERANCE: float = 0.001
 _MONOTONICITY_EPS: float = 1e-12
 _ROUND4_MATCH_EPS: float = 1e-12
 
-CheckCategory = Literal["pharmacology", "lab_audit", "faers", "coverage_manifest"]
+CheckCategory = Literal[
+    "pharmacology",
+    "lab_audit",
+    "faers",
+    "coverage_manifest",
+    "clinical_calculator",
+    "response_criteria",
+]
 
 
 class CleanRoomCheckItem(BaseModel):
@@ -222,7 +243,7 @@ def _extract_raw_lab_series_map(
             alt_key = _canonical_lab_key(str(s_key))
             canon_key = _canonical_lab_key(str(canon))
             if alt_key and alt_key != canon_key and canon_key in grouped:
-                grouped.setdefault(alt_key, grouped[canon_key])
+                grouped.setdefault(alt_key, list(grouped[canon_key]))
         return grouped
 
     if isinstance(normalized_labs, Mapping):
@@ -324,20 +345,27 @@ def _extract_faers_row(item: Any, idx: int) -> dict[str, Any]:
             "drug": getattr(item, "drug", None) or getattr(item, "drug_name", None),
         }
 
+    def _first_non_none(*keys: str) -> Any:
+        for k in keys:
+            if k in raw and raw[k] is not None:
+                return raw[k]
+        return None
+
     pt = str(raw.get("preferred_term") or raw.get("pt") or raw.get("term") or f"faers_row_{idx}").strip()
+    a = _safe_int_or_none(_first_non_none("a_drug_event", "a"))
+    b = _safe_int_or_none(_first_non_none("b_drug_other", "b"))
+    c = _safe_int_or_none(_first_non_none("c_other_event", "c"))
+    d = _safe_int_or_none(_first_non_none("d_other_other", "d"))
     has_2x2 = (
         all(k in raw and raw[k] is not None for k in ("a_drug_event", "b_drug_other", "c_other_event", "d_other_other"))
         or all(k in raw and raw[k] is not None for k in ("a", "b", "c", "d"))
+        or all(v is not None for v in (a, b, c, d))
     )
-    a = _safe_int_or_none(raw.get("a_drug_event", raw.get("a")))
-    b = _safe_int_or_none(raw.get("b_drug_other", raw.get("b")))
-    c = _safe_int_or_none(raw.get("c_other_event", raw.get("c")))
-    d = _safe_int_or_none(raw.get("d_other_other", raw.get("d")))
 
     raw_prr = raw.get("prr")
     raw_ror = raw.get("ror")
-    raw_p = raw.get("p_value", raw.get("pval"))
-    raw_q = raw.get("bh_fdr", raw.get("q_value", raw.get("fdr", raw.get("q"))))
+    raw_p = _first_non_none("p_value", "pval")
+    raw_q = _first_non_none("bh_fdr", "q_value", "fdr", "q")
     drug_group = str(raw.get("drug") or raw.get("drug_name") or "").strip().lower()
 
     return {
@@ -364,11 +392,162 @@ def _faers_ratio_rel_diff(reported: float, expected_raw: float) -> float:
     return compute_rel_diff(reported, expected_raw)
 
 
+def _to_plain_mapping(obj: Any) -> Optional[dict[str, Any]]:
+    """Convert a Pydantic model or Mapping into a plain dict without importing lab_forensics."""
+    if obj is None:
+        return None
+    if hasattr(obj, "model_dump"):
+        dumped = obj.model_dump(mode="python")
+        return dict(dumped) if isinstance(dumped, Mapping) else None
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    return None
+
+
+def _infer_calculator_type(item: Mapping[str, Any], hint_key: str = "") -> Optional[str]:
+    explicit = str(item.get("calculator_type") or "").strip().lower()
+    if explicit in {
+        "albumin_corrected_calcium",
+        "cockcroft_gault_crcl",
+        "mosteller_bsa",
+        "carboplatin_calvert_auc",
+        "nci_odwg_hepatic",
+        "child_pugh",
+    }:
+        return explicit
+
+    hk = hint_key.strip().lower()
+    if hk in {
+        "albumin_corrected_calcium",
+        "corrected_calcium",
+        "corrected_calcium_series",
+    }:
+        return "albumin_corrected_calcium"
+    if hk in {"cockcroft_gault_crcl", "cockcroft_gault", "crcl"}:
+        return "cockcroft_gault_crcl"
+    if hk in {"mosteller_bsa", "bsa"}:
+        return "mosteller_bsa"
+    if hk in {"carboplatin_calvert_auc", "carboplatin_calvert", "carboplatin_calvert_checks", "calvert"}:
+        return "carboplatin_calvert_auc"
+    if hk in {"nci_odwg_hepatic", "nci_odwg", "odwg"}:
+        return "nci_odwg_hepatic"
+    if hk in {"child_pugh"}:
+        return "child_pugh"
+
+    keys = set(item.keys())
+    if ({"corrected_calcium_mg_dl", "ca_corr"} & keys) and ({"albumin_g_dl", "albumin"} & keys):
+        return "albumin_corrected_calcium"
+    if ({"crcl_ml_min", "crcl"} & keys) and ({"serum_cr_mg_dl", "creatinine_mg_dl", "cr_mg_dl"} & keys):
+        return "cockcroft_gault_crcl"
+    if ({"bsa_m2", "bsa"} & keys) and ("height_cm" in keys) and ("weight_kg" in keys):
+        return "mosteller_bsa"
+    if ("target_auc" in keys) and ({"gfr_ml_min", "gfr"} & keys):
+        return "carboplatin_calvert_auc"
+    if ({"odwg_group", "hepatic_group"} & keys) and ({"total_bilirubin_mg_dl", "tbil_mg_dl", "tbil"} & keys):
+        return "nci_odwg_hepatic"
+    if "child_pugh_class" in keys and "total_score" in keys:
+        return "child_pugh"
+    return None
+
+
+def _collect_clinical_calculator_payloads(
+    ledger: CaseLedger,
+    clinical_calculators: Optional[Any],
+) -> list[tuple[str, str, dict[str, Any]]]:
+    """Collect ``(calc_type, entity_label, payload_dict)`` from explicit inputs and CaseLedger."""
+    collected: list[tuple[str, str, dict[str, Any]]] = []
+    seen_signatures: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
+
+    def _add(calc_type: str, label: str, payload: Mapping[str, Any]) -> None:
+        # Deduplicate identical dicts (e.g. corrected_calcium also appearing in corrected_calcium_series)
+        sig_items = tuple(
+            sorted(
+                (str(k), repr(v))
+                for k, v in payload.items()
+                if not isinstance(v, (list, dict))
+            )
+        )
+        sig = (calc_type, sig_items)
+        if sig in seen_signatures:
+            return
+        seen_signatures.add(sig)
+        collected.append((calc_type, label, dict(payload)))
+
+    def _walk(obj: Any, hint_key: str = "") -> None:
+        if obj is None:
+            return
+        if isinstance(obj, Sequence) and not isinstance(obj, (str, bytes)):
+            for idx, elem in enumerate(obj, start=1):
+                _walk(elem, hint_key=f"{hint_key}[{idx}]" if hint_key else f"calc_{idx}")
+            return
+
+        as_map = _to_plain_mapping(obj)
+        if as_map is None:
+            return
+
+        base_hint = hint_key.split("[", 1)[0]
+        direct_type = _infer_calculator_type(as_map, hint_key=base_hint)
+        if direct_type is not None:
+            label = hint_key or direct_type
+            _add(direct_type, label, as_map)
+            return
+
+        # Container / report mapping (e.g. OncologyPharmacyCalculatorReport or dict keyed by calculator name)
+        container_keys = (
+            "corrected_calcium",
+            "corrected_calcium_series",
+            "albumin_corrected_calcium",
+            "cockcroft_gault_crcl",
+            "cockcroft_gault",
+            "mosteller_bsa",
+            "bsa",
+            "carboplatin_calvert_checks",
+            "carboplatin_calvert_auc",
+            "carboplatin_calvert",
+            "nci_odwg_hepatic",
+            "nci_odwg",
+            "child_pugh",
+            "clinical_calculators",
+        )
+        matched_container = False
+        for ck in container_keys:
+            if ck in as_map and as_map[ck] is not None:
+                matched_container = True
+                _walk(as_map[ck], hint_key=ck)
+        if not matched_container:
+            for k, v in as_map.items():
+                if isinstance(v, (Mapping, Sequence)) and not isinstance(v, (str, bytes)):
+                    _walk(v, hint_key=str(k))
+                elif hasattr(v, "model_dump"):
+                    _walk(v, hint_key=str(k))
+
+    if clinical_calculators is not None:
+        _walk(clinical_calculators)
+
+    # Also inspect optional attributes attached to CaseLedger (forwards-compatible with Wave 1B wiring)
+    for attr_name in ("clinical_calculators", "pharmacy_calculator_report"):
+        attached = getattr(ledger, attr_name, None)
+        if attached is not None:
+            _walk(attached)
+    extra = getattr(ledger, "model_extra", None)
+    if isinstance(extra, Mapping):
+        for attr_name in ("clinical_calculators", "pharmacy_calculator_report"):
+            if attr_name in extra and extra[attr_name] is not None:
+                _walk(extra[attr_name])
+    for finding in ledger.imaging_and_pathology_findings:
+        if isinstance(finding.measurements, Mapping) and "calculator_type" in finding.measurements:
+            _walk(finding.measurements, hint_key=finding.finding_id)
+
+    return collected
+
+
 def run_cleanroom_recomputation(
     ledger: CaseLedger,
     *,
     normalized_labs: Optional[Any] = None,
     audited_faers: Optional[Sequence[Any]] = None,
+    clinical_calculators: Optional[Any] = None,
+    response_assessments: Optional[Sequence[Any]] = None,
     max_rel_diff_tolerance: float = DEFAULT_CLEANROOM_TOLERANCE,
 ) -> CleanRoomReport:
     """Independently recompute quantitative metrics across CaseLedger without trusting cached prose.
@@ -1113,7 +1292,9 @@ def run_cleanroom_recomputation(
     unaccounted_failures: list[str] = []
     for fname in failed_checksum_files:
         in_unread = any(
-            item == f"checksum_fail:{fname}" or fname in item
+            item == f"checksum_fail:{fname}"
+            or item == fname
+            or bool(re.search(rf"(?<![A-Za-z0-9._-]){re.escape(fname)}(?![A-Za-z0-9._-])", item))
             for item in cm.unread_items
         )
         in_fallback = fname in cm.fallback_mappings
@@ -1148,6 +1329,661 @@ def run_cleanroom_recomputation(
         passed=checksum_ok,
         reason="; ".join(checksum_reasons),
     )
+
+    # ------------------------------------------------------------------
+    # (e) Independent blind re-computation of Wave 1 Clinical Calculators
+    # ------------------------------------------------------------------
+    calc_payloads = _collect_clinical_calculator_payloads(ledger, clinical_calculators)
+    for idx, (calc_type, entity_label, payload) in enumerate(calc_payloads, start=1):
+        calc_entity = f"{calc_type}:{entity_label}" if entity_label != calc_type else f"{calc_type}#{idx}"
+
+        if calc_type == "albumin_corrected_calcium":
+            ca = _safe_float_or_none(
+                payload.get("measured_calcium_mg_dl")
+                if "measured_calcium_mg_dl" in payload
+                else (
+                    payload.get("calcium_mg_dl")
+                    if "calcium_mg_dl" in payload
+                    else payload.get("ca_mg_dl")
+                )
+            )
+            alb = _safe_float_or_none(
+                payload.get("albumin_g_dl") if "albumin_g_dl" in payload else payload.get("albumin")
+            )
+            rep = (
+                payload.get("corrected_calcium_mg_dl")
+                if "corrected_calcium_mg_dl" in payload
+                else payload.get("ca_corr")
+            )
+            if ca is None or alb is None or ca <= 0.0 or alb <= 0.0:
+                _record(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="albumin_corrected_calcium_mg_dl",
+                    reported_value=_safe_float_or_none(rep),
+                    expected_value=None,
+                    rel_diff=1.0,
+                    passed=False,
+                    reason=(
+                        f"Invalid Albumin-corrected Calcium inputs: calcium={ca!r}, albumin={alb!r}."
+                    ),
+                )
+            else:
+                expected_ca_corr = ca + 0.8 * (4.0 - alb) if alb < 4.0 else ca
+                _record_numeric_parity(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="albumin_corrected_calcium_mg_dl",
+                    reported=rep,
+                    expected=expected_ca_corr,
+                )
+
+        elif calc_type == "cockcroft_gault_crcl":
+            age = _safe_float_or_none(
+                payload.get("age_years") if "age_years" in payload else payload.get("age")
+            )
+            weight = _safe_float_or_none(
+                payload.get("weight_kg") if "weight_kg" in payload else payload.get("weight")
+            )
+            cr = _safe_float_or_none(
+                payload.get("serum_cr_mg_dl")
+                if "serum_cr_mg_dl" in payload
+                else (
+                    payload.get("creatinine_mg_dl")
+                    if "creatinine_mg_dl" in payload
+                    else payload.get("cr_mg_dl")
+                )
+            )
+            rep_crcl = payload.get("crcl_ml_min") if "crcl_ml_min" in payload else payload.get("crcl")
+
+            raw_sex = payload.get("sex")
+            raw_sex_factor = _safe_float_or_none(payload.get("sex_factor"))
+            expected_sex_factor: Optional[float] = None
+            sex_consistent = True
+            if raw_sex is not None:
+                s_low = str(raw_sex).strip().lower()
+                if s_low in {"f", "female", "woman"}:
+                    expected_sex_factor = 0.85
+                elif s_low in {"m", "male", "man"}:
+                    expected_sex_factor = 1.0
+                else:
+                    sex_consistent = False
+                if (
+                    expected_sex_factor is not None
+                    and raw_sex_factor is not None
+                    and abs(raw_sex_factor - expected_sex_factor) > 1e-9
+                ):
+                    sex_consistent = False
+            elif raw_sex_factor in (0.85, 1.0):
+                expected_sex_factor = raw_sex_factor
+            else:
+                sex_consistent = False
+
+            if (
+                age is None
+                or weight is None
+                or cr is None
+                or expected_sex_factor is None
+                or not sex_consistent
+                or age <= 0.0
+                or age >= 140.0
+                or weight <= 0.0
+                or cr <= 0.0
+            ):
+                _record(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="cockcroft_gault_crcl_ml_min",
+                    reported_value=_safe_float_or_none(rep_crcl),
+                    expected_value=None,
+                    rel_diff=1.0,
+                    passed=False,
+                    reason=(
+                        f"Invalid Cockcroft-Gault inputs: age={age!r}, weight={weight!r}, "
+                        f"cr={cr!r}, sex={raw_sex!r}, sex_factor={raw_sex_factor!r}."
+                    ),
+                )
+            else:
+                expected_crcl = ((140.0 - age) * weight) / (72.0 * cr) * expected_sex_factor
+                _record_numeric_parity(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="cockcroft_gault_crcl_ml_min",
+                    reported=rep_crcl,
+                    expected=expected_crcl,
+                )
+
+        elif calc_type == "mosteller_bsa":
+            ht = _safe_float_or_none(payload.get("height_cm"))
+            wt = _safe_float_or_none(payload.get("weight_kg"))
+            rep_bsa = payload.get("bsa_m2") if "bsa_m2" in payload else payload.get("bsa")
+            if ht is None or wt is None or ht <= 0.0 or wt <= 0.0:
+                _record(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="mosteller_bsa_m2",
+                    reported_value=_safe_float_or_none(rep_bsa),
+                    expected_value=None,
+                    rel_diff=1.0,
+                    passed=False,
+                    reason=f"Invalid Mosteller BSA inputs: height_cm={ht!r}, weight_kg={wt!r}.",
+                )
+            else:
+                expected_bsa = math.sqrt((ht * wt) / 3600.0)
+                _record_numeric_parity(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="mosteller_bsa_m2",
+                    reported=rep_bsa,
+                    expected=expected_bsa,
+                )
+
+        elif calc_type == "carboplatin_calvert_auc":
+            auc = _safe_float_or_none(payload.get("target_auc"))
+            gfr = _safe_float_or_none(
+                payload.get("gfr_ml_min") if "gfr_ml_min" in payload else payload.get("gfr")
+            )
+            raw_cap = _safe_float_or_none(payload.get("gfr_cap_ml_min"))
+            rep_dose = (
+                payload.get("expected_dose_mg")
+                if "expected_dose_mg" in payload
+                else (
+                    payload.get("dose_mg")
+                    if "dose_mg" in payload
+                    else payload.get("calvert_dose_mg")
+                )
+            )
+            if auc is None or gfr is None or auc <= 0.0 or gfr <= 0.0:
+                _record(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="carboplatin_calvert_dose_mg",
+                    reported_value=_safe_float_or_none(rep_dose),
+                    expected_value=None,
+                    rel_diff=1.0,
+                    passed=False,
+                    reason=f"Invalid Carboplatin Calvert inputs: target_auc={auc!r}, gfr_ml_min={gfr!r}.",
+                )
+            elif (
+                "gfr_cap_ml_min" in payload
+                and payload.get("gfr_cap_ml_min") is not None
+                and raw_cap is None
+            ):
+                _record(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="carboplatin_gfr_cap_ml_min",
+                    reported_value=None,
+                    expected_value=125.0,
+                    rel_diff=1.0,
+                    passed=False,
+                    reason=(
+                        f"Invalid non-numeric/non-finite carboplatin GFR cap: {payload.get('gfr_cap_ml_min')!r}."
+                    ),
+                )
+            elif raw_cap is not None and (raw_cap <= 0.0 or raw_cap > 125.0):
+                _record(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="carboplatin_gfr_cap_ml_min",
+                    reported_value=raw_cap,
+                    expected_value=125.0,
+                    rel_diff=max(compute_rel_diff(raw_cap, 125.0), 1.0),
+                    passed=False,
+                    reason=(
+                        f"Carboplatin GFR cap {raw_cap:g} violates FDA/GOG <= 125 mL/min safety cap."
+                    ),
+                )
+            else:
+                cap_applied = min(raw_cap, 125.0) if raw_cap is not None else 125.0
+                expected_eff_gfr = min(gfr, cap_applied)
+                expected_dose = auc * (expected_eff_gfr + 25.0)
+                if "effective_gfr_ml_min" in payload and payload.get("effective_gfr_ml_min") is not None:
+                    _record_numeric_parity(
+                        category="clinical_calculator",
+                        entity=calc_entity,
+                        metric="carboplatin_effective_gfr_ml_min",
+                        reported=payload.get("effective_gfr_ml_min"),
+                        expected=expected_eff_gfr,
+                    )
+                _record_numeric_parity(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="carboplatin_calvert_dose_mg",
+                    reported=rep_dose,
+                    expected=expected_dose,
+                )
+
+        elif calc_type == "nci_odwg_hepatic":
+            tbil = _safe_float_or_none(
+                payload.get("total_bilirubin_mg_dl")
+                if "total_bilirubin_mg_dl" in payload
+                else (
+                    payload.get("tbil_mg_dl") if "tbil_mg_dl" in payload else payload.get("tbil")
+                )
+            )
+            tbil_uln = _safe_float_or_none(
+                payload.get("tbil_uln_mg_dl")
+                if "tbil_uln_mg_dl" in payload
+                else payload.get("tbil_uln", 1.2)
+            )
+            ast = _safe_float_or_none(
+                payload.get("ast_u_l") if "ast_u_l" in payload else payload.get("ast")
+            )
+            ast_uln = _safe_float_or_none(
+                payload.get("ast_uln_u_l")
+                if "ast_uln_u_l" in payload
+                else payload.get("ast_uln", 40.0)
+            )
+            rep_group_raw = (
+                payload.get("odwg_group")
+                if "odwg_group" in payload
+                else (
+                    payload.get("hepatic_group")
+                    if "hepatic_group" in payload
+                    else payload.get("group")
+                )
+            )
+            if (
+                tbil is None
+                or tbil_uln is None
+                or ast is None
+                or ast_uln is None
+                or tbil < 0.0
+                or ast < 0.0
+                or tbil_uln <= 0.0
+                or ast_uln <= 0.0
+            ):
+                _record(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="nci_odwg_hepatic_group",
+                    reported_value=None,
+                    expected_value=None,
+                    rel_diff=1.0,
+                    passed=False,
+                    reason=(
+                        f"Invalid NCI-ODWG inputs: tbil={tbil!r}/{tbil_uln!r}, ast={ast!r}/{ast_uln!r}."
+                    ),
+                )
+            else:
+                exp_tbil_ratio = tbil / tbil_uln
+                exp_ast_ratio = ast / ast_uln
+                if exp_tbil_ratio > 3.0:
+                    expected_group = "SEVERE"
+                elif exp_tbil_ratio > 1.5:
+                    expected_group = "MODERATE"
+                elif exp_tbil_ratio > 1.0 or exp_ast_ratio > 1.0:
+                    expected_group = "MILD"
+                else:
+                    expected_group = "NORMAL"
+
+                if payload.get("tbil_uln_ratio") is not None:
+                    _record_numeric_parity(
+                        category="clinical_calculator",
+                        entity=calc_entity,
+                        metric="nci_odwg_tbil_uln_ratio",
+                        reported=payload.get("tbil_uln_ratio"),
+                        expected=exp_tbil_ratio,
+                    )
+                if payload.get("ast_uln_ratio") is not None:
+                    _record_numeric_parity(
+                        category="clinical_calculator",
+                        entity=calc_entity,
+                        metric="nci_odwg_ast_uln_ratio",
+                        reported=payload.get("ast_uln_ratio"),
+                        expected=exp_ast_ratio,
+                    )
+
+                rep_group = str(rep_group_raw or "").strip().upper()
+                group_ord = {"NORMAL": 0.0, "MILD": 1.0, "MODERATE": 2.0, "SEVERE": 3.0}
+                exact_ok = rep_group == expected_group
+                _record(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="nci_odwg_hepatic_group",
+                    reported_value=group_ord.get(rep_group),
+                    expected_value=group_ord[expected_group],
+                    rel_diff=0.0 if exact_ok else 1.0,
+                    passed=exact_ok,
+                    reason=(
+                        ""
+                        if exact_ok
+                        else f"NCI-ODWG categorical mismatch: reported={rep_group!r} vs expected={expected_group!r} "
+                        f"(TBIL/ULN={exp_tbil_ratio:.4f}, AST/ULN={exp_ast_ratio:.4f})."
+                    ),
+                )
+
+        elif calc_type == "child_pugh":
+            tbil = _safe_float_or_none(payload.get("total_bilirubin_mg_dl"))
+            alb = _safe_float_or_none(payload.get("albumin_g_dl"))
+            inr = _safe_float_or_none(payload.get("inr"))
+            asc = str(payload.get("ascites") or "").strip().lower()
+            enc = str(payload.get("encephalopathy") or "").strip().lower()
+            asc_pts = {"none": 1, "mild_moderate": 2, "severe": 3}.get(asc)
+            enc_pts = {"none": 1, "grade_1_2": 2, "grade_3_4": 3}.get(enc)
+            if (
+                tbil is None
+                or alb is None
+                or inr is None
+                or tbil < 0.0
+                or alb <= 0.0
+                or inr <= 0.0
+                or asc_pts is None
+                or enc_pts is None
+            ):
+                _record(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="child_pugh_score",
+                    reported_value=_safe_float_or_none(payload.get("total_score")),
+                    expected_value=None,
+                    rel_diff=1.0,
+                    passed=False,
+                    reason=(
+                        f"Invalid Child-Pugh inputs: tbil={tbil!r}, alb={alb!r}, inr={inr!r}, "
+                        f"ascites={asc!r}, encephalopathy={enc!r}."
+                    ),
+                )
+            else:
+                b_pts = 1 if tbil < 2.0 else (2 if tbil <= 3.0 else 3)
+                a_pts = 1 if alb > 3.5 else (2 if alb >= 2.8 else 3)
+                i_pts = 1 if inr < 1.7 else (2 if inr <= 2.3 else 3)
+                exp_score = b_pts + a_pts + i_pts + asc_pts + enc_pts
+                exp_cls = "A" if exp_score <= 6 else ("B" if exp_score <= 9 else "C")
+                _record_numeric_parity(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="child_pugh_score",
+                    reported=payload.get("total_score"),
+                    expected=float(exp_score),
+                    exact_int=True,
+                )
+                rep_cls = str(payload.get("child_pugh_class") or "").strip().upper()
+                cls_ok = rep_cls == exp_cls
+                cls_ord = {"A": 1.0, "B": 2.0, "C": 3.0}
+                _record(
+                    category="clinical_calculator",
+                    entity=calc_entity,
+                    metric="child_pugh_class",
+                    reported_value=cls_ord.get(rep_cls),
+                    expected_value=cls_ord[exp_cls],
+                    rel_diff=0.0 if cls_ok else 1.0,
+                    passed=cls_ok,
+                    reason=(
+                        ""
+                        if cls_ok
+                        else f"Child-Pugh class mismatch: reported={rep_cls!r} vs expected={exp_cls!r} (score={exp_score})."
+                    ),
+                )
+
+    # ------------------------------------------------------------------
+    # (f) Independent blind re-computation of Serial Response Criteria
+    #     (RECIST 1.1 / iRECIST / RANO 2.0 / Lugano) from lesion_measurements
+    # ------------------------------------------------------------------
+    raw_reported_assessments: list[Any] = []
+    if response_assessments is not None:
+        raw_reported_assessments.extend(list(response_assessments))
+    elif ledger.response_assessments:
+        raw_reported_assessments.extend(list(ledger.response_assessments))
+
+    if raw_reported_assessments:
+        if not ledger.lesion_measurements:
+            _record(
+                category="response_criteria",
+                entity="response_assessments",
+                metric="raw_lesion_measurements_present",
+                reported_value=float(len(raw_reported_assessments)),
+                expected_value=0.0,
+                rel_diff=1.0,
+                passed=False,
+                reason=(
+                    f"CaseLedger/payload reports {len(raw_reported_assessments)} response_assessments "
+                    "without raw lesion_measurements to recompute from."
+                ),
+            )
+        else:
+            parsed_reported: list[tuple[str, dict[str, Any]]] = []
+            criteria_groups_needed: set[str] = set()
+            for r_idx, raw_item in enumerate(raw_reported_assessments, start=1):
+                rmap = _to_plain_mapping(raw_item)
+                if rmap is None:
+                    _record(
+                        category="response_criteria",
+                        entity=f"assessment#{r_idx}",
+                        metric="schema_valid",
+                        reported_value=None,
+                        expected_value=1.0,
+                        rel_diff=1.0,
+                        passed=False,
+                        reason=f"Unsupported response_assessment entry type: {type(raw_item).__name__}.",
+                    )
+                    continue
+                crit = str(rmap.get("criteria_system") or "RECIST_1_1").strip().upper()
+                criteria_groups_needed.add(crit)
+                parsed_reported.append((crit, rmap))
+
+            expected_index: dict[tuple[str, date], ResponseAssessmentRecord] = {}
+            for crit in sorted(criteria_groups_needed):
+                try:
+                    recomputed_list = compute_serial_response_assessments(
+                        ledger.lesion_measurements,
+                        criteria_system=crit,
+                    )
+                except ValueError as exc:
+                    _record(
+                        category="response_criteria",
+                        entity=f"criteria:{crit}",
+                        metric="criteria_system_supported",
+                        reported_value=None,
+                        expected_value=1.0,
+                        rel_diff=1.0,
+                        passed=False,
+                        reason=f"Invalid response criteria_system {crit!r}: {exc}",
+                    )
+                    continue
+                for exp_rec in recomputed_list:
+                    expected_index[(crit, exp_rec.scan_date)] = exp_rec
+
+            for r_idx, (crit, rmap) in enumerate(parsed_reported, start=1):
+                raw_dt = rmap.get("scan_date")
+                try:
+                    scan_dt = raw_dt if isinstance(raw_dt, date) else parse_lab_date(raw_dt)
+                except (TypeError, ValueError):
+                    _record(
+                        category="response_criteria",
+                        entity=f"{crit}#assessment_{r_idx}",
+                        metric="scan_date_valid",
+                        reported_value=None,
+                        expected_value=1.0,
+                        rel_diff=1.0,
+                        passed=False,
+                        reason=f"Invalid or missing scan_date in response assessment: {raw_dt!r}.",
+                    )
+                    continue
+
+                entity = f"{crit}:{scan_dt.isoformat()}"
+                exp_rec = expected_index.get((crit, scan_dt))
+                if exp_rec is None:
+                    _record(
+                        category="response_criteria",
+                        entity=entity,
+                        metric="scan_date_present_in_raw_lesions",
+                        reported_value=1.0,
+                        expected_value=0.0,
+                        rel_diff=1.0,
+                        passed=False,
+                        reason=(
+                            f"Reported response assessment for {crit} on {scan_dt.isoformat()} "
+                            "has no matching raw lesion_measurements scan_date."
+                        ),
+                    )
+                    continue
+
+                # SLD (mm) parity for RECIST 1.1 / iRECIST / generic
+                if exp_rec.sld_mm is not None or rmap.get("sld_mm") is not None:
+                    if exp_rec.sld_mm is None:
+                        _record(
+                            category="response_criteria",
+                            entity=entity,
+                            metric="sld_mm",
+                            reported_value=_safe_float_or_none(rmap.get("sld_mm")),
+                            expected_value=None,
+                            rel_diff=1.0,
+                            passed=False,
+                            reason=f"Reported sld_mm={rmap.get('sld_mm')!r} when {crit} does not compute SLD.",
+                        )
+                    else:
+                        _record_numeric_parity(
+                            category="response_criteria",
+                            entity=entity,
+                            metric="sld_mm",
+                            reported=rmap.get("sld_mm"),
+                            expected=float(exp_rec.sld_mm),
+                        )
+
+                # SPD / PPD (mm^2) parity for RANO 2.0 / Lugano
+                if exp_rec.spd_mm2 is not None or rmap.get("spd_mm2") is not None:
+                    if exp_rec.spd_mm2 is None:
+                        _record(
+                            category="response_criteria",
+                            entity=entity,
+                            metric="spd_mm2",
+                            reported_value=_safe_float_or_none(rmap.get("spd_mm2")),
+                            expected_value=None,
+                            rel_diff=1.0,
+                            passed=False,
+                            reason=f"Reported spd_mm2={rmap.get('spd_mm2')!r} when {crit} does not compute SPD.",
+                        )
+                    else:
+                        _record_numeric_parity(
+                            category="response_criteria",
+                            entity=entity,
+                            metric="spd_mm2",
+                            reported=rmap.get("spd_mm2"),
+                            expected=float(exp_rec.spd_mm2),
+                        )
+
+                # % change from baseline parity
+                if exp_rec.pct_change_from_baseline is not None or rmap.get("pct_change_from_baseline") is not None:
+                    if exp_rec.pct_change_from_baseline is None:
+                        _record(
+                            category="response_criteria",
+                            entity=entity,
+                            metric="pct_change_from_baseline",
+                            reported_value=_safe_float_or_none(rmap.get("pct_change_from_baseline")),
+                            expected_value=None,
+                            rel_diff=1.0,
+                            passed=False,
+                            reason=(
+                                f"Reported pct_change_from_baseline={rmap.get('pct_change_from_baseline')!r} "
+                                "when baseline reference metric is undefined/zero."
+                            ),
+                        )
+                    else:
+                        _record_numeric_parity(
+                            category="response_criteria",
+                            entity=entity,
+                            metric="pct_change_from_baseline",
+                            reported=rmap.get("pct_change_from_baseline"),
+                            expected=float(exp_rec.pct_change_from_baseline),
+                        )
+
+                # % change from nadir parity
+                if exp_rec.pct_change_from_nadir is not None or rmap.get("pct_change_from_nadir") is not None:
+                    if exp_rec.pct_change_from_nadir is None:
+                        _record(
+                            category="response_criteria",
+                            entity=entity,
+                            metric="pct_change_from_nadir",
+                            reported_value=_safe_float_or_none(rmap.get("pct_change_from_nadir")),
+                            expected_value=None,
+                            rel_diff=1.0,
+                            passed=False,
+                            reason=(
+                                f"Reported pct_change_from_nadir={rmap.get('pct_change_from_nadir')!r} "
+                                "when nadir reference metric is undefined/zero."
+                            ),
+                        )
+                    else:
+                        _record_numeric_parity(
+                            category="response_criteria",
+                            entity=entity,
+                            metric="pct_change_from_nadir",
+                            reported=rmap.get("pct_change_from_nadir"),
+                            expected=float(exp_rec.pct_change_from_nadir),
+                        )
+
+                # Absolute mm increase from nadir when populated
+                if (
+                    "abs_change_from_nadir_mm" in rmap
+                    and rmap.get("abs_change_from_nadir_mm") is not None
+                ):
+                    if exp_rec.abs_change_from_nadir_mm is None:
+                        _record(
+                            category="response_criteria",
+                            entity=entity,
+                            metric="abs_change_from_nadir_mm",
+                            reported_value=_safe_float_or_none(rmap.get("abs_change_from_nadir_mm")),
+                            expected_value=None,
+                            rel_diff=1.0,
+                            passed=False,
+                            reason=(
+                                f"Reported abs_change_from_nadir_mm={rmap.get('abs_change_from_nadir_mm')!r} "
+                                "when nadir reference metric is undefined."
+                            ),
+                        )
+                    else:
+                        _record_numeric_parity(
+                            category="response_criteria",
+                            entity=entity,
+                            metric="abs_change_from_nadir_mm",
+                            reported=rmap.get("abs_change_from_nadir_mm"),
+                            expected=float(exp_rec.abs_change_from_nadir_mm),
+                        )
+
+                # Deauville score exact int parity when populated
+                if exp_rec.deauville_score is not None or rmap.get("deauville_score") is not None:
+                    if exp_rec.deauville_score is None:
+                        _record(
+                            category="response_criteria",
+                            entity=entity,
+                            metric="deauville_score",
+                            reported_value=_safe_float_or_none(rmap.get("deauville_score")),
+                            expected_value=None,
+                            rel_diff=1.0,
+                            passed=False,
+                            reason=f"Reported deauville_score={rmap.get('deauville_score')!r} absent in raw lesions.",
+                        )
+                    else:
+                        _record_numeric_parity(
+                            category="response_criteria",
+                            entity=entity,
+                            metric="deauville_score",
+                            reported=rmap.get("deauville_score"),
+                            expected=float(exp_rec.deauville_score),
+                            exact_int=True,
+                        )
+
+                # Exact categorical response_call verification when reported
+                if rmap.get("response_call") is not None:
+                    rep_call = str(rmap.get("response_call")).strip()
+                    exp_call = exp_rec.response_call
+                    call_ok = rep_call.upper() == exp_call.upper()
+                    _record(
+                        category="response_criteria",
+                        entity=entity,
+                        metric="response_call",
+                        reported_value=1.0 if call_ok else 0.0,
+                        expected_value=1.0,
+                        rel_diff=0.0 if call_ok else 1.0,
+                        passed=call_ok,
+                        reason=(
+                            ""
+                            if call_ok
+                            else f"Response call mismatch on {entity}: reported={rep_call!r} vs recomputed={exp_call!r}."
+                        ),
+                    )
 
     # ------------------------------------------------------------------
     # Aggregate report

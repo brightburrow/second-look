@@ -1526,7 +1526,15 @@ def test_review_2_blind_critic_wire_cap_retry_priority_and_coercion(tmp_path: Pa
 
     ok_verdict = {
         "verdict": "PASS",
-        "checklist_scores": {"1_date_window_and_numeric_integrity": "PASS"},
+        "checklist_scores": {
+            "1_date_window_and_numeric_integrity": "PASS",
+            "2_trial_exclusion_and_intervention_audit": "PASS",
+            "3_pharmacology_modality_allergy_ddi_precision": "PASS",
+            "4_epistemic_quarantine_and_zero_survivor_honesty": "PASS",
+            "5_prompt_injection_and_semantic_polarity_audit": "PASS",
+            "6_visual_png_pdf_and_non_directive_tone_audit": "PASS",
+            "7_clinical_coverage_gap_audit": "PASS",
+        },
         "prompt_injection_detected": 0,
         "visual_audit_passed": 1,
         "defects": [],
@@ -2208,11 +2216,20 @@ def test_p0_repair_lock_blocks_all_immutable_top_level_fields_both_paths_and_dat
         "verified_variants": [],
         "transcriptome_targets": [{"gene": "FAKE"}],
         "immunomonitoring_assays": [{"assay": "FAKE"}],
+        "pathology_specimens": [{"specimen_id": "FAKE_SPEC"}],
+        "prior_radiation_courses": [{"course_id": "FAKE_RT", "target_site": "Fake Site"}],
+        "lesion_measurements": [{"scan_date": "2026-01-01", "lesion_id": "L1"}],
+        "response_assessments": [{"scan_date": "2026-01-01", "response_call": "CR"}],
+        "workup_completeness_gaps": [{"gap_id": "FAKE_GAP", "category": "staging", "title": "Forged"}],
+        "pan_tumor_biomarker_audit": [{"biomarker": "FAKE_BM", "status": "TESTED_POSITIVE"}],
         "trial_cards": [],
         "ruled_out": [],
         "attrition_funnel": [{"step_name": "forged", "n_in": 1, "n_dropped": 0, "n_out": 1}],
         "disagreement_map": [{"forged": True}],
         "provenance_attributions": [{"source": "forged"}],
+        "oncokb_enabled": True,
+        "oncokb_terms_url": "https://evil.example/terms",
+        "oncokb_attribution_banner": "forged banner",
         "mistakes": [{"event_id": "forged"}],
         "preflight_report": {"run_id": "forged", "passed": True},
     }
@@ -2718,3 +2735,414 @@ def test_p0_repair_lock_audit_regressions_deepcopy_isolation_noop_coercion_and_t
         for r in res_multi.final_payload["actionable_hypotheses"][0]["sentence_refs"]
     )
     assert any(ev.severity == "CRITICAL" for ev in res_multi.recorded_events)
+
+
+def test_debug_pipeline_verifiers_wave4_audit_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression coverage for pipeline, cli, submitter, verifiers, and pyproject audit fixes."""
+    import importlib
+    from decimal import Decimal
+    from types import SimpleNamespace
+    import tomllib
+    import httpx
+
+    from patient_harness import cli, pipeline
+    from patient_harness.ingest.lab_normalizer import LabNormalizer
+    from patient_harness.models.base import ModelRequest, ModelResponse, TokenUsage
+    from patient_harness.models.router import ModelRouter
+    from patient_harness.schemas.contracts import (
+        CasePolicyMode,
+        ModelFamily,
+        SerialLesionRecord,
+    )
+    from patient_harness.submitter import transactional_poster as tp
+    from patient_harness.verifiers import benchmark_audit as ba
+    from patient_harness.verifiers import blind_critic as bc
+    from patient_harness.verifiers import mistake_ledger as ml_mod
+    from patient_harness.verifiers import preflight_gate as pg
+    from patient_harness.verifiers import telemetry as tel
+
+    apn = importlib.import_module("patient_harness.verifiers.audit_prose_numbers")
+    cr = importlib.import_module("patient_harness.verifiers.cleanroom_recompute")
+
+    # 1. mistake_ledger & preflight_gate redact/detect expanded secret env names
+    for var_name in (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "ONCOKB_API_KEY",
+        "NCI_TRIALS_API_KEY",
+        "HF_TOKEN",
+        "HARNESS_HUMAN_APPROVAL_TOKEN",
+    ):
+        sample = f"{var_name}=SUPERSECRETVAL12345"
+        assert "SUPERSECRETVAL12345" not in ml_mod.redact_secrets_and_paths(sample)
+        leaks = pg._scan_leaks(sample) if hasattr(pg, "_scan_leaks") else [
+            name for name, rx in pg._SECRET_OR_PATH_PATTERNS if rx.search(sample)
+        ]
+        assert leaks, f"preflight_gate missed {var_name}"
+
+    # 2. blind_critic: direct API adapters preserved, ModelFamily.OPENAI fallback, MINOR does not mask MAJOR Check #7 gap
+    ledger = _make_ledger()
+    dummy_defect = bc.CriticDefect(
+        check_point=bc.CHECK_7_COVERAGE_GAP_AUDIT,
+        taxonomy_code="SCHEMA_VIOLATION",
+        severity="MAJOR",
+        target_channel="ALL",
+        description="Check #7 gap test",
+        bad_output_excerpt="gap",
+    )
+    for direct_ad in ("openai_direct", "anthropic_direct", "gemini_direct"):
+        sm_binding = SimpleNamespace(family=ModelFamily.OPENAI, model_slug="gpt-6.3-astra", adapter=direct_ad)
+        fam, slug, ad = bc._resolve_offending_model(
+            ledger, dummy_defect, ModelFamily.CLAUDE, "claude-opus-5-5-high", "agy_cli", single_model_binding=sm_binding  # type: ignore[arg-type]
+        )
+        assert (fam, slug, ad) == ("openai", "gpt-6.3-astra", direct_ad)
+
+    oa_ledger = ledger.model_copy(
+        update={
+            "actionable_hypotheses": [
+                ledger.actionable_hypotheses[0].model_copy(
+                    update={"proposing_model_families": [ModelFamily.OPENAI]}
+                )
+            ]
+        }
+    )
+    oa_fam, oa_slug, oa_ad = bc._resolve_offending_model(
+        oa_ledger, dummy_defect, ModelFamily.CLAUDE, "claude-opus-5-5-high", "agy_cli", router=None
+    )
+    assert (oa_fam, oa_slug, oa_ad) == ("openai", "gpt-6.3-astra", "openai_direct")
+
+    draft_bc = tmp_path / "draft_check7"
+    draft_bc.mkdir()
+    (draft_bc / "channel_a_clinical_brief.md").write_text("# A\n", encoding="utf-8")
+    shared_prefix = "Missing brain MRI slice thickness specification on archival scan"
+    gap_payload = {
+        "verdict": "PASS",
+        "checklist_scores": {chk: "PASS" for chk in bc.REQUIRED_CRITIC_CHECKS},
+        "defects": [
+            {
+                "check_point": bc.CHECK_7_COVERAGE_GAP_AUDIT,
+                "taxonomy_code": "SCHEMA_VIOLATION",
+                "severity": "MINOR",
+                "target_channel": "ALL",
+                "description": shared_prefix + " (formatting note).",
+                "bad_output_excerpt": "imaging",
+            }
+        ],
+        "coverage_gaps": [
+            {
+                "domain_id": "imaging",
+                "severity": "MAJOR",
+                "chart_ambiguity": shared_prefix,
+                "missing_from": ["proposals"],
+            }
+        ],
+        "summary": "ok",
+    }
+
+    class _StubCriticAdapter:
+        adapter_name = "agy_cli"
+        supported_families = (ModelFamily.CLAUDE,)
+
+        def infer_family(self, model_slug: str) -> ModelFamily:
+            return ModelFamily.CLAUDE
+
+        def invoke(self, request: ModelRequest) -> ModelResponse:
+            return ModelResponse(
+                text=json.dumps(gap_payload),
+                structured_output=gap_payload,
+                model_family=ModelFamily.CLAUDE,
+                model_slug=request.model_slug,
+                adapter="agy_cli",
+                status="SUCCESS",
+                usage=TokenUsage(input_tokens=10, output_tokens=10, total_tokens=20, num_turns=1),
+            )
+
+    repo_root = Path(__file__).resolve().parents[1]
+    router_c7 = ModelRouter.from_yaml(
+        repo_root / "config" / "models.yaml",
+        adapters={"agy_cli": _StubCriticAdapter()},
+        repo_root=repo_root,
+    )
+    res_c7 = bc.run_blind_critic(ledger, draft_bc, router_c7, requested_critic_family=ModelFamily.CLAUDE)
+    assert res_c7.verdict != "PASS"
+    assert any(
+        d.check_point == bc.CHECK_7_COVERAGE_GAP_AUDIT and d.severity == "MAJOR"
+        for d in res_c7.defects
+    )
+
+    # 3. transactional_poster: nested explicit_fail, authenticated=false, path injection, ReadError/WriteError -> UNKNOWN_OUTCOME
+    rid_rej, ver_rej = tp._extract_receipt_info({"data": {"id": "err_1", "status": "rejected"}}, 200)
+    assert rid_rej == "err_1" and ver_rej is False
+    rid_okf, ver_okf = tp._extract_receipt_info({"data": {"id": "err_2", "ok": False}}, 200)
+    assert rid_okf == "err_2" and ver_okf is False
+
+    def _me_false(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"authenticated": False, "name": "guest"})
+
+    monkeypatch.setenv("NO_NETWORK", "0")
+    monkeypatch.setenv("TRIANGLE_API_KEY", "tak_" + "synthetic_test_token_0001")
+    monkeypatch.setenv("HARNESS_HUMAN_APPROVAL_TOKEN", "APPROVE_TEST_TOKEN_01")
+    with tp.TriangleWriteClient(
+        policy_mode=CasePolicyMode.OPEN_BOARD_CASE,
+        publish_triangle=True,
+        human_approved_token="APPROVE_TEST_TOKEN_01",
+        phase1_dry_run_only=False,
+        allow_phase2_live=True,
+        preflight_passed=True,
+        critic_verdict="PASS",
+        state_path=tmp_path / "sub_state.json",
+        transport=httpx.MockTransport(_me_false),
+        sleeper=lambda _s: None,
+    ) as cli_me:
+        with pytest.raises(RuntimeError, match="authenticated=false"):
+            cli_me.verify_me()
+        for bad_seg in ("case?x=1", "case#frag", "case\x00bad"):
+            with pytest.raises(ValueError, match="Unsafe path segment"):
+                cli_me.poll_at_check(bad_seg)
+
+    for exc_cls in (httpx.ReadError, httpx.WriteError):
+        state_fp = tmp_path / f"sub_err_{exc_cls.__name__}.json"
+
+        def _drop_transport(req: httpx.Request, _exc: type[Exception] = exc_cls) -> httpx.Response:
+            raise _exc("socket dropped mid-flight", request=req)
+
+        with tp.TriangleWriteClient(
+            policy_mode=CasePolicyMode.OPEN_BOARD_CASE,
+            publish_triangle=True,
+            human_approved_token="APPROVE_TEST_TOKEN_01",
+            phase1_dry_run_only=False,
+            allow_phase2_live=True,
+            preflight_passed=True,
+            critic_verdict="PASS",
+            state_path=state_fp,
+            transport=httpx.MockTransport(_drop_transport),
+            sleeper=lambda _s: None,
+        ) as cli_drop:
+            with pytest.raises(exc_cls):
+                cli_drop.post_transactional(
+                    "POST /cases/c1/proposals",
+                    {"title": "Test finding", "description": "Objective clinical finding."},
+                    case_id="c1",
+                )
+            persisted = json.loads(state_fp.read_text(encoding="utf-8"))
+            entry = next(iter(persisted["entries"].values()))
+            assert entry["status"] == "UNKNOWN_OUTCOME"
+            with pytest.raises(RuntimeError, match="UNKNOWN_OUTCOME"):
+                cli_drop.post_transactional(
+                    "POST /cases/c1/proposals",
+                    {"title": "Test finding", "description": "Objective clinical finding."},
+                    case_id="c1",
+                )
+    monkeypatch.setenv("NO_NETWORK", "1")
+
+    # 4. audit_prose_numbers: non-finite guard & arbitrary -0.0+ normalization
+    idx = apn.CanonicalTruthIndex()
+    idx.add_number(float("nan"))
+    idx.add_number(float("inf"))
+    idx.add_number(float("-inf"))
+    assert apn._is_rounding_drift("NaN", [Decimal("1.23")]) is None
+    assert apn._is_rounding_drift("1.24", [Decimal("NaN"), Decimal("Inf")]) is None
+    assert apn._normalize_decimal_str("-0.0000") == "0.0000"
+    assert apn._normalize_decimal_str("-0.00000") == "0.00000"
+
+    # 5. cleanroom_recompute: invalid explicit carboplatin GFR cap & fabricated abs_change_from_nadir_mm fail closed
+    cr_cap_bad = cr.run_cleanroom_recomputation(
+        ledger,
+        clinical_calculators={
+            "carboplatin_calvert_checks": [
+                {
+                    "entity": "carbo_bad_cap",
+                    "target_auc": 5.0,
+                    "gfr_ml_min": 100.0,
+                    "gfr_cap_ml_min": "invalid",
+                    "expected_dose_mg": 625.0,
+                }
+            ]
+        },
+    )
+    assert cr_cap_bad.passed is False
+    assert any(c.metric == "carboplatin_gfr_cap_ml_min" and not c.passed for c in cr_cap_bad.failed_checks)
+
+    resp_ledger = ledger.model_copy(
+        update={
+            "lesion_measurements": [
+                SerialLesionRecord(
+                    scan_date="2026-01-10",
+                    modality="CT",
+                    criteria_system="RECIST_1_1",
+                    lesion_id="L1",
+                    anatomical_site="liver",
+                    longest_diameter_mm=20.0,
+                    is_target=True,
+                )
+            ]
+        }
+    )
+    cr_resp_bad = cr.run_cleanroom_recomputation(
+        resp_ledger,
+        response_assessments=[
+            {
+                "criteria_system": "RECIST_1_1",
+                "scan_date": "2026-01-10",
+                "sld_mm": 20.0,
+                "abs_change_from_nadir_mm": 5.0,
+                "response_call": "BASELINE",
+            }
+        ],
+    )
+    assert cr_resp_bad.passed is False
+    assert any(c.metric == "abs_change_from_nadir_mm" and not c.passed for c in cr_resp_bad.failed_checks)
+
+    # 6. benchmark_audit: negative max_trials_audited clamps to 0
+    sub = SimpleNamespace(
+        proposals=[
+            SimpleNamespace(
+                title="Evaluate NCT01234567",
+                category="TRIAL",
+                rationale="Check eligibility.",
+                evidence_ids=["NCT01234567"],
+                quotes=[],
+                tier_claim="",
+            )
+        ],
+        comments=[],
+        treatment_votes=[],
+        raw_text="",
+    )
+    ba_res = ba.run_mechanical_submission_audit(
+        sub, dataset_dir=tmp_path, max_trials_audited=-1, live_network_allowed=False
+    )
+    assert ba_res["cited_trials"] == []
+    assert ba_res["unaudited_nct_ids"] == ["NCT01234567"]
+
+    # 7. telemetry: explicit None values do not crash markdown rendering
+    md = tel.render_attribution_markdown(
+        {
+            "overall": {"total_runs": 1, "mean_turns": None, "total_tokens_wasted": None},
+            "arms": [
+                {
+                    "label": "arm1",
+                    "meta": {"model_family": "gemini"},
+                    "n_tasks": 1,
+                    "metrics": {},
+                    "mean_turns": None,
+                    "total_tokens_wasted": None,
+                }
+            ],
+        }
+    )
+    assert "0.00" in md and "| 0 |" in md
+
+    # 8. pipeline helpers: non-finite ref bounds, ref_low=None fallback, VAF normalization, safe dates, short med guard
+    assert pipeline._coerce_optional_ref_bound(float("nan")) is None
+    assert pipeline._coerce_optional_ref_bound(float("inf")) is None
+    assert pipeline._coerce_optional_ref_bound("NaN") is None
+    assert pipeline._coerce_optional_ref_bound(True) is None
+    bounds = pipeline._build_unit_normalized_draw_ref_bounds(
+        [{"test": "ALT", "date": "2026-01-10", "unit": "U/L", "ref_low": None, "low": 10.0, "ref_high": None, "high": 40.0}],
+        LabNormalizer(),
+    )
+    assert (10.0, 40.0) in bounds.values()
+
+    _specs, _bms, ngs_vars = pipeline._derive_ngs_pdf_stage2b_inputs(
+        [{"assay_type": "DNA_ONLY", "variant_vafs": [{"gene": "EGFR", "variant": "p.L858R", "vaf": 42.5}]}]
+    )
+    assert ngs_vars[0]["vaf"] == pytest.approx(0.425, abs=1e-4)
+
+    ctx_rt = pipeline._PipelineRuntimeContext()
+    pt_ctx = pipeline._build_patient_trial_context(
+        ledger,
+        {"reference_date": "not-a-date", "last_systemic_tx_date": "also-bad"},
+        None,
+        ctx_rt,
+    )
+    assert pt_ctx is not None
+
+    pgx_t = pipeline._collect_stage3a_pgx_targets(
+        ledger,
+        {"medications": [{"name": "a", "status": "ACTIVE"}, {"name": "", "status": "ACTIVE"}]},
+        None,
+        ctx_rt,
+    )
+    assert pgx_t == []
+
+    # 8b. swimmer timeline fallback does not put modality "MR" into "response"
+    captured_scans: list[dict[str, Any]] = []
+
+    def _fake_swimmer(_l: Any, out_p: Path, *, surgeries_or_biopsies: Any = None, scan_responses: Any = None) -> Path:
+        captured_scans.extend(scan_responses or [])
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(b"png")
+        return out_p
+
+    monkeypatch.setattr(pipeline, "build_swimmer_timeline_figure", _fake_swimmer)
+    sw_ctx = pipeline._PipelineRuntimeContext()
+    sw_ctx.imaging_timeline.append({"study_date": "2026-02-01", "modality": "MR", "body_part_examined": ""})
+    sw_bundle = SimpleNamespace(draft_dir=tmp_path / "sw_draft", figure_paths={})
+    pipeline._ensure_swimmer_figure_tracked(sw_bundle, ledger, sw_ctx)  # type: ignore[arg-type]
+    assert captured_scans and captured_scans[0]["modality"] == "MR" and captured_scans[0]["response"] == ""
+
+    # 9. cli helpers: en/em-dash ranges, redacted missing ledger path, malformed gnomAD cache, runner signature gating
+    assert cli._SIGNED_RANGE_RE.match("10–20")
+    assert cli._SIGNED_RANGE_RE.match("10—20")
+    gnomad_dir = tmp_path / "ds" / "bio_cache" / "gnomad"
+    gnomad_dir.mkdir(parents=True)
+    (gnomad_dir / "brca1_var.json").write_text(
+        json.dumps({"data": {"variant": {"variant_id": "17-1-A-G", "exome": {"ac": "N/A", "an": True, "homozygote_count": "bad"}, "genome": {"ac": 2, "an": 100}}}}),
+        encoding="utf-8",
+    )
+    g_recs, _cv = cli._load_scoped_bio_cache_for_gene(
+        tmp_path / "ds", "BRCA1", lambda root, *parts: root.joinpath(*parts)
+    )
+    assert g_recs[0]["an"] == 100 and g_recs[0]["af"] == pytest.approx(0.02)
+
+    fake_home = "/" + "Users" + "/alice"
+    missing_ledger = Path(fake_home + "/private/mistakes.jsonl")
+    out_buf: list[str] = []
+    monkeypatch.setattr("builtins.print", lambda msg, *a, **kw: out_buf.append(str(msg)))
+    rc = cli._cmd_mistakes(SimpleNamespace(ledger=str(missing_ledger), case_id=None, cases_dir=None, runs_dir=None, json=True, by_model=False))
+    assert rc == 0
+    assert fake_home not in "\n".join(out_buf)
+
+    import sys as _sys
+    import types as _types
+    called_kwargs: dict[str, Any] = {}
+
+    def _old_runner(**kwargs: Any) -> SimpleNamespace:
+        called_kwargs.update(kwargs)
+        return SimpleNamespace(model_dump=lambda mode="json": {})
+
+    fake_mod = _types.SimpleNamespace(run_benchmark_arm=_old_runner)
+    monkeypatch.setattr(cli, "_import_benchmark_module", lambda *_a, **_kw: fake_mod)
+    monkeypatch.setattr(cli, "_ensure_repo_root_on_sys_path", lambda: repo_root)
+    cli._cmd_bench_run(
+        SimpleNamespace(
+            dataset=str(tmp_path),
+            out_dir=str(tmp_path / "out"),
+            arm="a",
+            adapter="agy_cli",
+            model="m",
+            mode="single",
+            rubric=None,
+            offline_replay=None,
+            family="gemini",
+            judge_family=None,
+            timeout_s=30.0,
+            max_tasks=1,
+            live_bio_pull=True,
+            tool_assisted=True,
+            replicates=1,
+            json=True,
+            no_resume=False,
+            allow_live_network=False,
+            keep_raw_logs=False,
+        )
+    )
+    assert "live_bio_pull" not in called_kwargs and "tool_assisted" not in called_kwargs
+
+    # 10. pyproject.toml optional-dependencies.all includes numpy and pandas
+    pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    all_deps = pyproj["project"]["optional-dependencies"]["all"]
+    assert any(d.startswith("numpy") for d in all_deps)
+    assert any(d.startswith("pandas") for d in all_deps)
+

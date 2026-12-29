@@ -8,6 +8,7 @@ import getpass
 import importlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -54,7 +55,7 @@ def _default_runs_dir() -> Path:
 
 
 _SIGNED_RANGE_RE = re.compile(
-    r"^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s*-\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)))?\s*$"
+    r"^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s*[-–—]\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)))?\s*$"
 )
 
 
@@ -106,9 +107,15 @@ def _resolve_status_case_dir(
     return runs_candidate
 
 
-def _default_mistakes_ledger(case_id: str | None = None, cases_dir: Path | None = None) -> Path:
+def _default_mistakes_ledger(
+    case_id: str | None = None,
+    cases_dir: Path | None = None,
+    runs_dir: Path | None = None,
+) -> Path:
     if case_id:
         clean_id = _validate_case_id(case_id)
+        if runs_dir is not None:
+            return _safe_case_subdir(runs_dir, clean_id) / "mistakes.jsonl"
         if cases_dir is not None:
             return _safe_case_subdir(cases_dir, clean_id) / "mistakes.jsonl"
         runs_path = _safe_case_subdir(_default_runs_dir(), clean_id) / "mistakes.jsonl"
@@ -257,16 +264,18 @@ def _cmd_mistakes(args: argparse.Namespace) -> int:
             else _default_mistakes_ledger(
                 args.case_id,
                 Path(args.cases_dir) if args.cases_dir else None,
+                Path(args.runs_dir) if getattr(args, "runs_dir", None) else None,
             )
         )
     except ValueError as exc:
         print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
         return 1
     if not ledger_path.exists():
+        redacted_ledger = redact_text(str(ledger_path))
         if args.json:
-            print(json.dumps({"ledger": str(ledger_path), "total_events": 0, "by_model": {}}, indent=2))
+            print(json.dumps({"ledger": redacted_ledger, "total_events": 0, "by_model": {}}, indent=2))
         else:
-            print(f"No mistake events recorded yet ({ledger_path} does not exist).")
+            print(f"No mistake events recorded yet ({redacted_ledger} does not exist).")
         return 0
     events = _load_mistake_events(ledger_path)
     if not args.by_model:
@@ -306,6 +315,7 @@ def _cmd_export_vf_fixture(args: argparse.Namespace) -> int:
             else _default_mistakes_ledger(
                 args.case_id,
                 Path(args.cases_dir) if args.cases_dir else None,
+                Path(args.runs_dir) if getattr(args, "runs_dir", None) else None,
             )
         )
     except ValueError as exc:
@@ -328,7 +338,9 @@ def _cmd_export_vf_fixture(args: argparse.Namespace) -> int:
     try:
         from patient_harness.verifiers.mistake_ledger import export_vf_fixture
 
-        out_path = export_vf_fixture(match, out_dir)
+        resolved_ledger = ledger_path.resolve()
+        search_bases = tuple(dict.fromkeys([resolved_ledger.parent, *list(resolved_ledger.parents)[:2]]))
+        out_path = export_vf_fixture(match, out_dir, base_dirs=search_bases)
     except ImportError:
         input_packet: Any = None
         if match.input_packet_path and Path(match.input_packet_path).exists():
@@ -603,8 +615,13 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if not args.skip_pytest:
         pytest_bin = root / ".venv" / "bin" / "pytest"
         cmd = [str(pytest_bin), "-q"] if pytest_bin.exists() else [sys.executable, "-m", "pytest", "-q"]
-        proc = subprocess.run(cmd, cwd=root, check=False, timeout=600)
-        pytest_rc = proc.returncode
+        try:
+            proc = subprocess.run(cmd, cwd=root, check=False, timeout=600)
+            pytest_rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            pytest_rc = 1
+            if not args.json:
+                print("ERROR: pytest timed out after 600s", file=sys.stderr)
 
     passed = (len(workspace_leaks) == 0) and (len(git_leaks) == 0) and (pytest_rc == 0)
     summary = {
@@ -845,6 +862,8 @@ def _smoke_test_bio_keys(store: CredentialStore) -> list[dict[str, Any]]:
                 ("NCBI", "NCBI_API_KEY"),
                 ("OpenAlex", "OPENALEX_API_KEY"),
                 ("AlphaGenome", "ALPHAGENOME_API_KEY"),
+                ("MSKCC OncoKB", "ONCOKB_API_KEY"),
+                ("NCI Trials", "NCI_TRIALS_API_KEY"),
                 ("OpenAI Direct", "OPENAI_API_KEY"),
                 ("Anthropic Direct", "ANTHROPIC_API_KEY"),
                 ("Gemini Direct", "GEMINI_API_KEY"),
@@ -1022,20 +1041,125 @@ def _smoke_test_bio_keys(store: CredentialStore) -> list[dict[str, Any]]:
                             "detail": redact_text(str(exc))[:180],
                         }
                     )
+        # 4b. Optional MSKCC OncoKB (non-commercial research API token; skipped cleanly when unset)
+        oncokb_key = store.get_key("ONCOKB_API_KEY")
+        if not oncokb_key:
+            results.append(
+                {
+                    "service": "MSKCC OncoKB",
+                    "key_name": "ONCOKB_API_KEY",
+                    "status": "SKIPPED_OPTIONAL",
+                    "http_status": None,
+                    "detail": "optional non-commercial key not configured (terms: https://www.oncokb.org/terms)",
+                }
+            )
+        else:
+            try:
+                resp = client.get(
+                    "https://www.oncokb.org/api/v1/annotate/mutations/byProteinChange",
+                    params={
+                        "hugoSymbol": "BRAF",
+                        "alteration": "V600E",
+                        "referenceGenome": "GRCh38",
+                    },
+                    headers={"Accept": "application/json"},
+                    use_cache=False,
+                )
+                results.append(
+                    {
+                        "service": "MSKCC OncoKB",
+                        "key_name": "ONCOKB_API_KEY",
+                        "status": "OK",
+                        "http_status": resp.status_code,
+                        "detail": "authenticated (non-commercial research terms: https://www.oncokb.org/terms)",
+                    }
+                )
+            except Exception as exc:
+                results.append(
+                    {
+                        "service": "MSKCC OncoKB",
+                        "key_name": "ONCOKB_API_KEY",
+                        "status": "ERROR",
+                        "http_status": None,
+                        "detail": redact_text(str(exc), extra_secrets=(oncokb_key,))[:180],
+                    }
+                )
+
+        # 4c. Optional NCI Clinical Trials Search API x-api-key (skipped cleanly when unset)
+        nci_key = store.get_key("NCI_TRIALS_API_KEY")
+        if not nci_key:
+            results.append(
+                {
+                    "service": "NCI Trials",
+                    "key_name": "NCI_TRIALS_API_KEY",
+                    "status": "SKIPPED_OPTIONAL",
+                    "http_status": None,
+                    "detail": "optional x-api-key not configured (public NCI Trials queries still work)",
+                }
+            )
+        else:
+            try:
+                resp = client.get(
+                    "https://clinicaltrialsapi.cancer.gov/api/v2/trials",
+                    params={"size": 1},
+                    headers={"Accept": "application/json"},
+                    use_cache=False,
+                )
+                results.append(
+                    {
+                        "service": "NCI Trials",
+                        "key_name": "NCI_TRIALS_API_KEY",
+                        "status": "OK",
+                        "http_status": resp.status_code,
+                        "detail": "authenticated",
+                    }
+                )
+            except Exception as exc:
+                results.append(
+                    {
+                        "service": "NCI Trials",
+                        "key_name": "NCI_TRIALS_API_KEY",
+                        "status": "ERROR",
+                        "http_status": None,
+                        "detail": redact_text(str(exc), extra_secrets=(nci_key,))[:180],
+                    }
+                )
+
         # 5. Optional Direct LLM Provider API Keys (header-only read-only model list check; never print keys)
+        from urllib.parse import urlparse
         import httpx
         from patient_harness.models.direct_api import (
             ANTHROPIC_API_VERSION,
             ANTHROPIC_DIRECT_DEFAULT_BASE_URL,
             GEMINI_DIRECT_DEFAULT_BASE_URL,
             OPENAI_DIRECT_DEFAULT_BASE_URL,
+            _lookup_non_secret_setting,
+            _normalize_base_url,
         )
+
+        raw_openai_base = (
+            _lookup_non_secret_setting("OPENAI_BASE_URL", store)
+            or os.environ.get("OPENAI_BASE_URL")
+            or OPENAI_DIRECT_DEFAULT_BASE_URL
+        )
+        openai_models_url: str | None = None
+        openai_base_err: str | None = None
+        try:
+            norm_openai_base = _normalize_base_url(raw_openai_base, adapter_name="openai_direct")
+            parsed_openai = urlparse(norm_openai_base)
+            host_low = (parsed_openai.hostname or "").lower()
+            if parsed_openai.scheme.lower() != "https" and host_low not in {"127.0.0.1", "localhost", "::1"}:
+                raise ValueError("Refusing non-HTTPS OPENAI_BASE_URL for non-loopback host")
+            norm_openai_base = re.sub(r"/chat/completions/?$", "", norm_openai_base, flags=re.IGNORECASE).rstrip("/")
+            openai_models_url = f"{norm_openai_base}/models"
+        except Exception as exc:
+            openai_base_err = redact_text(str(exc))[:180]
 
         direct_checks = (
             (
                 "OpenAI Direct",
                 "OPENAI_API_KEY",
-                f"{(os.environ.get('OPENAI_BASE_URL') or OPENAI_DIRECT_DEFAULT_BASE_URL).rstrip('/')}/models",
+                openai_models_url,
                 lambda k: {"Authorization": f"Bearer {k}"},
             ),
             (
@@ -1065,6 +1189,17 @@ def _smoke_test_bio_keys(store: CredentialStore) -> list[dict[str, Any]]:
                             "status": "SKIPPED_OPTIONAL",
                             "http_status": None,
                             "detail": "optional direct API key not configured",
+                        }
+                    )
+                    continue
+                if url is None:
+                    results.append(
+                        {
+                            "service": svc_label,
+                            "key_name": key_name,
+                            "status": "ERROR",
+                            "http_status": None,
+                            "detail": openai_base_err or "invalid base URL",
                         }
                     )
                     continue
@@ -1193,14 +1328,25 @@ def _load_scoped_bio_cache_for_gene(
                 raw = json.loads(safe_fp.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            variant = ((raw.get("data") or {}).get("variant") if isinstance(raw, dict) else None) or raw
+            raw_data = raw.get("data") if isinstance(raw, dict) else None
+            variant = (raw_data.get("variant") if isinstance(raw_data, dict) else None) or raw
             if not isinstance(variant, dict):
                 continue
             exome = variant.get("exome") if isinstance(variant.get("exome"), dict) else {}
             genome = variant.get("genome") if isinstance(variant.get("genome"), dict) else {}
-            ac = int(exome.get("ac") or 0) + int(genome.get("ac") or 0)
-            an = int(exome.get("an") or 0) + int(genome.get("an") or 0)
-            hom = int(exome.get("homozygote_count") or 0) + int(genome.get("homozygote_count") or 0)
+            def _safe_nonneg_int(val: Any) -> int:
+                if val is None or isinstance(val, bool):
+                    return 0
+                try:
+                    return max(0, int(val))
+                except (TypeError, ValueError):
+                    return 0
+
+            ac = _safe_nonneg_int(exome.get("ac")) + _safe_nonneg_int(genome.get("ac"))
+            an = _safe_nonneg_int(exome.get("an")) + _safe_nonneg_int(genome.get("an"))
+            hom = _safe_nonneg_int(exome.get("homozygote_count")) + _safe_nonneg_int(
+                genome.get("homozygote_count")
+            )
             af = (
                 (ac / an)
                 if an > 0
@@ -1268,14 +1414,16 @@ def _raw_labs_to_series_list(
         if val is None or isinstance(val, bool):
             return None
         if isinstance(val, (int, float)):
-            return float(val)
+            fval = float(val)
+            return fval if math.isfinite(fval) else None
         s = str(val).strip().replace(",", "")
         if not s:
             return None
         try:
-            return float(s)
+            fval = float(s)
         except ValueError:
             return None
+        return fval if math.isfinite(fval) else None
 
     grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
     for row in [*extra_flat_rows, *(r for r in raw_labs if isinstance(r, Mapping))]:
@@ -1300,7 +1448,7 @@ def _raw_labs_to_series_list(
         raw_val_str, parsed_num, embedded_flag = parse_raw_lab_value(raw_val)
         explicit_num = _to_float_opt(row.get("value_num"))
         num_val = explicit_num if explicit_num is not None else parsed_num
-        val_str = raw_val_str if raw_val is not None else (f"{num_val:g}" if num_val is not None else "")
+        val_str = raw_val_str if raw_val_str else (f"{num_val:g}" if num_val is not None else "")
         flag = row.get("abnormal_flag") if row.get("abnormal_flag") is not None else row.get("flag")
         if flag is None or (isinstance(flag, str) and not flag.strip()):
             flag = embedded_flag
@@ -1309,7 +1457,10 @@ def _raw_labs_to_series_list(
 
         gkey = (name, unit, facility)
         if gkey not in grouped:
-            grouped[gkey] = {"name": name, "unit": unit, "points": []}
+            entry: dict[str, Any] = {"name": name, "unit": unit, "points": []}
+            if facility:
+                entry["performing_lab"] = facility
+            grouped[gkey] = entry
         grouped[gkey]["points"].append(
             {
                 "at": iso_dt,
@@ -1810,9 +1961,9 @@ def _cmd_bench_run(args: argparse.Namespace) -> int:
 
     runner_params = inspect.signature(run_benchmark_arm).parameters
     live_kwargs: dict[str, Any] = {}
-    if "live_bio_pull" in runner_params or args.live_bio_pull:
+    if "live_bio_pull" in runner_params:
         live_kwargs["live_bio_pull"] = bool(args.live_bio_pull)
-    if "tool_assisted" in runner_params or args.tool_assisted:
+    if "tool_assisted" in runner_params:
         live_kwargs["tool_assisted"] = bool(args.tool_assisted)
     if "harmonize_labs" in runner_params and getattr(args, "harmonize_labs", False):
         live_kwargs["harmonize_labs"] = True
@@ -1878,10 +2029,45 @@ def _cmd_bench_report(args: argparse.Namespace) -> int:
         return 1
     write_leaderboard_reports = report_mod.write_leaderboard_reports
 
+    report_kwargs: dict[str, Any] = {
+        "out_md": args.out,
+        "out_json": args.json_out,
+    }
+    sig_params = inspect.signature(write_leaderboard_reports).parameters
+    results_path = Path(args.results_dir).resolve()
+    bench_name = getattr(args, "benchmark_name", None)
+    trap_headers: list[str] | None = None
+    rubric_sibling = results_path.parent / "gold_rubric.json"
+    if rubric_sibling.is_file():
+        if not bench_name:
+            bench_name = results_path.parent.name.replace("_", "-")
+        try:
+            rubric_obj = json.loads(rubric_sibling.read_text(encoding="utf-8"))
+            if isinstance(rubric_obj, dict) and isinstance(rubric_obj.get("trap_headers"), list):
+                if len(rubric_obj["trap_headers"]) == 8:
+                    trap_headers = [str(h) for h in rubric_obj["trap_headers"]]
+        except (OSError, ValueError):
+            pass
+    if trap_headers is None and (
+        results_path.parent.name == "amber_cove_cedar"
+        or (bench_name and bench_name.lower().replace("_", "-") == "amber-cove-cedar")
+    ):
+        try:
+            amber_mod = _import_benchmark_module(
+                "benchmarks.amber_cove_cedar.runner",
+                feature="amber-cove-cedar trap headers",
+            )
+            trap_headers = list(amber_mod.AMBER_TRAP_HEADERS)
+        except (ImportError, AttributeError):
+            trap_headers = None
+    if bench_name and "benchmark_name" in sig_params:
+        report_kwargs["benchmark_name"] = bench_name
+    if trap_headers is not None and "trap_headers" in sig_params:
+        report_kwargs["trap_headers"] = trap_headers
+
     report_json, report_md = write_leaderboard_reports(
         args.results_dir,
-        out_md=args.out,
-        out_json=args.json_out,
+        **report_kwargs,
     )
     if args.json:
         print(json.dumps(report_json, indent=2))
@@ -1945,6 +2131,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_mistakes.add_argument("--ledger", default=None, help="Explicit path to mistakes.jsonl")
     p_mistakes.add_argument("--case-id", default=None, help="Optional case ID to resolve ledger")
+    p_mistakes.add_argument("--runs-dir", default=None, help="Explicit root runs directory override")
     p_mistakes.add_argument("--cases-dir", default=None, help="Explicit root cases directory override")
     p_mistakes.add_argument("--json", action="store_true", help="Emit JSON output")
     p_mistakes.set_defaults(func=_cmd_mistakes)
@@ -1956,6 +2143,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("mistake_id", help="MistakeEvent event_id to export")
     p_export.add_argument("--ledger", default=None, help="Explicit path to mistakes.jsonl")
     p_export.add_argument("--case-id", default=None, help="Optional case ID to resolve ledger")
+    p_export.add_argument("--runs-dir", default=None, help="Explicit root runs directory override")
     p_export.add_argument("--cases-dir", default=None, help="Explicit root cases directory override")
     p_export.add_argument(
         "--out-dir",
@@ -2004,7 +2192,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Single AI model slug for this run (default: gemini-4-neon-xhigh; "
             "accepts Gemini, Claude, OpenAI, or Kimi slugs such as "
-            "gemini-2.5-pro, claude-sonnet-4-20250514, gpt-4o, or kimi-code/k3.1-pro)"
+            "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra, or kimi-code/k3.1-pro)"
         ),
     )
     p_run.add_argument(
@@ -2092,7 +2280,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--live-bio-pull",
         action="store_true",
         default=False,
-        help="Pull live biomedical evidence from openFDA, NCBI, OpenAlex, ClinicalTrials.gov v2, and AlphaGenome in Stages 3A/3B/5A",
+        help="Pull live biomedical evidence across all 19 allowlisted read-only sources (openFDA, DailyMed, NCBI, OpenAlex, CT.gov, NCI Trials, CIViC, CPIC, ClinPGx, Ensembl VEP, cBioPortal, plus optional AlphaGenome 2 & OncoKB) in Stages 2B/3A/3B/5A",
     )
     p_run.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     p_run.set_defaults(func=_cmd_run)
@@ -2155,18 +2343,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_bio = sub.add_parser(
         "bio-query",
-        help="Run a read-only authenticated biomedical API query across all 11 allowlisted sources (prints redacted JSON; keys stay inside vault)",
+        allow_abbrev=False,
+        help="Run a read-only authenticated biomedical API query across all 19 allowlisted sources (incl. optional AlphaGenome 2 & OncoKB; prints redacted JSON; keys stay inside vault)",
     )
     p_bio.add_argument(
         "--source",
         required=True,
         choices=list(LIVE_BIO_SOURCES),
-        help="Biomedical evidence source (all 11 allowlisted read-only APIs)",
+        help="Biomedical evidence source (all 19 allowlisted read-only APIs, incl. optional AlphaGenome 2 & OncoKB)",
     )
     p_bio.add_argument(
         "--query",
         required=True,
-        help="Search query, PMID(s), PMCID, NCT ID, DOI, drug, GRCh38/gnomAD variant or rsID, UniProt accession/gene, or GTEx gene",
+        help="Search query, PMID(s), PMCID, NCT/NCI ID, DOI, drug/SPL setid, GRCh38/gnomAD/HGVS variant or rsID, gene/alteration (CIViC/CPIC/ClinPGx/cBioPortal/OncoKB), UniProt accession, or GTEx gene",
     )
     p_bio.add_argument("--cache-dir", default=None, help="Optional directory to persist redacted evidence cache")
     p_bio.add_argument("--limit", type=int, default=5, help="Maximum records to fetch (default: 5)")
@@ -2194,6 +2383,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_case = sub.add_parser(
         "case-query",
+        allow_abbrev=False,
         help="Run a strictly scoped, deterministic read-only dataset analytics query inside --dataset",
     )
     p_case.add_argument("--dataset", required=True, help="Scoped read-only dataset directory (e.g. .)")
@@ -2328,6 +2518,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_b_report = bench_sub.add_parser("report", help="Render leaderboard & strengths/weaknesses Markdown/JSON report")
     p_b_report.add_argument("--results-dir", required=True, help="Results directory containing leaderboard.jsonl")
+    p_b_report.add_argument("--benchmark-name", default=None, help="Optional benchmark name override (auto-derived from sibling gold_rubric.json directory when omitted)")
     p_b_report.add_argument("--out", default=None, help="Optional path to write Markdown leaderboard report")
     p_b_report.add_argument("--json-out", default=None, help="Optional path to write JSON leaderboard report")
     p_b_report.add_argument("--json", action="store_true", help="Emit JSON report to stdout instead of Markdown")

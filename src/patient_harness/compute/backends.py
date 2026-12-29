@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import time
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 import uuid
 
@@ -52,6 +53,7 @@ from patient_harness.schemas.contracts import ComputeBackend
 DEFAULT_COLAB_MAX_UPLOAD_MB: int = 50
 DEFAULT_COLAB_MANDATORY_TIMEOUT_SEC: int = 0
 DEFAULT_COLAB_SSH_KEY_TYPES: tuple[str, ...] = ("ed25519", "ecdsa")
+DEFAULT_CLOUD_CLI_TIMEOUT_SEC: int = 600
 
 DEFAULT_GCP_PROVISIONING_MODEL: str = "SPOT"
 DEFAULT_GCP_PREEMPTION_EXIT_CODES: tuple[int, ...] = (50001,)
@@ -282,6 +284,26 @@ class LocalComputeBackend:
 
         tools = check_bioinformatics_tools(which_fn=which_fn)
         has_alignments = any(p.suffix.lower() in ALIGNMENT_SUFFIXES for p in raw_files)
+        if not has_alignments:
+            return ComputeExecutionResult(
+                backend="local",
+                status="SKIPPED_NO_RAW_FILES",
+                warnings=[
+                    "Discovered FASTQ file(s) only; Stage 2C local extractor requires aligned .bam/.cram files."
+                ],
+                teardown_verified=True,
+                disk_preflight=preflight_info,
+            )
+        if runner is None and self.runtime == "docker":
+            return ComputeExecutionResult(
+                backend="local",
+                status="FAILED",
+                warnings=[
+                    "Docker runtime execution is not implemented in LocalComputeBackend; use runtime='native'."
+                ],
+                teardown_verified=True,
+                disk_preflight=preflight_info,
+            )
         if runner is None and has_alignments and not tools.get("samtools"):
             return ComputeExecutionResult(
                 backend="local",
@@ -347,12 +369,23 @@ def check_ssh_key_compatibility(
             [f"SSH directory not found; expected one of {req_norm} key types for >50 MB Colab SSH transfer."],
         )
 
-    # 1. Standard key filenames first (never read private key content!)
+    # 1. Standard key filenames first (never read private key content!); keep pub-only as fallback
+    pub_only_fallback: Optional[tuple[bool, str, Optional[Path], list[str]]] = None
     for key_type in req_norm:
         pub_cand = target_dir / f"id_{key_type}.pub"
         priv_cand = target_dir / f"id_{key_type}"
-        if pub_cand.is_file() or priv_cand.is_file():
-            return True, key_type, (priv_cand if priv_cand.is_file() else pub_cand), []
+        if priv_cand.is_file():
+            return True, key_type, priv_cand, []
+        if pub_cand.is_file() and pub_only_fallback is None:
+            pub_only_fallback = (
+                True,
+                key_type,
+                None,
+                [
+                    f"Found only public SSH key '{pub_cand.name}' without matching private key; "
+                    f"omitting `-i` so OpenSSH can use ssh-agent/default identity."
+                ],
+            )
 
     # 2. Any *.pub header matching ssh-ed25519 / ecdsa-sha2-*
     for pub_file in sorted(target_dir.glob("*.pub")):
@@ -366,10 +399,35 @@ def check_ssh_key_compatibility(
         for key_type in req_norm:
             if key_type == "ed25519" and key_algo == "ssh-ed25519":
                 priv_guess = pub_file.with_suffix("")
-                return True, "ed25519", (priv_guess if priv_guess.is_file() else pub_file), []
+                if priv_guess.is_file():
+                    return True, "ed25519", priv_guess, []
+                if pub_only_fallback is None:
+                    pub_only_fallback = (
+                        True,
+                        "ed25519",
+                        None,
+                        [
+                            f"Found only public SSH key '{pub_file.name}' without matching private key; "
+                            f"omitting `-i` so OpenSSH can use ssh-agent/default identity."
+                        ],
+                    )
             if key_type == "ecdsa" and key_algo.startswith("ecdsa-sha2-"):
                 priv_guess = pub_file.with_suffix("")
-                return True, "ecdsa", (priv_guess if priv_guess.is_file() else pub_file), []
+                if priv_guess.is_file():
+                    return True, "ecdsa", priv_guess, []
+                if pub_only_fallback is None:
+                    pub_only_fallback = (
+                        True,
+                        "ecdsa",
+                        None,
+                        [
+                            f"Found only public SSH key '{pub_file.name}' without matching private key; "
+                            f"omitting `-i` so OpenSSH can use ssh-agent/default identity."
+                        ],
+                    )
+
+    if pub_only_fallback is not None:
+        return pub_only_fallback
 
     return (
         False,
@@ -411,8 +469,14 @@ class ColabComputeBackend:
         )
         if transfer_tool not in ("rsync", "scp"):
             raise ValueError(f"Unsupported transfer_tool {transfer_tool!r}; expected 'rsync' or 'scp'")
-        self.ssh_host = ssh_host
-        self.remote_work_dir = remote_work_dir.rstrip("/")
+        clean_host = (ssh_host or "").strip()
+        if not clean_host or clean_host.startswith("-") or any(ch.isspace() for ch in clean_host):
+            raise ValueError(f"Invalid ssh_host {ssh_host!r}")
+        clean_rdir = (remote_work_dir or "").strip().rstrip("/")
+        if not clean_rdir or clean_rdir.startswith("-") or any(ch in clean_rdir for ch in ("\n", "\r", "\x00")):
+            raise ValueError(f"Invalid remote_work_dir {remote_work_dir!r}")
+        self.ssh_host = clean_host
+        self.remote_work_dir = clean_rdir
         self.transfer_tool = transfer_tool
         self.min_mapq_clean = int(min_mapq_clean)
         self.reference_assembly = reference_assembly
@@ -445,31 +509,49 @@ class ColabComputeBackend:
         files: Sequence[Path],
         *,
         ssh_key_path: Optional[Path] = None,
+        base_dir: Optional[Path | str] = None,
     ) -> list[dict[str, Any]]:
         """Plan file uploads: `colab upload` for <=50 MB, `rsync`/`scp` over SSH for >50 MB."""
         max_bytes = self.max_upload_download_mb * 1_000_000
         remote_data_dir = f"{self.remote_work_dir}/data"
+        base_resolved = Path(base_dir).resolve() if base_dir is not None else None
+        used_targets: set[str] = set()
         plan: list[dict[str, Any]] = []
         for fp in files:
             size_bytes = fp.stat().st_size
-            remote_target = f"{remote_data_dir}/{fp.name}"
+            rel_name = fp.name
+            if base_resolved is not None:
+                try:
+                    rel_name = fp.resolve().relative_to(base_resolved).as_posix()
+                except ValueError:
+                    rel_name = fp.name
+            remote_target = f"{remote_data_dir}/{rel_name}"
+            if remote_target in used_targets:
+                stem_parent = Path(rel_name).parent.as_posix()
+                prefix = "" if stem_parent == "." else f"{stem_parent}/"
+                idx = 2
+                while f"{remote_data_dir}/{prefix}{idx}_{fp.name}" in used_targets:
+                    idx += 1
+                remote_target = f"{remote_data_dir}/{prefix}{idx}_{fp.name}"
+            used_targets.add(remote_target)
             if size_bytes <= max_bytes:
                 cmd = ["colab", "upload", str(fp), remote_target]
                 method = "colab_upload"
             else:
                 if self.transfer_tool == "rsync":
                     ssh_cmd = f"ssh -i {shlex.quote(str(ssh_key_path))}" if ssh_key_path else "ssh"
-                    cmd = ["rsync", "-avz", "-e", ssh_cmd, str(fp), f"{self.ssh_host}:{remote_target}"]
+                    cmd = ["rsync", "-avz", "-s", "-e", ssh_cmd, str(fp), f"{self.ssh_host}:{remote_target}"]
                     method = "ssh_rsync"
                 else:
                     cmd = ["scp"]
                     if ssh_key_path:
                         cmd.extend(["-i", str(ssh_key_path)])
-                    cmd.extend([str(fp), f"{self.ssh_host}:{remote_target}"])
+                    cmd.extend([str(fp), f"{self.ssh_host}:{shlex.quote(remote_target)}"])
                     method = "ssh_scp"
             plan.append(
                 {
                     "filename": fp.name,
+                    "remote_target": remote_target,
                     "size_bytes": size_bytes,
                     "exceeds_colab_limit": size_bytes > max_bytes,
                     "method": method,
@@ -508,8 +590,16 @@ class ColabComputeBackend:
         )
         atomic_write_text(script_path, script_src, mode=0o755)
 
+        # Include paired .bai/.crai indices alongside alignment files BEFORE sizing SSH requirements
+        transfer_files: list[Path] = list(raw_files)
+        for fp in raw_files:
+            for idx_ext in (".bai", ".crai"):
+                for cand in (Path(f"{fp}{idx_ext}"), fp.with_suffix(idx_ext)):
+                    if cand.is_file() and cand not in transfer_files:
+                        transfer_files.append(cand)
+
         max_bytes = self.max_upload_download_mb * 1_000_000
-        needs_ssh = any(fp.stat().st_size > max_bytes for fp in raw_files)
+        needs_ssh = any(fp.stat().st_size > max_bytes for fp in transfer_files)
         warnings: list[str] = []
         ssh_key_ok = True
         ssh_key_type: Optional[str] = None
@@ -521,15 +611,11 @@ class ColabComputeBackend:
             )
             warnings.extend(key_warnings)
 
-        # Include paired .bai/.crai indices alongside alignment files
-        transfer_files: list[Path] = list(raw_files)
-        for fp in raw_files:
-            for idx_ext in (".bai", ".crai"):
-                for cand in (Path(f"{fp}{idx_ext}"), fp.with_suffix(idx_ext)):
-                    if cand.is_file() and cand not in transfer_files:
-                        transfer_files.append(cand)
-
-        transfer_plan = self.plan_file_transfers(transfer_files, ssh_key_path=ssh_key_path)
+        transfer_plan = self.plan_file_transfers(
+            transfer_files,
+            ssh_key_path=ssh_key_path,
+            base_dir=genomics_dir,
+        )
         remote_script = f"{self.remote_work_dir}/stage2c_colab_worker.py"
         remote_data = f"{self.remote_work_dir}/data"
         remote_output = f"{self.remote_work_dir}/raw_bam_metrics_neutral.json"
@@ -624,7 +710,9 @@ class ColabComputeBackend:
         exec_error: Optional[str] = None
         try:
             for step_cmd in (upload_script_cmd, *[t["command"] for t in transfer_plan], run_cmd, download_cmd):
-                proc = invoke_subprocess_runner(step_cmd, runner=runner)
+                proc = invoke_subprocess_runner(
+                    step_cmd, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC
+                )
                 if proc.returncode != 0:
                     exec_error = (
                         f"Colab step failed (exit {proc.returncode}): {redact_text(proc.stderr.strip())}"
@@ -634,7 +722,9 @@ class ColabComputeBackend:
             exec_error = f"Colab execution error: {redact_text(str(exc))}"
         finally:
             try:
-                td_proc = invoke_subprocess_runner(teardown_cmd, runner=runner)
+                td_proc = invoke_subprocess_runner(
+                    teardown_cmd, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC
+                )
                 teardown_verified = td_proc.returncode == 0
                 if not teardown_verified:
                     warnings.append(
@@ -657,10 +747,15 @@ class ColabComputeBackend:
                 script_path=str(script_path),
             )
 
+        metrics_path: Optional[str] = str(local_output) if local_output.is_file() else None
+        if metrics_path is None:
+            warnings.append(
+                f"Colab execution completed but expected output JSON was not found locally at {local_output.name}."
+            )
         return ComputeExecutionResult(
             backend="colab",
             status="COMPLETED",
-            metrics_json_path=str(local_output),
+            metrics_json_path=metrics_path,
             command_preview=cmd_preview,
             warnings=warnings,
             teardown_verified=teardown_verified,
@@ -722,20 +817,33 @@ class GcpBatchComputeBackend:
             )
         return project, region
 
+    def _validate_job_name(self, job_name: str) -> str:
+        cleaned = (job_name or "").strip()
+        if not cleaned or not _SAFE_GCP_TOKEN_RE.match(cleaned):
+            raise ValueError(
+                f"Invalid GCP Batch job_name {job_name!r}; must match {_SAFE_GCP_TOKEN_RE.pattern}"
+            )
+        return cleaned
+
     def build_spot_job_spec(
         self,
         *,
         job_name: str,
-        worker_script_mount_path: str = "/mnt/disks/local_ssd/stage2c_gcp_worker.py",
-        genomics_mount_path: str = "/mnt/disks/local_ssd/genomics",
-        output_json_mount_path: str = "/mnt/disks/local_ssd/raw_bam_metrics_neutral.json",
+        worker_script_mount_path: Optional[str] = None,
+        genomics_mount_path: Optional[str] = None,
+        output_json_mount_path: Optional[str] = None,
     ) -> dict[str, Any]:
         """Construct and validate a GCP Batch Spot VM JSON job specification."""
+        safe_job_name = self._validate_job_name(job_name)
+        default_root = "/mnt/disks/gcs" if self.gcs_bucket else "/mnt/disks/local_ssd"
+        worker_path = worker_script_mount_path or f"{default_root}/stage2c_gcp_worker.py"
+        genomics_path = genomics_mount_path or f"{default_root}/genomics"
+        output_path = output_json_mount_path or f"{default_root}/raw_bam_metrics_neutral.json"
         cpu_milli, memory_mib = _GCP_MACHINE_RESOURCES.get(self.machine_type, (8_000, 65_536))
         worker_cmd = (
-            f"python3 {shlex.quote(worker_script_mount_path)} "
-            f"--genomics-dir {shlex.quote(genomics_mount_path)} "
-            f"--output-json {shlex.quote(output_json_mount_path)}"
+            f"python3 {shlex.quote(worker_path)} "
+            f"--genomics-dir {shlex.quote(genomics_path)} "
+            f"--output-json {shlex.quote(output_path)}"
         )
         volumes: list[dict[str, Any]] = [
             {
@@ -746,7 +854,7 @@ class GcpBatchComputeBackend:
         if self.gcs_bucket:
             volumes.append(
                 {
-                    "gcs": {"remotePath": self.gcs_bucket.strip().lstrip("gs://")},
+                    "gcs": {"remotePath": self.gcs_bucket.strip().removeprefix("gs://").lstrip("/")},
                     "mountPath": "/mnt/disks/gcs",
                 }
             )
@@ -805,7 +913,7 @@ class GcpBatchComputeBackend:
                 ],
                 "labels": {
                     "second-look-stage": "stage2c-bam-forensics",
-                    "second-look-job": re.sub(r"[^a-z0-9_-]", "-", job_name.lower())[:63],
+                    "second-look-job": re.sub(r"[^a-z0-9_-]", "-", safe_job_name.lower())[:63],
                 },
             },
             "logsPolicy": {
@@ -824,12 +932,13 @@ class GcpBatchComputeBackend:
         warnings: list[str],
     ) -> bool:
         """Verify job reached terminal state (deleting if active) and 0 active VMs remain."""
+        safe_name = self._validate_job_name(job_name)
         describe_cmd = [
             "gcloud",
             "batch",
             "jobs",
             "describe",
-            job_name,
+            safe_name,
             "--project",
             project,
             "--location",
@@ -842,14 +951,15 @@ class GcpBatchComputeBackend:
             "batch",
             "jobs",
             "delete",
-            job_name,
+            safe_name,
             "--project",
             project,
             "--location",
             region,
             "--quiet",
         ]
-        safe_job_label = re.sub(r"[^a-z0-9_-]", "-", job_name.lower())[:63]
+        safe_job_label = re.sub(r"[^a-z0-9_-]", "-", safe_name.lower())[:63]
+        safe_name_regex = re.escape(safe_name)
         vm_list_cmd = [
             "gcloud",
             "compute",
@@ -858,14 +968,16 @@ class GcpBatchComputeBackend:
             "--project",
             project,
             "--filter",
-            f"labels.second-look-job={safe_job_label} OR name~{job_name}",
+            f"labels.second-look-job={safe_job_label} OR name~{safe_name_regex}",
             "--format",
             "json",
         ]
 
         job_terminal = False
         try:
-            desc_proc = invoke_subprocess_runner(describe_cmd, runner=runner)
+            desc_proc = invoke_subprocess_runner(
+                describe_cmd, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC
+            )
             if desc_proc.returncode == 0 and (desc_proc.stdout or "").strip():
                 try:
                     desc_obj = json.loads(desc_proc.stdout)
@@ -881,24 +993,38 @@ class GcpBatchComputeBackend:
                 if state in _TERMINAL_GCP_JOB_STATES:
                     job_terminal = True
                 else:
-                    del_proc = invoke_subprocess_runner(delete_cmd, runner=runner)
+                    del_proc = invoke_subprocess_runner(
+                        delete_cmd, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC
+                    )
                     job_terminal = del_proc.returncode == 0
                     if not job_terminal:
                         warnings.append(
-                            f"GCP Batch teardown delete failed for {job_name} (state={state or 'UNKNOWN'}): "
+                            f"GCP Batch teardown delete failed for {safe_name} (state={state or 'UNKNOWN'}): "
                             f"{redact_text(del_proc.stderr.strip())}"
                         )
             else:
-                # Job not found / never created -> attempt best-effort delete only if non-404?
-                # Check VM list directly to confirm zero active instances.
-                job_terminal = True
+                desc_err_low = (desc_proc.stderr or "").lower()
+                is_not_found = any(
+                    tok in desc_err_low
+                    for tok in ("not found", "not_found", "was not found", "does not exist", "404")
+                )
+                if is_not_found:
+                    job_terminal = True
+                else:
+                    job_terminal = False
+                    warnings.append(
+                        f"GCP Batch job describe failed during teardown (exit {desc_proc.returncode}): "
+                        f"{redact_text((desc_proc.stderr or '').strip())}"
+                    )
         except Exception as exc:
             warnings.append(f"GCP Batch job state teardown check failed: {redact_text(str(exc))}")
             job_terminal = False
 
         zero_active_vms = False
         try:
-            vm_proc = invoke_subprocess_runner(vm_list_cmd, runner=runner)
+            vm_proc = invoke_subprocess_runner(
+                vm_list_cmd, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC
+            )
             if vm_proc.returncode == 0:
                 raw_out = (vm_proc.stdout or "").strip() or "[]"
                 parsed = json.loads(raw_out)
@@ -948,7 +1074,7 @@ class GcpBatchComputeBackend:
             )
 
         project, region = self._validate_gcp_identifiers()
-        resolved_job_name = job_name or f"stage2c-bam-{uuid.uuid4().hex[:10]}"
+        resolved_job_name = self._validate_job_name(job_name or f"stage2c-bam-{uuid.uuid4().hex[:10]}")
 
         work_path = Path(work_dir)
         work_path.mkdir(parents=True, exist_ok=True)
@@ -995,6 +1121,7 @@ class GcpBatchComputeBackend:
             "json",
         ]
         safe_job_label = re.sub(r"[^a-z0-9_-]", "-", resolved_job_name.lower())[:63]
+        safe_name_regex = re.escape(resolved_job_name)
         vm_check_cmd = [
             "gcloud",
             "compute",
@@ -1003,7 +1130,7 @@ class GcpBatchComputeBackend:
             "--project",
             project,
             "--filter",
-            f"labels.second-look-job={safe_job_label} OR name~{resolved_job_name}",
+            f"labels.second-look-job={safe_job_label} OR name~{safe_name_regex}",
             "--format",
             "json",
         ]
@@ -1051,15 +1178,55 @@ class GcpBatchComputeBackend:
                 script_path=str(script_path),
             )
 
+        if not self.gcs_bucket:
+            warnings.append(
+                "No gcs_bucket configured; stage worker script and genomics files onto the VM/mount "
+                "before live execution and retrieve output JSON before Spot VM teardown."
+            )
+
         teardown_verified = False
         exec_error: Optional[str] = None
         try:
-            submit_proc = invoke_subprocess_runner(submit_cmd, runner=runner)
+            submit_proc = invoke_subprocess_runner(
+                submit_cmd, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC
+            )
             if submit_proc.returncode != 0:
                 exec_error = (
                     f"gcloud batch jobs submit failed (exit {submit_proc.returncode}): "
                     f"{redact_text(submit_proc.stderr.strip())}"
                 )
+            elif runner is None:
+                # Poll async GCP Batch job until terminal state so finally teardown does not kill a newly submitted job.
+                max_polls = max(1, self.max_run_duration_sec // 10)
+                for poll_idx in range(max_polls):
+                    poll_proc = invoke_subprocess_runner(
+                        describe_cmd, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC
+                    )
+                    if poll_proc.returncode != 0:
+                        exec_error = (
+                            f"gcloud batch jobs describe failed while waiting for completion "
+                            f"(exit {poll_proc.returncode}): {redact_text(poll_proc.stderr.strip())}"
+                        )
+                        break
+                    try:
+                        poll_obj = json.loads(poll_proc.stdout or "{}")
+                    except ValueError:
+                        poll_obj = {}
+                    state = str(
+                        (poll_obj.get("status") or {}).get("state")
+                        if isinstance(poll_obj, Mapping) and isinstance(poll_obj.get("status"), Mapping)
+                        else poll_obj.get("state", "")
+                        if isinstance(poll_obj, Mapping)
+                        else ""
+                    ).upper()
+                    if state in _TERMINAL_GCP_JOB_STATES:
+                        if state != "SUCCEEDED":
+                            exec_error = f"GCP Batch job {resolved_job_name} ended in state {state}."
+                        break
+                    if poll_idx + 1 < max_polls:
+                        time.sleep(10.0)
+                else:
+                    exec_error = f"Timed out waiting for GCP Batch job {resolved_job_name} to reach terminal state."
         except Exception as exc:
             exec_error = f"GCP Batch submission raised error: {redact_text(str(exc))}"
         finally:
@@ -1083,10 +1250,15 @@ class GcpBatchComputeBackend:
                 script_path=str(script_path),
             )
 
+        metrics_path: Optional[str] = str(local_output) if local_output.is_file() else None
+        if metrics_path is None:
+            warnings.append(
+                f"GCP Batch execution finished but output JSON was not staged locally at {local_output.name}."
+            )
         return ComputeExecutionResult(
             backend="gcp-batch",
             status="COMPLETED",
-            metrics_json_path=str(local_output),
+            metrics_json_path=metrics_path,
             command_preview=cmd_preview,
             warnings=warnings,
             teardown_verified=teardown_verified,

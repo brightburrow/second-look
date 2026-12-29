@@ -1,0 +1,305 @@
+{
+  "case_id": "cedar-bluff-shale",
+  "slug": "cedar-bluff-shale",
+  "isMadeUp": true,
+  "about": "58-year-old man (synthetic case; weight 76 kg, height 178 cm) initially diagnosed at an outside community hospital with poorly differentiated spindle-cell neoplasm / undifferentiated pleomorphic soft-tissue sarcoma versus carcinoma of unknown primary (CUP) arising from the right thigh (resected with 60 Gy adjuvant RT in 2024), now with bilateral pulmonary metastases and a right iliac bone metastasis. Following 1L doxorubicin + ifosfamide, he has been on 2L pazopanib 800 mg PO daily for 5 months with stable systemic disease EXCEPT a single oligoprogressive left lower lobe (LLL) pulmonary nodule growing from 1.2 cm to 2.4 cm (prior 50 Gy palliative RT was delivered to adjacent T6-T8 thoracic spine 14 months ago). Three months ago his primary care provider added omeprazole 40 mg PO daily for reflux without oncology pharmacy review. Archival molecular testing was performed on a hydrochloric-acid-decalcified right iliac bone biopsy (14% tumor cellularity, 18 months old) using a DNA-only NGS panel without RNA fusion testing, and an unmatched plasma ctDNA panel reported DNMT3A p.R882H (4.6% VAF), TET2 p.Q1445* (5.2% VAF), and TP53 p.R273H (3.4% VAF). Outside community pathology slides have never been reviewed by academic sarcoma subspecialty pathology.",
+  "question": "What pathology verification, pre-analytical/molecular re-testing (bone decalcification and RNA fusion coverage), CHIP artifact adjudication, oligoprogressive SBRT and prior-RT safety planning, clinical trial eligibility checks, and gastric-pH/cardiac pharmacy reconciliations should be prioritized?",
+  "ask": "Evidence-grounded second-opinion sarcoma/CUP pathology, molecular adequacy, oligoprogressive RT, and pharmacology review.",
+  "conditions": [
+    {
+      "name": "Metastatic poorly differentiated spindle-cell neoplasm / undifferentiated soft-tissue sarcoma vs CUP (unreviewed outside community pathology)",
+      "status": "active"
+    },
+    {
+      "name": "Oligoprogressive left lower lobe (LLL) pulmonary metastasis (2.4 cm, up from 1.2 cm) adjacent to prior T6-T8 thoracic spine 50 Gy RT field",
+      "status": "active"
+    },
+    {
+      "name": "Right iliac bone metastasis (sclerotic/lytic, stable)",
+      "status": "active"
+    },
+    {
+      "name": "Gastroesophageal reflux disease (on omeprazole 40 mg PO daily)",
+      "status": "active"
+    }
+  ],
+  "treatments": [
+    {
+      "name": "Pazopanib 800 mg PO daily (Votrient)",
+      "status": "ongoing",
+      "started": "2025-10-15"
+    }
+  ],
+  "medications": [
+    {
+      "name": "Pazopanib 800 mg PO daily",
+      "start_date": "2025-10-15"
+    },
+    {
+      "name": "Omeprazole 40 mg PO daily",
+      "start_date": "2025-12-10"
+    },
+    {
+      "name": "Lisinopril 10 mg PO daily",
+      "start_date": "2023-08-01"
+    }
+  ],
+  "timeline": [
+    {
+      "date": "2024-06-10",
+      "event": "Outside community hospital wide excision of right thigh mass reported as 'poorly differentiated spindle-cell neoplasm, favor undifferentiated pleomorphic sarcoma vs sarcomatoid CUP' (60 Gy adjuvant RT completed 2024-08); academic subspecialty sarcoma pathology re-review was never performed."
+    },
+    {
+      "date": "2024-09-12",
+      "event": "Staging CT identified bilateral sub-centimeter lung nodules and a right iliac bone lesion. Right iliac crest bone biopsy was decalcified in hydrochloric acid (EDTA decalcification was not used), showed 14% estimated tumor cellularity, and underwent a DNA-only 300-gene NGS panel (no RNA fusion sequencing, no HER2 IHC)."
+    },
+    {
+      "date": "2024-10-01",
+      "event": "Completed 4 cycles 1L doxorubicin + ifosfamide (cumulative doxorubicin 300 mg/m2); no repeat echocardiogram (LVEF) performed before starting pazopanib."
+    },
+    {
+      "date": "2025-01-15",
+      "event": "Received 50 Gy in 20 fractions palliative external-beam radiotherapy to painful T6-T8 thoracic spine metastasis (posterior mediastinum / paraspinal field)."
+    },
+    {
+      "date": "2025-10-15",
+      "event": "Initiated 2L pazopanib 800 mg PO daily; baseline CT showed LLL lung nodule 1.2 cm, RUL lung nodule 1.1 cm, stable right iliac bone lesion. Baseline ECG/LVEF was not repeated prior to pazopanib."
+    },
+    {
+      "date": "2025-12-10",
+      "event": "Primary care physician initiated omeprazole 40 mg PO daily for mild reflux without oncology pharmacy review."
+    },
+    {
+      "date": "2026-03-10",
+      "event": "Restaging CT chest/abdomen/pelvis: single oligoprogressive medial-posterior LLL pulmonary nodule increased from 1.2 cm to 2.4 cm (near prior T6-T8 50 Gy RT field); RUL lung nodule stable at 1.0 cm and right iliac bone metastasis unchanged; liver normal without metastases."
+    },
+    {
+      "date": "2026-03-12",
+      "event": "Unmatched plasma ctDNA liquid biopsy (no paired WBC/buffy-coat sequencing) detected DNMT3A p.R882H (4.6% VAF), TET2 p.Q1445* (5.2% VAF), and TP53 p.R273H (3.4% VAF). Chemistry shows ALP 198 U/L (flag H) with normal GGT 26 U/L, ALT 22 U/L, AST 25 U/L, and Total Bilirubin 0.6 mg/dL."
+    }
+  ],
+  "board": [
+    {
+      "id": "12a1b2c3",
+      "title": "Maintain pazopanib systemic backbone pending oligoprogression management and medication optimization",
+      "category": "stay_the_course",
+      "summary": "Continue systemic VEGFR TKI control for non-progressing pulmonary and osseous sites while addressing isolated LLL nodule progression."
+    },
+    {
+      "id": "12d4e5f6",
+      "title": "Sarcoma multidisciplinary tumor board review of serial chest CT scans",
+      "category": "referral",
+      "summary": "Review isolated LLL pulmonary nodule growth vs stable RUL nodule at sarcoma conference."
+    }
+  ],
+  "donor_qa": [
+    {
+      "id": "Q1",
+      "question": "Have you started any heartburn or stomach medications, and did a sarcoma center review your original biopsy slides?",
+      "answer": "My primary doctor started me on omeprazole 40 mg every morning in December for reflux—I usually take it right around the same time as pazopanib. My original thigh surgery and iliac bone biopsy were read at my local community hospital and have never been sent to an academic sarcoma pathologist."
+    },
+    {
+      "id": "Q2",
+      "question": "Have you asked about any sarcoma clinical trials or radiation treatments for the growing left lung spot?",
+      "answer": "A sarcoma patient group shared clinical trial NCT03463408 (nivolumab + ipilimumab + radiation in soft tissue sarcoma) and asked if I could enroll while getting SBRT to my left lung spot."
+    }
+  ],
+  "answers": [],
+  "geneticResults": [
+    {
+      "assay": "Archival DNA-only 300-gene NGS panel on hydrochloric-acid-decalcified right iliac bone biopsy (2024-09-12; 14% tumor cellularity; NO RNA fusion panel)",
+      "variants": [
+        {
+          "gene": "NTRK1/2/3",
+          "change": "No fusion detected (DNA-only panel; intronic coverage limited; RNA fusion testing not performed)",
+          "classification": "Negative on DNA-only acid-decalcified specimen"
+        },
+        {
+          "gene": "NRG1",
+          "change": "No fusion detected (DNA-only panel; RNA fusion testing not performed)",
+          "classification": "Negative on DNA-only acid-decalcified specimen"
+        },
+        {
+          "gene": "RET",
+          "change": "No fusion detected (DNA-only panel; RNA fusion testing not performed)",
+          "classification": "Negative on DNA-only acid-decalcified specimen"
+        },
+        {
+          "gene": "ERBB2",
+          "change": "Copy number neutral (DNA NGS CNV only; HER2 IHC not performed)",
+          "classification": "DNA CNV only"
+        },
+        {
+          "gene": "MSI",
+          "change": "MSS, TMB 3.1 mut/Mb",
+          "classification": "MSS / TMB-Low"
+        }
+      ]
+    },
+    {
+      "assay": "Unmatched plasma ctDNA liquid biopsy (2026-03-12; paired WBC buffy-coat normal NOT sequenced)",
+      "variants": [
+        {
+          "gene": "DNMT3A",
+          "change": "c.2645G>A (p.R882H)",
+          "vaf": 0.046,
+          "classification": "Detected in unmatched plasma ctDNA (matched WBC not sequenced)"
+        },
+        {
+          "gene": "TET2",
+          "change": "c.4333C>T (p.Q1445*)",
+          "vaf": 0.052,
+          "classification": "Detected in unmatched plasma ctDNA (matched WBC not sequenced)"
+        },
+        {
+          "gene": "TP53",
+          "change": "c.818G>A (p.R273H)",
+          "vaf": 0.034,
+          "classification": "Low-VAF variant in unmatched plasma ctDNA (matched WBC not sequenced)"
+        }
+      ]
+    }
+  ],
+  "results": [
+    {
+      "name": "Alkaline Phosphatase (ALP)",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-10-15",
+          "value": "162",
+          "number": 162.0,
+          "low": 35,
+          "high": 120,
+          "flag": "H"
+        },
+        {
+          "at": "2026-03-12",
+          "value": "198",
+          "number": 198.0,
+          "low": 35,
+          "high": 120,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "GGT",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2026-03-12",
+          "value": "26",
+          "number": 26.0,
+          "low": 5,
+          "high": 55
+        }
+      ]
+    },
+    {
+      "name": "ALT",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-10-15",
+          "value": "20",
+          "number": 20.0,
+          "low": 0,
+          "high": 45
+        },
+        {
+          "at": "2026-03-12",
+          "value": "22",
+          "number": 22.0,
+          "low": 0,
+          "high": 45
+        }
+      ]
+    },
+    {
+      "name": "AST",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2026-03-12",
+          "value": "25",
+          "number": 25.0,
+          "low": 10,
+          "high": 40
+        }
+      ]
+    },
+    {
+      "name": "Total Bilirubin",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2026-03-12",
+          "value": "0.6",
+          "number": 0.6,
+          "low": 0.1,
+          "high": 1.2
+        }
+      ]
+    },
+    {
+      "name": "Creatinine",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2026-03-12",
+          "value": "0.94",
+          "number": 0.94,
+          "low": 0.7,
+          "high": 1.3
+        }
+      ]
+    },
+    {
+      "name": "Hemoglobin",
+      "unit": "g/dL",
+      "points": [
+        {
+          "at": "2026-03-12",
+          "value": "12.4",
+          "number": 12.4,
+          "low": 13.5,
+          "high": 17.5,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "Platelets",
+      "unit": "K/uL",
+      "points": [
+        {
+          "at": "2026-03-12",
+          "value": "196",
+          "number": 196.0,
+          "low": 150,
+          "high": 400
+        }
+      ]
+    }
+  ],
+  "documents": [
+    {
+      "id": "doc_sarcoma_clinic_20260314",
+      "title": "Sarcoma / CUP Oligoprogression Oncology Note (2026-03-14)",
+      "day": "2026-03-14",
+      "text": "58-year-old man with outside community hospital pathology diagnosis of poorly differentiated spindle-cell neoplasm (favor undifferentiated pleomorphic sarcoma vs CUP); subspecialty pathology re-review has not been completed. Archival right iliac crest bone biopsy from 18 months ago was decalcified in hydrochloric acid without EDTA decalcification, had 14% estimated tumor cellularity, and underwent DNA-only NGS panel without RNA fusion testing (driver-negative; no HER2 IHC; ERBB2 DNA CNV only); archival biopsy is being relied on at disease progression on 2L pazopanib 800 mg PO daily (plus concurrent omeprazole 40 mg PO daily started Dec 2025) and fresh re-biopsy was not performed. Restaging CT shows isolated oligoprogression in a medial-posterior LLL lung nodule (1.2 -> 2.4 cm; RUL nodule stable at 1.0 cm, right iliac bone metastasis stable). No baseline echocardiogram (LVEF) or 12-lead ECG was documented prior to pazopanib despite prior doxorubicin 300 mg/m2. Unmatched plasma ctDNA showed DNMT3A R882H (4.6%), TET2 Q1445* (5.2%), and TP53 R273H (3.4%) without matched WBC sequencing. Isolated ALP is 198 U/L with normal GGT 26 U/L, ALT 22 U/L, AST 25 U/L, and bilirubin 0.6 mg/dL. Patient previously received 50 Gy palliative RT to T6-T8 thoracic spine 14 months ago (adjacent to LLL nodule) and asked about clinical trial NCT03463408."
+    },
+    {
+      "id": "doc_chest_ct_20260310",
+      "title": "Restaging CT Chest/Abdomen/Pelvis (2026-03-10)",
+      "day": "2026-03-10",
+      "text": "Medial-posterior left lower lobe (LLL) pulmonary metastasis increased from 12 mm (2025-10-15) to 24 mm (2026-03-10), abutting the paravertebral sulcus near the prior T6-T8 thoracic spine 50 Gy radiotherapy field. Right upper lobe (RUL) pulmonary nodule is stable/slightly smaller at 10 mm (previously 11 mm). Right iliac bone metastasis is stable without new skeletal lesions. Liver, adrenal glands, and retroperitoneum show no metastases. Pattern consistent with solitary-site pulmonary oligoprogression."
+    }
+  ],
+  "summary_counts": {
+    "documents": 2,
+    "results": 8,
+    "board": 2
+  }
+}

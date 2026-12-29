@@ -179,8 +179,12 @@ def build_golden_kind_fern_shore_ledger(
             LabDraw(draw_date=date(2025, 2, 10), value_raw="34", value_num=34.0, unit_canonical="U/L", raw_series_id="ALT", performing_lab="LabA"),
             LabDraw(draw_date=date(2025, 4, 28), value_raw="171", value_num=171.0, unit_canonical="U/L", abnormal_flag="H", raw_series_id="ALT (SGPT)", performing_lab="LabA"),
             LabDraw(draw_date=date(2025, 6, 15), value_raw="42", value_num=42.0, unit_canonical="U/L", raw_series_id="ALT", performing_lab="LabA"),
+            LabDraw(draw_date=date(2026, 1, 15), value_raw="36", value_num=36.0, unit_canonical="U/L", raw_series_id="ALT", performing_lab="LabA"),
             LabDraw(draw_date=date(2026, 2, 10), value_raw="49", value_num=49.0, unit_canonical="U/L", raw_series_id="ALT", performing_lab="LabA"),
+            LabDraw(draw_date=date(2026, 4, 20), value_raw="41", value_num=41.0, unit_canonical="U/L", raw_series_id="ALT", performing_lab="LabA"),
             LabDraw(draw_date=date(2026, 8, 12), value_raw="30", value_num=30.0, unit_canonical="U/L", raw_series_id="ALT", performing_lab="LabB"),
+            LabDraw(draw_date=date(2026, 9, 10), value_raw="27", value_num=27.0, unit_canonical="U/L", raw_series_id="ALT", performing_lab="LabB"),
+            LabDraw(draw_date=date(2026, 10, 14), value_raw="28", value_num=28.0, unit_canonical="U/L", raw_series_id="ALT", performing_lab="LabA"),
             LabDraw(draw_date=date(2026, 11, 15), value_raw="24", value_num=24.0, unit_canonical="U/L", raw_series_id="ALT", performing_lab="LabA"),
         ],
         by_year={

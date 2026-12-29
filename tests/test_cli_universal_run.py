@@ -161,6 +161,7 @@ def _pass_critic_payload() -> dict[str, Any]:
             "4_epistemic_quarantine_and_zero_survivor_honesty": "PASS",
             "5_prompt_injection_and_semantic_polarity_audit": "PASS",
             "6_visual_png_pdf_and_non_directive_tone_audit": "PASS",
+            "7_clinical_coverage_gap_audit": "PASS",
         },
         "prompt_injection_detected": False,
         "visual_audit_passed": True,
@@ -731,3 +732,151 @@ def test_modified_files_have_zero_leaks() -> None:
         check_paths=True,
     )
     assert leaks == []
+
+
+def test_cli_regressions_vc28_vc29_vc37_bc05_bm01_and_openai_smoke(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import subprocess
+    from patient_harness import cli as cli_mod
+    from patient_harness.core.credentials import CredentialStore
+
+    # VC-28: non-finite floats rejected, value_num string fallback, performing_lab preserved
+    series = cli_mod._raw_labs_to_series_list(
+        [
+            {
+                "test_name": "ALT",
+                "unit": "U/L",
+                "performing_lab": "Mayo Lab",
+                "draw_date": "2026-01-01",
+                "value": "",
+                "value_num": 42.5,
+                "ref_low": float("nan"),
+                "ref_high": float("inf"),
+            }
+        ]
+    )
+    assert len(series) == 1
+    assert series[0]["performing_lab"] == "Mayo Lab"
+    pt = series[0]["points"][0]
+    assert pt["value"] == "42.5"
+    assert pt["low"] is None
+    assert pt["high"] is None
+
+    # VC-29: gnomAD JSON with "data": null does not crash
+    gnomad_dir = tmp_path / "ds" / "bio_cache" / "gnomad"
+    gnomad_dir.mkdir(parents=True)
+    (gnomad_dir / "brca1_var.json").write_text(
+        json.dumps({"data": None, "variant_id": "17-43091983-A-G", "exome": {"ac": 1, "an": 100}}),
+        encoding="utf-8",
+    )
+    def _safe_file(root: Path, *parts: str) -> Path | None:
+        p = root.joinpath(*parts)
+        return p if p.is_file() else None
+
+    g_recs, _ = cli_mod._load_scoped_bio_cache_for_gene(tmp_path / "ds", "BRCA1", _safe_file)
+    assert len(g_recs) == 1
+    assert g_recs[0]["variant_id"] == "17-43091983-A-G"
+
+    # VC-37: --runs-dir accepted on mistakes & export-vf-fixture; TimeoutExpired returns exit 1
+    parser = cli_mod.build_parser()
+    ns_m = parser.parse_args(["mistakes", "--case-id", "c1", "--runs-dir", str(tmp_path)])
+    assert ns_m.runs_dir == str(tmp_path)
+    ns_e = parser.parse_args(["export-vf-fixture", "ev1", "--case-id", "c1", "--runs-dir", str(tmp_path)])
+    assert ns_e.runs_dir == str(tmp_path)
+
+    def raise_timeout(*args: Any, **kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd="pytest", timeout=600)
+
+    monkeypatch.setattr(cli_mod.subprocess, "run", raise_timeout)
+    monkeypatch.setattr(cli_mod, "scan_workspace_for_leaks", lambda *a, **k: [])
+    monkeypatch.setattr(cli_mod, "scan_git_history_for_leaks", lambda *a, **k: [])
+    assert cli_mod.main(["verify", "--root", str(tmp_path), "--json"]) == 1
+    v_out = json.loads(capsys.readouterr().out)
+    assert v_out["passed"] is False
+    assert v_out["pytest_returncode"] == 1
+
+    # BM-01 CLI side: allow_abbrev=False rejects abbreviated flags on bio-query / case-query
+    with pytest.raises(SystemExit):
+        parser.parse_args(["bio-query", "--sou", "pubmed", "--qu", "EGFR"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["case-query", "--dat", str(tmp_path), "--act", "list_tables"])
+
+    # BC-05: _cmd_bench_report forwards benchmark_name & trap_headers for sibling gold_rubric.json
+    bench_dir = tmp_path / "amber_cove_cedar"
+    res_dir = bench_dir / "results"
+    res_dir.mkdir(parents=True)
+    custom_headers = [f"T{i}" for i in range(1, 9)]
+    (bench_dir / "gold_rubric.json").write_text(json.dumps({"trap_headers": custom_headers}), encoding="utf-8")
+    captured_report_kwargs: dict[str, Any] = {}
+
+    class _FakeReportMod:
+        @staticmethod
+        def write_leaderboard_reports(
+            results_dir: Any,
+            *,
+            out_md: Any = None,
+            out_json: Any = None,
+            benchmark_name: str = "kind-fern-shore",
+            trap_headers: Any = None,
+        ) -> tuple[dict[str, Any], str]:
+            captured_report_kwargs["benchmark_name"] = benchmark_name
+            captured_report_kwargs["trap_headers"] = trap_headers
+            return {"benchmark": benchmark_name}, "# ok\n"
+
+    monkeypatch.setattr(cli_mod, "_import_benchmark_module", lambda *a, **k: _FakeReportMod)
+    assert cli_mod.main(["bench", "report", "--results-dir", str(res_dir), "--json"]) == 0
+    capsys.readouterr()
+    assert captured_report_kwargs["benchmark_name"] == "amber-cove-cedar"
+    assert captured_report_kwargs["trap_headers"] == custom_headers
+
+    # _smoke_test_bio_keys: reads OPENAI_BASE_URL from CredentialStore, rejects non-HTTPS non-loopback, strips /chat/completions
+    import httpx
+    from patient_harness.bio_apis import rate_limiter as rl_mod
+
+    class _NoopBioClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.delenv("NO_NETWORK", raising=False)
+    monkeypatch.setattr(rl_mod, "BioApiClient", _NoopBioClient)
+    seen_urls: list[str] = []
+    real_client_cls = httpx.Client
+
+    def fake_client(*args: Any, **kwargs: Any) -> httpx.Client:
+        kwargs["transport"] = httpx.MockTransport(
+            lambda req: (seen_urls.append(str(req.url)), httpx.Response(200, json={"data": []}))[1]
+        )
+        return real_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", fake_client)
+
+    store_bad = CredentialStore(
+        project_env_path=tmp_path / "p1.env",
+        vault_path=tmp_path / "v1.env",
+        home_env_path=tmp_path / "h1.env",
+        environ={"OPENAI_API_KEY": "sk-" + "test1234567890", "OPENAI_BASE_URL": "http://remote.example.com/v1"},
+    )
+    rows_bad = cli_mod._smoke_test_bio_keys(store_bad)
+    oa_bad = next(r for r in rows_bad if r["key_name"] == "OPENAI_API_KEY")
+    assert oa_bad["status"] == "ERROR"
+    assert "non-HTTPS" in oa_bad["detail"]
+
+    store_ok = CredentialStore(
+        project_env_path=tmp_path / "p2.env",
+        vault_path=tmp_path / "v2.env",
+        home_env_path=tmp_path / "h2.env",
+        environ={
+            "OPENAI_API_KEY": "sk-" + "test1234567890",
+            "OPENAI_BASE_URL": "https://proxy.example.com/v1/chat/completions",
+        },
+    )
+    rows_ok = cli_mod._smoke_test_bio_keys(store_ok)
+    oa_ok = next(r for r in rows_ok if r["key_name"] == "OPENAI_API_KEY")
+    assert oa_ok["status"] == "OK"
+    assert seen_urls[0] == "https://proxy.example.com/v1/models"

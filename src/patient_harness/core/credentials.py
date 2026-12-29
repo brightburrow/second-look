@@ -38,6 +38,9 @@ _ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*
 _KEY_ALIASES: dict[str, tuple[str, ...]] = {
     "ALPHAGENOME_API_KEY": ("ALPHA_GENOME_API_KEY",),
 }
+_EXTRA_ENV_SECRET_NAMES: frozenset[str] = frozenset(
+    {"GOOGLE_API_KEY", "HF_TOKEN", "HARNESS_HUMAN_APPROVAL_TOKEN"}
+)
 
 
 @dataclass(frozen=True)
@@ -135,6 +138,26 @@ KNOWN_CREDENTIALS: dict[str, CredentialSpec] = {
         service="Triangle Open Data",
         description="Optional Triangle Open Data Board API key for Stage 7D human-gated publishing",
         signup_url="https://www.trianglehealth.com",
+        optional=True,
+    ),
+    "ONCOKB_API_KEY": CredentialSpec(
+        name="ONCOKB_API_KEY",
+        service="MSKCC OncoKB",
+        description=(
+            "Optional MSKCC OncoKB API token for therapeutic/resistance evidence levels "
+            "(non-commercial research use only; terms: https://www.oncokb.org/terms)"
+        ),
+        signup_url="https://www.oncokb.org/apiAccess",
+        optional=True,
+    ),
+    "NCI_TRIALS_API_KEY": CredentialSpec(
+        name="NCI_TRIALS_API_KEY",
+        service="NCI Clinical Trials Search API",
+        description=(
+            "Optional NCI Clinical Trials Search API v2 x-api-key for higher rate limits "
+            "(works cleanly when unset for public trial queries)"
+        ),
+        signup_url="https://clinicaltrialsapi.cancer.gov/",
         optional=True,
     ),
 }
@@ -405,7 +428,7 @@ class CredentialStore:
                 parse_env_file(self._vault_path),
             )
         )
-        if self._legacy_vault_path is not None and self._legacy_vault_path != self._vault_path:
+        if self._legacy_vault_path is not None and self._legacy_vault_path.resolve() != self._vault_path.resolve():
             layers.append(
                 (
                     format_source_display(self._legacy_vault_path),
@@ -482,7 +505,7 @@ class CredentialStore:
         """Collect all loaded secret values strictly for internal registration with `log_redactor`."""
         secrets: list[str] = []
         seen: set[str] = set()
-        known_names = set(KNOWN_CREDENTIALS.keys())
+        known_names = set(KNOWN_CREDENTIALS.keys()) | _EXTRA_ENV_SECRET_NAMES
         for aliases in _KEY_ALIASES.values():
             known_names.update(aliases)
 

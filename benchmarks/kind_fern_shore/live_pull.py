@@ -784,7 +784,18 @@ def _case_query_gene_lookup(dataset_root: Path, *, query: Optional[str]) -> dict
         try:
             cb_data = json.loads(cb_path.read_text(encoding="utf-8"))
             for item in (cb_data.get("geneticResults") or []) if isinstance(cb_data, Mapping) else []:
-                if isinstance(item, Mapping):
+                if not isinstance(item, Mapping):
+                    continue
+                if isinstance(item.get("variants"), list):
+                    assay = str(item.get("assay") or "").strip()
+                    for var in item["variants"]:
+                        if not isinstance(var, Mapping):
+                            continue
+                        var_gene = str(var.get("gene") or var.get("symbol") or "").strip().upper()
+                        if var_gene == gene_up or gene_re.search(json.dumps(var, ensure_ascii=False)):
+                            entry = {"assay": assay, **dict(var)} if assay else dict(var)
+                            genetic_hits.append(entry)
+                else:
                     txt = str(item.get("text") or "")
                     hist = str(item.get("history") or "")
                     if gene_re.search(txt) or gene_re.search(hist):
@@ -1293,8 +1304,9 @@ def _case_query_med_and_supplement_list(
     for idx, qa in enumerate((cb.get("donor_qa") or []) if isinstance(cb, Mapping) else [], start=1):
         if not isinstance(qa, Mapping):
             continue
-        qa_id = str(qa.get("id") or f"donor_qa_{idx}")
-        ans = str(qa.get("answer") or qa.get("text") or "").strip()
+        q_seq = qa.get("question_seq")
+        qa_id = str(qa.get("id") or (f"donor_qa_{q_seq}" if q_seq is not None else f"donor_qa_{idx}"))
+        ans = str(qa.get("answer") or qa.get("donor_answer") or qa.get("text") or "").strip()
         q_txt = str(qa.get("question") or "").strip()
         blob = f"{q_txt} {ans}".strip()
         if not blob:
@@ -2282,16 +2294,19 @@ def _extract_neutral_case_entities(case_baseline: Mapping[str, Any]) -> dict[str
     conditions: list[str] = []
     for cond in case_baseline.get("conditions") or ():
         if isinstance(cond, Mapping):
-            txt = str(cond.get("text") or "").strip()
+            txt = str(cond.get("text") or cond.get("name") or "").strip()
             if txt:
                 _append_unique(conditions, txt)
 
     drugs: list[str] = []
-    for bucket_key, field_name in (("medications", "text"), ("treatments", "name")):
+    for bucket_key, field_names in (("medications", ("text", "name")), ("treatments", ("name", "text"))):
         for item in case_baseline.get(bucket_key) or ():
             if not isinstance(item, Mapping):
                 continue
-            raw_name = str(item.get(field_name) or "").strip()
+            raw_name = next(
+                (str(item.get(fn) or "").strip() for fn in field_names if str(item.get(fn) or "").strip()),
+                "",
+            )
             if not raw_name:
                 continue
             low = raw_name.lower()
@@ -2306,6 +2321,19 @@ def _extract_neutral_case_entities(case_baseline: Mapping[str, Any]) -> dict[str
     variants: list[str] = []
     for gr in case_baseline.get("geneticResults") or ():
         if not isinstance(gr, Mapping):
+            continue
+        if isinstance(gr.get("variants"), list):
+            for var in gr["variants"]:
+                if not isinstance(var, Mapping):
+                    continue
+                sym = str(var.get("gene") or var.get("symbol") or "").strip().upper()
+                if sym in _KNOWN_GENES:
+                    _append_unique(genes, sym)
+                    v_tok = str(
+                        var.get("variant") or var.get("protein_change") or var.get("change") or var.get("hgvs") or ""
+                    ).strip()
+                    if v_tok:
+                        _append_unique(variants, f"{sym} {v_tok}")
             continue
         txt = str(gr.get("text") or "").strip()
         if not txt:
@@ -2403,8 +2431,9 @@ def pull_case_live_enrichment(
         written_files.append(str(out_path))
 
     primary_condition = entities["conditions"][0] if entities["conditions"] else "glioma"
-    # Normalize "Right frontal astrocytoma" -> concise disease keyword "astrocytoma" for broader search
-    cond_short = primary_condition.split()[-1] if len(primary_condition.split()) > 2 else primary_condition
+    # Strip parenthetical acronyms (e.g. "(PDAC)") before selecting the concise disease keyword.
+    cond_clean = re.sub(r"\s*\([^)]*\)\s*", " ", primary_condition).strip() or primary_condition
+    cond_short = cond_clean.split()[-1].strip(".,;:") if len(cond_clean.split()) > 2 else cond_clean
 
     # 1. openFDA label & FAERS for active patient medications (e.g. vorasidenib)
     for drug in entities["drugs"]:

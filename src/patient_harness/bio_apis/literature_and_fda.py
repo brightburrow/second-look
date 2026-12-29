@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import math
 import re
 from typing import Any, Mapping, Optional, Sequence
@@ -79,6 +80,62 @@ _TESTED_NEGATIVE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Gastric acid-reducing agent (PPI/H2RA/antacid) solubility/pH DDI patterns (distinct from CYP/UGT metabolic DDIs)
+_GASTRIC_PH_STRONG_CUE_RE = re.compile(
+    r"\b(?:"
+    r"gastric\s+(?:acid[- ]?reducing|pH|acidity)|"
+    r"acid[- ]?reducing\s+agents?|"
+    r"proton\s+pump\s+inhibitors?|PPIs?|"
+    r"H2[- ]?(?:receptor\s+)?(?:antagonists?|blockers?)|H2RAs?|"
+    r"locally\s+acting\s+antacids?|antacids?|"
+    r"pH[- ]?dependent\s+solubility|"
+    r"elevat(?:ed|es|ing)\s+gastric\s+pH|"
+    r"drugs?\s+that\s+(?:alter|reduce|increase|elevate)\s+gastric\s+(?:pH|acidity)|"
+    r"pantoprazole|esomeprazole|lansoprazole|rabeprazole|dexlansoprazole|"
+    r"famotidine|ranitidine|nizatidine|cimetidine|"
+    r"calcium\s+carbonate|aluminum\s+hydroxide|magnesium\s+hydroxide"
+    r")\b",
+    re.IGNORECASE,
+)
+_GASTRIC_PH_OMEPRAZOLE_CONTEXT_RE = re.compile(
+    r"\bomeprazole\b.{0,90}\b(?:gastric|pH|acid[- ]?reducing|ppi|proton\s+pump|solubility|"
+    r"antacid|h2|stagger|separate|avoid|decreas(?:e|ed|es|ing)\s+[^.;]{0,40}\b(?:auc|cmax|exposure|absorption))|"
+    r"\b(?:gastric|pH|acid[- ]?reducing|ppi|proton\s+pump|solubility|antacid|h2|avoid\s+concomitant)\b.{0,90}\bomeprazole\b",
+    re.IGNORECASE,
+)
+_GASTRIC_PH_POSITIVE_ACTION_RE = re.compile(
+    r"\b(?:avoid|contraindicat\w*|do\s+not\s+co-?administ\w*|not\s+recommended|"
+    r"decreas(?:e|ed|es|ing)|reduc(?:e|ed|es|ing)|lower(?:s|ed|ing)?|impair(?:s|ed|ing)?|"
+    r"stagger\w*|separat(?:e|ed|ing)\s+(?:by|dosing|administration)|"
+    r"\d+\s+hours?\s+(?:before|after)|pH[- ]?dependent\s+solubility|"
+    r"acidic\s+beverage|cola)\b",
+    re.IGNORECASE,
+)
+_CYPI_OR_UGT_PROBE_SUBSTRATE_RE = re.compile(
+    r"\bomeprazole\s*\(\s*(?:a\s+)?cyp2c19\s+(?:probe\s+)?substrate\s*\)",
+    re.IGNORECASE,
+)
+
+
+def _is_gastric_ph_clause(text: str) -> bool:
+    if _CYPI_OR_UGT_PROBE_SUBSTRATE_RE.search(text) and not _GASTRIC_PH_STRONG_CUE_RE.search(text):
+        return False
+    return bool(
+        _GASTRIC_PH_STRONG_CUE_RE.search(text)
+        or _GASTRIC_PH_OMEPRAZOLE_CONTEXT_RE.search(text)
+    )
+
+
+def _is_positive_gastric_ph_interaction(text: str) -> bool:
+    if not _is_gastric_ph_clause(text):
+        return False
+    # Tested-negative acid-reducing study without a separate avoidance/staggering/reduction warning stays clinical tested-negative
+    if _TESTED_NEGATIVE_RE.search(text):
+        residual = _TESTED_NEGATIVE_RE.sub(" ", text)
+        if not _GASTRIC_PH_POSITIVE_ACTION_RE.search(residual):
+            return False
+    return True
+
 _HGVS_POS_RE = re.compile(r"^(c\.)(-?\d+)([A-Za-z>delinsdup_+-]+)$")
 
 
@@ -109,7 +166,7 @@ class StudyDesignAuditResult(BaseModel):
 
 
 class FdaDdiSeparationResult(BaseModel):
-    """Strict separation between clinical human PK/tested-negative DDIs and *in vitro* induction."""
+    """Strict separation between clinical human PK/tested-negative DDIs, gastric-pH interactions, and *in vitro* induction."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -118,6 +175,8 @@ class FdaDdiSeparationResult(BaseModel):
     tested_negative_substrates: list[str] = Field(default_factory=list)
     in_vitro_enzyme_induction: list[str] = Field(default_factory=list)
     in_vitro_enzymes_flagged: list[str] = Field(default_factory=list)
+    gastric_ph_acid_reducing_interactions: list[str] = Field(default_factory=list)
+    has_gastric_ph_interaction: bool = False
     other_ddi_notes: list[str] = Field(default_factory=list)
 
 
@@ -187,14 +246,46 @@ class GtexExpressionRecord(BaseModel):
     recommended_assay_route: str
 
 
+_XML_BLOCK_TAGS: frozenset[str] = frozenset(
+    {
+        "p", "div", "sec", "section", "title", "abstract", "abstracttext", "article-title",
+        "h1", "h2", "h3", "h4", "h5", "h6", "tr", "td", "th", "li", "ul", "ol", "br",
+        "fig", "caption", "table", "table-wrap", "label", "head", "body", "ref", "ref-list",
+    }
+)
+_REAL_XML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:_-]*(?:\s[^<>]*)?/?>")
+
+
+def _iter_xml_text_preserve_inline(elem: ET.Element, parts: list[str]) -> None:
+    tag = elem.tag.rsplit("}", 1)[-1].lower() if isinstance(elem.tag, str) else ""
+    is_block = tag in _XML_BLOCK_TAGS
+    if is_block:
+        parts.append(" ")
+    if elem.text:
+        parts.append(elem.text)
+    for child in elem:
+        _iter_xml_text_preserve_inline(child, parts)
+        if child.tail:
+            parts.append(child.tail)
+    if is_block:
+        parts.append(" ")
+
+
 def _strip_xml_tags(xml_text: str) -> str:
-    if "<" not in xml_text:
+    if not xml_text:
+        return ""
+    if "<" not in xml_text and "&" not in xml_text:
         return xml_text
+    if "<" not in xml_text:
+        return html.unescape(xml_text)
     try:
         root = ET.fromstring(xml_text)
-        return " ".join(part.strip() for part in root.itertext() if part and part.strip())
+        parts: list[str] = []
+        _iter_xml_text_preserve_inline(root, parts)
+        return " ".join("".join(parts).split()).strip()
     except ET.ParseError:
-        return re.sub(r"<[^>]+>", " ", xml_text)
+        stripped = _REAL_XML_TAG_RE.sub(" ", xml_text)
+        return " ".join(html.unescape(stripped).split()).strip()
 
 
 def strip_xml_tags(xml_text: str) -> str:
@@ -323,6 +414,28 @@ def verify_fulltext_xml_exact_match(
     )
 
 
+_DESIGN_NEGATION_RE = re.compile(
+    r"(?:\bno|\bnot|\bnever|\bneither|\bnor|\bnon[- ]|\bwithout|\bunlike|\brather\s+than|\binstead\s+of)\s+"
+    r"(?:(?:a|an|the|any|strictly|truly|multi[- ]?center|multi[- ]?centre|single[- ]?center|single[- ]?centre|"
+    r"prospective|retrospective|randomized|randomised|controlled|double[- ]blind|placebo[- ]controlled)\s+){0,3}$",
+    re.IGNORECASE,
+)
+
+
+def _has_unnegated_design_match(text: str, pattern: re.Pattern[str]) -> bool:
+    for match in pattern.finditer(text):
+        clause_start = max(
+            text.rfind(".", 0, match.start()),
+            text.rfind(";", 0, match.start()),
+            text.rfind(":", 0, match.start()),
+            text.rfind("\n", 0, match.start()),
+        )
+        prefix = text[max(0, match.start() - 48, clause_start + 1) : match.start()]
+        if not _DESIGN_NEGATION_RE.search(prefix):
+            return True
+    return False
+
+
 def check_study_design_claim(
     claimed_design_text: str,
     source_text: str,
@@ -343,9 +456,9 @@ def check_study_design_claim(
     src_multi = _MULTICENTER_RE.search(plain_source) is not None
     src_rct = _RCT_RE.search(plain_source) is not None
 
-    claim_multi = _MULTICENTER_RE.search(claimed_design_text) is not None
-    claim_rct = _RCT_RE.search(claimed_design_text) is not None
-    claim_prosp = _PROSPECTIVE_RE.search(claimed_design_text) is not None
+    claim_multi = _has_unnegated_design_match(claimed_design_text, _MULTICENTER_RE)
+    claim_rct = _has_unnegated_design_match(claimed_design_text, _RCT_RE)
+    claim_prosp = _has_unnegated_design_match(claimed_design_text, _PROSPECTIVE_RE)
 
     mismatches: list[str] = []
     if claim_multi and (src_single or not src_multi):
@@ -461,6 +574,8 @@ def parse_fda_label_ddi(
     tested_neg_substrates: set[str] = set()
     in_vitro_list: list[str] = []
     in_vitro_enzymes: set[str] = set()
+    gastric_ph_list: list[str] = []
+    seen_gastric_ph: set[str] = set()
     other_notes: list[str] = []
 
     known_substrates = (
@@ -478,13 +593,65 @@ def parse_fda_label_ddi(
     )
     enzyme_re = re.compile(r"\b(?:CYP[0-9][A-Z][0-9]+|UGT[0-9][A-Z][0-9]+)\b", re.IGNORECASE)
 
+    clause_split_re = re.compile(
+        r"\s*(?:;|\b(?:but|however|whereas|although|while)\b)\s*",
+        re.IGNORECASE,
+    )
+
+    def _add_gastric_ph(text: str) -> None:
+        key = " ".join(text.split()).strip().lower()
+        if key and key not in seen_gastric_ph:
+            seen_gastric_ph.add(key)
+            gastric_ph_list.append(text)
+
     for sent in _split_label_sentences(raw_blocks):
         is_in_vitro = _IN_VITRO_CUE_RE.search(sent) is not None
         is_enzyme = _ENZYME_INDUCTION_RE.search(sent) is not None
         is_clinical = _CLINICAL_PK_CUE_RE.search(sent) is not None
         is_tested_neg = _TESTED_NEGATIVE_RE.search(sent) is not None
+        is_gastric_ph = _is_gastric_ph_clause(sent)
 
-        if is_in_vitro and (is_enzyme or not is_clinical):
+        # Mixed sentences containing in vitro enzyme data, clinical PK outcomes, or gastric-pH
+        # interactions must be classified per clause so no category is silently dropped or conflated.
+        needs_clause_split = (
+            (is_in_vitro and (is_clinical or is_tested_neg or is_gastric_ph))
+            or (is_gastric_ph and (is_enzyme or is_tested_neg))
+        )
+        if needs_clause_split:
+            clauses = [c.strip() for c in clause_split_re.split(sent) if c.strip()]
+            if len(clauses) > 1:
+                matched_any = False
+                for clause in clauses:
+                    c_iv = _IN_VITRO_CUE_RE.search(clause) is not None
+                    c_enz = _ENZYME_INDUCTION_RE.search(clause) is not None
+                    c_clin = _CLINICAL_PK_CUE_RE.search(clause) is not None
+                    c_neg = _TESTED_NEGATIVE_RE.search(clause) is not None
+                    c_gph_pos = _is_positive_gastric_ph_interaction(clause)
+                    if c_gph_pos and not (c_iv and c_enz):
+                        _add_gastric_ph(clause)
+                        matched_any = True
+                    elif c_iv and (c_enz or not c_clin):
+                        in_vitro_list.append(clause)
+                        for em in enzyme_re.findall(clause):
+                            in_vitro_enzymes.add(em.upper())
+                        matched_any = True
+                    elif c_clin or c_neg:
+                        clinical_ddis.append(clause)
+                        if c_neg:
+                            c_low = clause.lower()
+                            for sub in known_substrates:
+                                if sub in c_low:
+                                    tested_neg_substrates.add(sub)
+                        matched_any = True
+                    elif c_enz:
+                        other_notes.append(clause)
+                        matched_any = True
+                if matched_any:
+                    continue
+
+        if _is_positive_gastric_ph_interaction(sent) and not (is_in_vitro and is_enzyme):
+            _add_gastric_ph(sent)
+        elif is_in_vitro and (is_enzyme or not is_clinical):
             in_vitro_list.append(sent)
             for em in enzyme_re.findall(sent):
                 in_vitro_enzymes.add(em.upper())
@@ -498,12 +665,25 @@ def parse_fda_label_ddi(
         elif is_enzyme:
             other_notes.append(sent)
 
+    # Also scan Section 2 (dosage_and_administration) strictly for positive gastric-pH / antacid staggering guidance
+    dosage_blocks: list[str] = []
+    dosage_val = record.get("dosage_and_administration")
+    if isinstance(dosage_val, list):
+        dosage_blocks.extend(str(x) for x in dosage_val if x)
+    elif isinstance(dosage_val, str) and dosage_val.strip():
+        dosage_blocks.append(dosage_val)
+    for sent in _split_label_sentences(dosage_blocks):
+        if _is_positive_gastric_ph_interaction(sent):
+            _add_gastric_ph(sent)
+
     return FdaDdiSeparationResult(
         drug_name=resolved_drug,
         clinical_pk_and_tested_negative_ddis=clinical_ddis,
         tested_negative_substrates=sorted(tested_neg_substrates),
         in_vitro_enzyme_induction=in_vitro_list,
         in_vitro_enzymes_flagged=sorted(in_vitro_enzymes),
+        gastric_ph_acid_reducing_interactions=gastric_ph_list,
+        has_gastric_ph_interaction=bool(gastric_ph_list),
         other_ddi_notes=other_notes,
     )
 
@@ -550,24 +730,32 @@ def audit_ddi_claim_for_in_vitro_conflation(
     substrate_ddi_re = re.compile(
         r"\b(?:clinically\s+significant\s+interaction|reduces|depletes|contraindicated|avoid\s+co-?admin)\b"
     )
-    claims_clinical_ddi = _has_unnegated_match(c_low, clinical_ddi_re)
-    mentions_in_vitro_caveat = "in vitro" in c_low
+    clauses = [
+        c.strip()
+        for c in re.split(r"[.;:\n]|,\s*(?:but|however|while|whereas|although|and)\s+", c_low)
+        if c.strip()
+    ]
 
     # 1. Catch upgrading an in-vitro-only enzyme (e.g., UGT1A4 / CYP2B6 / CYP2C19) into clinical DDI
     for enzyme in fda_ddi.in_vitro_enzymes_flagged:
-        if enzyme.lower() in c_low and claims_clinical_ddi and not mentions_in_vitro_caveat:
-            violations.append(
-                f"IN_VITRO_AS_CLINICAL: Claim elevates {fda_ddi.drug_name} in vitro {enzyme} induction "
-                f"into a clinical DDI without labeling it strictly in vitro."
-            )
+        enz_low = enzyme.lower()
+        for clause in clauses:
+            if enz_low in clause and _has_unnegated_match(clause, clinical_ddi_re) and "in vitro" not in clause:
+                violations.append(
+                    f"IN_VITRO_AS_CLINICAL: Claim elevates {fda_ddi.drug_name} in vitro {enzyme} induction "
+                    f"into a clinical DDI without labeling it strictly in vitro."
+                )
+                break
 
     # 2. Catch claiming a clinical DDI against an explicitly tested-negative substrate (e.g., omeprazole, lamotrigine)
     for substrate in fda_ddi.tested_negative_substrates:
-        if substrate in c_low and _has_unnegated_match(c_low, substrate_ddi_re):
-            violations.append(
-                f"IN_VITRO_AS_CLINICAL: Claim asserts clinical DDI with '{substrate}', contradicting "
-                f"openFDA clinical PK tested-negative interaction for {fda_ddi.drug_name}."
-            )
+        for clause in clauses:
+            if substrate in clause and _has_unnegated_match(clause, substrate_ddi_re):
+                violations.append(
+                    f"IN_VITRO_AS_CLINICAL: Claim asserts clinical DDI with '{substrate}', contradicting "
+                    f"openFDA clinical PK tested-negative interaction for {fda_ddi.drug_name}."
+                )
+                break
 
     if violations and mistake_ledger is not None:
         mistake_ledger.record(
@@ -765,9 +953,25 @@ def align_vaccine_peptide_against_uniprot(
                     f"missing_residue_at_window_pos_{skip_idx + 1}: canonical '{window[skip_idx]}' omitted in printed sequence"
                 ]
 
+    # 2b. Single-character insertion scan (printed has 1 extra AA)
+    if plen >= 2 and len(target_prot) >= plen - 1:
+        for start in range(0, len(target_prot) - (plen - 1) + 1):
+            window = target_prot[start : start + plen - 1]
+            for skip_idx in range(plen):
+                candidate = seq_printed[:skip_idx] + seq_printed[skip_idx + 1 :]
+                matches = sum(1 for a, b in zip(candidate, window) if a == b)
+                if matches == plen - 1 and (matches - 0.5) > best_score:
+                    best_score = matches - 0.5  # beats shifted >=2 substitutions, loses to clean 1-AA substitution
+                    best_sub = window
+                    best_offset = start + 1
+                    best_notes = [
+                        f"extra_residue_at_printed_pos_{skip_idx + 1}: printed '{seq_printed[skip_idx]}' inserted relative to canonical"
+                    ]
+
     # 3. Adjacent transposition scan (e.g. QDQI vs DQDI in #18)
     if best_sub and len(best_sub) == plen:
         transpositions: list[str] = []
+        transposed_positions: set[str] = set()
         i = 0
         while i < plen - 1:
             if (
@@ -778,11 +982,18 @@ def align_vaccine_peptide_against_uniprot(
                 transpositions.append(
                     f"transposition_at_pos_{i + 1}_{i + 2}: printed '{seq_printed[i:i+2]}' vs canonical '{best_sub[i:i+2]}'"
                 )
+                transposed_positions.add(f"pos_{i + 1}:")
+                transposed_positions.add(f"pos_{i + 2}:")
                 i += 2
             else:
                 i += 1
         if transpositions:
-            best_notes = transpositions + [n for n in best_notes if not n.startswith("transposition_")]
+            best_notes = transpositions + [
+                n
+                for n in best_notes
+                if not n.startswith("transposition_")
+                and not any(n.startswith(prefix) for prefix in transposed_positions)
+            ]
 
     return PeptideAlignmentResult(
         peptide_name=peptide_name,
@@ -1042,11 +1253,14 @@ class OpenFdaClient:
             "drug_name": clean,
             "generic_names": list((openfda or {}).get("generic_name") or []),
             "brand_names": list((openfda or {}).get("brand_name") or []),
+            "boxed_warning": _as_list("boxed_warning"),
             "indications_and_usage": _as_list("indications_and_usage"),
             "dosage_and_administration": _as_list("dosage_and_administration"),
+            "contraindications": _as_list("contraindications"),
             "warnings_and_precautions": _as_list("warnings_and_precautions") or _as_list("warnings_and_cautions"),
             "adverse_reactions": _as_list("adverse_reactions"),
             "drug_interactions": _as_list("drug_interactions"),
+            "use_in_specific_populations": _as_list("use_in_specific_populations"),
             "clinical_pharmacology": _as_list("clinical_pharmacology"),
             "ddi_separation": ddi.model_dump(mode="json"),
             "raw": payload,
@@ -1234,6 +1448,29 @@ class ClinVarGnomadClient:
         )
         return self._parse_clinvar_entry(vid, entry)
 
+    @staticmethod
+    def _safe_nonneg_int(val: Any) -> int:
+        if val is None or isinstance(val, bool):
+            return 0
+        if isinstance(val, int):
+            return val if val >= 0 else 0
+        if isinstance(val, float):
+            return int(val) if math.isfinite(val) and val >= 0 else 0
+        if isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return 0
+            try:
+                ival = int(s)
+                return ival if ival >= 0 else 0
+            except ValueError:
+                try:
+                    fval = float(s)
+                    return int(fval) if math.isfinite(fval) and fval >= 0 else 0
+                except ValueError:
+                    return 0
+        return 0
+
     def fetch_gnomad_v4(
         self,
         variant_id: str,
@@ -1273,9 +1510,11 @@ class ClinVarGnomadClient:
         exome = variant.get("exome") if isinstance(variant.get("exome"), Mapping) else {}
         genome = variant.get("genome") if isinstance(variant.get("genome"), Mapping) else {}
 
-        ac_total = int(exome.get("ac") or 0) + int(genome.get("ac") or 0)
-        an_total = int(exome.get("an") or 0) + int(genome.get("an") or 0)
-        hom_total = int(exome.get("homozygote_count") or 0) + int(genome.get("homozygote_count") or 0)
+        ac_total = self._safe_nonneg_int(exome.get("ac")) + self._safe_nonneg_int(genome.get("ac"))
+        an_total = self._safe_nonneg_int(exome.get("an")) + self._safe_nonneg_int(genome.get("an"))
+        hom_total = self._safe_nonneg_int(exome.get("homozygote_count")) + self._safe_nonneg_int(
+            genome.get("homozygote_count")
+        )
         global_af = (ac_total / an_total) if an_total > 0 else 0.0
 
         # Aggregate subpopulations across standard genetic ancestry groups (exome + genome)
@@ -1292,8 +1531,8 @@ class ClinVarGnomadClient:
                 # Ignore sex-stratified keys ("afr_xx") and HGDP/1KG micro-cohort keys ("hgdp:*", "1kg:*")
                 if not pid or "_" in pid or ":" in pid or pid in {"xx", "xy"}:
                     continue
-                pop_ac[pid] = pop_ac.get(pid, 0) + int(pop.get("ac") or 0)
-                pop_an[pid] = pop_an.get(pid, 0) + int(pop.get("an") or 0)
+                pop_ac[pid] = pop_ac.get(pid, 0) + self._safe_nonneg_int(pop.get("ac"))
+                pop_an[pid] = pop_an.get(pid, 0) + self._safe_nonneg_int(pop.get("an"))
 
         subpop_afs: dict[str, float] = {
             pid: (pop_ac[pid] / pop_an[pid]) if pop_an[pid] > 0 else 0.0
@@ -1534,8 +1773,11 @@ class GtexClient:
                 matched = _extract_match(versioned_payload)
                 if matched:
                     return matched
-            except (OfflineCacheMissError, BioApiError):
+            except OfflineCacheMissError:
                 pass
+            except BioApiError as exc:
+                if "HTTP 404" not in str(exc):
+                    raise
 
         payload = self.bio_client.get_json(
             GTEX_GENE_REF_URL,
@@ -1550,11 +1792,11 @@ class GtexClient:
         if not gene.upper().startswith("ENSG"):
             try:
                 gencode_id_v10 = self.resolve_gencode_id(gene, gencode_version="v39")
-            except (OfflineCacheMissError, BioApiError):
+            except OfflineCacheMissError:
                 gencode_id_v10 = gene
             try:
                 gencode_id_v8 = self.resolve_gencode_id(gene, gencode_version="v26")
-            except (OfflineCacheMissError, BioApiError):
+            except OfflineCacheMissError:
                 gencode_id_v8 = gencode_id_v10
         v10_data = self.bio_client.get_json(
             GTEX_EXPRESSION_URL,

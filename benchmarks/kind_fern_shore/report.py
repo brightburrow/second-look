@@ -113,10 +113,37 @@ def load_run_completion_stats(results_dir: str | Path) -> dict[str, Any]:
 
         total_attempted += 1
         if scorecard_fp.is_file():
+            sc_raw: Optional[dict[str, Any]] = None
+            sc_err = ""
             try:
-                sc_raw = json.loads(scorecard_fp.read_text(encoding="utf-8"))
-            except ValueError:
-                sc_raw = {}
+                loaded_sc = json.loads(scorecard_fp.read_text(encoding="utf-8"))
+                if isinstance(loaded_sc, Mapping):
+                    sc_raw = dict(loaded_sc)
+                else:
+                    sc_err = "scorecard.json is not a JSON object"
+            except (OSError, ValueError) as exc:
+                sc_err = f"Corrupt scorecard.json: {exc}"
+            if sc_raw is None:
+                arm = _infer_arm_from_run_dir_name(run_path.name)
+                bucket = by_arm.setdefault(
+                    arm,
+                    {"arm_name": arm, "attempted": 0, "completed": 0, "failed": 0, "failed_run_ids": []},
+                )
+                bucket["attempted"] += 1
+                bucket["failed"] += 1
+                bucket["failed_run_ids"].append(run_path.name)
+                total_failed += 1
+                failed_runs.append(
+                    {
+                        "run_id": run_path.name,
+                        "arm_name": arm,
+                        "model_slug": "unknown",
+                        "adapter": "unknown",
+                        "status": "failed_corrupt_scorecard",
+                        "reason": sc_err[:300],
+                    }
+                )
+                continue
             arm = str(sc_raw.get("arm_name") or _infer_arm_from_run_dir_name(run_path.name))
             bucket = by_arm.setdefault(
                 arm,
@@ -280,26 +307,52 @@ def _compute_bare_vs_harness_lift(scorecards: Sequence[BenchmarkScorecard]) -> l
     lifts: list[dict[str, Any]] = []
     matched_pairs: set[tuple[str, str]] = set()
 
-    def _add_pair(base_card: BenchmarkScorecard, target_card: BenchmarkScorecard) -> None:
-        pair_key = (base_card.arm_name, target_card.arm_name)
+    def _group_arm_means(cards: Sequence[BenchmarkScorecard]) -> list[dict[str, Any]]:
+        grouped: dict[str, list[BenchmarkScorecard]] = {}
+        for c in cards:
+            grouped.setdefault(c.arm_name, []).append(c)
+        out: list[dict[str, Any]] = []
+        for arm_name, items in grouped.items():
+            toks = [c.tokens_in + c.tokens_out for c in items if (c.tokens_in + c.tokens_out) > 0]
+            out.append(
+                {
+                    "arm_name": arm_name,
+                    "model_slug": items[0].model_slug,
+                    "model_family": items[0].model_family,
+                    "harness_mode": items[0].harness_mode,
+                    "composite_score": sum(c.composite_score for c in items) / len(items),
+                    "axis1_recall_count": sum(c.axis1_recall_count for c in items) / len(items),
+                    "axis1_weighted_score": sum(c.axis1_weighted_score for c in items) / len(items),
+                    "axis2_traps_avoided": sum(c.axis2_traps_avoided for c in items) / len(items),
+                    "mean_tokens": (sum(toks) / len(toks)) if toks else 0.0,
+                    "n_reps": len(items),
+                }
+            )
+        return out
+
+    def _add_pair(base_arm: Mapping[str, Any], target_arm: Mapping[str, Any]) -> None:
+        pair_key = (str(base_arm["arm_name"]), str(target_arm["arm_name"]))
         if pair_key in matched_pairs:
             return
         matched_pairs.add(pair_key)
-        b_toks = base_card.tokens_in + base_card.tokens_out
-        t_toks = target_card.tokens_in + target_card.tokens_out
+        b_toks = float(base_arm["mean_tokens"])
+        t_toks = float(target_arm["mean_tokens"])
         tok_ratio = round(t_toks / b_toks, 2) if (b_toks > 0 and t_toks > 0) else None
+        rec_delta_raw = float(target_arm["axis1_recall_count"]) - float(base_arm["axis1_recall_count"])
+        trap_delta_raw = float(target_arm["axis2_traps_avoided"]) - float(base_arm["axis2_traps_avoided"])
+        is_single = int(base_arm["n_reps"]) == 1 and int(target_arm["n_reps"]) == 1
         lifts.append(
             {
-                "comparison": f"{base_card.arm_name} -> {target_card.arm_name}",
-                "bare_arm": base_card.arm_name,
-                "harness_arm": target_card.arm_name,
-                "harness_mode": target_card.harness_mode,
-                "composite_delta": round(target_card.composite_score - base_card.composite_score, 2),
-                "axis1_recall_delta": target_card.axis1_recall_count - base_card.axis1_recall_count,
+                "comparison": f"{base_arm['arm_name']} -> {target_arm['arm_name']}",
+                "bare_arm": base_arm["arm_name"],
+                "harness_arm": target_arm["arm_name"],
+                "harness_mode": target_arm["harness_mode"],
+                "composite_delta": round(float(target_arm["composite_score"]) - float(base_arm["composite_score"]), 2),
+                "axis1_recall_delta": int(round(rec_delta_raw)) if is_single else round(rec_delta_raw, 2),
                 "axis1_weighted_delta": round(
-                    target_card.axis1_weighted_score - base_card.axis1_weighted_score, 2
+                    float(target_arm["axis1_weighted_score"]) - float(base_arm["axis1_weighted_score"]), 2
                 ),
-                "axis2_traps_avoided_delta": target_card.axis2_traps_avoided - base_card.axis2_traps_avoided,
+                "axis2_traps_avoided_delta": int(round(trap_delta_raw)) if is_single else round(trap_delta_raw, 2),
                 "token_overhead_ratio": tok_ratio,
             }
         )
@@ -341,19 +394,22 @@ def _compute_bare_vs_harness_lift(scorecards: Sequence[BenchmarkScorecard]) -> l
         )
 
     # Pair bare_model -> harness first (preserves primary bare-vs-harness ordering), then bare -> tool_assisted,
-    # then tool_assisted -> harness when both exist.
-    for target_cohort in (harness_cards, tool_cards):
-        for t_card in target_cohort:
-            slug_matches = [b for b in bare_cards if b.model_slug == t_card.model_slug]
-            fam_matches = [b for b in bare_cards if b.model_family == t_card.model_family]
-            for b_card in (slug_matches or fam_matches):
-                _add_pair(b_card, t_card)
+    # then tool_assisted -> harness when both exist. Aggregate per-arm means across replicates first.
+    bare_arms = _group_arm_means(bare_cards)
+    tool_arms = _group_arm_means(tool_cards)
+    harness_arms = _group_arm_means(harness_cards)
+    for target_cohort in (harness_arms, tool_arms):
+        for t_arm in target_cohort:
+            slug_matches = [b for b in bare_arms if b["model_slug"] == t_arm["model_slug"]]
+            fam_matches = [b for b in bare_arms if b["model_family"] == t_arm["model_family"]]
+            for b_arm in (slug_matches or fam_matches):
+                _add_pair(b_arm, t_arm)
 
-    for h_card in harness_cards:
-        slug_matches = [t for t in tool_cards if t.model_slug == h_card.model_slug]
-        fam_matches = [t for t in tool_cards if t.model_family == h_card.model_family]
-        for t_card in (slug_matches or fam_matches):
-            _add_pair(t_card, h_card)
+    for h_arm in harness_arms:
+        slug_matches = [t for t in tool_arms if t["model_slug"] == h_arm["model_slug"]]
+        fam_matches = [t for t in tool_arms if t["model_family"] == h_arm["model_family"]]
+        for t_arm in (slug_matches or fam_matches):
+            _add_pair(t_arm, h_arm)
 
     if bare_cards and tool_cards:
         _add_mean_row(
@@ -555,6 +611,7 @@ def render_leaderboard(
         )
         pillar_matrix.append(
             {
+                "run_id": sc.run_id,
                 "arm_name": sc.arm_name,
                 "bundled_pillars_detected": list(sc.bundled_pillars_detected),
                 "pillars": {
@@ -572,6 +629,7 @@ def render_leaderboard(
         )
         trap_matrix.append(
             {
+                "run_id": sc.run_id,
                 "arm_name": sc.arm_name,
                 "traps": {
                     tid: {
@@ -675,12 +733,30 @@ def render_leaderboard(
                 )
 
     # Section 2: Tier 2/3/4/5 Pillar Discovery Matrix
+    default_pillar_headers = {
+        "P1": "P1 (T2 / 15)",
+        "P2": "P2 (T3 / 20)",
+        "P3": "P3 (T3-4 / 20)",
+        "P4": "P4 (T4 / 20)",
+        "P5": "P5 (T5 / 25)",
+    }
+    pillar_headers: list[str] = []
+    for pid in _PILLAR_ORDER:
+        sample_pr = next(
+            (pr for sc in cards for pr in sc.pillar_results if pr.pillar_id == pid),
+            None,
+        )
+        if sample_pr is not None:
+            tier_short = re.sub(r"\bTier\s+", "T", sample_pr.tier, flags=re.IGNORECASE).strip()
+            pillar_headers.append(f"{pid} ({_md_cell(tier_short)} / {sample_pr.max_points:g})")
+        else:
+            pillar_headers.append(default_pillar_headers[pid])
     lines.extend(
         [
             "",
             "## 2. Axis 1 Pillar Discovery Matrix (`P1`–`P5`, Tiers 2–5)",
             "",
-            "| Arm | P1 (T2 / 15) | P2 (T3 / 20) | P3 (T3-4 / 20) | P4 (T4 / 20) | P5 (T5 / 25) | Axis 1 Total | Bundled (Diag) |",
+            "| Arm | " + " | ".join(pillar_headers) + " | Axis 1 Total | Bundled (Diag) |",
             "|---|---:|---:|---:|---:|---:|---:|---|",
         ]
     )

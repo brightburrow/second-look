@@ -180,15 +180,15 @@ _LAB_PROVENANCE_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 _NUMERIC_EXTRACT_RE = re.compile(
-    r"^\s*([<>]=?\s*|[~≈]\s*)?([+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+))"
-    r"(?=$|\s|[()%,;/+]|(?:U/L|IU/L|Units/L|g/dL|gm/dL|g/L|gm/L|mg/dL|mg/L|mmol/L|umol/L|µmol/L|μmol/L|mcmol/L|mEq/L|K/uL|x?10[\^*ex(]|/uL|mL/min|H|HH|L|LL)\b)",
+    r"^\s*([<>]=?\s*|[~≈]\s*)?([+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+(?!\s*/\s*(?:uL|µL|μL|mm\^?3|cmm|L|liter)\b))?)"
+    r"(?=$|\s|[()\[\]%,;/+]|(?:U/L|IU/L|Units/L|g/dL|gm/dL|g/L|gm/L|mg/dL|mg/L|mmol/L|umol/L|µmol/L|μmol/L|mcmol/L|mEq/L|K/uL|x?10[\^*ex(]|e\+?\d+\s*/\s*(?:uL|µL|μL|mm\^?3|cmm|L|liter)|/uL|mL/min|H|HH|L|LL)\b)",
     re.IGNORECASE,
 )
 _EMBEDDED_UNIT_RE = re.compile(
     r"(?<![A-Za-z_])("
     r"mL/min/1\.73m2|mL/min|"
     r"(?:micromoles|micromol|umol|µmol|μmol|mcmol)/(?:L|liter)|"
-    r"x?10(?:\^|\*|e|x|\()?[369]\)?/(?:uL|µL|μL|mm\^?3|cmm|L|liter)|"
+    r"(?:x?10(?:\^|\*|e|x|\()?\+?[369]\)?|e\+?[369])\s*/\s*(?:uL|µL|μL|mm\^?3|cmm|L|liter)|"
     r"(?:cells|thousand|thou|K|1)/(?:uL|µL|μL|mm\^?3|cmm)|"
     r"(?:Units|IU|U)/(?:L|liter)|"
     r"(?:mg|gm|g)/(?:100mL|dL|L|liter)|"
@@ -202,6 +202,14 @@ _SUBTYPE_QUALIFIER_RE = re.compile(
     r"urine|urinalysis|ua|csf|fluid|stool|corrected|adjusted|"
     r"24hr|24h|24-hr|24-hour|random|spot|timed|micro|"
     r"a1c|fetal|fraction|percent|ratio|antibody|antigen|igg|igm|iga|ige)\b|%",
+    re.IGNORECASE,
+)
+_GENERIC_SLASH_UNIT_RE = re.compile(
+    r"(?<![A-Za-z_])(?:x?10(?:\^|\*|e|x|\()?\d+\)?|[A-Za-zµμ%]+)?/(?:liter|l|dl|ml|ul|µl|μl|mm\^?3|cmm|24hr?|min|hr)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_NEGATED_ABNORMAL_RE = re.compile(
+    r"\b(?:not|no|without|non)[-\s]+(?:high|low|abnormal|crit(?:ical)?)\b",
     re.IGNORECASE,
 )
 _ABNORMAL_SUFFIX_RE = re.compile(r"\b(HH|LL|CRIT(?:ICAL)?|HIGH|LOW|ABNORMAL|H|L)\b", re.IGNORECASE)
@@ -313,7 +321,9 @@ def parse_lab_date(raw_date: date | datetime | str) -> date:
     if isinstance(raw_date, date):
         return raw_date
     text = str(raw_date).strip()
-    if "T" in text:
+    if re.match(r"^\d{4}-\d{2}-\d{2}[Tt]", text):
+        text = text[:10]
+    elif "T" in text:
         text = text.split("T", 1)[0]
     if " " in text and len(text.split(" ", 1)[0]) >= 8:
         text = text.split(" ", 1)[0]
@@ -344,9 +354,12 @@ def parse_raw_lab_value(value_raw: Any) -> tuple[str, Optional[float], Optional[
         except ValueError:
             num_val = None
 
-        # Check abnormal marker only outside unit strings like "U/L", "10^9/L", "gm/L", or "Units/L"
+        # Check abnormal marker only outside bracketed lab notes, negated prose, and unit strings
         remainder = raw_str[m.end() :].strip()
-        remainder_no_units = _EMBEDDED_UNIT_RE.sub("", remainder)
+        remainder_no_brackets = re.sub(r"\[[^\]]*\]", " ", remainder)
+        remainder_no_units = _EMBEDDED_UNIT_RE.sub(" ", remainder_no_brackets)
+        remainder_no_units = _GENERIC_SLASH_UNIT_RE.sub(" ", remainder_no_units)
+        remainder_no_units = _NEGATED_ABNORMAL_RE.sub(" ", remainder_no_units)
         fm = _ABNORMAL_SUFFIX_RE.search(remainder_no_units)
         if fm:
             flag = fm.group(1).upper()
@@ -376,7 +389,15 @@ def normalize_unit_and_value(
             return round(value_num * 1000.0, 4), canonical_unit
         return value_num, canonical_unit
 
-    u_low = unit_in.lower().replace("μ", "u").replace("µ", "u").replace(" ", "")
+    u_low = (
+        unit_in.lower()
+        .replace("μ", "u")
+        .replace("µ", "u")
+        .replace("×", "x")
+        .replace(" ", "")
+        .replace("/liter", "/l")
+    )
+    u_low = re.sub(r"e\+([369])(?=/|$)", r"e\1", u_low)
     c_low = canonical_unit.lower().replace(" ", "")
 
     if u_low == c_low:
@@ -393,8 +414,10 @@ def normalize_unit_and_value(
         if u_low in {"gm/dl", "g/100ml"}:
             return value_num, canonical_unit
 
-    # Concentration mg/dL <-> mg/L, umol/L (bilirubin / creatinine), or mmol/L (calcium)
+    # Concentration mg/dL <-> mg/L, mg/100mL, umol/L (bilirubin / creatinine), or mmol/L (calcium)
     if c_low == "mg/dl":
+        if u_low == "mg/100ml":
+            return value_num, canonical_unit
         if u_low == "mg/l":
             return (round(value_num / 10.0, 4) if value_num is not None else None), canonical_unit
         if u_low in {"mmol/l", "mmol/liter"} and canonical_name == "Calcium":
@@ -418,6 +441,10 @@ def normalize_unit_and_value(
         "x10^3/ul",
         "x10e3/ul",
         "10e3/ul",
+        "e3/ul",
+        "e3/mm3",
+        "e3/mm^3",
+        "e3/cmm",
         "10x3/ul",
         "x10(3)/ul",
         "10^3/mm3",
@@ -431,6 +458,7 @@ def normalize_unit_and_value(
         "x10*9/l",
         "x10e9/l",
         "10e9/l",
+        "e9/l",
         "10x9/l",
         "x10(9)/l",
         "thousand/ul",
@@ -452,6 +480,7 @@ def normalize_unit_and_value(
         "10*6/l",
         "x10^6/l",
         "x10e6/l",
+        "e6/l",
     }
 
     if c_low == "/ul":
@@ -698,6 +727,8 @@ def _deduplicate_same_day_draws(draws: Sequence[LabDraw]) -> tuple[list[LabDraw]
         matched_idx: Optional[int] = None
         for i, existing in enumerate(kept):
             if existing.draw_date != candidate.draw_date:
+                continue
+            if existing.unit_canonical.strip().lower() != candidate.unit_canonical.strip().lower():
                 continue
             same_value = False
             if existing.value_num is not None and candidate.value_num is not None:

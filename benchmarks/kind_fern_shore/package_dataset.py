@@ -1166,44 +1166,65 @@ def package_kind_fern_shore(
     if not src.is_dir():
         raise FileNotFoundError(f"Source scratch directory does not exist: {src}")
 
-    # Rebuild atomically/cleanly for strict idempotency
-    if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True, exist_ok=True)
+    # Build into a sibling staging dir so failed runs never wipe an existing dataset/.
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staging = out.parent / f".{out.name}.staging_{os.getpid()}"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True, exist_ok=True)
 
-    case_baseline = _build_case_baseline(src)
-    _write_json_deterministic(out / "case_baseline.json", case_baseline)
+    try:
+        case_baseline = _build_case_baseline(src)
+        _write_json_deterministic(staging / "case_baseline.json", case_baseline)
 
-    tables_summary = _package_analysis_tables(src, out / "analysis_tables")
-    bio_summary = _package_bio_cache(src, out / "bio_cache")
+        tables_summary = _package_analysis_tables(src, staging / "analysis_tables")
+        bio_summary = _package_bio_cache(src, staging / "bio_cache")
 
-    raw_forensics_dir = out / "raw_forensics_evidence"
-    raw_forensics_dir.mkdir(parents=True, exist_ok=True)
-    drive_manifest = _build_raw_drive_manifest(src, case_baseline)
-    _write_json_deterministic(raw_forensics_dir / "raw_drive_manifest.json", drive_manifest)
+        raw_forensics_dir = staging / "raw_forensics_evidence"
+        raw_forensics_dir.mkdir(parents=True, exist_ok=True)
+        drive_manifest = _build_raw_drive_manifest(src, case_baseline)
+        _write_json_deterministic(raw_forensics_dir / "raw_drive_manifest.json", drive_manifest)
 
-    neutral_bam = _build_raw_bam_metrics_neutral(src)
-    _write_json_deterministic(raw_forensics_dir / "raw_bam_metrics_neutral.json", neutral_bam)
+        neutral_bam = _build_raw_bam_metrics_neutral(src)
+        _write_json_deterministic(raw_forensics_dir / "raw_bam_metrics_neutral.json", neutral_bam)
 
-    manifest = _write_manifest_and_checksums(
-        out, case_baseline, tables_summary, bio_summary, drive_manifest
-    )
-
-    # Self-verify zero secret/path leaks and zero contamination in generated dataset
-    leaks = scan_workspace_for_leaks(out, check_paths=True)
-    if leaks:
-        sample = "; ".join(
-            f"{f.source}:{f.line_number}[{f.pattern_name}]" for f in leaks[:5]
+        manifest = _write_manifest_and_checksums(
+            staging, case_baseline, tables_summary, bio_summary, drive_manifest
         )
-        raise RuntimeError(f"Leak scan failed on packaged dataset ({len(leaks)} findings): {sample}")
 
-    for fp in sorted(out.rglob("*")):
-        if not fp.is_file():
-            continue
-        txt = fp.read_text(encoding="utf-8", errors="replace")
-        if _contains_brightburrow(txt):
-            rel = fp.relative_to(out).as_posix()
-            raise RuntimeError(f"Contamination scan failed on packaged dataset file: {rel}")
+        # Self-verify zero secret/path leaks and zero contamination in generated dataset
+        leaks = scan_workspace_for_leaks(staging, check_paths=True)
+        if leaks:
+            sample = "; ".join(
+                f"{f.source}:{f.line_number}[{f.pattern_name}]" for f in leaks[:5]
+            )
+            raise RuntimeError(f"Leak scan failed on packaged dataset ({len(leaks)} findings): {sample}")
+
+        for fp in sorted(staging.rglob("*")):
+            if not fp.is_file():
+                continue
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            if _contains_brightburrow(txt):
+                rel = fp.relative_to(staging).as_posix()
+                raise RuntimeError(f"Contamination scan failed on packaged dataset file: {rel}")
+
+        backup = out.parent / f".{out.name}.backup_{os.getpid()}"
+        if backup.exists():
+            shutil.rmtree(backup)
+        if out.exists():
+            out.rename(backup)
+        try:
+            staging.rename(out)
+        except Exception:
+            if backup.exists() and not out.exists():
+                backup.rename(out)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
 
     return manifest
 

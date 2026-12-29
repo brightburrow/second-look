@@ -5,6 +5,10 @@
 
 > **AlphaGenome 2 Non-Commercial Research Notice:** This dossier includes AlphaGenome 2 variant-effect scores governed strictly by non-commercial research terms. Review full licensing terms at https://alphagenome.google/terms prior to any use. Disease-tissue scores and lymphoblastoid cell line (LCL, EFO:0002784) scores are reported separately and are never interchanged.
 {% endif %}
+{% if ledger.oncokb_enabled %}
+
+> **OncoKB Non-Commercial Research Notice:** {{ ledger.oncokb_attribution_banner or 'OncoKB (MSKCC) — non-commercial research use only; see https://www.oncokb.org/terms' }}
+{% endif %}
 
 - **Case ID:** `{{ ledger.case_id }}`
 - **Governance Mode:** `{{ ledger.policy_mode.value }}`
@@ -41,6 +45,13 @@
 {% endif %}
 {% if pg.organ_ddi_germline_collisions %}
   - Safety / DDI / Germline Caveats: {{ pg.organ_ddi_germline_collisions | join('; ') }}
+{% endif %}
+{% if pg.component_gates %}
+  - **Component Gates:**
+{% for cg in pg.component_gates %}
+    - **{{ cg.candidate_name }}** (`{{ cg.modality }}`, verdict `{{ cg.verdict }}`){% if cg.fu_primary is not none or cg.cmax_u_nm is not none or cg.potency_nm is not none or cg.cmax_u_to_potency_ratio is not none %}: {% if cg.fu_primary is not none %}Unbound fraction (`fu`): {{ clean_num(cg.fu_primary) }}{% if cg.cmax_u_nm is not none or cg.potency_nm is not none or cg.cmax_u_to_potency_ratio is not none %}; {% endif %}{% endif %}{% if cg.cmax_u_nm is not none %}`Cmax,u`: {{ clean_num(cg.cmax_u_nm) }} nM{% if cg.potency_nm is not none or cg.cmax_u_to_potency_ratio is not none %}; {% endif %}{% endif %}{% if cg.potency_nm is not none %}Potency: {{ clean_num(cg.potency_nm) }} nM{% if cg.cmax_u_to_potency_ratio is not none %}; {% endif %}{% endif %}{% if cg.cmax_u_to_potency_ratio is not none %}`Cmax,u/Potency`: {{ half_up(cg.cmax_u_to_potency_ratio, 2) }}x{% endif %}{% endif %}{% if cg.occ_0atp_upper_bound_pct is not none %}; 0-ATP Occ: {{ half_up(cg.occ_0atp_upper_bound_pct, 1) }}%{% endif %}{% if cg.cns_kpuu_brain is not none %}; `Kp,uu,brain`: {{ clean_num(cg.cns_kpuu_brain) }}{% endif %}{% if cg.efflux_flags %}; Efflux: {{ cg.efflux_flags | join(', ') }}{% endif %}{% if cg.organ_ddi_germline_collisions %}; Caveats: {{ cg.organ_ddi_germline_collisions | join('; ') }}{% endif %}
+
+{% endfor %}
 {% endif %}
 {% endif %}
 {% if hyp.day1_falsification %}

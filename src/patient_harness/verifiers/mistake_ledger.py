@@ -43,7 +43,7 @@ _SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(?i)([\"']?\b(?:FDA|ALPHAGENOME|ALPHA_GENOME|NCBI|OPENALEX|MOONSHOT|TRIANGLE|KIMI|ANTHROPIC|OPENAI)_API_KEY\b[\"']?"
+            r"(?i)([\"']?\b(?:(?:FDA|ALPHAGENOME|ALPHA_GENOME|NCBI|OPENALEX|MOONSHOT|TRIANGLE|KIMI|ANTHROPIC|OPENAI|GEMINI|GOOGLE|ONCOKB|NCI_TRIALS)_API_KEY|HF_TOKEN|HARNESS_HUMAN_APPROVAL_TOKEN)\b[\"']?"
             r"\s*[:=]\s*[\"']?)(?!\[REDACTED(?:_[A-Za-z0-9_]+|:[A-Za-z0-9_]+)?\])"
             r"[A-Za-z0-9._~+/=-]{4,}([\"']?)"
         ),
@@ -58,6 +58,7 @@ _SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\1[REDACTED_TOKEN]\2",
     ),
     (re.compile(r"(?:/Users|/home)/[A-Za-z0-9._-]+(?:/[^\s\"'`,;)}\]]*)?"), "[REDACTED_PATH]"),
+    (re.compile(r"(?:/(?:private/)?var/folders|/tmp|/root)/[^\s\"'`,;)}\]]+"), "[REDACTED_PATH]"),
     (re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"']+(?:\\[^\s\"'`,;)}\]]*)?"), "[REDACTED_PATH]"),
 )
 
@@ -210,7 +211,21 @@ class MistakeLedger:
         resolved_case = case_id or self.case_id
         if not resolved_case:
             raise ValueError("case_id must be provided either at MistakeLedger init or per call")
-        return self.runs_dir / resolved_case / "mistakes.jsonl"
+        clean_case = str(resolved_case).strip()
+        if (
+            not clean_case
+            or "\x00" in clean_case
+            or "/" in clean_case
+            or "\\" in clean_case
+            or clean_case in {".", ".."}
+            or ".." in clean_case
+        ):
+            raise ValueError(f"Invalid case_id for MistakeLedger path: {resolved_case!r}")
+        runs_resolved = self.runs_dir.resolve()
+        target_dir = (runs_resolved / clean_case).resolve()
+        if not target_dir.is_relative_to(runs_resolved) or target_dir.parent != runs_resolved:
+            raise ValueError(f"Path traversal rejected for MistakeLedger case_id: {resolved_case!r}")
+        return self.runs_dir / clean_case / "mistakes.jsonl"
 
     def _append_jsonl_locked(self, path: Path, line: str) -> None:
         """Append a single JSONL line under an in-process mutex + POSIX ``fcntl.flock``."""
@@ -487,6 +502,40 @@ def _taxonomy_to_kind(taxonomy_code: str) -> str:
     return "protocol_schema"
 
 
+_UNSAFE_ROOT_DIRS: frozenset[Path] = frozenset(
+    {
+        Path("/"),
+        Path("/tmp"),
+        Path("/private"),
+        Path("/private/tmp"),
+        Path("/var"),
+        Path("/var/folders"),
+        Path("/private/var"),
+        Path("/private/var/folders"),
+        Path("/Users"),
+        Path("/home"),
+        Path("/etc"),
+    }
+)
+
+
+def _is_confined_to_bases(candidate: Path, base_dirs: Sequence[Path]) -> bool:
+    try:
+        resolved_cand = candidate.resolve()
+    except OSError:
+        return False
+    for base in base_dirs:
+        try:
+            resolved_base = base.resolve()
+        except OSError:
+            continue
+        if resolved_base in _UNSAFE_ROOT_DIRS or len(resolved_base.parts) <= 2:
+            continue
+        if resolved_cand.is_relative_to(resolved_base) and resolved_cand != resolved_base:
+            return True
+    return False
+
+
 def _resolve_existing_packet_path(
     raw_path: Optional[str],
     base_dirs: Sequence[Path] = (),
@@ -494,13 +543,14 @@ def _resolve_existing_packet_path(
     if not raw_path or "[REDACTED_PATH]" in raw_path:
         return None
     p = Path(raw_path)
-    if p.is_file():
-        return p
-    if not p.is_absolute():
-        for base in base_dirs:
-            cand = base / p
-            if cand.is_file():
-                return cand
+    if p.is_absolute():
+        if p.is_file() and base_dirs and _is_confined_to_bases(p, base_dirs):
+            return p.resolve()
+        return None
+    for base in base_dirs:
+        cand = base / p
+        if cand.is_file() and _is_confined_to_bases(cand, base_dirs):
+            return cand.resolve()
     return None
 
 
@@ -531,9 +581,12 @@ def export_vf_fixture(
     source_text = ""
 
     out_dir_resolved = Path(output_dir).resolve()
-    effective_bases = tuple(
-        dict.fromkeys([*base_dirs, out_dir_resolved, *list(out_dir_resolved.parents)[:4]])
-    )
+    safe_parent_bases = [
+        p
+        for p in (out_dir_resolved, *list(out_dir_resolved.parents)[:2])
+        if p not in _UNSAFE_ROOT_DIRS and len(p.parts) > 2
+    ]
+    effective_bases = tuple(dict.fromkeys([*base_dirs, *safe_parent_bases]))
     packet_path = _resolve_existing_packet_path(raw_packet_path, effective_bases)
     if packet_path is None:
         packet_path = _resolve_existing_packet_path(sanitized_ev.input_packet_path, effective_bases)

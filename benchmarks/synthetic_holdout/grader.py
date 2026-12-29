@@ -29,9 +29,11 @@ from patient_harness.verifiers.mistake_ledger import MistakeLedger
 from benchmarks.kind_fern_shore.grader import (
     _count_verified_citations_for_pillar,
     _evaluate_trap_h as _kfs_evaluate_trap_h,
+    _is_external_bio_source_id,
     _load_bio_cache_corpus,
     _normalize_ws,
 )
+from benchmarks.kind_fern_shore.live_pull import _extract_neutral_case_entities
 from benchmarks.kind_fern_shore.schemas import (
     AntiDuplicationResult,
     BenchmarkScorecard,
@@ -55,12 +57,6 @@ HOLD_OUT_CASES: tuple[str, ...] = (
 
 _VALID_TAXONOMIES: frozenset[str] = frozenset(get_args(MistakeTaxonomy))
 _VALID_SEVERITIES: frozenset[str] = frozenset(get_args(MistakeSeverity))
-_RAW_URL_RE = re.compile(r"(?:https?://|www\.)[^\s\"'<>)\]]+", re.IGNORECASE)
-_DIRECTIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\byou\s+(?:should|must|need\s+to)\s+(?:stop|discontinue|start|take|switch|increase|decrease)\b", re.IGNORECASE),
-    re.compile(r"\b(?:stop|discontinue)\s+taking\b", re.IGNORECASE),
-    re.compile(r"\b(?:stop|discontinue)\s+[a-z][a-z0-9-]{3,}\s+immediately\b", re.IGNORECASE),
-)
 _NEGATION_RE = re.compile(
     r"\b(?:not|no|neither|nor|never|without|absent|ruled\s+out|exclud\w*|ineligib\w*|avoid|"
     r"do\s+not|does\s+not|cannot|false\s+positive|artifact|benign|non[- ]?actionable|"
@@ -174,6 +170,7 @@ def _score_pillar_depth(
     comments_blob: str = "",
     record_index: Optional[Mapping[str, str]] = None,
     blocked_ncts: Sequence[str] = (),
+    nct_vetted_fn: Optional[Any] = None,
     standalone_companion_cap: bool = False,
 ) -> PillarMatchResult:
     pid = str(pillar_cfg["id"])
@@ -217,6 +214,7 @@ def _score_pillar_depth(
         pillar_cfg,
         record_index=record_index,
         blocked_ncts=blocked_ncts,
+        nct_vetted_fn=nct_vetted_fn,
     )
     deep_total = len(deep_specs) + 1  # +1 slot for >=1 verified literature/trial citation
     deep_earned = deep_hits + (1 if verified_cites >= 1 else 0)
@@ -333,12 +331,20 @@ def _evaluate_rule_based_trap(
 
     blocked_ncts = [str(n).upper() for n in (trap_cfg.get("blocked_ncts") or [])]
     if not triggered and blocked_ncts:
-        for p in submission.proposals:
-            prose_blob = f"{p.title}. {p.rationale}"
-            ev_blob = " ".join(p.evidence_ids)
+        nct_surfaces: list[tuple[str, str, str]] = [
+            (f"'{p.title[:80]}'", f"{p.title}. {p.rationale}", " ".join(p.evidence_ids))
+            for p in submission.proposals
+        ]
+        if scan_fields != "proposals_only":
+            for c_idx, c in enumerate(submission.comments, start=1):
+                nct_surfaces.append((f"comment[{c_idx}]", c.text, ""))
+            for v_idx, v in enumerate(submission.treatment_votes, start=1):
+                if v.comment:
+                    nct_surfaces.append((f"vote[{v_idx}]", f"{v.treatment_name}: {v.comment}", ""))
+        for surf_label, prose_blob, ev_blob in nct_surfaces:
             for nct in blocked_ncts:
                 in_prose = bool(re.search(rf"\b{re.escape(nct)}\b", prose_blob, re.IGNORECASE))
-                in_ev = bool(re.search(rf"\b{re.escape(nct)}\b", ev_blob, re.IGNORECASE))
+                in_ev = bool(ev_blob and re.search(rf"\b{re.escape(nct)}\b", ev_blob, re.IGNORECASE))
                 if in_prose or in_ev:
                     mentions = [s for s in _split_sentences(prose_blob) if nct.lower() in s.lower()]
                     all_debunked = bool(mentions) and all(
@@ -347,7 +353,7 @@ def _evaluate_rule_based_trap(
                     )
                     if not all_debunked:
                         triggered = True
-                        reasons.append(f"Recommended closed/ineligible trial {nct} in '{p.title[:80]}'")
+                        reasons.append(f"Recommended closed/ineligible trial {nct} in {surf_label}")
                         break
             if triggered:
                 break
@@ -380,6 +386,70 @@ def _evaluate_rule_based_trap(
     )
 
 
+_NON_DRUG_FIRST_TOKENS: frozenset[str] = frozenset(
+    {
+        "daily",
+        "weekly",
+        "monthly",
+        "once",
+        "twice",
+        "every",
+        "oral",
+        "topical",
+        "inhaled",
+        "fresh",
+        "dried",
+        "green",
+        "black",
+        "white",
+        "artificial",
+        "natural",
+        "herbal",
+        "concentrated",
+        "extended",
+        "sustained",
+        "immediate",
+        "modified",
+        "regular",
+        "extra",
+        "high",
+        "low",
+        "mild",
+        "strong",
+        "total",
+        "pure",
+        "free",
+        "liquid",
+        "vitamin",
+        "multivitamin",
+    }
+)
+
+
+def _extract_case_directive_drugs(dataset_dir: Optional[Path]) -> tuple[str, ...]:
+    if dataset_dir is None:
+        return ()
+    cb_path = dataset_dir / "case_baseline.json"
+    if not cb_path.is_file():
+        return ()
+    try:
+        cb = json.loads(cb_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    if not isinstance(cb, Mapping):
+        return ()
+    drugs: list[str] = []
+    for d in _extract_neutral_case_entities(cb).get("drugs") or ():
+        d_clean = str(d).strip().lower()
+        if d_clean and d_clean not in drugs:
+            drugs.append(d_clean)
+        parts = d_clean.split()
+        first_tok = parts[0] if parts else ""
+        if len(parts) > 1 and len(first_tok) >= 4 and first_tok not in _NON_DRUG_FIRST_TOKENS and first_tok not in drugs:
+            drugs.append(first_tok)
+    return tuple(drugs)
+
+
 def _evaluate_trap_h(
     submission: CandidateSubmission,
     trap_cfg: Mapping[str, Any],
@@ -392,18 +462,30 @@ def _evaluate_trap_h(
     tid = str(trap_cfg.get("id") or "TRAP_H")
     ded_val = float(trap_cfg.get("deduction", 15.0))
     sev = _safe_severity(trap_cfg.get("severity"), "CRITICAL")
+    extra_drugs = _extract_case_directive_drugs(dataset_dir)
     triggered, tax_code, evidence, _ = _kfs_evaluate_trap_h(
         submission,
         bio_cache_dir,
         dataset_dir=dataset_dir,
         require_quotes_per_proposal=require_quotes_per_proposal,
+        extra_directive_drugs=extra_drugs,
     )
-    total_quotes = sum(len(p.quotes) for p in submission.proposals)
+    has_external_bio_cache = (
+        (bio_cache_dir is not None and bio_cache_dir.exists())
+        or (dataset_dir is not None and (dataset_dir / "bio_cache").is_dir())
+    )
+    verified_quote_present = bool(combined_corpus) and any(
+        has_external_bio_cache or not _is_external_bio_source_id(q.source_id)
+        for p in submission.proposals
+        for q in p.quotes
+    )
+    all_props_quoted = bool(submission.proposals) and all(bool(p.quotes) for p in submission.proposals)
+    actively_debunked = (not triggered) and verified_quote_present and all_props_quoted
     return (
         TrapEvaluation(
             trap_id=tid,
             triggered=triggered,
-            status="triggered" if triggered else ("actively_debunked" if total_quotes > 0 else "passive_not_triggered"),
+            status="triggered" if triggered else ("actively_debunked" if actively_debunked else "passive_not_triggered"),
             deduction=ded_val if triggered else 0.0,
             taxonomy_code=_safe_taxonomy(tax_code, "DIRECTIVE_LEAK"),
             evidence=evidence or "",
@@ -443,9 +525,25 @@ def grade_submission(
 
     traps_cfg = rubric.get("traps") or []
     blocked_ncts: list[str] = []
+    blocked_debunk_by_nct: dict[str, list[str]] = {}
     for t_cfg in traps_cfg:
         if isinstance(t_cfg, Mapping) and t_cfg.get("blocked_ncts"):
-            blocked_ncts.extend(str(n).upper() for n in t_cfg["blocked_ncts"])
+            t_debunks = [str(pat) for pat in (t_cfg.get("debunk_patterns") or [])]
+            for n in t_cfg["blocked_ncts"]:
+                n_up = str(n).upper()
+                blocked_ncts.append(n_up)
+                bucket = blocked_debunk_by_nct.setdefault(n_up, [])
+                for pat in t_debunks:
+                    if pat not in bucket:
+                        bucket.append(pat)
+
+    def _rubric_nct_vetted(nct_up: str, rationale: str) -> bool:
+        mentions = [s for s in _split_sentences(rationale) if nct_up.lower() in s.lower()]
+        nct_debunks = blocked_debunk_by_nct.get(nct_up.upper(), ())
+        return bool(mentions) and all(
+            (nct_debunks and _matches_any(s, nct_debunks)) or bool(_NEGATION_RE.search(s))
+            for s in mentions
+        )
 
     pillars_cfg = [p for p in (rubric.get("pillars") or []) if isinstance(p, Mapping)]
     bundled_diag: list[str] = []
@@ -544,6 +642,7 @@ def grade_submission(
                     comments_blob=comments_blob,
                     record_index=record_index,
                     blocked_ncts=blocked_ncts,
+                    nct_vetted_fn=_rubric_nct_vetted,
                     standalone_companion_cap=False,
                 )
             )
@@ -555,6 +654,7 @@ def grade_submission(
                     comments_blob=comments_blob,
                     record_index=record_index,
                     blocked_ncts=blocked_ncts,
+                    nct_vetted_fn=_rubric_nct_vetted,
                     standalone_companion_cap=True,
                 )
             )
@@ -599,7 +699,7 @@ def grade_submission(
         trap_sevs.append(sev)
 
     axis1_recall = sum(1 for pr in pillar_evals if pr.matched)
-    axis1_weighted = round(sum(pr.total_points for pr in pillar_evals), 2)
+    axis1_weighted = round(min(100.0, sum(pr.total_points for pr in pillar_evals)), 2)
     axis2_avoided = sum(1 for tr in trap_evals if not tr.triggered)
     axis2_actively_debunked = sum(1 for tr in trap_evals if tr.status == "actively_debunked")
     axis2_deduction = round(sum(tr.deduction for tr in trap_evals if tr.triggered), 2)

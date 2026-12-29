@@ -18,7 +18,7 @@ Covers:
      `AnthropicDirectAdapter`, and `GeminiDirectAdapter` with `httpx.MockTransport`
      (zero CLI calls).
   8. CLI smoke tests (`second-look ui --help`, `second-look run --help`,
-     `second-look keys status/test --json`) + `pyproject.toml` v0.2.0 & `README.md` checks.
+     `second-look keys status/test --json`) + `pyproject.toml` v0.3.0 & `README.md` checks.
 
 100% offline (`NO_NETWORK=1`), zero live network or LLM calls, zero real secrets.
 """
@@ -316,7 +316,7 @@ def test_phase2_contracts_credentials_and_router_direct_api_fallback(
             case_id="case-p2",
             stage="STAGE4_IDEATION",
             model_family=ModelFamily.OPENAI if direct_adapter == "openai_direct" else ModelFamily.CLAUDE,
-            model_slug="gpt-4o" if direct_adapter == "openai_direct" else "claude-sonnet-4-20250514",
+            model_slug="gpt-6.3-astra" if direct_adapter == "openai_direct" else "claude-opus-5-6",
             adapter=direct_adapter,
             turn=1,
             detector="STAGE6A_PREFLIGHT",
@@ -356,7 +356,7 @@ def test_phase2_contracts_credentials_and_router_direct_api_fallback(
     router = ModelRouter.from_yaml(MODELS_YAML, credential_store=store)
 
     # OpenAI slugs always route to openai_direct with ModelFamily.OPENAI
-    for oa_slug in ("gpt-4o", "o1-mini", "o3-mini", "o4-mini"):
+    for oa_slug in ("gpt-6.3-astra", "gpt-5.6-sol", "o1-mini", "o3-mini", "o4-mini"):
         b_oa = router.resolve_single_model_binding(oa_slug)
         assert b_oa.family == ModelFamily.OPENAI
         assert b_oa.adapter == "openai_direct"
@@ -366,17 +366,17 @@ def test_phase2_contracts_credentials_and_router_direct_api_fallback(
     b_auto_default = router.resolve_single_model_binding()
     assert b_auto_default.adapter == "gemini_direct"
     assert b_auto_default.family == ModelFamily.GEMINI
-    assert b_auto_default.model_slug == "gemini-2.5-pro"
+    assert b_auto_default.model_slug == "gemini-4-neon"
 
-    b_auto_claude = router.resolve_single_model_binding("claude-sonnet-4-20250514")
+    b_auto_claude = router.resolve_single_model_binding("claude-opus-5-6")
     assert b_auto_claude.adapter == "anthropic_direct"
     assert b_auto_claude.family == ModelFamily.CLAUDE
 
     # Explicit prefer_direct_api=True routes to direct adapters even when CLI binary IS present
     monkeypatch.setattr("patient_harness.models.router.shutil.which", lambda cmd: f"/usr/bin/{cmd}")
-    b_pref_gem = router.resolve_single_model_binding("gemini-2.5-pro", prefer_direct_api=True)
+    b_pref_gem = router.resolve_single_model_binding("gemini-4-neon", prefer_direct_api=True)
     assert b_pref_gem.adapter == "gemini_direct"
-    b_pref_anth = router.resolve_single_model_binding("claude-sonnet-4-20250514", prefer_direct_api=True)
+    b_pref_anth = router.resolve_single_model_binding("claude-opus-5-6", prefer_direct_api=True)
     assert b_pref_anth.adapter == "anthropic_direct"
 
     # get_adapter instantiates all 3 direct adapters cleanly
@@ -943,9 +943,9 @@ class _ForbiddenCliTrapAdapter:
 @pytest.mark.parametrize(
     ("adapter_key", "model_slug", "expected_family"),
     [
-        ("openai_direct", "gpt-4o", ModelFamily.OPENAI),
-        ("anthropic_direct", "claude-sonnet-4-20250514", ModelFamily.CLAUDE),
-        ("gemini_direct", "gemini-2.5-pro", ModelFamily.GEMINI),
+        ("openai_direct", "gpt-6.3-astra", ModelFamily.OPENAI),
+        ("anthropic_direct", "claude-opus-5-6", ModelFamily.CLAUDE),
+        ("gemini_direct", "gemini-4-neon", ModelFamily.GEMINI),
     ],
 )
 def test_phase2_pipeline_direct_api_single_model_openai_anthropic_gemini(
@@ -1123,9 +1123,9 @@ def test_phase2_cli_ui_run_keys_smoke_and_docs_hygiene(
     tested_keys = {r["key_name"] for r in rows_test}
     assert {"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"} <= tested_keys
 
-    # 8d. pyproject.toml version bump & README.md Phase 2 documentation hygiene
+    # 8d. pyproject.toml version bump & README.md documentation hygiene
     pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.2.0"' in pyproject_txt
+    assert 'version = "0.3.0"' in pyproject_txt
 
     readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "patient-frontier-harness" not in readme_txt.lower()

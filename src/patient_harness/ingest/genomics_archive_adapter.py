@@ -10,12 +10,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import gzip
+import math
 import os
 from pathlib import Path
 import re
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 import yaml
 
 from patient_harness.ingest.clinical_folder_adapter import (
@@ -123,6 +124,24 @@ class LiftoverInterval(BaseModel):
     strand: Literal["+", "-"] = "+"
     locus_label: Optional[str] = None
 
+    @model_validator(mode="after")
+    def validate_interval_bounds(self) -> "LiftoverInterval":
+        if self.grch37_end < self.grch37_start:
+            raise ValueError(
+                f"grch37_end ({self.grch37_end}) must be >= grch37_start ({self.grch37_start})"
+            )
+        if self.grch38_end < self.grch38_start:
+            raise ValueError(
+                f"grch38_end ({self.grch38_end}) must be >= grch38_start ({self.grch38_start})"
+            )
+        len37 = self.grch37_end - self.grch37_start
+        len38 = self.grch38_end - self.grch38_start
+        if len37 != len38:
+            raise ValueError(
+                f"LiftoverInterval length mismatch: GRCh37 span={len37 + 1}, GRCh38 span={len38 + 1}"
+            )
+        return self
+
     def contains(self, build: Literal["GRCh37", "GRCh38"], chrom: str, pos: int) -> bool:
         if build == "GRCh37":
             c = normalize_chrom(chrom, "GRCh37")
@@ -133,10 +152,12 @@ class LiftoverInterval(BaseModel):
 
 # Minimal OFFLINE FALLBACK CACHE of verified GRCh37 <-> GRCh38 intervals for zero-network unit tests.
 # Precedence in `liftover_coordinate()`:
-#   1. Live / full-genome `assembly_mapper` callback (e.g., Ensembl REST assembly map or UCSC chain/`pyliftover`)
-#   2. Caller-supplied `intervals`
-#   3. Config overrides in `config/oncology_multiomic.yaml` -> `offline_fallback_caches.liftover_intervals`
-#   4. This minimal 10-locus offline fallback cache (not a genome-wide chain file).
+#   1. Already target build -> return directly
+#   2. Caller-supplied `intervals`, config overrides in `config/oncology_multiomic.yaml`, and this
+#      10-locus offline fallback cache (zero network for verified loci)
+#   3. Optional live / full-genome `assembly_mapper` callback (e.g., Ensembl REST assembly map or
+#      UCSC chain/`pyliftover`) with strict target coordinate validation
+#   4. Fail-closed `ValueError` when no interval or valid mapper covers the coordinate.
 DEFAULT_LIFTOVER_INTERVALS: tuple[LiftoverInterval, ...] = (
     # IDH1 exon 4 (p.R132C: GRCh37 2:209113113 -> GRCh38 chr2:208248389, offset -864724)
     LiftoverInterval(
@@ -327,7 +348,11 @@ def _parse_info_field(raw_info: str) -> dict[str, Any]:
         if "," not in val:
             try:
                 if "." in val or "e" in val.lower():
-                    out[key] = float(val)
+                    fval = float(val)
+                    if not math.isfinite(fval):
+                        out[key] = val
+                        continue
+                    out[key] = fval
                 else:
                     out[key] = int(val)
                 continue
@@ -409,29 +434,89 @@ def _parse_sample_column(
     )
 
 
+_GRCH38_CHROM_LENGTHS: dict[str, int] = {
+    "1": 248956422,
+    "2": 242193529,
+    "3": 198295559,
+    "4": 190214555,
+    "5": 181538259,
+    "6": 170805979,
+    "7": 159345973,
+    "8": 145138636,
+    "9": 138394717,
+    "10": 133797422,
+    "11": 135086622,
+    "12": 133275309,
+    "13": 114364328,
+    "14": 107043718,
+    "15": 101991189,
+    "16": 90338345,
+    "17": 83257441,
+    "18": 80373285,
+    "19": 58617616,
+    "20": 64444167,
+    "21": 46709983,
+    "22": 50818468,
+    "X": 156040895,
+    "Y": 57227415,
+}
+_GRCH37_CHROM_LENGTHS: dict[str, int] = {
+    "1": 249250621,
+    "2": 243199373,
+    "3": 198022430,
+    "4": 191154276,
+    "5": 180915260,
+    "6": 171115067,
+    "7": 159138663,
+    "8": 146364022,
+    "9": 141213431,
+    "10": 135534747,
+    "11": 135006516,
+    "12": 133851895,
+    "13": 115169878,
+    "14": 107349540,
+    "15": 102531392,
+    "16": 90354753,
+    "17": 81195210,
+    "18": 78077248,
+    "19": 59128983,
+    "20": 63025520,
+    "21": 48129895,
+    "22": 51304566,
+    "X": 155270560,
+    "Y": 59373566,
+}
+_BUILD38_HEADER_RE = re.compile(r"(?<![a-z0-9])(?:grch38|hg38|b38)(?![0-9])", re.IGNORECASE)
+_BUILD37_HEADER_RE = re.compile(r"(?<![a-z0-9])(?:grch37|hg19|b37|hs37d5)(?![0-9])", re.IGNORECASE)
+
+
 def detect_genome_build(
     reference_header: Optional[str],
     contigs: Mapping[str, Optional[int]],
     chroms_seen: Sequence[str],
 ) -> Literal["GRCh37", "GRCh38", "UNKNOWN"]:
-    """Infer GRCh37 vs GRCh38 from VCF reference header, contig lengths, or chromosome names."""
+    """Infer GRCh37 vs GRCh38 from VCF reference header, contig lengths, or bare chromosome names."""
     ref_low = (reference_header or "").lower()
-    if any(tok in ref_low for tok in ("grch38", "hg38", "b38")):
+    if _BUILD38_HEADER_RE.search(ref_low):
         return "GRCh38"
-    if any(tok in ref_low for tok in ("grch37", "hg19", "b37", "hs37d5")):
+    if _BUILD37_HEADER_RE.search(ref_low):
         return "GRCh37"
 
-    # Definitive chr1 length check
-    for key in ("chr1", "1"):
-        length = contigs.get(key)
-        if length == 248956422:
+    # Canonical chromosome length check across autosomes + X/Y
+    for cid, length in contigs.items():
+        if length is None:
+            continue
+        bare = cid[3:] if cid.lower().startswith("chr") else cid
+        bare_u = bare.upper()
+        if bare_u in _GRCH38_CHROM_LENGTHS and length == _GRCH38_CHROM_LENGTHS[bare_u]:
             return "GRCh38"
-        if length == 249250621:
+        if bare_u in _GRCH37_CHROM_LENGTHS and length == _GRCH37_CHROM_LENGTHS[bare_u]:
             return "GRCh37"
 
     all_names = list(contigs.keys()) + list(chroms_seen)
+    # `chr` prefix is shared by hg19 and hg38/GRCh38, so without build metadata or contig lengths it is ambiguous
     if any(c.startswith("chr") for c in all_names):
-        return "GRCh38"
+        return "UNKNOWN"
     bare_grch37_chroms = {*(str(i) for i in range(1, 23)), "X", "Y", "MT"}
     if any(c in bare_grch37_chroms for c in all_names):
         return "GRCh37"
@@ -452,8 +537,8 @@ def parse_vcf_text(
     chroms_seen: list[str] = []
 
     for raw_line in vcf_text.splitlines():
-        line = raw_line.strip()
-        if not line:
+        line = raw_line.rstrip("\r\n")
+        if not line.strip():
             continue
         if line.startswith("##"):
             if line.startswith("##fileformat="):
@@ -503,7 +588,8 @@ def parse_vcf_text(
         qual: Optional[float] = None
         if qual_raw not in {".", ""}:
             try:
-                qual = float(qual_raw)
+                parsed_qual = float(qual_raw)
+                qual = parsed_qual if math.isfinite(parsed_qual) else None
             except ValueError:
                 qual = None
         flt_raw = cols[6]
@@ -598,7 +684,7 @@ def load_fasta_sequences(
                         (current_start, "".join(chunks).upper())
                     )
                 header_tok = line[1:].split()[0]
-                m = re.match(r"^([^:]+):(\d+)-\d+$", header_tok)
+                m = re.match(r"^([^:]+):(\d+)-\d+(?:\([+-]\))?$", header_tok)
                 if m:
                     current_key = m.group(1)
                     current_start = int(m.group(2))
@@ -723,6 +809,90 @@ def verify_ref_base(
     )
 
 
+_VALID_MAPPED_CHROM_RE = re.compile(r"^(?:chr)?[A-Za-z0-9._-]{1,40}$")
+
+
+def _parse_assembly_mapper_result(
+    mapped: Any,
+    *,
+    target_build: Literal["GRCh37", "GRCh38"],
+) -> Optional[tuple[str, int, Literal["+", "-"]]]:
+    """Safely validate and normalize the return value of an `assembly_mapper` callback."""
+    if mapped is None:
+        return None
+
+    raw_chrom: Any
+    raw_pos: Any
+    raw_strand: Any = "+"
+
+    if isinstance(mapped, Mapping):
+        if mapped.get("mapped") is False:
+            return None
+        raw_chrom = (
+            mapped.get("target_chrom")
+            if mapped.get("target_chrom") is not None
+            else (mapped.get("chrom") if mapped.get("chrom") is not None else mapped.get("seq_region_name"))
+        )
+        raw_pos = (
+            mapped.get("target_pos")
+            if mapped.get("target_pos") is not None
+            else (
+                mapped.get("target_pos_1b")
+                if mapped.get("target_pos_1b") is not None
+                else (mapped.get("pos") if mapped.get("pos") is not None else mapped.get("start"))
+            )
+        )
+        if mapped.get("strand") is not None:
+            raw_strand = mapped.get("strand")
+    elif isinstance(mapped, (tuple, list)):
+        if len(mapped) == 2:
+            raw_chrom, raw_pos = mapped
+        elif len(mapped) == 3:
+            raw_chrom, raw_pos, raw_strand = mapped
+        else:
+            raise ValueError(
+                f"assembly_mapper returned sequence of length {len(mapped)}; expected (chrom, pos) or (chrom, pos, strand)"
+            )
+    else:
+        raise ValueError(
+            f"assembly_mapper returned unsupported type {type(mapped).__name__}; expected tuple, mapping, or None"
+        )
+
+    if not isinstance(raw_chrom, str) or not raw_chrom.strip() or not _VALID_MAPPED_CHROM_RE.fullmatch(raw_chrom.strip()):
+        raise ValueError(f"assembly_mapper returned invalid target chromosome: {raw_chrom!r}")
+
+    if isinstance(raw_pos, bool):
+        raise ValueError(f"assembly_mapper returned boolean position: {raw_pos!r}")
+    if isinstance(raw_pos, int):
+        pos_int = raw_pos
+    elif isinstance(raw_pos, str) and raw_pos.strip().isdigit():
+        pos_int = int(raw_pos.strip())
+    else:
+        raise ValueError(f"assembly_mapper returned non-integer target position: {raw_pos!r}")
+    if pos_int < 1:
+        raise ValueError(f"assembly_mapper returned target position < 1: {pos_int}")
+
+    norm_chrom = normalize_chrom(raw_chrom.strip(), target_build)
+    bare_u = (norm_chrom[3:] if norm_chrom.lower().startswith("chr") else norm_chrom).upper()
+    chrom_lengths = _GRCH38_CHROM_LENGTHS if target_build == "GRCh38" else _GRCH37_CHROM_LENGTHS
+    max_len = chrom_lengths.get(bare_u)
+    if max_len is not None and pos_int > max_len:
+        raise ValueError(
+            f"assembly_mapper returned out-of-bounds {target_build} coordinate "
+            f"{norm_chrom}:{pos_int} (chromosome length {max_len})"
+        )
+
+    strand_str = str(raw_strand).strip()
+    if strand_str in {"+", "1", "+1"}:
+        norm_strand: Literal["+", "-"] = "+"
+    elif strand_str in {"-", "-1"}:
+        norm_strand = "-"
+    else:
+        raise ValueError(f"assembly_mapper returned invalid strand {raw_strand!r}; expected '+', '-', 1, or -1")
+
+    return norm_chrom, pos_int, norm_strand
+
+
 def liftover_coordinate(
     chrom: str,
     pos_1b: int,
@@ -733,16 +903,18 @@ def liftover_coordinate(
     target_build: Literal["GRCh37", "GRCh38"] = "GRCh38",
     reference_windows: Optional[Mapping[str, ReferenceWindowValue]] = None,
     intervals: Optional[Sequence[LiftoverInterval]] = None,
-    assembly_mapper: Optional[Callable[[str, int, str, str], Optional[tuple[str, int, str]]]] = None,
+    assembly_mapper: Optional[Callable[..., Any]] = None,
     config_path: Optional[Path | str] = None,
 ) -> LiftoverResult:
     """Perform `GRCh37 <-> GRCh38` liftover with `ref == seq[pos_1b]` verification.
 
     Coordinate mapping precedence:
-      1. Optional live/chain-file `assembly_mapper(chrom, pos_1b, source_build, target_build)`
-         returning `(target_chrom, target_pos_1b, strand)`.
-      2. Explicit `intervals` plus `config/oncology_multiomic.yaml` overrides.
-      3. Built-in minimal offline fallback cache `DEFAULT_LIFTOVER_INTERVALS`.
+      1. Already target build -> return directly.
+      2. Explicit `intervals`, `config/oncology_multiomic.yaml` overrides, and built-in
+         10-locus offline fallback cache `DEFAULT_LIFTOVER_INTERVALS`.
+      3. Optional live/chain-file `assembly_mapper(chrom, pos_1b, source_build, target_build)`
+         returning `(target_chrom, target_pos_1b[, strand])` or a mapping with validated coordinates.
+      4. Fail-closed `ValueError` when no interval or valid mapper covers the coordinate.
     """
     ref_u = ref.strip().upper()
     alt_u = alt.strip().upper()
@@ -755,41 +927,18 @@ def liftover_coordinate(
         tgt_ref = ref_u
         tgt_alt = alt_u
     else:
-        mapped_live: Optional[tuple[str, int, str]] = None
-        if assembly_mapper is not None:
-            mapped_live = assembly_mapper(src_chrom_norm, pos_1b, source_build, target_build)
+        effective_intervals = (
+            tuple(intervals)
+            if intervals is not None
+            else load_liftover_intervals(config_path=config_path)
+        )
+        matched_interval: Optional[LiftoverInterval] = None
+        for iv in effective_intervals:
+            if iv.contains(source_build, chrom, pos_1b):
+                matched_interval = iv
+                break
 
-        if mapped_live is not None:
-            raw_tgt_chrom, raw_tgt_pos, strand = mapped_live
-            tgt_chrom = normalize_chrom(str(raw_tgt_chrom), target_build)
-            if str(strand).strip() == "-":
-                tgt_pos = int(raw_tgt_pos) - (len(ref_u) - 1)
-                if tgt_pos < 1:
-                    raise ValueError(
-                        f"Minus-strand liftover yielded invalid 1-based target coordinate {tgt_chrom}:{tgt_pos}"
-                    )
-                tgt_ref, tgt_alt = reverse_complement(ref_u), reverse_complement(alt_u)
-            else:
-                tgt_pos = int(raw_tgt_pos)
-                tgt_ref, tgt_alt = ref_u, alt_u
-        else:
-            effective_intervals = (
-                tuple(intervals)
-                if intervals is not None
-                else load_liftover_intervals(config_path=config_path)
-            )
-            matched_interval: Optional[LiftoverInterval] = None
-            for iv in effective_intervals:
-                if iv.contains(source_build, chrom, pos_1b):
-                    matched_interval = iv
-                    break
-            if matched_interval is None:
-                raise ValueError(
-                    f"No local liftover interval covers {source_build} {src_chrom_norm}:{pos_1b}; "
-                    f"supply a live/chain-file `assembly_mapper`, custom `intervals`, or "
-                    f"`offline_fallback_caches.liftover_intervals` in config/oncology_multiomic.yaml"
-                )
-
+        if matched_interval is not None:
             if source_build == "GRCh37":
                 tgt_chrom = normalize_chrom(matched_interval.grch38_chrom, "GRCh38")
                 if matched_interval.strand == "+":
@@ -806,6 +955,30 @@ def liftover_coordinate(
                 else:
                     tgt_pos = matched_interval.grch37_end - (pos_1b - matched_interval.grch38_start) - (len(ref_u) - 1)
                     tgt_ref, tgt_alt = reverse_complement(ref_u), reverse_complement(alt_u)
+        elif assembly_mapper is not None:
+            raw_mapped = assembly_mapper(src_chrom_norm, pos_1b, source_build, target_build)
+            validated = _parse_assembly_mapper_result(raw_mapped, target_build=target_build)
+            if validated is None:
+                raise ValueError(
+                    f"assembly_mapper could not map {source_build} {src_chrom_norm}:{pos_1b} to {target_build}"
+                )
+            tgt_chrom, raw_tgt_pos, strand = validated
+            if strand == "-":
+                tgt_pos = raw_tgt_pos - (len(ref_u) - 1)
+                if tgt_pos < 1:
+                    raise ValueError(
+                        f"Minus-strand liftover yielded invalid 1-based target coordinate {tgt_chrom}:{tgt_pos}"
+                    )
+                tgt_ref, tgt_alt = reverse_complement(ref_u), reverse_complement(alt_u)
+            else:
+                tgt_pos = raw_tgt_pos
+                tgt_ref, tgt_alt = ref_u, alt_u
+        else:
+            raise ValueError(
+                f"No local liftover interval covers {source_build} {src_chrom_norm}:{pos_1b}; "
+                f"supply a live/chain-file `assembly_mapper`, custom `intervals`, or "
+                f"`offline_fallback_caches.liftover_intervals` in config/oncology_multiomic.yaml"
+            )
 
     tgt_coord = f"{tgt_chrom}:{tgt_pos}:{tgt_ref}>{tgt_alt}"
 
@@ -855,11 +1028,28 @@ def scan_genomics_archive(
     root = Path(archive_dir)
     if not root.is_dir():
         raise FileNotFoundError(f"Genomics archive directory not found: {root}")
+    root_resolved = root.resolve()
 
     excluded_junk: list[str] = []
     manifest_digests: dict[str, tuple[str, Literal["md5", "sha256"]]] = {}
     root_basename_digests: dict[str, tuple[str, Literal["md5", "sha256"]]] = {}
     candidate_files: list[Path] = []
+    unread_items: list[str] = []
+
+    def _is_safe_archive_file(fpath: Path, rel: str) -> bool:
+        if fpath.is_symlink():
+            try:
+                resolved = fpath.resolve(strict=False)
+            except OSError as exc:
+                unread_items.append(f"symlink_error:{rel}:{type(exc).__name__}:{exc}")
+                return False
+            if not resolved.is_relative_to(root_resolved):
+                unread_items.append(f"symlink_escape:{rel}")
+                return False
+            if not fpath.exists():
+                unread_items.append(f"broken_symlink:{rel}")
+                return False
+        return True
 
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d != "__MACOSX" and not d.startswith("."))
@@ -868,6 +1058,8 @@ def scan_genomics_archive(
             rel = fpath.relative_to(root).as_posix()
             if is_junk_file(fpath):
                 excluded_junk.append(rel)
+                continue
+            if not _is_safe_archive_file(fpath, rel):
                 continue
             if fname.lower() in MANIFEST_FILENAMES:
                 merge_manifest_digests(fpath, root, manifest_digests, root_basename_digests)
@@ -882,7 +1074,6 @@ def scan_genomics_archive(
     checksum_status: dict[str, Literal["PASS", "FAIL", "UNCHECKED"]] = {}
     checksum_failures: list[str] = []
     detected_builds: dict[str, str] = {}
-    unread_items: list[str] = []
 
     for fpath in candidate_files:
         rel = fpath.relative_to(root).as_posix()

@@ -45,7 +45,7 @@ What this verifies locally with zero API keys:
 1. **`scripts/check_annotations.py`** — 100% static type-annotation coverage across `src/`, `scripts/`, and `tests/`.
 2. **`pytest -v`** — unit + async integration tests covering `vf.load_taskset` discovery, gold pass (`1.0`) & noop fail (`0.0`), `Task.nudge` repair recovery, semantic trap non-masking, context-aware debunking vs asserting, zero contamination, all 12 TOML configs, synthetic `amber-cove-cedar` case routing, and `scripts/run_sweep.py`.
 3. **`vf-validate oncology_verifiers --runtime.type subprocess`** — Prime's native validator proving `valid_rate = 1.0` (gold = `1.0`, noop = `0.0`) on both `synthetic_demo_tasks.json` (`demo3`) and local `kind_fern_shore_tasks.json` (`all15`).
-4. **`python scripts/demo_ab.py --check`** — real `vf-run` CLI A/B rollouts over an ephemeral local HTTP `/v1/chat/completions` SSE server proving 4/4 mechanical faults recover via `Task.nudge` while a semantic clinical trap remains unmasked (`0.0`).
+4. **`python scripts/demo_ab.py --check`** — real `vf-run` CLI A/B rollouts over an ephemeral local HTTP `/v1/chat/completions` SSE server proving 4/4 mechanical faults recover via `Task.nudge` while a semantic clinical trap remains unmasked (`0.0`). Requires local gitignored `kind_fern_shore_tasks.json`; on clean clones run `python scripts/demo_ab.py --subset demo3` (without `--check`).
 5. **`python scripts/run_sweep.py --dry-run`** — validates all 12 provider TOML configs via `vf-run --dry-run` with zero network calls.
 
 ---
@@ -56,11 +56,11 @@ All 12 ready-to-run TOML configs (6 providers × 2 A/B arms: `*_1turn.toml` vs. 
 
 | Provider | 0-Turn Baseline | 1-Turn Nudge Repair | Default Model | Endpoint (`client.base_url`) | API Key Env Var |
 |---|---|---|---|---|---|
-| **OpenAI Direct** | `configs/openai_1turn.toml` | `configs/openai_repair.toml` | `gpt-4.1-mini` | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
-| **Anthropic Direct** | `configs/anthropic_1turn.toml` | `configs/anthropic_repair.toml` | `claude-sonnet-4-6` | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` |
-| **Google Gemini Direct** | `configs/gemini_1turn.toml` | `configs/gemini_repair.toml` | `gemini-2.5-pro` | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` |
+| **OpenAI Direct** | `configs/openai_1turn.toml` | `configs/openai_repair.toml` | `gpt-6.3-astra` | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| **Anthropic Direct** | `configs/anthropic_1turn.toml` | `configs/anthropic_repair.toml` | `claude-opus-5-6` | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` |
+| **Google Gemini Direct** | `configs/gemini_1turn.toml` | `configs/gemini_repair.toml` | `gemini-4-neon` | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` |
 | **Kimi Open Platform** | `configs/kimi_platform_1turn.toml` | `configs/kimi_platform_repair.toml` | `kimi-k3.1-pro` | `https://api.moonshot.ai/v1` | `MOONSHOT_API_KEY` |
-| **Prime Inference** | `configs/prime_1turn.toml` | `configs/prime_repair.toml` | `openai/gpt-4.1-mini` | `https://api.pinference.ai/api/v1` | `PRIME_API_KEY` |
+| **Prime Inference** | `configs/prime_1turn.toml` | `configs/prime_repair.toml` | `openai/gpt-6.3-astra` | `https://api.pinference.ai/api/v1` | `PRIME_API_KEY` |
 | **Local OpenAI Server** | `configs/local_1turn.toml` | `configs/local_repair.toml` | `local-oncology-model` | `http://127.0.0.1:8083/v1` | `LOCAL_LLM_API_KEY` |
 
 Single-provider invocation examples:
@@ -110,7 +110,7 @@ python3 scripts/summarize_traces.py \
 # 2. Dry-run a custom model list (auto-maps models to direct-provider TOML templates)
 .venv/bin/python scripts/run_sweep.py \
   --dry-run \
-  --models claude-sonnet-4-6 gemini-2.5-pro gpt-4.1-mini kimi-k3.1-pro
+  --models claude-opus-5-6 gemini-4-neon gpt-6.3-astra kimi-k3.1-pro
 
 # 3. Deterministic local SSE mock replay (0 external network calls; writes MD + JSON leaderboard)
 .venv/bin/python scripts/run_sweep.py \

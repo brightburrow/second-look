@@ -210,8 +210,11 @@ def test_openai_direct_quota_429_and_auth_401_zero_key_echo() -> None:
         )
 
     oa_429 = OpenAiDirectAdapter(api_key=FAKE_OPENAI_KEY, transport=httpx.MockTransport(handler_429))
+    # Verify GPT-6 frontier models forward reasoning_effort in payload
+    payload_gpt6 = oa_429.build_payload(ModelRequest(prompt="test", model_slug="gpt-6.3-astra", effort="high"))
+    assert payload_gpt6["reasoning_effort"] == "high"
     with pytest.raises(QuotaPauseError) as exc_429:
-        oa_429.invoke(ModelRequest(prompt="test", model_slug="gpt-4o"))
+        oa_429.invoke(ModelRequest(prompt="test", model_slug="gpt-6.3-astra"))
     assert exc_429.value.policy == "no_downgrade_pause"
     assert exc_429.value.adapter == "openai_direct"
     assert exc_429.value.reset_time == "60"
@@ -563,6 +566,10 @@ def test_local_ui_index_html_disclaimer_csrf_and_zero_external_assets(tmp_path: 
         assert "Clinical Brief" in html_text
         assert "Research Dossier" in html_text
         assert 'webkitdirectory' in html_text
+        assert 'value="gemini-4-neon"' in html_text
+        assert 'value="claude-opus-5-6"' in html_text
+        assert 'value="gpt-6.3-astra"' in html_text
+        assert 'id="customModelInput"' in html_text
         # Zero external CDN scripts, stylesheets, or font requests
         lowered = html_text.lower()
         assert '<script src="http' not in lowered
@@ -946,3 +953,207 @@ def test_phase2_new_files_have_zero_secret_or_home_path_leaks() -> None:
         text = fpath.read_text(encoding="utf-8")
         all_findings.extend(scan_text_for_leaks(text, source=str(fpath.relative_to(REPO_ROOT)), check_paths=True))
     assert all_findings == [], f"Unexpected secret/path leak findings: {all_findings}"
+
+
+def test_local_ui_regressions_vc01_vc04_vc12_vc30_vc31_vc36(tmp_path: Path) -> None:
+    import time
+    from patient_harness.schemas.contracts import CasePolicyMode, ComputeBackend
+    from patient_harness.pipeline import PipelineResult
+    from patient_harness.ui.server import _discover_job_reports_and_artifacts, render_index_html
+
+    # VC-36 & VC-30: script breakout escaping, default model option, nullish-coalescing escHtml
+    rendered = render_index_html("tok</script><script>x")
+    assert "tok<\\/script>" in rendered
+    assert 'value="gemini-4-neon-xhigh"' in rendered
+    assert 'value="gemini-4-neon"' in rendered
+    assert "String(str ?? \"\")" in rendered
+
+    # VC-31: fallback to drafts/ when final/ exists but has zero deliverables
+    runs_dir = tmp_path / "runs_fallback"
+    job_dir = runs_dir / "case_fb"
+    (job_dir / "final").mkdir(parents=True)
+    (job_dir / "drafts").mkdir(parents=True)
+    (job_dir / "drafts" / "channel_c_patient_guide.md").write_text("# Draft Guide\n", encoding="utf-8")
+    reports, artifacts = _discover_job_reports_and_artifacts("job_fb", job_dir, runs_dir)
+    assert "patient_guide" in reports
+    assert any(a["name"] == "channel_c_patient_guide.md" for a in artifacts)
+
+    gate = threading.Event()
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def slow_runner(**kwargs: Any) -> PipelineResult:
+        seen_kwargs.append(dict(kwargs))
+        if not kwargs.get("ingest_only"):
+            gate.wait(timeout=3.0)
+        return PipelineResult(
+            case_id=str(kwargs.get("case_id_override") or "ui-case"),
+            run_id="run_test",
+            policy_mode=CasePolicyMode.PRIVATE_CASE,
+            compute_backend=ComputeBackend.LOCAL,
+            status="COMPLETED",
+            run_dir=str(tmp_path / "runs" / "ui-case"),
+            ingestion_summary={"lab_rows_loaded": 0},
+            stages_summary={},
+            preflight_passed=False,
+            tokens_in=0,
+            tokens_out=0,
+        )
+
+    server, thread, base_url = _start_test_server(tmp_path, pipeline_runner=slow_runner)
+    try:
+        with httpx.Client(base_url=base_url) as client:
+            # VC-01: non-loopback Host rejected (403)
+            r_host = client.get("/api/health", headers={"Host": "evil.example.com"})
+            assert r_host.status_code == 403
+
+            # VC-01: cross-origin / null Origin rejected on POST (403)
+            r_origin = client.post(
+                "/api/ingest-check",
+                headers={"X-Second-Look-Token": server.csrf_token, "Origin": "https://evil.example.com"},
+                json={"folder_path": str(AMBER_DATASET_DIR)},
+            )
+            assert r_origin.status_code == 403
+            r_null = client.post(
+                "/api/ingest-check",
+                headers={"X-Second-Look-Token": server.csrf_token, "Origin": "null"},
+                json={"folder_path": str(AMBER_DATASET_DIR)},
+            )
+            assert r_null.status_code == 403
+
+            # VC-01: restricted system file rejected (403)
+            r_etc = client.post(
+                "/api/ingest-check",
+                headers={"X-Second-Look-Token": server.csrf_token},
+                json={"input_source": "/etc/passwd"},
+            )
+            assert r_etc.status_code == 403
+
+            # VC-12: staged upload dir cleaned up after /api/ingest-check
+            r_up = client.post(
+                "/api/ingest-check",
+                headers={"X-Second-Look-Token": server.csrf_token},
+                json={
+                    "files": [{"filename": "note.txt", "text": "hello"}],
+                },
+            )
+            assert r_up.status_code == 200, r_up.text
+            uploads_root = tmp_path / "runs" / "_ui_uploads"
+            assert not uploads_root.exists() or list(uploads_root.iterdir()) == []
+
+            # VC-04: string "false" parsed as False + VC-31: 409 on active duplicate case_id + VC-12 cleanup
+            r_run1 = client.post(
+                "/api/run",
+                headers={"X-Second-Look-Token": server.csrf_token},
+                json={
+                    "case_id": "dup-case-01",
+                    "files": [{"filename": "note.txt", "text": "hello"}],
+                    "multi_model": "false",
+                    "ingest_only": "0",
+                    "live_bio_pull": "no",
+                },
+            )
+            assert r_run1.status_code == 202, r_run1.text
+            r_run2 = client.post(
+                "/api/run",
+                headers={"X-Second-Look-Token": server.csrf_token},
+                json={
+                    "case_id": "dup-case-01",
+                    "files": [{"filename": "note2.txt", "text": "world"}],
+                },
+            )
+            assert r_run2.status_code == 409
+            gate.set()
+            job_id = r_run1.json()["job_id"]
+            for _ in range(50):
+                st = client.get(f"/api/jobs/{job_id}").json()["status"]
+                if st == "COMPLETED":
+                    break
+                time.sleep(0.05)
+            assert seen_kwargs[-1]["single_model"] is True
+            assert seen_kwargs[-1]["ingest_only"] is False
+            assert seen_kwargs[-1]["live_bio_pull"] is False
+            assert not uploads_root.exists() or list(uploads_root.iterdir()) == []
+    finally:
+        gate.set()
+        _stop_test_server(server, thread)
+
+
+def test_local_ui_debug_regressions_separator_regex_csrf_cleanup_and_symlinks(tmp_path: Path) -> None:
+    import re
+    from patient_harness.ui.server import _is_forbidden_local_input, _parse_multipart_form, render_index_html
+
+    # 1. Markdown table separator regex must NOT be mangled to `(2,)` by Python f-string
+    html_out = render_index_html("tok123")
+    assert "-(2,)" not in html_out
+    assert "/^:?-{2,}:?$/.test" in html_out
+
+    # 2. Empty browser file input in multipart/form-data must be ignored
+    empty_mp = (
+        b"--B\r\n"
+        b'Content-Disposition: form-data; name="files"; filename=""\r\n'
+        b"Content-Type: application/octet-stream\r\n\r\n\r\n"
+        b"--B--\r\n"
+    )
+    _fields, files = _parse_multipart_form("multipart/form-data; boundary=B", empty_mp)
+    assert files == []
+
+    # 3. Repo .env must be refused as local input
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    env_file = fake_repo / ".env"
+    env_file.write_text("DUMMY=1\n", encoding="utf-8")
+    assert _is_forbidden_local_input(env_file, repo_root=fake_repo) is True
+
+    # 4. Non-ASCII CSRF header -> 403 (not 500 TypeError) & staged uploads cleaned up on validation error
+    server, thread, base_url = _start_test_server(tmp_path)
+    try:
+        parsed_base = urlparse(base_url)
+        conn = http.client.HTTPConnection(parsed_base.hostname or "127.0.0.1", parsed_base.port or 80, timeout=5)
+        try:
+            conn.request(
+                "POST",
+                "/api/ingest-check",
+                body=b"{}",
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": "2",
+                    "X-Second-Look-Token": "\xffbad",
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 403
+        finally:
+            conn.close()
+
+        with httpx.Client(base_url=base_url) as client:
+            r_bad_case = client.post(
+                "/api/ingest-check",
+                headers={"X-Second-Look-Token": server.csrf_token},
+                json={
+                    "case_id": "../escape",
+                    "files": [{"filename": "phi.txt", "text": "sensitive"}],
+                },
+            )
+            assert r_bad_case.status_code == 400
+            uploads_root = tmp_path / "runs" / "_ui_uploads"
+            assert not uploads_root.exists() or list(uploads_root.iterdir()) == []
+
+            # 5. Symlinked final/ directory escaping run_dir -> 403
+            outside_dir = tmp_path / "outside_dir"
+            outside_dir.mkdir()
+            (outside_dir / "leak.md").write_text("# secret\n", encoding="utf-8")
+            job_run_dir = tmp_path / "runs" / "sym-job-01"
+            job_run_dir.mkdir(parents=True)
+            (job_run_dir / "final").symlink_to(outside_dir)
+            meta_file = tmp_path / "runs" / "_ui_jobs" / "sym-job-01.json"
+            meta_file.parent.mkdir(parents=True, exist_ok=True)
+            meta_file.write_text(json.dumps({"job_id": "sym-job-01", "case_id": "sym-job-01", "status": "COMPLETED"}), encoding="utf-8")
+            r_sym_dir = client.get("/api/jobs/sym-job-01/artifact/leak.md")
+            assert r_sym_dir.status_code == 403
+            r_job_snap = client.get("/api/jobs/sym-job-01")
+            assert r_job_snap.status_code == 200
+            assert r_job_snap.json()["artifacts"] == []
+            assert r_job_snap.json()["reports"] == {}
+    finally:
+        _stop_test_server(server, thread)

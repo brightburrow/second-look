@@ -32,6 +32,7 @@ import binascii
 from html.parser import HTMLParser
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import posixpath
@@ -57,6 +58,9 @@ from patient_harness.ingest.clinical_folder_adapter import (
     ingest_clinical_folder,
     is_junk_file,
 )
+from patient_harness.ingest.clinical_parsers import (
+    build_imaging_timeline_and_comparability,
+)
 from patient_harness.ingest.lab_normalizer import parse_lab_date
 from patient_harness.schemas.contracts import CasePolicyMode
 
@@ -70,13 +74,13 @@ MAX_WEB_DATA_LINKS_DEFAULT: int = 8
 MAX_FHIR_ATTACHMENT_DECODE_BYTES: int = 2 * 1024 * 1024  # 2 MB
 
 SINGLE_CLINICAL_EXTENSIONS: frozenset[str] = frozenset(
-    {".pdf", ".json", ".csv", ".tsv", ".txt", ".md", ".vcf"}
+    {".pdf", ".json", ".csv", ".tsv", ".txt", ".md", ".vcf", ".xml", ".docx", ".xlsx", ".dcm", ".dicom"}
 )
 DIRECT_DOWNLOAD_EXTENSIONS: frozenset[str] = frozenset(
-    {".json", ".csv", ".tsv", ".txt", ".md", ".pdf", ".zip", ".vcf"}
+    {".json", ".csv", ".tsv", ".txt", ".md", ".pdf", ".zip", ".vcf", ".xml", ".docx", ".xlsx", ".dcm", ".dicom"}
 )
 WEB_LINK_DATA_EXTENSIONS: frozenset[str] = frozenset(
-    {".json", ".csv", ".tsv", ".txt", ".md", ".pdf"}
+    {".json", ".csv", ".tsv", ".txt", ".md", ".pdf", ".xml", ".docx", ".xlsx"}
 )
 QUESTION_FILENAMES: frozenset[str] = frozenset(
     {"question.txt", "question.md", "my_question.txt", "patient_question.txt"}
@@ -147,7 +151,7 @@ _TRIANGLE_AGENT_DOOR_PAGE_RE = re.compile(
 _URL_EXTRACT_RE = re.compile(r"(?:https?|ftp|file|gopher)://[^\s<>\"'`)\]},;]+", re.IGNORECASE)
 _MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 _SHELL_CMD_LINE_RE = re.compile(
-    r"^\s*(?:\$\s*)?(?:curl|wget|git|bash|sh|zsh|python3?|pip3?|uv|npm|npx|chmod|chown|rm|sudo|eval|exec|cat|sed|awk|scp|rsync)\b",
+    r"^\s*(?:\$\s+\S|(?:curl|wget|git|bash|sh|zsh|python3?|pip3?|uv|npm|npx|chmod|chown|rm|sudo|eval|exec|cat|sed|awk|scp|rsync)\s+(?:-{1,2}[A-Za-z]|[/'\"$`~]|https?://|\w+\s*=\s*|clone\b|install\b|run\b|-c\b))",
     re.IGNORECASE,
 )
 _KV_LINE_RE = re.compile(r"^\s*([a-zA-Z][a-zA-Z0-9_-]{1,32})\s*[:=]\s*(.*?)\s*$")
@@ -155,7 +159,7 @@ _PAGE_CODE_PROSE_RE = re.compile(
     r"(?i)(?:x-page-code|page[_\s-]*code|access[_\s-]*code)\s*[:=]\s*['\"]?([A-Za-z0-9._-]{3,64})['\"]?"
 )
 _LOCAL_PATH_TOKEN_RE = re.compile(
-    r"(?:^|[\s(`\"'])(\./[A-Za-z0-9._/\-]+|[A-Za-z0-9._\-]+/[A-Za-z0-9._/\-]+|[A-Za-z0-9._\-]+\.(?:pdf|json|csv|tsv|txt|md|vcf|vcf\.gz|zip))(?=[\s)`\"',;:]|$)",
+    r"(?:^|[\s(`\"'])(\./[A-Za-z0-9._/\-]+|[A-Za-z0-9._\-]+/[A-Za-z0-9._/\-]+|[A-Za-z0-9._\-]+\.(?:pdf|json|csv|tsv|txt|md|vcf|vcf\.gz|zip|xml|docx|xlsx|dcm|dicom))(?=[\s)`\"',;:]|$)",
     re.IGNORECASE,
 )
 
@@ -277,6 +281,11 @@ _CONTENT_TYPE_TO_EXT: dict[str, str] = {
     "application/json": ".json",
     "text/json": ".json",
     "application/fhir+json": ".json",
+    "application/xml": ".xml",
+    "text/xml": ".xml",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/dicom": ".dcm",
     "text/csv": ".csv",
     "application/csv": ".csv",
     "text/tab-separated-values": ".tsv",
@@ -350,6 +359,19 @@ def _empty_summary() -> dict[str, Any]:
         "json_files_loaded": 0,
         "zip_archives_extracted": 0,
         "web_pages_fetched": 0,
+        "ccda_files_parsed": 0,
+        "docx_files_parsed": 0,
+        "xlsx_files_parsed": 0,
+        "dicom_headers_parsed": 0,
+        "ngs_pdf_metadata_extracted": 0,
+        "ccda_problems_loaded": 0,
+        "ccda_allergies_loaded": 0,
+        "ccda_procedures_loaded": 0,
+        "ccda_vitals_loaded": 0,
+        "imaging_timeline": [],
+        "imaging_comparability_hints": [],
+        "ngs_pdf_metadata": [],
+        "vitals_summary": {},
         "warnings": [],
     }
 
@@ -442,12 +464,14 @@ def _try_float(val: Any) -> Optional[float]:
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
-        return float(val)
+        fval = float(val)
+        return fval if math.isfinite(fval) else None
     s = str(val).strip()
     if not s:
         return None
     try:
-        return float(s.replace(",", ""))
+        fval = float(s.replace(",", ""))
+        return fval if math.isfinite(fval) else None
     except ValueError:
         return None
 
@@ -499,7 +523,7 @@ def detect_input_source(source: str | Path) -> InputSourceKind:
     if suffix == ".zip":
         return "folder"
 
-    if name_lower.endswith(".vcf.gz") or suffix in SINGLE_CLINICAL_EXTENSIONS:
+    if name_lower == "dicomdir" or name_lower.endswith(".vcf.gz") or suffix in SINGLE_CLINICAL_EXTENSIONS:
         return "single_file"
 
     if p.is_file():
@@ -827,13 +851,23 @@ def safe_extract_zip(
                     f"ZIP archive {src.name!r} exceeds max uncompressed size limit "
                     f"({max_uncompressed_bytes} bytes)."
                 )
+            if (
+                info.file_size >= 256 * 1024
+                and info.compress_type != zipfile.ZIP_STORED
+                and (info.compress_size <= 0 or (info.file_size / float(info.compress_size)) > 100.0)
+            ):
+                raise ValueError(
+                    f"ZIP archive {src.name!r} member {raw_name!r} exceeded compression-ratio zip-bomb guard."
+                )
 
             target.parent.mkdir(parents=True, exist_ok=True)
+            member_written = 0
             with zf.open(info, "r") as member_fh, target.open("wb") as out_fh:
                 while True:
                     chunk = member_fh.read(65_536)
                     if not chunk:
                         break
+                    member_written += len(chunk)
                     cumulative += len(chunk)
                     if cumulative > max_uncompressed_bytes:
                         out_fh.close()
@@ -841,6 +875,16 @@ def safe_extract_zip(
                         raise ValueError(
                             f"ZIP archive {src.name!r} exceeded max uncompressed size limit "
                             f"({max_uncompressed_bytes} bytes) during extraction."
+                        )
+                    if (
+                        member_written >= 256 * 1024
+                        and info.compress_type != zipfile.ZIP_STORED
+                        and (member_written / float(max(info.compress_size, 1))) > 100.0
+                    ):
+                        out_fh.close()
+                        target.unlink(missing_ok=True)
+                        raise ValueError(
+                            f"ZIP archive {src.name!r} member {raw_name!r} exceeded compression-ratio zip-bomb guard during extraction."
                         )
                     out_fh.write(chunk)
             extracted_files.append(target)
@@ -1293,17 +1337,21 @@ def _find_column(norm_map: Mapping[str, str], aliases: Sequence[str], *, exclude
     return None
 
 
-def _route_tabular_document(
-    doc: ExtractedClinicalDocument,
+def _route_tabular_rows(
+    rows: Sequence[Mapping[str, str]],
+    *,
+    doc_id: str,
+    rel_path: str,
+    file_type: str,
+    fallback_text: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], Optional[str], list[str]]:
-    """Route a CSV/TSV document into `(raw_labs, raw_medications, clinical_docs, question, warnings)`."""
+    """Route tabular rows (CSV/TSV/XLSX sheet) into `(raw_labs, raw_medications, clinical_docs, question, warnings)`."""
     labs: list[dict[str, Any]] = []
     meds: list[dict[str, Any]] = []
     docs: list[dict[str, Any]] = []
     found_question: Optional[str] = None
     warnings: list[str] = []
 
-    rows = doc.tabular_rows
     if not rows:
         return labs, meds, docs, found_question, warnings
 
@@ -1355,7 +1403,7 @@ def _route_tabular_document(
                         "draw_date": dt,
                         "value": raw_v,
                         "unit": unit,
-                        "raw_series_id": f"{doc.rel_path}:{tname}",
+                        "raw_series_id": f"{rel_path}:{tname}",
                     }
                     num_v = _try_float(val)
                     if num_v is not None:
@@ -1384,7 +1432,13 @@ def _route_tabular_document(
                     if txt and txt != mname:
                         mrec["notes"] = txt
                     status_hint = f"{flag} {txt}".lower()
-                    if "held" in status_hint or "hold" in status_hint:
+                    if re.search(r"\b(?:held|on[- ]hold)\b", status_hint) and not re.search(
+                        r"\b(?:held\s+stable|previously\s+held|restarted)\b", status_hint
+                    ):
+                        mrec["status"] = "HELD"
+                    elif re.search(r"\bhold\b", status_hint) and not re.search(
+                        r"\bhold\s+(?:if|for|when|per|above|below|unless)\b", status_hint
+                    ):
                         mrec["status"] = "HELD"
                     elif "stopped" in status_hint or "completed" in status_hint:
                         mrec["status"] = "COMPLETED"
@@ -1404,12 +1458,12 @@ def _route_tabular_document(
         for g_idx, (bucket_key, lines) in enumerate(grouped_narrative.items(), start=1):
             docs.append(
                 {
-                    "doc_id": f"{doc.doc_id}_sec_{g_idx:03d}",
+                    "doc_id": f"{doc_id}_sec_{g_idx:03d}",
                     "title": bucket_key,
                     "text": "\n".join(lines),
                     "provenance": "CLINICAL_RECORD",
-                    "source_path": doc.rel_path,
-                    "file_type": doc.file_type,
+                    "source_path": rel_path,
+                    "file_type": file_type,
                 }
             )
         return labs, meds, docs, found_question, warnings
@@ -1425,11 +1479,19 @@ def _route_tabular_document(
     lab_val_col = _find_column(norm_map, _LAB_VALUE_ALIASES)
     lab_date_col = _find_column(norm_map, _LAB_DATE_ALIASES)
 
+    lab_name_col = _find_column(norm_map, _LAB_NAME_ALIASES)
+    has_full_lab_schema = (
+        lab_name_col is not None and lab_val_col is not None and lab_date_col is not None
+    )
+
     med_name_col: Optional[str] = strong_med_col
     if med_name_col is None and "name" in norm_map and (dose_col is not None or start_col is not None) and lab_val_col is None:
         med_name_col = norm_map["name"]
 
-    if med_name_col is not None and (lab_val_col is None or strong_med_col is not None):
+    if (
+        med_name_col is not None
+        and (lab_val_col is None or (strong_med_col is not None and not has_full_lab_schema) or dose_col is not None)
+    ):
         for row in rows:
             mname = row.get(med_name_col, "").strip()
             if not mname:
@@ -1464,9 +1526,8 @@ def _route_tabular_document(
             meds.append(mrec)
         return labs, meds, docs, found_question, warnings
 
-    # Case C: Lab CSV/TSV export
-    lab_name_col = _find_column(norm_map, _LAB_NAME_ALIASES)
-    if lab_name_col is not None and lab_val_col is not None and lab_date_col is not None:
+    # Case C: Lab CSV/TSV/XLSX export
+    if has_full_lab_schema:
         used = {lab_name_col, lab_val_col, lab_date_col}
         unit_col = _find_column(norm_map, _LAB_UNIT_ALIASES, exclude=used)
         flag_col = _find_column(norm_map, _LAB_FLAG_ALIASES, exclude=used)
@@ -1491,7 +1552,7 @@ def _route_tabular_document(
                 "draw_date": dt,
                 "value": raw_v,
                 "unit": row.get(unit_col, "").strip() if unit_col else "",
-                "raw_series_id": f"{doc.rel_path}:{tname}",
+                "raw_series_id": f"{rel_path}:{tname}",
             }
             num_v = _try_float(raw_v)
             if num_v is not None:
@@ -1510,22 +1571,35 @@ def _route_tabular_document(
                 rec["performing_lab"] = row[fac_col].strip()
             labs.append(rec)
         if skipped_bad_dates > 0 and not labs:
-            warnings.append(f"Skipped {skipped_bad_dates} rows with unparseable dates in {doc.rel_path}")
+            warnings.append(f"Skipped {skipped_bad_dates} rows with unparseable dates in {rel_path}")
         return labs, meds, docs, found_question, warnings
 
     # Case D: Generic tabular clinical file -> retain as readable clinical doc
-    if doc.text.strip():
+    if fallback_text.strip():
         docs.append(
             {
-                "doc_id": doc.doc_id,
-                "title": Path(doc.rel_path).name,
-                "text": doc.text.strip(),
+                "doc_id": doc_id,
+                "title": Path(rel_path.split("::", 1)[0]).name if "::" in rel_path else Path(rel_path).name,
+                "text": fallback_text.strip(),
                 "provenance": "CLINICAL_RECORD",
-                "source_path": doc.rel_path,
-                "file_type": doc.file_type,
+                "source_path": rel_path,
+                "file_type": file_type,
             }
         )
     return labs, meds, docs, found_question, warnings
+
+
+def _route_tabular_document(
+    doc: ExtractedClinicalDocument,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], Optional[str], list[str]]:
+    """Route a CSV/TSV document into `(raw_labs, raw_medications, clinical_docs, question, warnings)`."""
+    return _route_tabular_rows(
+        doc.tabular_rows,
+        doc_id=doc.doc_id,
+        rel_path=doc.rel_path,
+        file_type=doc.file_type,
+        fallback_text=doc.text,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1553,6 +1627,7 @@ def _walk_special_artifacts(
     """Scan root folders for special subdirectories, genomics VCFs, ZIPs, and forensic JSONs."""
     analysis_tables_dir: Optional[Path] = None
     bio_cache_dir: Optional[Path] = None
+    bio_cache_dirs: list[Path] = []
     raw_bam_path: Optional[Path] = None
     raw_drive_path: Optional[Path] = None
     vcf_files: list[Path] = []
@@ -1564,6 +1639,7 @@ def _walk_special_artifacts(
     for root in roots:
         if not root.is_dir():
             continue
+        root_resolved = root.resolve()
         for dirpath, dirnames, filenames in os.walk(root):
             cur = Path(dirpath)
             # Prune hidden and macOS junk dirs deterministically
@@ -1571,13 +1647,22 @@ def _walk_special_artifacts(
 
             if cur.name == "analysis_tables" and analysis_tables_dir is None:
                 analysis_tables_dir = cur
-            if cur.name == "bio_cache" and bio_cache_dir is None:
-                bio_cache_dir = cur
+            if cur.name == "bio_cache":
+                if bio_cache_dir is None:
+                    bio_cache_dir = cur
+                bio_cache_dirs.append(cur)
 
             for fname in sorted(filenames):
                 fpath = cur / fname
                 if is_junk_file(fpath):
                     continue
+                if fpath.is_symlink():
+                    try:
+                        resolved_fp = fpath.resolve(strict=False)
+                    except OSError:
+                        continue
+                    if not resolved_fp.is_relative_to(root_resolved) or not fpath.exists():
+                        continue
                 low = fname.lower()
                 if low in MANIFEST_FILENAMES or fpath.suffix.lower() in SIDECAR_EXTENSIONS:
                     continue
@@ -1596,6 +1681,7 @@ def _walk_special_artifacts(
     return {
         "analysis_tables_dir": analysis_tables_dir,
         "bio_cache_dir": bio_cache_dir,
+        "bio_cache_dirs": bio_cache_dirs,
         "raw_bam_path": raw_bam_path,
         "raw_drive_path": raw_drive_path,
         "vcf_files": vcf_files,
@@ -1757,9 +1843,20 @@ def load_folder_as_bundle(
             for gp in all_genomics_paths:
                 dest_g = _unique_dest_path(gen_combined, gp.name)
                 shutil.copy2(gp, dest_g)
-                for idx_ext in (".bai", ".crai", ".tbi", ".csi"):
+                gp_low = gp.name.lower()
+                if gp_low.endswith(".bam"):
+                    alt_bai = gp.with_suffix(".bai")
+                    if alt_bai.is_file() and (not alt_bai.is_symlink() or any(alt_bai.resolve(strict=False).is_relative_to(r.resolve()) for r in scan_roots)):
+                        shutil.copy2(alt_bai, dest_g.with_suffix(".bai"))
+                elif gp_low.endswith(".cram"):
+                    alt_crai = gp.with_suffix(".crai")
+                    if alt_crai.is_file() and (not alt_crai.is_symlink() or any(alt_crai.resolve(strict=False).is_relative_to(r.resolve()) for r in scan_roots)):
+                        shutil.copy2(alt_crai, dest_g.with_suffix(".crai"))
+                for idx_ext in (".bai", ".crai", ".tbi", ".csi", *SIDECAR_EXTENSIONS):
                     idx_src = Path(f"{gp}{idx_ext}")
                     if idx_src.is_file():
+                        if idx_src.is_symlink() and not any(idx_src.resolve(strict=False).is_relative_to(r.resolve()) for r in scan_roots):
+                            continue
                         shutil.copy2(idx_src, Path(f"{dest_g}{idx_ext}"))
             bundle["genomics_dir"] = str(gen_combined)
 
@@ -1792,15 +1889,23 @@ def load_folder_as_bundle(
     raw_medications: list[dict[str, Any]] = []
     clinical_docs: list[dict[str, Any]] = []
     fhir_conditions: list[dict[str, Any]] = []
+    ccda_records: list[dict[str, Any]] = []
+    allergies: list[dict[str, Any]] = []
+    procedures: list[dict[str, Any]] = []
+    vitals: list[dict[str, Any]] = []
+    latest_vitals: dict[str, Any] = {}
+    latest_vital_dates: dict[str, str] = {}
+    dicom_entries: list[dict[str, Any]] = []
+    ngs_pdf_metadata_list: list[dict[str, Any]] = []
     discovered_question: Optional[str] = None
     inferred_from_json_id: Optional[str] = None
 
     analysis_dir_resolved = (
         artifacts["analysis_tables_dir"].resolve() if artifacts["analysis_tables_dir"] is not None else None
     )
-    bio_cache_resolved = (
-        artifacts["bio_cache_dir"].resolve() if artifacts["bio_cache_dir"] is not None else None
-    )
+    bio_cache_resolved_list = [p.resolve() for p in (artifacts.get("bio_cache_dirs") or ())]
+    if not bio_cache_resolved_list and artifacts["bio_cache_dir"] is not None:
+        bio_cache_resolved_list = [artifacts["bio_cache_dir"].resolve()]
 
     for root in scan_roots:
         folder_res = ingest_clinical_folder(
@@ -1825,8 +1930,8 @@ def load_folder_as_bundle(
             abs_doc = (root / doc.rel_path).resolve()
             rel_name_low = Path(doc.rel_path).name.lower()
 
-            # Skip files living inside bio_cache/ (cached API responses, not clinical records)
-            if bio_cache_resolved is not None and abs_doc.is_relative_to(bio_cache_resolved):
+            # Skip files living inside any bio_cache/ (cached API responses, not clinical records)
+            if any(abs_doc.is_relative_to(bcr) for bcr in bio_cache_resolved_list):
                 continue
 
             if doc.file_type == "pdf":
@@ -1836,6 +1941,95 @@ def load_folder_as_bundle(
                     summary["warnings"].append(
                         f"Sparse/scanned PDF may require OCR: {doc.rel_path} ({doc.chars_per_page:.1f} chars/page)"
                     )
+                if isinstance(doc.ngs_pdf_metadata, Mapping):
+                    summary["ngs_pdf_metadata_extracted"] += 1
+                    ngs_pdf_metadata_list.append(dict(doc.ngs_pdf_metadata))
+                if doc.text.strip():
+                    pdf_doc_entry: dict[str, Any] = {
+                        "doc_id": doc.doc_id,
+                        "title": Path(doc.rel_path).name,
+                        "text": doc.text.strip(),
+                        "provenance": "CLINICAL_RECORD",
+                        "source_path": doc.rel_path,
+                        "file_type": "pdf",
+                        "ocr_fallback_required": doc.ocr_fallback_required,
+                    }
+                    if isinstance(doc.ngs_pdf_metadata, Mapping):
+                        pdf_doc_entry["ngs_pdf_metadata"] = dict(doc.ngs_pdf_metadata)
+                    clinical_docs.append(pdf_doc_entry)
+
+            elif doc.file_type == "ccda":
+                summary["ccda_files_parsed"] += 1
+                ccda_obj = doc.structured_json if isinstance(doc.structured_json, Mapping) else {}
+                if ccda_obj:
+                    ccda_records.append(dict(ccda_obj))
+                    for w in ccda_obj.get("warnings") or ():
+                        summary["warnings"].append(str(w))
+                    for lab in ccda_obj.get("labs") or ():
+                        if isinstance(lab, Mapping) and lab.get("test_name") and lab.get("draw_date"):
+                            try:
+                                parse_lab_date(str(lab["draw_date"]))
+                                raw_labs.append(dict(lab))
+                            except ValueError:
+                                continue
+                    for med in ccda_obj.get("medications") or ():
+                        if isinstance(med, Mapping) and med.get("name"):
+                            raw_medications.append(dict(med))
+                    for prob in ccda_obj.get("problems") or ():
+                        if isinstance(prob, Mapping) and prob.get("text"):
+                            fhir_conditions.append(dict(prob))
+                            summary["ccda_problems_loaded"] += 1
+                    for alg in ccda_obj.get("allergies") or ():
+                        if isinstance(alg, Mapping):
+                            allergies.append(dict(alg))
+                            summary["ccda_allergies_loaded"] += 1
+                    for proc in ccda_obj.get("procedures") or ():
+                        if isinstance(proc, Mapping):
+                            procedures.append(dict(proc))
+                            summary["ccda_procedures_loaded"] += 1
+                    for vit in ccda_obj.get("vitals") or ():
+                        if isinstance(vit, Mapping):
+                            vitals.append(dict(vit))
+                            summary["ccda_vitals_loaded"] += 1
+                            ckey = vit.get("canonical_key")
+                            cval = vit.get("canonical_value")
+                            if ckey and cval is not None:
+                                vdt = str(vit.get("date") or "")
+                                if ckey not in latest_vitals or vdt >= latest_vital_dates.get(ckey, ""):
+                                    latest_vitals[str(ckey)] = cval
+                                    latest_vital_dates[str(ckey)] = vdt
+                    for lk, lv in (ccda_obj.get("latest_vitals") or {}).items():
+                        if lk not in latest_vitals and lv is not None:
+                            latest_vitals[str(lk)] = lv
+                    for n_idx, note in enumerate(ccda_obj.get("narrative_notes") or (), start=1):
+                        if isinstance(note, Mapping) and str(note.get("text") or "").strip():
+                            clinical_docs.append(
+                                {
+                                    "doc_id": f"{doc.doc_id}_note_{n_idx:02d}",
+                                    "title": str(note.get("section_title") or Path(doc.rel_path).name),
+                                    "text": str(note["text"]).strip(),
+                                    "provenance": "CLINICAL_RECORD",
+                                    "source_path": doc.rel_path,
+                                    "file_type": "ccda",
+                                }
+                            )
+                if doc.text.strip():
+                    clinical_docs.append(
+                        {
+                            "doc_id": doc.doc_id,
+                            "title": str(ccda_obj.get("document_title") or Path(doc.rel_path).name),
+                            "text": doc.text.strip(),
+                            "provenance": "CLINICAL_RECORD",
+                            "source_path": doc.rel_path,
+                            "file_type": "ccda",
+                        }
+                    )
+
+            elif doc.file_type == "docx":
+                summary["docx_files_parsed"] += 1
+                docx_obj = doc.structured_json if isinstance(doc.structured_json, Mapping) else {}
+                for w in docx_obj.get("warnings") or ():
+                    summary["warnings"].append(str(w))
                 if doc.text.strip():
                     clinical_docs.append(
                         {
@@ -1844,10 +2038,69 @@ def load_folder_as_bundle(
                             "text": doc.text.strip(),
                             "provenance": "CLINICAL_RECORD",
                             "source_path": doc.rel_path,
-                            "file_type": "pdf",
-                            "ocr_fallback_required": doc.ocr_fallback_required,
+                            "file_type": "docx",
                         }
                     )
+
+            elif doc.file_type == "xlsx":
+                if analysis_dir_resolved is not None and abs_doc.is_relative_to(analysis_dir_resolved):
+                    continue
+                summary["xlsx_files_parsed"] += 1
+                xlsx_obj = doc.structured_json if isinstance(doc.structured_json, Mapping) else {}
+                for w in xlsx_obj.get("warnings") or ():
+                    summary["warnings"].append(str(w))
+                sheets_meta = xlsx_obj.get("sheets") if isinstance(xlsx_obj.get("sheets"), list) else []
+                routed_any_sheet = False
+                for s_idx, sheet_info in enumerate(sheets_meta, start=1):
+                    if not isinstance(sheet_info, Mapping):
+                        continue
+                    sname = str(sheet_info.get("name") or f"Sheet{s_idx}")
+                    s_rows = sheet_info.get("tabular_rows")
+                    s_rendered = str(sheet_info.get("rendered_text") or "")
+                    if isinstance(s_rows, list) and s_rows:
+                        routed_any_sheet = True
+                        t_labs, t_meds, t_docs, t_q, t_warns = _route_tabular_rows(
+                            s_rows,
+                            doc_id=f"{doc.doc_id}_s{s_idx:02d}",
+                            rel_path=f"{doc.rel_path}::{sname}",
+                            file_type="xlsx",
+                            fallback_text=s_rendered,
+                        )
+                        raw_labs.extend(t_labs)
+                        raw_medications.extend(t_meds)
+                        clinical_docs.extend(t_docs)
+                        if t_q and not discovered_question:
+                            discovered_question = t_q
+                        summary["warnings"].extend(t_warns)
+                    elif s_rendered.strip():
+                        routed_any_sheet = True
+                        clinical_docs.append(
+                            {
+                                "doc_id": f"{doc.doc_id}_s{s_idx:02d}",
+                                "title": f"{Path(doc.rel_path).name} ({sname})",
+                                "text": s_rendered.strip(),
+                                "provenance": "CLINICAL_RECORD",
+                                "source_path": f"{doc.rel_path}::{sname}",
+                                "file_type": "xlsx",
+                            }
+                        )
+                if not routed_any_sheet and doc.tabular_rows:
+                    t_labs, t_meds, t_docs, t_q, t_warns = _route_tabular_document(doc)
+                    raw_labs.extend(t_labs)
+                    raw_medications.extend(t_meds)
+                    clinical_docs.extend(t_docs)
+                    if t_q and not discovered_question:
+                        discovered_question = t_q
+                    summary["warnings"].extend(t_warns)
+
+            elif doc.file_type == "dicom":
+                summary["dicom_headers_parsed"] += 1
+                dcm_obj = doc.structured_json if isinstance(doc.structured_json, Mapping) else {}
+                for w in dcm_obj.get("warnings") or ():
+                    summary["warnings"].append(str(w))
+                for rec in dcm_obj.get("records") or ():
+                    if isinstance(rec, Mapping):
+                        dicom_entries.append(dict(rec))
 
             elif doc.file_type == "json":
                 summary["json_files_loaded"] += 1
@@ -1874,17 +2127,38 @@ def load_folder_as_bundle(
                     tri_norm = _normalize_triangle_json(obj)
                     is_baseline = rel_name_low == "case_baseline.json"
                     if triangle_payload is None or (is_baseline and not triangle_from_baseline):
-                        triangle_payload = tri_norm
+                        prior_tri = triangle_payload
+                        triangle_payload = dict(tri_norm)
+                        if prior_tri is not None:
+                            for k, v in prior_tri.items():
+                                if v in (None, "", [], {}):
+                                    continue
+                                if k not in triangle_payload or triangle_payload[k] in (None, "", [], {}):
+                                    triangle_payload[k] = v
+                                elif isinstance(triangle_payload[k], list) and isinstance(v, list):
+                                    triangle_payload[k] = [*triangle_payload[k], *v]
                         triangle_from_baseline = is_baseline
-                        t_labs, t_meds = _count_triangle_labs_and_meds(tri_norm)
+                        t_labs, t_meds = _count_triangle_labs_and_meds(triangle_payload)
                         triangle_lab_count = t_labs
                         triangle_med_count = t_meds
-                        tri_q = _extract_triangle_question(tri_norm)
+                        tri_q = _extract_triangle_question(triangle_payload)
                         if tri_q and not discovered_question:
                             discovered_question = tri_q
-                        tri_cid = _extract_triangle_case_id(tri_norm)
+                        tri_cid = _extract_triangle_case_id(triangle_payload)
                         if tri_cid:
                             inferred_from_json_id = tri_cid
+                    else:
+                        # Merge non-empty sections / append list items so additional Triangle JSONs are never lost
+                        for k, v in tri_norm.items():
+                            if v in (None, "", [], {}):
+                                continue
+                            if k not in triangle_payload or triangle_payload[k] in (None, "", [], {}):
+                                triangle_payload[k] = v
+                            elif isinstance(triangle_payload[k], list) and isinstance(v, list):
+                                triangle_payload[k] = [*triangle_payload[k], *v]
+                        t_labs, t_meds = _count_triangle_labs_and_meds(triangle_payload)
+                        triangle_lab_count = t_labs
+                        triangle_med_count = t_meds
                 else:
                     # Generic JSON clinical artifact
                     if doc.text.strip():
@@ -1916,7 +2190,13 @@ def load_folder_as_bundle(
                     continue
                 if rel_name_low == "join.txt":
                     if doc.text.strip():
-                        bundle["join_txt_notes"] = redact_text(doc.text.strip())
+                        parsed_local_join = parse_join_txt(doc.text)
+                        extra_join_secrets = (
+                            (parsed_local_join.page_code,) if parsed_local_join.page_code else ()
+                        )
+                        bundle["join_txt_notes"] = redact_text(
+                            doc.text.strip(), extra_secrets=extra_join_secrets
+                        )
                     continue
                 if rel_name_low in QUESTION_FILENAMES:
                     q_text = doc.text.strip()
@@ -1934,6 +2214,74 @@ def load_folder_as_bundle(
                             "file_type": doc.file_type,
                         }
                     )
+
+    imaging_timeline, imaging_comparability_hints = build_imaging_timeline_and_comparability(
+        dicom_entries
+    )
+    if imaging_timeline:
+        bundle["imaging_timeline"] = imaging_timeline
+        summary["imaging_timeline"] = imaging_timeline
+        timeline_lines = ["# DICOM Technical Imaging Timeline (Non-PHI Metadata Only)"]
+        for entry in imaging_timeline:
+            parts = [
+                str(entry.get("study_date") or "Unknown Date"),
+                str(entry.get("modality") or "UNKNOWN"),
+            ]
+            if entry.get("body_part_examined"):
+                parts.append(str(entry["body_part_examined"]))
+            if entry.get("slice_thickness_mm") is not None:
+                parts.append(f"slice={entry['slice_thickness_mm']:g} mm")
+            if entry.get("contrast_used") is True:
+                parts.append(
+                    f"contrast={entry['contrast_bolus_agent']}"
+                    if entry.get("contrast_bolus_agent")
+                    else "contrast=YES"
+                )
+            elif entry.get("contrast_used") is False:
+                parts.append("contrast=NONE")
+            if entry.get("study_description"):
+                parts.append(str(entry["study_description"]))
+            if entry.get("series_description"):
+                parts.append(str(entry["series_description"]))
+            timeline_lines.append("- " + " | ".join(parts))
+        if imaging_comparability_hints:
+            timeline_lines.append("\n## Serial Imaging Technical Comparability Notes")
+            for hint in imaging_comparability_hints:
+                timeline_lines.append(f"- {hint['message']}")
+        clinical_docs.append(
+            {
+                "doc_id": "dicom_imaging_timeline",
+                "title": "DICOM Technical Imaging Timeline",
+                "text": "\n".join(timeline_lines),
+                "provenance": "CLINICAL_RECORD",
+                "source_path": "dicom_headers",
+                "file_type": "dicom",
+            }
+        )
+    if imaging_comparability_hints:
+        bundle["imaging_comparability_hints"] = imaging_comparability_hints
+        summary["imaging_comparability_hints"] = imaging_comparability_hints
+
+    if ngs_pdf_metadata_list:
+        bundle["ngs_pdf_metadata"] = ngs_pdf_metadata_list
+        summary["ngs_pdf_metadata"] = ngs_pdf_metadata_list
+    if ccda_records:
+        bundle["ccda_records"] = ccda_records
+    if allergies:
+        bundle["allergies"] = allergies
+    if procedures:
+        bundle["procedures"] = procedures
+    if vitals:
+        bundle["vitals"] = vitals
+    if latest_vitals:
+        summary["vitals_summary"] = dict(latest_vitals)
+        demo = dict(bundle.get("patient_demographics") or {}) if isinstance(bundle.get("patient_demographics"), Mapping) else {}
+        if "height_cm" not in demo and isinstance(latest_vitals.get("height_cm"), (int, float)):
+            demo["height_cm"] = latest_vitals["height_cm"]
+        if "weight_kg" not in demo and isinstance(latest_vitals.get("weight_kg"), (int, float)):
+            demo["weight_kg"] = latest_vitals["weight_kg"]
+        if demo:
+            bundle["patient_demographics"] = demo
 
     if triangle_payload is not None:
         bundle["triangle_public_json"] = triangle_payload
@@ -2191,6 +2539,15 @@ def _merge_ingest_results(
     clinical_docs: list[dict[str, Any]] = []
     untrusted_web_sources: list[dict[str, Any]] = []
     conditions: list[dict[str, Any]] = []
+    ccda_records: list[dict[str, Any]] = []
+    allergies: list[dict[str, Any]] = []
+    procedures: list[dict[str, Any]] = []
+    vitals: list[dict[str, Any]] = []
+    dicom_entries: list[dict[str, Any]] = []
+    ngs_pdf_metadata_list: list[dict[str, Any]] = []
+    merged_vitals_summary: dict[str, Any] = {}
+    fallback_vitals_summary: dict[str, Any] = {}
+    merged_demographics: dict[str, Any] = {}
     warnings: list[str] = list(extra_warnings)
     discovered_question: Optional[str] = None
     genomics_dirs: list[Path] = []
@@ -2210,6 +2567,15 @@ def _merge_ingest_results(
             "json_files_loaded",
             "zip_archives_extracted",
             "web_pages_fetched",
+            "ccda_files_parsed",
+            "docx_files_parsed",
+            "xlsx_files_parsed",
+            "dicom_headers_parsed",
+            "ngs_pdf_metadata_extracted",
+            "ccda_problems_loaded",
+            "ccda_allergies_loaded",
+            "ccda_procedures_loaded",
+            "ccda_vitals_loaded",
         ):
             merged_summary[num_key] += int(s.get(num_key, 0) or 0)
         merged_summary["ocr_applied_files"].extend(str(f) for f in (s.get("ocr_applied_files") or ()))
@@ -2260,6 +2626,26 @@ def _merge_ingest_results(
             untrusted_web_sources.extend(b["untrusted_web_sources"])
         if isinstance(b.get("conditions"), list):
             conditions.extend(b["conditions"])
+        if isinstance(b.get("ccda_records"), list):
+            ccda_records.extend(b["ccda_records"])
+        if isinstance(b.get("allergies"), list):
+            allergies.extend(b["allergies"])
+        if isinstance(b.get("procedures"), list):
+            procedures.extend(b["procedures"])
+        if isinstance(b.get("vitals"), list):
+            vitals.extend(b["vitals"])
+        if isinstance(b.get("imaging_timeline"), list):
+            dicom_entries.extend(b["imaging_timeline"])
+        if isinstance(b.get("ngs_pdf_metadata"), list):
+            ngs_pdf_metadata_list.extend(b["ngs_pdf_metadata"])
+        if isinstance(s.get("vitals_summary"), Mapping):
+            for vk, vv in s["vitals_summary"].items():
+                if vv is not None and str(vk) not in fallback_vitals_summary:
+                    fallback_vitals_summary[str(vk)] = vv
+        if isinstance(b.get("patient_demographics"), Mapping):
+            for dk, dv in b["patient_demographics"].items():
+                if dv is not None and dk not in merged_demographics:
+                    merged_demographics[str(dk)] = dv
         if b.get("join_txt_notes") and not join_txt_notes:
             join_txt_notes = str(b["join_txt_notes"])
 
@@ -2271,19 +2657,41 @@ def _merge_ingest_results(
         gen_combined = _resolve_staging_dir(staging_dir) / "genomics_combined"
         gen_combined.mkdir(parents=True, exist_ok=True)
         for gdir in genomics_dirs:
+            gdir_resolved = gdir.resolve()
             for dirpath, dirnames, filenames in os.walk(gdir):
                 dirnames[:] = sorted(d for d in dirnames if d != "__MACOSX" and not d.startswith("."))
                 for fname in sorted(filenames):
                     src_f = Path(dirpath) / fname
                     if is_junk_file(src_f):
                         continue
+                    if src_f.is_symlink():
+                        try:
+                            if not src_f.resolve(strict=False).is_relative_to(gdir_resolved) or not src_f.exists():
+                                continue
+                        except OSError:
+                            continue
                     low_f = fname.lower()
+                    if any(
+                        low_f.endswith(ext) and Path(str(src_f)[: -len(ext)]).is_file()
+                        for ext in (".bai", ".crai", ".tbi", ".csi")
+                    ):
+                        continue
                     if any(low_f.endswith(sfx) for sfx in GENOMICS_ARCHIVE_SUFFIXES):
                         dst_f = _unique_dest_path(gen_combined, fname)
                         shutil.copy2(src_f, dst_f)
-                        for side_ext in SIDECAR_EXTENSIONS:
+                        if low_f.endswith(".bam"):
+                            alt_bai = src_f.with_suffix(".bai")
+                            if alt_bai.is_file() and (not alt_bai.is_symlink() or alt_bai.resolve(strict=False).is_relative_to(gdir_resolved)):
+                                shutil.copy2(alt_bai, dst_f.with_suffix(".bai"))
+                        elif low_f.endswith(".cram"):
+                            alt_crai = src_f.with_suffix(".crai")
+                            if alt_crai.is_file() and (not alt_crai.is_symlink() or alt_crai.resolve(strict=False).is_relative_to(gdir_resolved)):
+                                shutil.copy2(alt_crai, dst_f.with_suffix(".crai"))
+                        for side_ext in (".bai", ".crai", ".tbi", ".csi", *SIDECAR_EXTENSIONS):
                             sc_src = Path(f"{src_f}{side_ext}")
                             if sc_src.is_file():
+                                if sc_src.is_symlink() and not sc_src.resolve(strict=False).is_relative_to(gdir_resolved):
+                                    continue
                                 shutil.copy2(sc_src, Path(f"{dst_f}{side_ext}"))
         merged_bundle["genomics_dir"] = str(gen_combined)
 
@@ -2297,6 +2705,43 @@ def _merge_ingest_results(
         merged_bundle["untrusted_web_sources"] = untrusted_web_sources
     if conditions:
         merged_bundle["conditions"] = conditions
+    if ccda_records:
+        merged_bundle["ccda_records"] = ccda_records
+    if allergies:
+        merged_bundle["allergies"] = allergies
+    if procedures:
+        merged_bundle["procedures"] = procedures
+    if vitals:
+        merged_bundle["vitals"] = vitals
+    if dicom_entries:
+        merged_tl, merged_hints = build_imaging_timeline_and_comparability(dicom_entries)
+        if merged_tl:
+            merged_bundle["imaging_timeline"] = merged_tl
+            merged_summary["imaging_timeline"] = merged_tl
+        if merged_hints:
+            merged_bundle["imaging_comparability_hints"] = merged_hints
+            merged_summary["imaging_comparability_hints"] = merged_hints
+    if ngs_pdf_metadata_list:
+        merged_bundle["ngs_pdf_metadata"] = ngs_pdf_metadata_list
+        merged_summary["ngs_pdf_metadata"] = ngs_pdf_metadata_list
+    merged_vital_dates: dict[str, str] = {}
+    for vit in vitals:
+        if isinstance(vit, Mapping):
+            ckey = vit.get("canonical_key")
+            cval = vit.get("canonical_value")
+            if ckey and cval is not None:
+                vdt = str(vit.get("date") or "")
+                sk = str(ckey)
+                if sk not in merged_vitals_summary or vdt >= merged_vital_dates.get(sk, ""):
+                    merged_vitals_summary[sk] = cval
+                    merged_vital_dates[sk] = vdt
+    for vk, vv in fallback_vitals_summary.items():
+        if vk not in merged_vitals_summary:
+            merged_vitals_summary[vk] = vv
+    if merged_vitals_summary:
+        merged_summary["vitals_summary"] = merged_vitals_summary
+    if merged_demographics:
+        merged_bundle["patient_demographics"] = merged_demographics
 
     final_q = (patient_question_override or "").strip() or (discovered_question or "").strip()
     if final_q:
@@ -2744,7 +3189,7 @@ def _split_multi_value(val: str, *, is_url_field: bool = False) -> list[str]:
     if not stripped:
         return []
     if is_url_field:
-        parts = [p.strip().strip("'\"") for p in re.split(r"[,;]\s+(?=(?:https?|ftp|file)://)", stripped)]
+        parts = [p.strip().strip("'\"") for p in re.split(r"[,;]\s*(?=(?:https?|ftp|file)://)", stripped)]
         return [p for p in parts if p]
     parts = [p.strip().strip("'\"") for p in re.split(r"[,;]\s*", stripped)]
     return [p for p in parts if p]
@@ -2808,7 +3253,12 @@ def parse_join_txt(
 
         # Detect and quarantine shell commands as strictly inert text
         if _SHELL_CMD_LINE_RE.match(stripped):
-            ignored_commands.append(redact_text(stripped)[:200])
+            if page_code is None:
+                pcm_cmd = _PAGE_CODE_PROSE_RE.search(stripped)
+                if pcm_cmd:
+                    page_code = pcm_cmd.group(1).strip()
+            cmd_extra = (page_code,) if page_code else ()
+            ignored_commands.append(redact_text(stripped, extra_secrets=cmd_extra)[:200])
             # Still extract any safe public URLs mentioned inside curl/wget docs without executing!
             for m in _URL_EXTRACT_RE.finditer(stripped):
                 raw_url_candidates.append((_clean_extracted_url(m.group(0)), False))
@@ -2846,7 +3296,16 @@ def parse_join_txt(
                     continue
 
                 clean_val = raw_val.strip().strip("'\"")
-                key_values[raw_key] = redact_text(clean_val) if canonical_key != "page_code" else "[SET]"
+                if canonical_key == "page_code":
+                    key_values[raw_key] = "[SET]"
+                elif canonical_key in {"urls", "data_urls", "agent_door_urls"}:
+                    scrubbed_parts = [
+                        _safe_display_url(part) if _SCHEME_PREFIX_RE.match(part) else redact_text(part)
+                        for part in _split_multi_value(clean_val, is_url_field=True)
+                    ]
+                    key_values[raw_key] = ", ".join(scrubbed_parts)
+                else:
+                    key_values[raw_key] = redact_text(clean_val)
 
                 if canonical_key == "case_id":
                     case_id = _slugify_case_id(clean_val)
@@ -3147,7 +3606,7 @@ def load_join_txt_as_bundle(
     covered_triangle_slugs = {
         slug for u in parsed.triangle_urls if (slug := _extract_triangle_slug(u)) is not None
     }
-    effective_slug_for_base = case_id or parsed.case_id
+    effective_slug_for_base = _slugify_case_id(case_id) if case_id else parsed.case_id
     urls_to_fetch: list[str] = []
     for u in parsed.urls:
         if u in parsed.agent_door_urls:
@@ -3180,6 +3639,10 @@ def load_join_txt_as_bundle(
                 f"Skipped {len(urls_to_fetch)} prose URL(s) in join.txt due to NO_NETWORK=1 (local records loaded)."
             )
         else:
+            if len(urls_to_fetch) > MAX_WEB_DATA_LINKS_DEFAULT:
+                warnings.append(
+                    f"Capped join.txt URL fetches at {MAX_WEB_DATA_LINKS_DEFAULT} of {len(urls_to_fetch)} URLs."
+                )
             for u_idx, target_url in enumerate(urls_to_fetch[:MAX_WEB_DATA_LINKS_DEFAULT], start=1):
                 try:
                     auth_kwargs: dict[str, Any] = {}
@@ -3400,6 +3863,23 @@ def load_patient_input(
         raise ValueError(
             "No patient input provided; supply at least one of source, folder_path, source_url, or join_txt."
         )
+
+    if len(results) > 1:
+        deduped_results: list[UniversalIngestResult] = []
+        seen_local_sources: set[str] = set()
+        for res in results:
+            if res.source_kind in {"folder", "single_file"}:
+                raw_cf = res.bundle.get("clinical_folder")
+                dedupe_key = (
+                    f"{res.source_kind}:{Path(str(raw_cf)).resolve()}"
+                    if raw_cf
+                    else f"{res.source_kind}:{res.source_display}"
+                )
+                if dedupe_key in seen_local_sources:
+                    continue
+                seen_local_sources.add(dedupe_key)
+            deduped_results.append(res)
+        results = deduped_results
 
     if len(results) == 1:
         return results[0]

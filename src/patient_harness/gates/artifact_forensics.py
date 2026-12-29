@@ -373,20 +373,30 @@ def detect_chembl_unit_mismap_pains(
         chembl_standard_value_nm is not None
         and published_value is not None
         and published_unit is not None
+        and not isinstance(chembl_standard_value_nm, bool)
+        and not isinstance(published_value, bool)
+        and math.isfinite(float(chembl_standard_value_nm))
+        and math.isfinite(float(published_value))
         and chembl_standard_value_nm > 0
         and published_value > 0
     ):
         u_key = published_unit.strip().lower()
         factor = _UNIT_TO_NM_FACTOR.get(u_key)
         if factor is not None:
-            expected_nm = published_value * factor
-            unit_ratio = max(expected_nm / chembl_standard_value_nm, chembl_standard_value_nm / expected_nm)
-            if unit_ratio >= 1000.0:
-                unit_triggered = True
-                unit_details = (
-                    f"ChEMBL unit transcription trap for '{compound_name}': logged {chembl_standard_value_nm:g} nM "
-                    f"vs published {published_value:g} {published_unit} ({expected_nm:g} nM; {unit_ratio:.0e}x mismatch)."
+            expected_nm = float(published_value) * factor
+            if math.isfinite(expected_nm) and expected_nm > 0:
+                cand_ratio = max(
+                    expected_nm / float(chembl_standard_value_nm),
+                    float(chembl_standard_value_nm) / expected_nm,
                 )
+                if math.isfinite(cand_ratio):
+                    unit_ratio = cand_ratio
+                    if unit_ratio >= 1000.0:
+                        unit_triggered = True
+                        unit_details = (
+                            f"ChEMBL unit transcription trap for '{compound_name}': logged {chembl_standard_value_nm:g} nM "
+                            f"vs published {published_value:g} {published_unit} ({expected_nm:g} nM; {unit_ratio:.0e}x mismatch)."
+                        )
     findings.append(
         ArtifactFinding(
             detector_name="chembl_unit_trap",
@@ -501,6 +511,8 @@ def clopper_pearson_upper_bound(
         raise ValueError(f"Denominator n must be > 0, got {n}")
     if k < 0 or k > n:
         raise ValueError(f"Event count k={k} must satisfy 0 <= k <= n={n}")
+    if not (0.0 < alpha < 1.0) or not math.isfinite(alpha):
+        raise ValueError(f"alpha must be finite and in (0, 1), got {alpha!r}")
     if k == n:
         return 1.0
     q = (1.0 - alpha) if one_sided else (1.0 - alpha / 2.0)
@@ -595,12 +607,15 @@ def audit_zero_ae_claim(
         r"(?:\b[1-9]\d*\s*/\s*\d+\b|\b[1-9]\d*\s+of\s+\d+\b|\b[1-9]\d*(?:\.\d+)?\s*%|\b0\.[1-9]\d*\s*%)",
         re.IGNORECASE,
     )
+    grade_range_re = re.compile(r"\bgrade\s*[1-5]\s*/\s*[1-5]\b", re.IGNORECASE)
     forward_contrast_re = re.compile(
         r"\b(?:while|whereas|but|however|although|except)\b",
         re.IGNORECASE,
     )
-    forward_clause_and_re = re.compile(
-        r"\b(?:was|were|is|are|occurred|observed|seen|reported|noted|led|caused|frequent|common)\b.*\band\b",
+    clause_and_re = re.compile(r"\band\b", re.IGNORECASE)
+    same_event_grade_and_re = re.compile(r"\bgrade\s*\d+\s+and\s+\d+\b", re.IGNORECASE)
+    event_modifier_prefix_re = re.compile(
+        r"\b(peripheral|cerebral|pulmonary|macular|vasogenic|pedal|periorbital|localized|facial)\s+$",
         re.IGNORECASE,
     )
     same_event_comma_modifier_re = re.compile(
@@ -612,7 +627,7 @@ def audit_zero_ae_claim(
     )
     other_denom_re = re.compile(r"(?<![\d.])0\s*/\s*(\d+)\b")
     cohort_n_re = re.compile(r"\b[Nn]\s*=\s*(\d+)\b")
-    event_re = re.compile(re.escape(event_name), re.IGNORECASE)
+    event_re = re.compile(rf"(?<![A-Za-z0-9]){re.escape(event_name)}(?![A-Za-z0-9])", re.IGNORECASE)
 
     # Split source into sentences/lines/semicolon clauses so another AE row's 0/N cannot validate event_name
     segments = [
@@ -645,17 +660,23 @@ def audit_zero_ae_claim(
             zero_matches.append(pm)
 
         for ev_m in ev_matches:
+            # Do not let a qualified subtype (e.g. "Peripheral edema 0/30") verify unqualified "edema"
+            if " " not in event_name.strip():
+                mod_m = event_modifier_prefix_re.search(seg[: ev_m.start()])
+                if mod_m and mod_m.group(1).lower() not in event_name.lower():
+                    continue
             # If this event mention is immediately followed in its own clause by a non-zero count
             # (e.g., "Seizure 0/30, Hepatotoxicity 8/30"), it cannot pair with an earlier 0/N.
             tail_clause = re.split(r"[,;.]", seg[ev_m.end() :])[0]
-            if nonzero_incidence_re.search(tail_clause):
+            if nonzero_incidence_re.search(grade_range_re.sub(" ", tail_clause)):
                 continue
             for zm in zero_matches:
                 if ev_m.end() <= zm.start():
                     between = seg[ev_m.end() : zm.start()]
                     if forward_contrast_re.search(between):
                         continue
-                    if forward_clause_and_re.search(between):
+                    between_no_grade_and = same_event_grade_and_re.sub(" ", between)
+                    if clause_and_re.search(between_no_grade_and):
                         continue
                     if "," in between:
                         # Allow compact same-event comma modifiers (e.g. "Hepatotoxicity, 0/30" or
@@ -668,12 +689,17 @@ def audit_zero_ae_claim(
                             continue
                 elif zm.end() <= ev_m.start():
                     between = seg[zm.end() : ev_m.start()]
-                    # Preceding 0/N cannot cross a comma/colon boundary belonging to a different AE
+                    # Preceding 0/N cannot cross a comma/colon, contrast, or clause "and" boundary
                     if "," in between or ":" in between:
+                        continue
+                    if forward_contrast_re.search(between):
+                        continue
+                    between_no_grade_and = same_event_grade_and_re.sub(" ", between)
+                    if clause_and_re.search(between_no_grade_and):
                         continue
                 else:
                     continue
-                if nonzero_incidence_re.search(between):
+                if nonzero_incidence_re.search(grade_range_re.sub(" ", between)):
                     continue
                 paired_literal_zero = True
                 break

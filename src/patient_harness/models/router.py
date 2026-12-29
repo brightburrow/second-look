@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import re
 import shutil
@@ -42,9 +43,9 @@ AdapterKey = Literal[
 DEFAULT_MAX_PACKET_BYTES: int = 20_480  # 20 KB hard ceiling for bounded reasoning micro-tasks
 _OPENAI_SLUG_RE = re.compile(r"^(?:gpt-|chatgpt-|o[134](?:$|[-._]))")
 _DEFAULT_DIRECT_MODELS: dict[AdapterKey, str] = {
-    "gemini_direct": "gemini-2.5-pro",
-    "anthropic_direct": "claude-sonnet-4-20250514",
-    "openai_direct": "gpt-4o",
+    "gemini_direct": "gemini-4-neon",
+    "anthropic_direct": "claude-opus-5-6",
+    "openai_direct": "gpt-6.3-astra",
     "kimi_platform_api": "kimi-k3.1-pro",
 }
 _DIRECT_ADAPTER_FAMILY: dict[AdapterKey, ModelFamily] = {
@@ -217,8 +218,14 @@ def _is_cli_binary_installed(binary: str, *, adapter_key: str) -> bool:
     if shutil.which(binary):
         return True
     if adapter_key == "kimi_code_cli" and binary == "kimi":
-        if (Path.home() / ".kimi-code" / "bin" / "kimi").is_file():
-            return True
+        candidates: list[Path] = []
+        env_kimi_home = os.environ.get("KIMI_CODE_HOME")
+        if env_kimi_home:
+            candidates.append(Path(env_kimi_home) / "bin" / "kimi")
+        candidates.append(Path.home() / ".kimi-code" / "bin" / "kimi")
+        for cand in candidates:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return True
     return False
 
 
@@ -557,7 +564,7 @@ class ModelRouter:
                     kimi_kwargs["max_concurrency"] = max_conc
                 adapter = KimiCodeCliAdapter(**kimi_kwargs)
             elif norm == "kimi_platform_api":
-                plat_kwargs: dict[str, Any] = {}
+                plat_kwargs: dict[str, Any] = {"credential_store": self._credential_store}
                 base_url = adapter_spec.get("base_url")
                 if isinstance(base_url, str) and base_url.strip():
                     plat_kwargs["base_url"] = base_url.strip()
@@ -621,7 +628,7 @@ class ModelRouter:
         configured = spec.get("default_model")
         if isinstance(configured, str) and configured.strip():
             return configured.strip()
-        return _DEFAULT_DIRECT_MODELS.get(adapter_key, "gemini-2.5-pro")
+        return _DEFAULT_DIRECT_MODELS.get(adapter_key, "gemini-4-neon")
 
     def resolve_single_model_binding(
         self,

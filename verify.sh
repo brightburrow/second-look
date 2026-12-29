@@ -20,7 +20,11 @@ if [[ ! -x "${PYTHON_BIN}" ]]; then
 fi
 
 echo "[1/5] Running offline pytest suite..."
-"${PYTEST_BIN}" -v "$@"
+if [[ -x "${PYTEST_BIN}" ]]; then
+  "${PYTEST_BIN}" -v "$@"
+else
+  "${PYTHON_BIN}" -m pytest -v "$@"
+fi
 
 echo "[2/5] Running zero-leak workspace & git history check..."
 if [[ -x "${SCRIPT_DIR}/.venv/bin/second-look" ]]; then
@@ -28,19 +32,27 @@ if [[ -x "${SCRIPT_DIR}/.venv/bin/second-look" ]]; then
 else
   "${PYTHON_BIN}" -m patient_harness.cli verify --root "${SCRIPT_DIR}" --skip-pytest
 fi
-if [[ -x "${SCRIPT_DIR}/.venv/bin/harness" ]]; then
-  "${SCRIPT_DIR}/.venv/bin/harness" verify --root "${SCRIPT_DIR}" --skip-pytest
-fi
 
-echo "[3/5] Checking YAML config parseability..."
+echo "[3/5] Checking YAML, JSON, and TOML config parseability..."
 "${PYTHON_BIN}" - <<'PY'
+import json
 from pathlib import Path
+import tomllib
 import yaml
 
 for cfg in sorted(Path("config").glob("*.yaml")):
     data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
     assert isinstance(data, dict) and data, f"Empty or invalid YAML config: {cfg}"
-print("All YAML configs parsed cleanly.")
+
+cal_path = Path("config/calibration_thresholds.json")
+if cal_path.is_file():
+    cal = json.loads(cal_path.read_text(encoding="utf-8"))
+    assert isinstance(cal, dict) and cal, f"Empty or invalid JSON config: {cal_path}"
+
+for cfg in sorted(Path("benchmarks/oncology_verifiers/configs").glob("*.toml")):
+    data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+    assert isinstance(data, dict) and data, f"Empty or invalid TOML config: {cfg}"
+print("All YAML, JSON, and TOML configs parsed cleanly.")
 PY
 
 echo "[4/5] Running negative-control mutation suite (M01-M12)..."
@@ -55,7 +67,7 @@ if [[ -x "${OV_DIR}/.venv/bin/python" && -x "${OV_DIR}/.venv/bin/pytest" ]]; the
     .venv/bin/pytest -q
   )
 else
-  echo "[5/5] Skipping oncology_verifiers suite (benchmarks/oncology_verifiers/.venv not present)."
+  echo "WARNING: [5/5] Skipping oncology_verifiers suite (benchmarks/oncology_verifiers/.venv not present)." >&2
 fi
 
 echo "verify.sh PASS: offline tests, zero-leak scan, configs, and mutations verified."

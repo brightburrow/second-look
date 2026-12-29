@@ -40,6 +40,18 @@ Please contact your care team promptly to review these items.
 {% for question in care_team_questions %}
 {{ loop.index }}. {{ question }}
 {% endfor %}
+{% if patient_records_checklist %}
+
+---
+
+## Records & Tests to Request Before Your Second Opinion
+
+These items are optional questions and record requests you can ask your care team or hospital medical-records office for ahead of your visit:
+
+{% for item in patient_records_checklist %}
+- [ ] **{{ item.category }}:** {{ item.request }} Why it helps: {{ item.why }}
+{% endfor %}
+{% endif %}
 
 ---
 

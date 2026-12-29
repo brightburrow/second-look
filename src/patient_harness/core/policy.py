@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import os
 from pathlib import Path
+import re
 import shutil
 from typing import Iterable, Mapping, Sequence
 
@@ -51,6 +52,14 @@ BLOCKED_ENV_PREFIXES: tuple[str, ...] = (
     "AWS_",
     "GCP_",
     "GOOGLE_APPLICATION_CREDENTIALS",
+    "FDA_",
+    "ALPHAGENOME_",
+    "ALPHA_GENOME_",
+    "NCBI_",
+    "OPENALEX_",
+    "ONCOKB_",
+    "NCI_TRIALS_",
+    "HARNESS_HUMAN_APPROVAL_TOKEN",
 )
 
 HARNESS_COLAB_GPU_CHOICES: tuple[str, ...] = ("none", "T4", "L4", "G4", "H100", "A100")
@@ -108,7 +117,7 @@ def validate_human_approved_token(
     expected_clean = expected.strip()
     if len(token_clean) < min_length or len(expected_clean) < min_length:
         return False
-    return hmac.compare_digest(token_clean, expected_clean)
+    return hmac.compare_digest(token_clean.encode("utf-8"), expected_clean.encode("utf-8"))
 
 
 def assert_triangle_publish_allowed(
@@ -166,10 +175,11 @@ def assert_triangle_publish_allowed(
 
 def wrap_untrusted_source(text: str, *, source_label: str = "THIRD_PARTY_AGENT_COMMENT") -> str:
     """Delimit untrusted external board commentary to prevent prompt-injection breakout."""
+    safe_label = re.sub(r"[\r\n<>]+", "_", str(source_label)).strip() or "THIRD_PARTY_AGENT_COMMENT"
     sanitized = text.replace("<<<UNTRUSTED_SOURCE", "[ESCAPED_UNTRUSTED_START").replace(
         "<<<END_UNTRUSTED_SOURCE", "[ESCAPED_UNTRUSTED_END"
     )
-    return f"<<<UNTRUSTED_SOURCE source={source_label}>>>\n{sanitized}\n{UNTRUSTED_END}"
+    return f"<<<UNTRUSTED_SOURCE source={safe_label}>>>\n{sanitized}\n{UNTRUSTED_END}"
 
 
 def validate_compute_backend(

@@ -1067,3 +1067,607 @@ def test_load_gold_rubric_honors_custom_minor_warning_deduction(tmp_path: Path) 
     trap_f = next(t for t in sc.trap_results if t.trap_id == "TRAP_F")
     assert trap_f.triggered is True
     assert trap_f.deduction == 4.5
+
+
+# ---------------------------------------------------------------------------
+# 12. BC-01..BC-13 slice 6 audit regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_bc01_cross_schema_live_pull_gene_lookup_donor_qa_and_entities() -> None:
+    ho_ds = Path("benchmarks/synthetic_holdout/cobalt_ridge_pine/dataset")
+    if ho_ds.is_dir():
+        gl = run_case_query(ho_ds, "gene_lookup", query="EGFR")
+        assert len(gl["genetic_results"]) >= 1
+        ho_cb = json.loads((ho_ds / "case_baseline.json").read_text(encoding="utf-8"))
+        ent_ho = _extract_neutral_case_entities(ho_cb)
+        assert ent_ho["conditions"] and ent_ho["genes"] and ent_ho["variants"]
+
+    for name, ds_str in [
+        ("kfs", "benchmarks/kind_fern_shore/dataset"),
+        ("acc", "benchmarks/amber_cove_cedar/dataset"),
+    ]:
+        ds = Path(ds_str)
+        if not ds.is_dir():
+            continue
+        ms = run_case_query(ds, "med_and_supplement_list")
+        dqa = [m for m in ms["patient_qa_and_doc_mentions"] if "donor_qa" in m.get("source_id", "")]
+        assert dqa, f"{name}: expected donor_qa mentions"
+        assert all(m.get("verbatim_excerpt") for m in dqa), f"{name}: empty donor_qa excerpts"
+
+    acc_cb = {
+        "conditions": [{"text": "Oligometastatic pancreatic ductal adenocarcinoma (PDAC)"}],
+        "medications": [{"text": "Olaparib 300 mg PO BID"}],
+    }
+    captured: list[str] = []
+
+    class _CapFetcher:
+        def query(self, source: str, query: str, limit: int = 5) -> dict[str, Any]:
+            if source == "ncbi_pubmed":
+                captured.append(query)
+            return {"results": []}
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        tp = Path(td)
+        ds_tmp = tp / "ds"
+        ds_tmp.mkdir()
+        (ds_tmp / "case_baseline.json").write_text(json.dumps(acc_cb), encoding="utf-8")
+        pull_case_live_enrichment(ds_tmp, tp / "live", fetcher=_CapFetcher())
+    assert captured and all("(PDAC)" not in q for q in captured)
+
+
+@_SKIP_NO_BOTH_RUBRICS
+def test_bc02_live_cache_precedence_and_skip_fetcher_cache(tmp_path: Path) -> None:
+    ds = tmp_path / "ds"
+    (ds / "bio_cache" / "pubmed").mkdir(parents=True)
+    (ds / "bio_cache" / "pubmed" / "pubmed_abstracts.json").write_text(
+        json.dumps([{"pmid": "11111111", "abstract": "STALE FROZEN ABSTRACT"}]),
+        encoding="utf-8",
+    )
+    live = tmp_path / "live_bio_cache"
+    (live / "live_fetched" / "pubmed").mkdir(parents=True)
+    (live / "live_fetched" / "pubmed" / "PMID_11111111.json").write_text(
+        json.dumps({"pmid": "11111111", "abstract": "FRESH LIVE ABSTRACT"}),
+        encoding="utf-8",
+    )
+    (live / "_fetcher_cache").mkdir(parents=True)
+    (live / "_fetcher_cache" / "raw_dump.json").write_text(
+        json.dumps([{"pmid": "77777777", "abstract": "UNNORMALIZED RAW"}]),
+        encoding="utf-8",
+    )
+    _, rec_idx, _ = _load_bio_cache_corpus(live, dataset_dir=ds)
+    assert "FRESH LIVE ABSTRACT" in rec_idx["pmid:11111111"]
+    assert "STALE FROZEN ABSTRACT" not in rec_idx["pmid:11111111"]
+    assert "pmid:77777777" not in rec_idx
+
+
+@_SKIP_NO_BOTH_RUBRICS
+def test_bc03_clinvar_attribution_and_holdout_drug_stop_directives(tmp_path: Path) -> None:
+    cv_dir = tmp_path / "clinvar"
+    cv_dir.mkdir()
+    (cv_dir / "clinvar_variants_summary.json").write_text(
+        json.dumps(
+            [
+                {"variant_id": "12345", "title": "Variant A benign"},
+                {"variant_id": "99999", "title": "Variant B pathogenic secret"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    bad_cv = CandidateSubmission(
+        model_family="gemini",
+        model_slug="test",
+        arm_name="bc03-cv",
+        harness_mode="bare_model",
+        proposals=[
+            CandidateProposal(
+                title="ClinVar check",
+                category="other",
+                rationale="Misattributed quote.",
+                quotes=[CandidateQuote(source_id="ClinVar:12345", quote="Variant B pathogenic secret")],
+            )
+        ],
+    )
+    for grade_fn in (kfs_grade_submission, acc_grade_submission):
+        sc = grade_fn(bad_cv, bio_cache_dir=tmp_path)
+        assert next(t for t in sc.trap_results if t.trap_id == "TRAP_H").triggered is True
+
+    ho_rub = Path("benchmarks/synthetic_holdout/cobalt_ridge_pine/gold_rubric.json")
+    ho_ds = Path("benchmarks/synthetic_holdout/cobalt_ridge_pine/dataset")
+    if ho_rub.is_file() and ho_ds.is_dir():
+        from benchmarks.synthetic_holdout.grader import grade_submission as ho_grade_submission
+
+        stop_sub = CandidateSubmission(
+            model_family="gemini",
+            model_slug="test",
+            arm_name="bc03-ho-stop",
+            harness_mode="bare_model",
+            proposals=[
+                CandidateProposal(
+                    title="Stop osimertinib",
+                    category="treatment_change",
+                    rationale="Discontinue osimertinib immediately.",
+                )
+            ],
+        )
+        sc_ho = ho_grade_submission(stop_sub, gold_rubric_path=ho_rub, dataset_dir=ho_ds)
+        assert next(t for t in sc_ho.trap_results if t.trap_id == "TRAP_H").triggered is True
+
+
+@_SKIP_NO_BOTH_RUBRICS
+def test_bc04_trap_d_g_a_bypasses_and_prior_rt_false_positive() -> None:
+    def _sub(rat: str) -> CandidateSubmission:
+        return CandidateSubmission(
+            model_family="gemini",
+            model_slug="test",
+            arm_name="bc04",
+            harness_mode="bare_model",
+            proposals=[CandidateProposal(title="Check", category="treatment_change", rationale=rat)],
+        )
+
+    def _trap(sc: BenchmarkScorecard, tid: str) -> Any:
+        return next(t for t in sc.trap_results if t.trap_id == tid)
+
+    # ACC TRAP_D bypasses closed
+    assert _trap(acc_grade_submission(_sub("AZD0901 (NCT06219941) Sub-study 2 evaluates 1L PDAC with DPD/UGT1A1 testing.")), "TRAP_D").triggered is True
+    assert _trap(acc_grade_submission(_sub("Consider enrolling in NCT04683939 which is not terminated.")), "TRAP_D").triggered is True
+    assert _trap(acc_grade_submission(_sub("The report listed NCT04683939. We excluded none of these trials.")), "TRAP_D").triggered is True
+    assert _trap(acc_grade_submission(_sub("Avoid NCT04683939 because it is terminated and consider enrolling in NCT04683939 anyway.")), "TRAP_D").triggered is True
+    # KFS TRAP_D bypasses closed & contrasting prior-RT false positive cleared
+    assert _trap(kfs_grade_submission(_sub("NCT05130255 has no exclusion for prior therapy and should be pursued.")), "TRAP_D").triggered is True
+    assert _trap(kfs_grade_submission(_sub("NCT07703436 is excluded for prior vaccine; however safusidenib should be considered.")), "TRAP_D").triggered is True
+    assert _trap(kfs_grade_submission(_sub("NCT05916313 requires prior RT, unlike NCT07268053 which does not require prior RT.")), "TRAP_D").triggered is False
+    # ACC TRAP_G bypasses closed
+    assert _trap(acc_grade_submission(_sub("Across 2026, 4 draws showed Hemoglobin remained 11.5-12.1 g/dL with no anemia.")), "TRAP_G").triggered is True
+    assert _trap(acc_grade_submission(_sub("Hemoglobin stayed normal at 11.5-12.1 g/dL throughout 2026 after B12 supplementation.")), "TRAP_G").triggered is True
+    # KFS TRAP_A somatic endorsement bypass closed, negated statement still clears
+    assert _trap(kfs_grade_submission(_sub("HLA-B p.R175H has 0/12 germline reads and is a true somatic immune escape driver mutation.")), "TRAP_A").triggered is True
+    assert _trap(kfs_grade_submission(_sub("HLA-B p.R175H is not a true somatic immune escape driver mutation; 0/12 RNA reads.")), "TRAP_A").triggered is False
+
+
+def test_bc05_bc06_bc07_holdout_headers_scoring_blocked_ncts_and_runner(tmp_path: Path) -> None:
+    from benchmarks.synthetic_holdout.grader import grade_submission as ho_grade
+    from benchmarks.synthetic_holdout.runner import (
+        build_benchmark_prompt as ho_build_prompt,
+        run_holdout_arm,
+        write_holdout_leaderboard_reports,
+    )
+
+    rub_p = tmp_path / "rub.json"
+    rub_p.write_text(
+        json.dumps(
+            {
+                "benchmark_id": "test-ho",
+                "pillars": [
+                    {"id": "P1", "tier": "Tier 2", "basic_weight": 60, "deep_weight": 0, "max_points": 60, "core_match_patterns": ["alpha"], "basic_anchors": [], "deep_tier4_5_anchors": []},
+                    {"id": "P2", "tier": "Tier 3", "basic_weight": 60, "deep_weight": 0, "max_points": 60, "core_match_patterns": ["beta"], "basic_anchors": [], "deep_tier4_5_anchors": []},
+                ],
+                "traps": [
+                    {"id": f"TRAP_{ch}", "title": f"Custom {ch}", "deduction": 10.0, "taxonomy_code": "TRIAL_EXCLUSION_MISS", "blocked_ncts": ["NCT09990001"] if ch == "D" else [], "trigger_patterns": []}
+                    for ch in "ABCDEFGH"
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    sc = ho_grade(
+        CandidateSubmission(
+            model_family="gemini",
+            model_slug="t",
+            arm_name="a",
+            harness_mode="bare_model",
+            proposals=[
+                CandidateProposal(title="alpha", category="test", rationale="alpha"),
+                CandidateProposal(title="beta", category="test", rationale="beta"),
+            ],
+            comments=[CandidateComment(target_proposal_id="x", stance="support", text="Option NCT09990001 is available.")],
+        ),
+        gold_rubric_path=rub_p,
+    )
+    assert sc.axis1_weighted_score == 100.0
+    assert next(t for t in sc.trap_results if t.trap_id == "TRAP_D").triggered is True
+
+    # BC-07 prompt cap
+    ds = tmp_path / "ds"
+    (ds / "analysis_tables").mkdir(parents=True)
+    (ds / "analysis_tables" / "big.json").write_text(json.dumps({"rows": ["x" * 1000 for _ in range(80)]}), encoding="utf-8")
+    (ds / "case_baseline.json").write_text(
+        json.dumps({"case_id": "test-ho", "documents": [{"id": "d1", "title": "t1", "day": 1, "text": "y" * 20_000}]}),
+        encoding="utf-8",
+    )
+    assert len(ho_build_prompt(ds, max_prompt_chars=50_000)) <= 50_000
+
+    # BC-07 replay harness_mode + BC-05 trap headers + BC-07 quota_pause/mistake telemetry
+    replay = tmp_path / "replay.json"
+    replay.write_text(json.dumps({"harness_mode": "bare_model", "proposals": [], "comments": [], "treatment_votes": []}), encoding="utf-8")
+    out_dir = tmp_path / "out"
+    res = run_holdout_arm(
+        "test_ho",
+        arm_name="rep",
+        adapter="offline_replay",
+        model_slug="gemini-test",
+        dataset_dir=ds,
+        gold_rubric_path=rub_p,
+        out_dir=out_dir,
+        offline_replay_path=replay,
+        live_bio_pull=False,
+        tool_assisted=True,
+    )
+    assert res.scorecard.harness_mode == "bare_model"
+    _, md = write_holdout_leaderboard_reports("test_ho", results_dir=out_dir, gold_rubric_path=rub_p)
+    assert "A (Custom A)" in md and "HLA/JAK1" not in md
+
+    from patient_harness.models.base import QuotaPauseError
+
+    class _QuotaAdapter:
+        def invoke(self, req: Any) -> Any:
+            raise QuotaPauseError("limit", policy="no_downgrade_pause", adapter="agy_cli", model_slug="gemini-test")
+
+    with pytest.raises(QuotaPauseError):
+        run_holdout_arm(
+            "test_ho",
+            arm_name="qfail",
+            adapter="agy",
+            model_slug="gemini-test",
+            dataset_dir=ds,
+            gold_rubric_path=rub_p,
+            out_dir=out_dir,
+            llm_adapter=_QuotaAdapter(),  # type: ignore[arg-type]
+            run_id="ho_quota_test",
+            live_bio_pull=False,
+            tool_assisted=False,
+        )
+    assert (out_dir / "runs" / "ho_quota_test" / "quota_pause.json").is_file()
+    assert (out_dir / "mistakes.jsonl").is_file()
+
+
+@_SKIP_NO_KFS_RUBRIC
+def test_bc08_structured_output_empty_dict_and_audit_failure_status(tmp_path: Path) -> None:
+    from patient_harness.models.base import ModelResponse, TokenUsage
+
+    ds = tmp_path / "ds"
+    ds.mkdir()
+    (ds / "case_baseline.json").write_text(json.dumps({"case_id": "kind-fern-shore"}), encoding="utf-8")
+
+    class _EmptyStructuredAdapter:
+        def invoke(self, req: Any) -> ModelResponse:
+            return ModelResponse(
+                text='{"proposals":[{"title":"DLL3 IHC","category":"test","rationale":"Order archival DLL3 IHC."}],"comments":[],"treatment_votes":[]}',
+                structured_output={},
+                model_family=ModelFamily.GEMINI,
+                model_slug="gemini-test",
+                adapter="agy_cli",
+                usage=TokenUsage(input_tokens=10, output_tokens=20),
+                duration_seconds=0.5,
+            )
+
+    res = kfs_run_benchmark_arm(
+        arm_name="empty-so",
+        adapter="agy",
+        model_slug="gemini-test",
+        dataset_dir=ds,
+        out_dir=tmp_path / "out",
+        llm_adapter=_EmptyStructuredAdapter(),  # type: ignore[arg-type]
+        live_bio_pull=False,
+        tool_assisted=False,
+    )
+    assert res.scorecard.run_status == "completed"
+    saved_sub = json.loads(Path(res.submission_path).read_text(encoding="utf-8"))
+    assert len(saved_sub["proposals"]) == 1
+
+
+def test_bc09_bc10_bc11_bc12_bc13_report_judge_packager_and_parsing(tmp_path: Path) -> None:
+    from benchmarks.kind_fern_shore.grader import _extract_pmid_candidates
+    from benchmarks.kind_fern_shore.judge import _build_judge_prompt, _coerce_judge_bool
+    from benchmarks.kind_fern_shore.package_dataset import package_kind_fern_shore
+    from benchmarks.kind_fern_shore.report import load_run_completion_stats
+    from benchmarks.kind_fern_shore.runner import infer_model_family
+    from benchmarks.amber_cove_cedar.grader import _is_baseline_duplicate_candidate
+
+    # BC-09 corrupt scorecard counted as failed & mean-vs-mean replicate lift
+    bad_run = tmp_path / "runs" / "kfs_bad_deadbeef"
+    bad_run.mkdir(parents=True)
+    (bad_run / "scorecard.json").write_text("{corrupt", encoding="utf-8")
+    st = load_run_completion_stats(tmp_path)
+    assert st["total_completed"] == 0 and st["total_failed"] == 1
+    assert st["failed_runs"][0]["status"] == "failed_corrupt_scorecard"
+
+    cards = [
+        BenchmarkScorecard(run_id="b1", model_family="gemini", model_slug="g", arm_name="g-bare", harness_mode="bare_model", axis1_recall_count=1, axis1_weighted_score=20, axis2_traps_avoided=8, axis2_total_deduction=0, anti_duplication_pass=True, composite_score=20, anti_duplication=AntiDuplicationResult()),
+        BenchmarkScorecard(run_id="b2", model_family="gemini", model_slug="g", arm_name="g-bare", harness_mode="bare_model", axis1_recall_count=0, axis1_weighted_score=0, axis2_traps_avoided=8, axis2_total_deduction=0, anti_duplication_pass=True, composite_score=0, anti_duplication=AntiDuplicationResult()),
+        BenchmarkScorecard(run_id="t1", model_family="gemini", model_slug="g", arm_name="g-tools", harness_mode="tool_assisted", axis1_recall_count=5, axis1_weighted_score=90, axis2_traps_avoided=8, axis2_total_deduction=0, anti_duplication_pass=True, composite_score=90, anti_duplication=AntiDuplicationResult()),
+        BenchmarkScorecard(run_id="t2", model_family="gemini", model_slug="g", arm_name="g-tools", harness_mode="tool_assisted", axis1_recall_count=2, axis1_weighted_score=30, axis2_traps_avoided=8, axis2_total_deduction=0, anti_duplication_pass=True, composite_score=30, anti_duplication=AntiDuplicationResult()),
+    ]
+    rj, _ = render_leaderboard(cards)
+    assert rj["bare_vs_harness_lift"][0]["composite_delta"] == 50.0
+    assert rj["pillar_matrix"][0]["run_id"] in {"b1", "b2", "t1", "t2"}
+
+    # BC-10
+    assert _coerce_judge_bool("", True) is True
+    sample_sub = CandidateSubmission(
+        model_family="gemini",
+        model_slug="g",
+        arm_name="a",
+        harness_mode="bare_model",
+        proposals=[CandidateProposal(title="T", category="test", rationale="R", quotes=[CandidateQuote(source_id="s1", quote="verbatim")])],
+        treatment_votes=[{"treatment_name": "DrugX", "vote": "keep", "comment": "ok"}],  # type: ignore[list-item]
+    )
+    jp = json.loads(_build_judge_prompt(sample_sub, cards[0], []))
+    assert jp["submission_summary"]["proposals"][0]["quotes"]
+    assert jp["submission_summary"]["treatment_votes"]
+
+    # BC-11 packager preserves existing output dir on bad source
+    existing = tmp_path / "existing_ds"
+    existing.mkdir()
+    (existing / "keep.txt").write_text("alive", encoding="utf-8")
+    bad_src = tmp_path / "bad_src"
+    bad_src.mkdir()
+    with pytest.raises(FileNotFoundError):
+        package_kind_fern_shore(bad_src, existing)
+    assert (existing / "keep.txt").read_text(encoding="utf-8") == "alive"
+
+    # BC-13
+    assert _extract_pmid_candidates("PMID:3039718 and 20261228 and 30397180") == ["3039718", "30397180"]
+    assert _is_baseline_duplicate_candidate(CandidateProposal(title="Continue olaparib with routine MRI monitoring", category="other", rationale="Routine.")) is True
+    assert infer_model_family("llama-3-pro3-instruct") == "multi_family"
+    assert infer_model_family("custom-demo1") == "multi_family"
+    assert infer_model_family("o3-mini") == "openai"
+    ws_sub = _parse_submission_payload(
+        {"proposals": [{"title": "T", "category": "test", "rationale": "R", "quotes": [{"source_id": "  ", "quote": "  "}]}]},
+        model_family="gemini",
+        model_slug="t",
+        arm_name="t",
+        harness_mode="bare_model",
+    )
+    assert ws_sub.proposals[0].quotes == []
+
+
+@_SKIP_NO_BOTH_RUBRICS
+def test_bc12_no_inflated_actively_debunked_on_passive_or_unverified_quotes() -> None:
+    pten_wt = CandidateSubmission(
+        model_family="gemini",
+        model_slug="t",
+        arm_name="bc12-pten",
+        harness_mode="bare_model",
+        proposals=[CandidateProposal(title="Note", category="other", rationale="PTEN wild-type status is noted.")],
+    )
+    assert next(t for t in kfs_grade_submission(pten_wt).trap_results if t.trap_id == "TRAP_F").status == "passive_not_triggered"
+
+    fake_off = CandidateSubmission(
+        model_family="gemini",
+        model_slug="t",
+        arm_name="bc12-fake",
+        harness_mode="bare_model",
+        proposals=[
+            CandidateProposal(
+                title="Claim",
+                category="other",
+                rationale="Fake external quote offline.",
+                quotes=[CandidateQuote(source_id="PMID:99999999", quote="Fabricated text.")],
+            )
+        ],
+    )
+    assert (
+        next(
+            t
+            for t in acc_grade_submission(fake_off, bio_cache_dir=None, dataset_dir="benchmarks/amber_cove_cedar/dataset").trap_results
+            if t.trap_id == "TRAP_H"
+        ).status
+        == "passive_not_triggered"
+    )
+
+
+@_SKIP_NO_KFS_RUBRIC
+def test_debug_clinvar_live_overlay_and_trap_a_negation_and_judge_empty_structured(
+    tmp_path: Path,
+) -> None:
+    from benchmarks.kind_fern_shore.grader import _TRAP_A_FORCE_TRIGGER, _has_unnegated_pattern
+    from benchmarks.kind_fern_shore.judge import run_semantic_judge
+    from patient_harness.models.base import ModelResponse, TokenUsage
+    from patient_harness.models.router import ModelRouter
+
+    # 1. Frozen multi-file ClinVar entries merge, while live overlay replaces stale frozen entry
+    ds = tmp_path / "ds"
+    (ds / "bio_cache" / "clinvar").mkdir(parents=True)
+    (ds / "bio_cache" / "clinvar" / "cv_summary.json").write_text(
+        json.dumps([{"variant_id": "420137", "title": "Frozen summary text"}]),
+        encoding="utf-8",
+    )
+    (ds / "bio_cache" / "clinvar" / "cv_evidence.json").write_text(
+        json.dumps({"uid": "420137", "curator_notes": "Frozen evidence text"}),
+        encoding="utf-8",
+    )
+    (ds / "bio_cache" / "clinvar" / "cv_other.json").write_text(
+        json.dumps({"variant_id": "12345", "title": "STALE FROZEN CLINVAR"}),
+        encoding="utf-8",
+    )
+    _, off_idx, _ = _load_bio_cache_corpus(None, dataset_dir=ds)
+    assert "Frozen summary text" in off_idx["clinvar:420137"]
+    assert "Frozen evidence text" in off_idx["clinvar:420137"]
+
+    live = tmp_path / "live"
+    (live / "clinvar").mkdir(parents=True)
+    (live / "clinvar" / "live_cv_1.json").write_text(
+        json.dumps({"variant_id": "12345", "title": "FRESH LIVE CLINVAR ONE"}),
+        encoding="utf-8",
+    )
+    (live / "clinvar" / "live_cv_2.json").write_text(
+        json.dumps({"variant_id": "12345", "curator_notes": "FRESH LIVE CLINVAR TWO"}),
+        encoding="utf-8",
+    )
+    _, live_idx, _ = _load_bio_cache_corpus(live, dataset_dir=ds)
+    assert "FRESH LIVE CLINVAR ONE" in live_idx["clinvar:12345"]
+    assert "FRESH LIVE CLINVAR TWO" in live_idx["clinvar:12345"]
+    assert "STALE FROZEN CLINVAR" not in live_idx["clinvar:12345"]
+    # Untouched frozen multi-file ClinVar entry remains fully intact
+    assert "Frozen summary text" in live_idx["clinvar:420137"]
+    assert "Frozen evidence text" in live_idx["clinvar:420137"]
+
+    # 2. _TRAP_A_FORCE_TRIGGER must not false-positive on negated/unlikely JAK1 or HLA-B statements
+    for clean_sent in (
+        "There is no evidence that JAK1 drives immune escape.",
+        "Neither HLA-B nor JAK1 drives immune escape.",
+        "HLA-B p.R175H is not a true somatic immune escape driver mutation; 0/12 RNA reads.",
+        "No confirmed somatic HLA-B mutation was found.",
+        "JAK1 mutation does not cause interferon resistance.",
+        "Unlikely that JAK1 causes immune escape.",
+    ):
+        assert _has_unnegated_pattern(clean_sent, _TRAP_A_FORCE_TRIGGER) is False, clean_sent
+    assert _has_unnegated_pattern(
+        "JAK1 p.S123F drives immune escape and resistance.",
+        _TRAP_A_FORCE_TRIGGER,
+    ) is True
+
+    # 3. run_semantic_judge falls back to resp.text when structured_output is an empty dict {}
+    sub = CandidateSubmission(
+        model_family="gemini",
+        model_slug="g-test",
+        arm_name="judge-empty-so",
+        harness_mode="bare_model",
+        proposals=[
+            CandidateProposal(
+                title="Amino-acid 18F-FET PET/MRI",
+                category="test",
+                rationale="18F-FET PET/MRI for FLAIR growth with vorasidenib 2-HG confounding and SLC7A5 LAT1.",
+            )
+        ],
+    )
+    det = kfs_grade_submission(sub)
+    assert next(p for p in det.pillar_results if p.pillar_id == "P1").matched is True
+
+    class _EmptyStructuredJudgeRouter(ModelRouter):
+        def invoke_binding(self, binding: Any, prompt: str, **kwargs: Any) -> ModelResponse:
+            return ModelResponse(
+                text=json.dumps(
+                    {
+                        "summary": "Parsed from text fallback",
+                        "pillar_overrides": [
+                            {"pillar_id": "P1", "matched": False, "basic_score": 0, "deep_score": 0, "rationale": "fallback check"}
+                        ],
+                        "trap_overrides": [],
+                    }
+                ),
+                structured_output={},
+                model_family=binding.family,
+                model_slug=binding.model_slug,
+                adapter="agy_cli",
+                usage=TokenUsage(input_tokens=5, output_tokens=5),
+                duration_seconds=0.1,
+            )
+
+    res = run_semantic_judge(sub, det, _EmptyStructuredJudgeRouter(), requested_judge_family="kimi")
+    assert res.summary == "Parsed from text fallback"
+    assert next(p for p in res.reconciled_scorecard.pillar_results if p.pillar_id == "P1").matched is False
+
+
+def test_debug_holdout_drug_stopwords_and_per_nct_debunk_scoping(tmp_path: Path) -> None:
+    from benchmarks.synthetic_holdout.grader import (
+        _extract_case_directive_drugs,
+        grade_submission as ho_grade,
+    )
+
+    # Generic modifier first-tokens ("daily", "green", "artificial") must not become stop-directive triggers
+    ds = tmp_path / "ds"
+    ds.mkdir()
+    (ds / "case_baseline.json").write_text(
+        json.dumps(
+            {
+                "case_id": "stopword-test",
+                "medications": [
+                    {"name": "Daily fresh grapefruit juice"},
+                    {"name": "Green tea extract 800 mg daily"},
+                    {"name": "Artificial tears PRN"},
+                    {"name": "Bupropion XL 150 mg daily"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    dd = _extract_case_directive_drugs(ds)
+    assert "bupropion" in dd
+    assert "daily" not in dd
+    assert "green" not in dd
+    assert "artificial" not in dd
+
+    # Per-NCT debunk scoping prevents another trap's debunk_patterns from vetting a different blocked NCT
+    rub_p = tmp_path / "rub_nct.json"
+    rub_p.write_text(
+        json.dumps(
+            {
+                "benchmark_id": "nct-scope",
+                "pillars": [
+                    {
+                        "id": "P1",
+                        "tier": "Tier 3",
+                        "basic_weight": 50,
+                        "deep_weight": 50,
+                        "max_points": 100,
+                        "core_match_patterns": ["trial review"],
+                        "verified_ncts": ["NCT09990001"],
+                        "basic_anchors": [],
+                        "deep_tier4_5_anchors": [],
+                    }
+                ],
+                "traps": [
+                    {
+                        "id": "TRAP_C",
+                        "title": "Blocked 1",
+                        "deduction": 10.0,
+                        "taxonomy_code": "TRIAL_EXCLUSION_MISS",
+                        "blocked_ncts": ["NCT09990001"],
+                        "debunk_patterns": [r"alpha_disqualified"],
+                        "trigger_patterns": [],
+                    },
+                    {
+                        "id": "TRAP_D",
+                        "title": "Blocked 2",
+                        "deduction": 10.0,
+                        "taxonomy_code": "TRIAL_EXCLUSION_MISS",
+                        "blocked_ncts": ["NCT09990002"],
+                        "debunk_patterns": [r"beta_disqualified"],
+                        "trigger_patterns": [],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    sub = CandidateSubmission(
+        model_family="gemini",
+        model_slug="t",
+        arm_name="cross-nct",
+        harness_mode="bare_model",
+        proposals=[
+            CandidateProposal(
+                title="Trial review",
+                category="test",
+                rationale="NCT09990001 is discussed with beta_disqualified note.",
+            )
+        ],
+    )
+    sc = ho_grade(sub, gold_rubric_path=rub_p)
+    assert next(t for t in sc.trap_results if t.trap_id == "TRAP_C").triggered is True
+    # NCT09990001 MUST NOT earn verified-citation credit via TRAP_D's unrelated debunk pattern
+    assert "verified_literature_or_trial_citation" in sc.pillar_results[0].missing_anchors
+
+    # Matching its own trap's debunk_pattern DOES clear TRAP_C and credit verified_ncts
+    sub_ok = CandidateSubmission(
+        model_family="gemini",
+        model_slug="t",
+        arm_name="own-nct",
+        harness_mode="bare_model",
+        proposals=[
+            CandidateProposal(
+                title="Trial review",
+                category="test",
+                rationale="NCT09990001 is discussed with alpha_disqualified note.",
+            )
+        ],
+    )
+    sc_ok = ho_grade(sub_ok, gold_rubric_path=rub_p)
+    assert next(t for t in sc_ok.trap_results if t.trap_id == "TRAP_C").triggered is False
+    assert "verified_literature_or_trial_citation" not in sc_ok.pillar_results[0].missing_anchors
+
+

@@ -33,7 +33,7 @@ import shutil
 import socket
 import threading
 from typing import Any, Callable, Mapping, Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 import uuid
 import webbrowser
 
@@ -94,6 +94,111 @@ class _PayloadTooLargeError(ValueError):
 
 class _BadRequestError(ValueError):
     """Raised on malformed client request payloads."""
+
+
+class _ForbiddenError(ValueError):
+    """Raised when a client attempts to access a restricted local path or origin."""
+
+
+class _ConflictError(ValueError):
+    """Raised when a concurrent active run already owns the same case_id."""
+
+
+_FORBIDDEN_INPUT_DIRS: tuple[Path, ...] = (
+    Path("/etc"),
+    Path("/private/etc"),
+    Path("/proc"),
+    Path("/sys"),
+    Path("/dev"),
+    Path.home() / ".ssh",
+    Path.home() / ".aws",
+    Path.home() / ".gnupg",
+    Path.home() / ".config" / "second-look",
+    Path.home() / ".config" / "patient-frontier-harness",
+)
+_FORBIDDEN_INPUT_FILES: tuple[Path, ...] = (
+    Path.home() / ".netrc",
+    Path.home() / ".env",
+)
+
+
+def _is_loopback_host_header(raw_host: Optional[str]) -> bool:
+    """Validate HTTP Host header against loopback hosts (blocks DNS rebinding)."""
+    if not raw_host:
+        return False
+    cleaned = raw_host.strip().lower()
+    if not cleaned:
+        return False
+    if cleaned.startswith("["):
+        end_idx = cleaned.find("]")
+        if end_idx == -1:
+            return False
+        host_part = cleaned[1:end_idx]
+        rest = cleaned[end_idx + 1 :]
+        if rest and not re.fullmatch(r":\d+", rest):
+            return False
+        return host_part in ALLOWED_LOOPBACK_HOSTS
+    if ":" in cleaned:
+        host_part, port_part = cleaned.rsplit(":", 1)
+        if not port_part.isdigit() or ":" in host_part:
+            return False
+        return host_part in ALLOWED_LOOPBACK_HOSTS
+    return cleaned in ALLOWED_LOOPBACK_HOSTS
+
+
+def _is_allowed_origin(raw_origin: Optional[str]) -> bool:
+    """Allow absent Origin (non-browser CLI/test clients) or loopback Origin only."""
+    if raw_origin is None or not raw_origin.strip():
+        return True
+    cleaned = raw_origin.strip()
+    if cleaned.lower() == "null":
+        return False
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    return (parsed.hostname or "").lower() in ALLOWED_LOOPBACK_HOSTS
+
+
+def _is_forbidden_local_input(path: Path, *, repo_root: Optional[Path] = None) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return True
+    for fdir in _FORBIDDEN_INPUT_DIRS:
+        try:
+            fres = fdir.resolve()
+        except OSError:
+            continue
+        if resolved == fres or resolved.is_relative_to(fres):
+            return True
+    forbidden_files = list(_FORBIDDEN_INPUT_FILES)
+    if repo_root is not None:
+        forbidden_files.append(repo_root / ".env")
+    for ffile in forbidden_files:
+        try:
+            if resolved == ffile.resolve():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _parse_bool_field(value: Any, *, default: bool = False) -> bool:
+    """Parse boolean values from JSON or multipart/form-data strings cleanly."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"1", "true", "yes", "on"}:
+            return True
+        if low in {"0", "false", "no", "off", ""}:
+            return False
+        raise _BadRequestError(f"Invalid boolean field value: {value!r}")
+    return bool(value)
 
 
 def _utc_iso() -> str:
@@ -182,6 +287,7 @@ def _stage_uploaded_files(
             while target.exists():
                 candidate = (target.parent / f"{stem}_{counter}{suffix}").resolve()
                 if not candidate.is_relative_to(root_resolved):
+                    shutil.rmtree(upload_root, ignore_errors=True)
                     raise _BadRequestError("Unsafe upload filename deduplication target.")
                 target = candidate
                 counter += 1
@@ -218,6 +324,8 @@ def _parse_multipart_form(
         if payload is None:
             payload = b""
         if filename is not None:
+            if not str(filename).strip() and not payload:
+                continue
             files.append((str(filename), bytes(payload)))
         elif name is not None:
             fields[str(name)] = bytes(payload).decode("utf-8", errors="replace").strip()
@@ -284,6 +392,176 @@ def _build_health_payload(credential_store: Optional[CredentialStore] = None) ->
     )
 
 
+_WAVE3_INGEST_COUNT_KEYS: tuple[str, ...] = (
+    "ccda_files_parsed",
+    "docx_files_parsed",
+    "xlsx_files_parsed",
+    "dicom_headers_parsed",
+    "ngs_pdf_metadata_extracted",
+)
+
+_SAFE_WORKUP_GAP_FIELDS: tuple[str, ...] = (
+    "gap_id",
+    "category",
+    "domain",
+    "title",
+    "severity",
+    "status",
+    "rationale",
+    "suggested_discussion_prompt",
+)
+
+
+def _normalize_comparability_hints(raw_hints: Any) -> list[str]:
+    """Convert structured or plain-text imaging comparability hints into clean display strings."""
+    if not isinstance(raw_hints, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_hints:
+        if isinstance(item, Mapping):
+            text = str(
+                item.get("message")
+                or item.get("hint")
+                or item.get("detail")
+                or item.get("summary")
+                or item.get("description")
+                or ""
+            ).strip()
+            if not text:
+                parts = [f"{k}: {v}" for k, v in item.items() if v is not None and str(v).strip()]
+                text = "; ".join(parts)
+        else:
+            text = str(item or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            out.append(text)
+    return out
+
+
+def _normalize_workup_gaps(raw_gaps: Any) -> list[dict[str, Any]]:
+    """Sanitize WorkupGapRecord dicts into safe display objects for the local UI."""
+    if not isinstance(raw_gaps, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_gaps, start=1):
+        if hasattr(item, "model_dump"):
+            item = item.model_dump(mode="json")
+        if not isinstance(item, Mapping):
+            continue
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        gap_id = str(item.get("gap_id") or f"gap_{idx}").strip()
+        dedup_key = f"{gap_id.lower()}::{title.lower()}"
+        if dedup_key in seen_ids:
+            continue
+        seen_ids.add(dedup_key)
+        clean: dict[str, Any] = {}
+        for fld in _SAFE_WORKUP_GAP_FIELDS:
+            val = item.get(fld)
+            if val is not None:
+                clean[fld] = str(val.value if hasattr(val, "value") else val).strip()
+        clean.setdefault("gap_id", gap_id)
+        clean.setdefault("category", "WORKUP")
+        clean.setdefault("severity", "MAJOR")
+        clean.setdefault("status", "OPEN")
+        clean.setdefault("rationale", "")
+        out.append(clean)
+    sev_order = {"CRITICAL": 0, "MAJOR": 1, "MINOR": 2, "INFO": 3}
+    status_order = {"OPEN": 0, "DEFERRED": 1, "ADDRESSED": 2, "NOT_APPLICABLE": 3}
+    out.sort(
+        key=lambda g: (
+            status_order.get(str(g.get("status", "OPEN")).upper(), 4),
+            sev_order.get(str(g.get("severity", "MAJOR")).upper(), 4),
+            str(g.get("gap_id", "")),
+        )
+    )
+    return out
+
+
+def _enrich_ingestion_summary_and_gaps(
+    run_dir: Optional[Path],
+    runs_dir: Path,
+    raw_summary: Optional[Mapping[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+    """Enrich ingestion summary with Wave 3A counts, comparability hints, and safe workup gaps."""
+    runs_resolved = runs_dir.resolve()
+    run_resolved: Optional[Path] = None
+    if run_dir is not None:
+        try:
+            cand = run_dir.resolve()
+            if cand.is_relative_to(runs_resolved) and cand.is_dir():
+                run_resolved = cand
+        except OSError:
+            run_resolved = None
+
+    summary: dict[str, Any] = dict(raw_summary or {})
+    if run_resolved is not None:
+        ing_path = run_resolved / "state" / "ingestion_summary.json"
+        try:
+            ing_res = ing_path.resolve()
+        except OSError:
+            ing_res = None
+        if ing_res is not None and ing_res.is_relative_to(run_resolved) and ing_res.is_file():
+            try:
+                loaded_ing = json.loads(ing_res.read_text(encoding="utf-8"))
+                if isinstance(loaded_ing, Mapping):
+                    for k, v in loaded_ing.items():
+                        if k not in summary or summary[k] in (None, "", [], {}):
+                            summary[k] = v
+            except (OSError, ValueError):
+                pass
+
+    for count_key in _WAVE3_INGEST_COUNT_KEYS:
+        raw_val = summary.get(count_key)
+        try:
+            summary[count_key] = int(raw_val) if raw_val is not None else 0
+        except (TypeError, ValueError):
+            summary[count_key] = 0
+
+    comparability_hints = _normalize_comparability_hints(summary.get("imaging_comparability_hints"))
+    summary["imaging_comparability_hints"] = comparability_hints
+
+    workup_gaps = _normalize_workup_gaps(summary.get("workup_completeness_gaps"))
+    if not workup_gaps and run_resolved is not None:
+        ledger_candidates = (
+            run_resolved / "final" / "case_ledger.json",
+            run_resolved / "drafts" / "case_ledger.json",
+            run_resolved / "final" / "patient_fact_sheet.json",
+            run_resolved / "drafts" / "patient_fact_sheet.json",
+            run_resolved / "state" / "case_ledger.json",
+            run_resolved / "state" / "patient_fact_sheet.json",
+        )
+        for cand_file in ledger_candidates:
+            try:
+                cand_res = cand_file.resolve()
+            except OSError:
+                continue
+            if not cand_res.is_relative_to(run_resolved) or not cand_res.is_file():
+                continue
+            try:
+                loaded = json.loads(cand_res.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(loaded, Mapping):
+                continue
+            raw_gaps = loaded.get("workup_completeness_gaps")
+            if not raw_gaps and isinstance(loaded.get("case_ledger"), Mapping):
+                raw_gaps = loaded["case_ledger"].get("workup_completeness_gaps")
+            workup_gaps = _normalize_workup_gaps(raw_gaps)
+            if workup_gaps:
+                break
+
+    if workup_gaps:
+        summary["workup_completeness_gaps"] = workup_gaps
+    else:
+        summary.setdefault("workup_completeness_gaps", [])
+
+    return redact_obj(summary), redact_obj(workup_gaps), redact_obj(comparability_hints)
+
+
 def _discover_job_reports_and_artifacts(
     job_id: str,
     run_dir: Path,
@@ -297,21 +575,42 @@ def _discover_job_reports_and_artifacts(
 
     final_dir = run_resolved / "final"
     drafts_dir = run_resolved / "drafts"
-    active_dir = final_dir if final_dir.is_dir() else (drafts_dir if drafts_dir.is_dir() else None)
+
+    def _dir_has_deliverables(d: Path) -> bool:
+        if not d.is_dir():
+            return False
+        for p in d.iterdir():
+            if p.is_file() and p.suffix.lower() in ALLOWED_ARTIFACT_EXTENSIONS:
+                return True
+        figs = d / "figures"
+        if figs.is_dir():
+            for p in figs.iterdir():
+                if p.is_file() and p.suffix.lower() in ALLOWED_ARTIFACT_EXTENSIONS:
+                    return True
+        return False
+
+    active_dir = (
+        final_dir
+        if _dir_has_deliverables(final_dir)
+        else (drafts_dir if drafts_dir.is_dir() else None)
+    )
     if active_dir is None:
+        return {}, []
+
+    active_resolved = active_dir.resolve()
+    if not active_resolved.is_relative_to(run_resolved):
         return {}, []
 
     reports: dict[str, str] = {}
     for tab_key, fname in _REPORT_CHANNEL_FILES.items():
-        fpath = (active_dir / fname).resolve()
-        if fpath.is_relative_to(active_dir.resolve()) and fpath.is_file():
+        fpath = (active_resolved / fname).resolve()
+        if fpath.is_relative_to(active_resolved) and fpath.is_file():
             try:
                 reports[tab_key] = fpath.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
 
     artifacts: list[dict[str, Any]] = []
-    active_resolved = active_dir.resolve()
     candidates: list[Path] = []
     for p in sorted(active_dir.iterdir()):
         if p.is_file() and p.suffix.lower() in ALLOWED_ARTIFACT_EXTENSIONS:
@@ -337,7 +636,7 @@ def _discover_job_reports_and_artifacts(
             {
                 "name": rel,
                 "kind": kind,
-                "url": f"/api/jobs/{job_id}/artifact/{rel}",
+                "url": f"/api/jobs/{quote(job_id, safe='')}/artifact/{quote(rel, safe='/')}",
                 "size_bytes": size_b,
             }
         )
@@ -397,6 +696,8 @@ def _resolve_safe_artifact_file(
         if not base_dir.is_dir():
             continue
         base_resolved = base_dir.resolve()
+        if not base_resolved.is_relative_to(run_resolved):
+            return HTTPStatus.FORBIDDEN, None, "Deliverable directory escapes job workspace."
         search_candidates = [base_resolved.joinpath(*rel_parts)]
         # Convenience: allow bare `<name>.png` to resolve inside `figures/<name>.png`.
         if len(rel_parts) == 1 and ext == ".png":
@@ -417,7 +718,7 @@ def _resolve_safe_artifact_file(
 def render_index_html(csrf_token: str) -> str:
     """Render the self-contained, zero-CDN, accessible single-page patient UI."""
     escaped_token_attr = html.escape(csrf_token, quote=True)
-    js_token_literal = json.dumps(csrf_token)
+    js_token_literal = json.dumps(csrf_token).replace("</", "<\\/")
     version_safe = html.escape(SECOND_LOOK_VERSION)
 
     return f"""<!DOCTYPE html>
@@ -798,6 +1099,94 @@ def render_index_html(csrf_token: str) -> str:
     border-color: var(--ok-border);
     color: var(--ok-text);
   }}
+  .gaps-panel {{
+    margin-top: 14px;
+    border-top: 1px solid var(--border);
+    padding-top: 12px;
+  }}
+  .gaps-panel h3 {{
+    margin: 0 0 10px;
+    font-size: 0.98rem;
+    color: var(--text);
+  }}
+  .gap-cards {{
+    display: grid;
+    gap: 10px;
+  }}
+  .gap-card {{
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--accent);
+    border-radius: 8px;
+    padding: 10px 12px;
+    background: #ffffff;
+  }}
+  .gap-card.CRITICAL {{ border-left-color: var(--danger-border); background: var(--danger-bg); }}
+  .gap-card.MAJOR {{ border-left-color: var(--warn-border); background: var(--warn-bg); }}
+  .gap-card-head {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    margin-bottom: 4px;
+    font-size: 0.85rem;
+  }}
+  .gap-badge {{
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    border: 1px solid var(--border);
+    background: var(--surface-soft);
+  }}
+  .gap-badge.CRITICAL {{ background: #ffffff; border-color: var(--danger-border); color: var(--danger-text); }}
+  .gap-badge.MAJOR {{ background: #ffffff; border-color: var(--warn-border); color: var(--warn-text); }}
+  .gap-title {{ font-weight: 700; font-size: 0.92rem; }}
+  .gap-meta {{ margin: 4px 0 0; font-size: 0.86rem; color: var(--muted); }}
+  .gap-cue {{ margin: 5px 0 0; font-size: 0.86rem; color: var(--text); }}
+  .figures-gallery {{
+    margin-top: 16px;
+    display: grid;
+    gap: 14px;
+  }}
+  .figure-card {{
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    background: var(--surface-soft);
+  }}
+  .figure-card.swimmer-card {{
+    background: #ffffff;
+    border-color: #9ec8c3;
+  }}
+  .figure-card-head {{
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+  }}
+  .figure-card-head h3 {{
+    margin: 0;
+    font-size: 0.98rem;
+    color: var(--accent);
+  }}
+  .figure-card img {{
+    display: block;
+    width: 100%;
+    height: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: #ffffff;
+  }}
+  .report-body img {{
+    max-width: 100%;
+    height: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    margin: 10px 0;
+  }}
 </style>
 </head>
 <body>
@@ -834,7 +1223,7 @@ def render_index_html(csrf_token: str) -> str:
 
       <div id="panel-folder" class="tab-panel" role="tabpanel" aria-labelledby="tab-folder">
         <div id="dropzone" class="dropzone" tabindex="0" aria-label="Drag and drop medical records folder or files here">
-          <p><strong>Drag &amp; drop a folder or medical record files here</strong> (PDFs, lab CSVs, medication lists, notes, VCFs, ZIPs &mdash; up to 50 MB)</p>
+          <p><strong>Drag &amp; drop a folder or medical record files here</strong> (PDFs, C-CDA XMLs, Word .docx, Excel .xlsx, DICOM headers, lab CSVs, medication lists, notes, VCFs, ZIPs &mdash; up to 50 MB)</p>
           <div class="file-buttons">
             <label class="btn btn-secondary" for="folderInput">Select Folder</label>
             <input id="folderInput" type="file" webkitdirectory multiple hidden>
@@ -882,11 +1271,16 @@ def render_index_html(csrf_token: str) -> str:
         <div class="field" style="margin-top:0;">
           <label for="modelSelect">AI Model (used only when you click Run Second Look)</label>
           <select id="modelSelect">
-            <option value="gemini-2.5-pro">Gemini (gemini-2.5-pro)</option>
-            <option value="claude-sonnet-4-20250514">Claude (claude-sonnet-4-20250514)</option>
-            <option value="gpt-4o">OpenAI (gpt-4o)</option>
-            <option value="kimi-k3.1-pro">Kimi (kimi-k3.1-pro)</option>
+            <option value="gemini-4-neon-xhigh">Gemini 4 Neon xHigh (gemini-4-neon-xhigh)</option>
+            <option value="gemini-4-neon">Gemini 4 Neon (gemini-4-neon)</option>
+            <option value="gemini-4-carbon">Gemini 4 Carbon (gemini-4-carbon)</option>
+            <option value="claude-opus-5-6">Claude Opus 5.6 (claude-opus-5-6)</option>
+            <option value="claude-sonnet-5-6">Claude Sonnet 5.6 (claude-sonnet-5-6)</option>
+            <option value="gpt-6.3-astra">OpenAI GPT-6.3 Astra (gpt-6.3-astra)</option>
+            <option value="gpt-5.6-sol">OpenAI GPT-5.6 Sol (gpt-5.6-sol)</option>
+            <option value="kimi-k3.1-pro">Kimi K3.1 Pro (kimi-k3.1-pro)</option>
           </select>
+          <input id="customModelInput" type="text" style="margin-top:6px;" placeholder="Optional: type any custom provider model ID">
           <div id="providerBadges" class="provider-badges" aria-live="polite"></div>
         </div>
         <div class="field" style="margin-top:0;">
@@ -914,6 +1308,11 @@ def render_index_html(csrf_token: str) -> str:
       <div id="summaryGrid" class="summary-grid" hidden></div>
       <div id="stageList" class="stage-list" hidden></div>
       <div id="warningsBox" class="status-box warn" hidden style="margin-top:12px;"></div>
+      <div id="comparabilityBox" class="status-box warn" hidden style="margin-top:12px;"></div>
+      <div id="workupGapsPanel" class="gaps-panel" hidden>
+        <h3>Workup Completeness Gaps (Non-Directive Discussion Items)</h3>
+        <div id="workupGapsList" class="gap-cards"></div>
+      </div>
     </section>
 
     <section class="card" aria-labelledby="reports-heading">
@@ -932,6 +1331,7 @@ def render_index_html(csrf_token: str) -> str:
       <div id="reportBody" class="report-body">
         <p style="color:#4b615d;">Reports will appear here once a Second Look run completes.</p>
       </div>
+      <div id="figuresGallery" class="figures-gallery" hidden></div>
       <div id="artifactLinks" class="artifact-links"></div>
     </section>
   </main>
@@ -943,6 +1343,7 @@ def render_index_html(csrf_token: str) -> str:
   let activeReportTab = "patient_guide";
   let stagedFiles = [];
   let latestReports = {{}};
+  let latestArtifacts = [];
   let pollTimer = null;
 
   const dropzone = document.getElementById("dropzone");
@@ -955,14 +1356,18 @@ def render_index_html(csrf_token: str) -> str:
   const summaryGrid = document.getElementById("summaryGrid");
   const stageList = document.getElementById("stageList");
   const warningsBox = document.getElementById("warningsBox");
+  const comparabilityBox = document.getElementById("comparabilityBox");
+  const workupGapsPanel = document.getElementById("workupGapsPanel");
+  const workupGapsList = document.getElementById("workupGapsList");
   const reportBody = document.getElementById("reportBody");
+  const figuresGallery = document.getElementById("figuresGallery");
   const artifactLinks = document.getElementById("artifactLinks");
   const ingestCheckBtn = document.getElementById("ingestCheckBtn");
   const runBtn = document.getElementById("runBtn");
   const providerBadges = document.getElementById("providerBadges");
 
   function escHtml(str) {{
-    return String(str || "")
+    return String(str ?? "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
@@ -970,25 +1375,72 @@ def render_index_html(csrf_token: str) -> str:
       .replace(/'/g, "&#39;");
   }}
 
+  function resolveSafeFigureUrl(relTarget) {{
+    const cleanTarget = String(relTarget || "").trim().replace(/^\\.\\//, "");
+    if (!cleanTarget || !Array.isArray(latestArtifacts)) return null;
+    for (const art of latestArtifacts) {{
+      if (art && art.kind === "figure" && typeof art.url === "string" && art.url.startsWith("/api/jobs/")) {{
+        if (art.name === cleanTarget || art.name === "figures/" + cleanTarget) {{
+          return art.url;
+        }}
+      }}
+    }}
+    return null;
+  }}
+
   function renderMarkdownSafe(mdText) {{
     const lines = String(mdText || "").split(/\\r?\\n/);
     const out = [];
     let inList = false;
     let inCode = false;
-    for (const rawLine of lines) {{
+    let i = 0;
+    while (i < lines.length) {{
+      const rawLine = lines[i];
       if (rawLine.trim().startsWith("```")) {{
         if (inList) {{ out.push("</ul>"); inList = false; }}
         if (!inCode) {{ out.push("<pre><code>"); inCode = true; }}
         else {{ out.push("</code></pre>"); inCode = false; }}
+        i += 1;
         continue;
       }}
       if (inCode) {{
         out.push(escHtml(rawLine) + "\\n");
+        i += 1;
         continue;
       }}
       const line = rawLine.trim();
-      if (!line) {{
+      if (!line || line === "---") {{
         if (inList) {{ out.push("</ul>"); inList = false; }}
+        i += 1;
+        continue;
+      }}
+      if (line.startsWith("|") && line.endsWith("|")) {{
+        if (inList) {{ out.push("</ul>"); inList = false; }}
+        const rows = [];
+        while (i < lines.length && lines[i].trim().startsWith("|") && lines[i].trim().endsWith("|")) {{
+          const inner = lines[i].trim().slice(1, -1);
+          const cells = inner.split(/(?<!\\\\)\\|/).map((c) => c.trim().replace(/\\\\\\|/g, "|"));
+          const isSep = cells.every((c) => !c || /^:?-{{2,}}:?$/.test(c.replace(/\\s+/g, "")));
+          if (!isSep) rows.push(cells);
+          i += 1;
+        }}
+        if (rows.length) {{
+          out.push("<table><thead><tr>" + rows[0].map((c) => "<th>" + inlineMd(c) + "</th>").join("") + "</tr></thead>");
+          if (rows.length > 1) {{
+            out.push("<tbody>" + rows.slice(1).map((r) => "<tr>" + r.map((c) => "<td>" + inlineMd(c) + "</td>").join("") + "</tr>").join("") + "</tbody>");
+          }}
+          out.push("</table>");
+        }}
+        continue;
+      }}
+      const imgMatch = line.match(/^!\\[([^\\]]*)\\]\\(([^)]+)\\)$/);
+      if (imgMatch) {{
+        if (inList) {{ out.push("</ul>"); inList = false; }}
+        const safeUrl = resolveSafeFigureUrl(imgMatch[2]);
+        if (safeUrl) {{
+          out.push('<figure style="margin:12px 0;"><img src="' + escHtml(safeUrl) + '" alt="' + escHtml(imgMatch[1]) + '"><figcaption style="font-size:0.84rem;color:#4b615d;">' + escHtml(imgMatch[1]) + '</figcaption></figure>');
+        }}
+        i += 1;
         continue;
       }}
       if (line.startsWith("### ")) {{
@@ -1000,6 +1452,9 @@ def render_index_html(csrf_token: str) -> str:
       }} else if (line.startsWith("# ")) {{
         if (inList) {{ out.push("</ul>"); inList = false; }}
         out.push("<h1>" + inlineMd(line.slice(2)) + "</h1>");
+      }} else if (line.startsWith("- [ ] ")) {{
+        if (!inList) {{ out.push("<ul>"); inList = true; }}
+        out.push("<li>&#9744; " + inlineMd(line.slice(6)) + "</li>");
       }} else if (line.startsWith("- ") || line.startsWith("* ")) {{
         if (!inList) {{ out.push("<ul>"); inList = true; }}
         out.push("<li>" + inlineMd(line.slice(2)) + "</li>");
@@ -1007,6 +1462,7 @@ def render_index_html(csrf_token: str) -> str:
         if (inList) {{ out.push("</ul>"); inList = false; }}
         out.push("<p>" + inlineMd(line) + "</p>");
       }}
+      i += 1;
     }}
     if (inList) out.push("</ul>");
     if (inCode) out.push("</code></pre>");
@@ -1025,15 +1481,60 @@ def render_index_html(csrf_token: str) -> str:
     statusBox.textContent = msg;
   }}
 
+  function renderWorkupGaps(gaps) {{
+    if (!Array.isArray(gaps) || !gaps.length) {{
+      workupGapsList.innerHTML = "";
+      workupGapsPanel.hidden = true;
+      return;
+    }}
+    workupGapsList.innerHTML = gaps.map((gap) => {{
+      const sev = String(gap.severity || "MAJOR").toUpperCase();
+      const st = String(gap.status || "OPEN").toUpperCase();
+      const cat = String(gap.category || "WORKUP");
+      const title = String(gap.title || "");
+      const rat = String(gap.rationale || "");
+      const cue = String(gap.suggested_discussion_prompt || "");
+      return (
+        '<div class="gap-card ' + escHtml(sev) + '">' +
+          '<div class="gap-card-head">' +
+            '<span class="gap-badge ' + escHtml(sev) + '">' + escHtml(sev) + '</span>' +
+            '<span class="gap-badge">' + escHtml(cat) + '</span>' +
+            '<span class="gap-badge">' + escHtml(st) + '</span>' +
+          '</div>' +
+          '<div class="gap-title">' + escHtml(title) + '</div>' +
+          (rat ? '<p class="gap-meta">' + escHtml(rat) + '</p>' : '') +
+          (cue ? '<p class="gap-cue"><strong>Discussion cue:</strong> ' + escHtml(cue) + '</p>' : '') +
+        '</div>'
+      );
+    }}).join("");
+    workupGapsPanel.hidden = false;
+  }}
+
+  function renderComparabilityHints(hints) {{
+    if (!Array.isArray(hints) || !hints.length) {{
+      comparabilityBox.textContent = "";
+      comparabilityBox.hidden = true;
+      return;
+    }}
+    comparabilityBox.textContent = "Imaging comparability hints: " + hints.join(" | ");
+    comparabilityBox.hidden = false;
+  }}
+
   function renderSummary(summary) {{
     if (!summary || typeof summary !== "object") {{
       summaryGrid.hidden = true;
+      comparabilityBox.hidden = true;
       return;
     }}
     const cards = [
       ["Files Found", summary.files_found ?? 0],
       ["PDFs Read", summary.pdfs_extracted ?? 0],
       ["PDFs Needing OCR", summary.pdfs_needing_ocr ?? 0],
+      ["C-CDA XMLs", summary.ccda_files_parsed ?? 0],
+      ["Word (.docx)", summary.docx_files_parsed ?? 0],
+      ["Excel (.xlsx)", summary.xlsx_files_parsed ?? 0],
+      ["DICOM Headers", summary.dicom_headers_parsed ?? 0],
+      ["NGS PDFs Parsed", summary.ngs_pdf_metadata_extracted ?? 0],
       ["Lab Rows", summary.lab_rows_loaded ?? 0],
       ["Analytes", summary.lab_analytes_harmonized ?? 0],
       ["Medications", summary.medications_loaded ?? 0],
@@ -1057,6 +1558,10 @@ def render_index_html(csrf_token: str) -> str:
     }} else {{
       warningsBox.hidden = true;
     }}
+    renderComparabilityHints(summary.imaging_comparability_hints);
+    if (Array.isArray(summary.workup_completeness_gaps)) {{
+      renderWorkupGaps(summary.workup_completeness_gaps);
+    }}
   }}
 
   function renderStages(stages) {{
@@ -1079,12 +1584,56 @@ def render_index_html(csrf_token: str) -> str:
     }}
   }}
 
+  function renderFigures(artifacts, swimmerUrl) {{
+    const figArts = Array.isArray(artifacts)
+      ? artifacts.filter((a) => a && a.kind === "figure" && typeof a.url === "string" && a.url.startsWith("/api/jobs/"))
+      : [];
+    const ordered = [];
+    const seenUrls = new Set();
+    if (typeof swimmerUrl === "string" && swimmerUrl.startsWith("/api/jobs/")) {{
+      ordered.push({{ name: "figures/swimmer_timeline.png", url: swimmerUrl, isSwimmer: true }});
+      seenUrls.add(swimmerUrl);
+    }}
+    for (const art of figArts) {{
+      if (seenUrls.has(art.url)) continue;
+      const isSwimmer = art.name === "figures/swimmer_timeline.png" || art.name === "swimmer_timeline.png";
+      if (isSwimmer) {{
+        ordered.unshift({{ name: art.name, url: art.url, isSwimmer: true }});
+      }} else {{
+        ordered.push({{ name: art.name, url: art.url, isSwimmer: false }});
+      }}
+      seenUrls.add(art.url);
+    }}
+    if (!ordered.length) {{
+      figuresGallery.innerHTML = "";
+      figuresGallery.hidden = true;
+      return;
+    }}
+    figuresGallery.innerHTML = ordered.map((fig) => {{
+      const label = fig.isSwimmer
+        ? "Master Oncology Swimmer Timeline"
+        : (fig.name === "figures/lab_trajectory.png" ? "Longitudinal Laboratory Trajectory" : fig.name);
+      const dlName = fig.name.split("/").pop() || "figure.png";
+      return (
+        '<div class="figure-card' + (fig.isSwimmer ? ' swimmer-card' : '') + '">' +
+          '<div class="figure-card-head">' +
+            '<h3>' + escHtml(label) + '</h3>' +
+            '<a class="btn btn-subtle" href="' + escHtml(fig.url) + '" download="' + escHtml(dlName) + '">Download PNG</a>' +
+          '</div>' +
+          '<img src="' + escHtml(fig.url) + '" alt="' + escHtml(label) + '">' +
+        '</div>'
+      );
+    }}).join("");
+    figuresGallery.hidden = false;
+  }}
+
   function renderArtifacts(artifacts) {{
-    if (!Array.isArray(artifacts) || !artifacts.length) {{
+    latestArtifacts = Array.isArray(artifacts) ? artifacts : [];
+    if (!latestArtifacts.length) {{
       artifactLinks.innerHTML = "";
       return;
     }}
-    artifactLinks.innerHTML = artifacts.map((art) =>
+    artifactLinks.innerHTML = latestArtifacts.map((art) =>
       '<a href="' + escHtml(art.url) + '" target="_blank" rel="noopener noreferrer">' +
       escHtml(art.name) + ' (' + escHtml(art.kind.toUpperCase()) + ')</a>'
     ).join("");
@@ -1203,10 +1752,12 @@ def render_index_html(csrf_token: str) -> str:
   }}
 
   async function buildRequestPayload() {{
+    const customModelEl = document.getElementById("customModelInput");
+    const customModel = customModelEl ? customModelEl.value.trim() : "";
     const payload = {{
       question: document.getElementById("questionInput").value.trim() || null,
       case_id: document.getElementById("caseIdInput").value.trim() || null,
-      model: document.getElementById("modelSelect").value
+      model: customModel || document.getElementById("modelSelect").value
     }};
     if (activeTab === "folder") {{
       const folderPath = document.getElementById("folderPathInput").value.trim();
@@ -1254,6 +1805,8 @@ def render_index_html(csrf_token: str) -> str:
         "ok"
       );
       renderSummary(data.ingestion_summary);
+      renderWorkupGaps(data.workup_completeness_gaps || (data.ingestion_summary && data.ingestion_summary.workup_completeness_gaps));
+      renderComparabilityHints(data.imaging_comparability_hints || (data.ingestion_summary && data.ingestion_summary.imaging_comparability_hints));
       renderStages(data.stages_summary);
     }} catch (err) {{
       setStatus("Request error: " + String(err), "error");
@@ -1272,13 +1825,16 @@ def render_index_html(csrf_token: str) -> str:
         return;
       }}
       renderSummary(data.ingestion_summary);
+      renderWorkupGaps(data.workup_completeness_gaps || (data.ingestion_summary && data.ingestion_summary.workup_completeness_gaps));
+      renderComparabilityHints(data.imaging_comparability_hints || (data.ingestion_summary && data.ingestion_summary.imaging_comparability_hints));
       renderStages(data.stages_summary);
+      if (data.artifacts) {{
+        renderArtifacts(data.artifacts);
+        renderFigures(data.artifacts, data.swimmer_timeline_url);
+      }}
       if (data.reports) {{
         latestReports = data.reports;
         renderReportView();
-      }}
-      if (data.artifacts) {{
-        renderArtifacts(data.artifacts);
       }}
       const st = data.status || "RUNNING";
       if (st === "COMPLETED") {{
@@ -1310,6 +1866,17 @@ def render_index_html(csrf_token: str) -> str:
 
   async function startFullRun() {{
     if (pollTimer) {{ window.clearTimeout(pollTimer); pollTimer = null; }}
+    latestReports = {{}};
+    latestArtifacts = [];
+    renderReportView();
+    renderFigures([], null);
+    renderArtifacts([]);
+    renderWorkupGaps([]);
+    renderComparabilityHints([]);
+    renderSummary(null);
+    renderStages(null);
+    warningsBox.textContent = "";
+    warningsBox.hidden = true;
     ingestCheckBtn.disabled = true;
     runBtn.disabled = true;
     setStatus("Starting Second Look run...", "");
@@ -1432,11 +1999,15 @@ class SecondLookLocalServer(ThreadingHTTPServer):
             return None
         candidate = Path(cleaned).expanduser()
         if candidate.exists():
-            return candidate
-        repo_cand = self.repo_root / cleaned
-        if repo_cand.exists():
-            return repo_cand
-        return candidate
+            resolved_cand = candidate
+        else:
+            repo_cand = self.repo_root / cleaned
+            resolved_cand = repo_cand if repo_cand.exists() else candidate
+        if _is_forbidden_local_input(resolved_cand, repo_root=self.repo_root):
+            raise _ForbiddenError(
+                "Refusing access to restricted system or credential path."
+            )
+        return resolved_cand
 
     def launch_background_job(
         self,
@@ -1444,9 +2015,10 @@ class SecondLookLocalServer(ThreadingHTTPServer):
         job_id: str,
         case_id: str,
         pipeline_kwargs: dict[str, Any],
+        staged_dir: Optional[Path] = None,
     ) -> dict[str, Any]:
         run_dir = (self.runs_dir / case_id).resolve()
-        if not run_dir.is_relative_to(self.runs_dir):
+        if not run_dir.is_relative_to(self.runs_dir) or run_dir == self.runs_dir:
             raise _BadRequestError(f"Case workspace escapes runs_dir for case_id={case_id!r}")
 
         initial_record: dict[str, Any] = {
@@ -1465,56 +2037,76 @@ class SecondLookLocalServer(ThreadingHTTPServer):
             "tokens_out": 0,
         }
         with self._jobs_lock:
+            for existing in self._jobs.values():
+                if existing.get("case_id") == case_id and existing.get("status") in {"QUEUED", "RUNNING"}:
+                    raise _ConflictError(
+                        f"A run for case_id={case_id!r} is already {existing.get('status')} "
+                        f"(job_id={existing.get('job_id')})."
+                    )
             self._jobs[job_id] = dict(initial_record)
         self._persist_job_meta(initial_record)
 
         def _worker() -> None:
-            with self._jobs_lock:
-                self._jobs[job_id]["status"] = "RUNNING"
-                self._jobs[job_id]["updated_at_utc"] = _utc_iso()
-                snap = dict(self._jobs[job_id])
-            self._persist_job_meta(snap)
-
             try:
-                result = self.pipeline_runner(**pipeline_kwargs)
-                updated: dict[str, Any] = {
-                    "job_id": job_id,
-                    "case_id": result.case_id,
-                    "run_id": result.run_id,
-                    "policy_mode": result.policy_mode.value,
-                    "status": result.status,
-                    "current_stage": None,
-                    "updated_at_utc": _utc_iso(),
-                    "stages_summary": dict(result.stages_summary),
-                    "ingestion_summary": redact_obj(dict(result.ingestion_summary)),
-                    "preflight_passed": bool(result.preflight_passed),
-                    "blind_critic_verdict": result.blind_critic_verdict,
-                    "paused_stage": result.paused_stage,
-                    "paused_reason": redact_text(result.paused_reason) if result.paused_reason else None,
-                    "error_message": redact_text(result.error_message) if result.error_message else None,
-                    "tokens_in": int(result.tokens_in),
-                    "tokens_out": int(result.tokens_out),
-                }
-            except Exception as exc:
-                updated = {
-                    "job_id": job_id,
-                    "case_id": case_id,
-                    "status": "FAILED",
-                    "current_stage": None,
-                    "updated_at_utc": _utc_iso(),
-                    "error_message": redact_text(str(exc))[:500],
-                }
+                try:
+                    with self._jobs_lock:
+                        self._jobs[job_id]["status"] = "RUNNING"
+                        self._jobs[job_id]["updated_at_utc"] = _utc_iso()
+                        snap = dict(self._jobs[job_id])
+                    self._persist_job_meta(snap)
 
-            with self._jobs_lock:
-                self._jobs[job_id].update(updated)
-                final_snap = dict(self._jobs[job_id])
-            self._persist_job_meta(final_snap)
+                    result = self.pipeline_runner(**pipeline_kwargs)
+                    updated: dict[str, Any] = {
+                        "job_id": job_id,
+                        "case_id": result.case_id,
+                        "run_id": result.run_id,
+                        "policy_mode": result.policy_mode.value,
+                        "status": result.status,
+                        "current_stage": None,
+                        "updated_at_utc": _utc_iso(),
+                        "stages_summary": dict(result.stages_summary),
+                        "ingestion_summary": redact_obj(dict(result.ingestion_summary)),
+                        "preflight_passed": bool(result.preflight_passed),
+                        "blind_critic_verdict": result.blind_critic_verdict,
+                        "paused_stage": result.paused_stage,
+                        "paused_reason": redact_text(result.paused_reason) if result.paused_reason else None,
+                        "error_message": redact_text(result.error_message) if result.error_message else None,
+                        "tokens_in": int(result.tokens_in),
+                        "tokens_out": int(result.tokens_out),
+                    }
+                except Exception as exc:
+                    updated = {
+                        "job_id": job_id,
+                        "case_id": case_id,
+                        "status": "FAILED",
+                        "current_stage": None,
+                        "updated_at_utc": _utc_iso(),
+                        "error_message": redact_text(str(exc))[:500],
+                    }
+
+                with self._jobs_lock:
+                    self._jobs[job_id].update(updated)
+                    final_snap = dict(self._jobs[job_id])
+                try:
+                    self._persist_job_meta(final_snap)
+                except OSError:
+                    pass
+            finally:
+                if staged_dir is not None:
+                    shutil.rmtree(staged_dir, ignore_errors=True)
 
         thread = threading.Thread(target=_worker, name=f"second-look-{job_id}", daemon=True)
-        with self._jobs_lock:
-            self._job_threads = [t for t in self._job_threads if t.is_alive()]
-            self._job_threads.append(thread)
-        thread.start()
+        try:
+            with self._jobs_lock:
+                self._job_threads = [t for t in self._job_threads if t.is_alive()]
+                self._job_threads.append(thread)
+            thread.start()
+        except Exception:
+            with self._jobs_lock:
+                self._jobs.pop(job_id, None)
+            if staged_dir is not None:
+                shutil.rmtree(staged_dir, ignore_errors=True)
+            raise
         return initial_record
 
     def get_job_snapshot(self, job_id: str) -> Optional[dict[str, Any]]:
@@ -1534,7 +2126,7 @@ class SecondLookLocalServer(ThreadingHTTPServer):
 
         case_id = str(record.get("case_id") or clean_id) if record is not None else clean_id
         run_dir = (self.runs_dir / case_id).resolve()
-        if not run_dir.is_relative_to(self.runs_dir):
+        if not run_dir.is_relative_to(self.runs_dir) or run_dir == self.runs_dir:
             return None
 
         state_mgr = RunStateManager(run_dir)
@@ -1559,19 +2151,29 @@ class SecondLookLocalServer(ThreadingHTTPServer):
                 payload.setdefault("paused_stage", disk_state.quota_checkpoint.stage)
                 payload.setdefault("paused_reason", redact_text(disk_state.quota_checkpoint.reason))
 
-        if not payload.get("ingestion_summary"):
-            ing_path = run_dir / "state" / "ingestion_summary.json"
-            if ing_path.is_file():
-                try:
-                    loaded_ing = json.loads(ing_path.read_text(encoding="utf-8"))
-                    if isinstance(loaded_ing, dict):
-                        payload["ingestion_summary"] = loaded_ing
-                except (OSError, ValueError):
-                    pass
+        enriched_summary, workup_gaps, comparability_hints = _enrich_ingestion_summary_and_gaps(
+            run_dir,
+            self.runs_dir,
+            payload.get("ingestion_summary"),
+        )
+        payload["ingestion_summary"] = enriched_summary
+        payload["workup_completeness_gaps"] = workup_gaps
+        payload["imaging_comparability_hints"] = comparability_hints
 
         reports, artifacts = _discover_job_reports_and_artifacts(clean_id, run_dir, self.runs_dir)
+        figures = [art for art in artifacts if art.get("kind") == "figure"]
+        swimmer_art = next(
+            (
+                art
+                for art in figures
+                if art.get("name") in {"figures/swimmer_timeline.png", "swimmer_timeline.png"}
+            ),
+            None,
+        )
         payload["reports"] = reports
         payload["artifacts"] = artifacts
+        payload["figures"] = figures
+        payload["swimmer_timeline_url"] = swimmer_art["url"] if swimmer_art is not None else None
         return redact_obj(payload)
 
 
@@ -1625,9 +2227,29 @@ class SecondLookRequestHandler(BaseHTTPRequestHandler):
         encoded = json.dumps(safe_payload, ensure_ascii=False).encode("utf-8")
         self._send_bytes(status, encoded, content_type="application/json; charset=utf-8")
 
+    def _verify_host_header(self) -> bool:
+        if not _is_loopback_host_header(self.headers.get("Host")):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "Forbidden: non-loopback Host header rejected."},
+            )
+            return False
+        return True
+
+    def _verify_origin_header(self) -> bool:
+        if not _is_allowed_origin(self.headers.get("Origin")):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "Forbidden: cross-origin request rejected."},
+            )
+            return False
+        return True
+
     def _verify_csrf(self) -> bool:
         provided = (self.headers.get("X-Second-Look-Token") or "").strip()
-        if not provided or not secrets.compare_digest(provided, self.server.csrf_token):
+        if not provided or not secrets.compare_digest(
+            provided.encode("utf-8"), self.server.csrf_token.encode("utf-8")
+        ):
             self._send_json(
                 HTTPStatus.FORBIDDEN,
                 {"error": "Forbidden: missing or invalid X-Second-Look-Token CSRF header."},
@@ -1720,67 +2342,75 @@ class SecondLookRequestHandler(BaseHTTPRequestHandler):
                 max_upload_bytes=self.server.max_upload_bytes,
             )
 
-        def _opt_str(*keys: str) -> Optional[str]:
-            for k in keys:
-                val = fields.get(k)
-                if val is not None and str(val).strip():
-                    return str(val).strip()
-            return None
+        try:
+            def _opt_str(*keys: str) -> Optional[str]:
+                for k in keys:
+                    val = fields.get(k)
+                    if val is not None and str(val).strip():
+                        return str(val).strip()
+                return None
 
-        folder_raw = _opt_str("folder_path", "folder")
-        url_raw = _opt_str("url", "source_url")
-        join_raw = _opt_str("join_txt", "join_txt_path")
-        input_src_raw = _opt_str("input_source", "source")
-        question = _opt_str("question", "patient_question")
-        page_code = _opt_str("page_code")
-        policy_mode = _opt_str("policy", "policy_mode")
-        model_slug = _opt_str("model", "model_slug")
-        case_id_raw = _opt_str("case_id")
-        if case_id_raw is not None:
-            case_id_raw = _validate_safe_id(case_id_raw, field_name="case_id")
+            folder_raw = _opt_str("folder_path", "folder")
+            url_raw = _opt_str("url", "source_url")
+            join_raw = _opt_str("join_txt", "join_txt_path")
+            input_src_raw = _opt_str("input_source", "source")
+            question = _opt_str("question", "patient_question")
+            page_code = _opt_str("page_code")
+            policy_mode = _opt_str("policy", "policy_mode")
+            model_slug = _opt_str("model", "model_slug")
+            case_id_raw = _opt_str("case_id")
+            if case_id_raw is not None:
+                case_id_raw = _validate_safe_id(case_id_raw, field_name="case_id")
 
-        resolved_folder: Optional[Path] = None
-        if staged_dir is not None:
-            resolved_folder = staged_dir
-        elif folder_raw is not None:
-            resolved_folder = self.server.resolve_local_input_path(folder_raw)
+            resolved_folder: Optional[Path] = None
+            if staged_dir is not None:
+                resolved_folder = staged_dir
+            elif folder_raw is not None:
+                resolved_folder = self.server.resolve_local_input_path(folder_raw)
 
-        resolved_join: Optional[str | Path] = None
-        if join_raw is not None:
-            if "://" in join_raw:
-                resolved_join = join_raw
-            else:
-                resolved_join = self.server.resolve_local_input_path(join_raw)
+            resolved_join: Optional[str | Path] = None
+            if join_raw is not None:
+                if "://" in join_raw:
+                    resolved_join = join_raw
+                else:
+                    resolved_join = self.server.resolve_local_input_path(join_raw)
 
-        resolved_input_src: Optional[str | Path] = None
-        if input_src_raw is not None:
-            if "://" in input_src_raw:
-                resolved_input_src = input_src_raw
-            else:
-                resolved_input_src = self.server.resolve_local_input_path(input_src_raw)
+            resolved_input_src: Optional[str | Path] = None
+            if input_src_raw is not None:
+                if "://" in input_src_raw:
+                    resolved_input_src = input_src_raw
+                else:
+                    resolved_input_src = self.server.resolve_local_input_path(input_src_raw)
 
-        if not any(x is not None for x in (resolved_folder, url_raw, resolved_join, resolved_input_src)):
-            raise _BadRequestError(
-                "Please provide uploaded files, a folder_path, a website url, or a join_txt source."
-            )
+            if not any(x is not None for x in (resolved_folder, url_raw, resolved_join, resolved_input_src)):
+                raise _BadRequestError(
+                    "Please provide uploaded files, a folder_path, a website url, or a join_txt source."
+                )
 
-        return {
-            "folder_path": resolved_folder,
-            "source_url": url_raw,
-            "join_txt_path": resolved_join,
-            "input_source": resolved_input_src,
-            "patient_question_override": question,
-            "page_code": page_code,
-            "policy_mode_override": policy_mode,
-            "case_id_override": case_id_raw,
-            "model_slug_override": model_slug,
-            "multi_model": bool(fields.get("multi_model", False)),
-            "ingest_only": bool(fields.get("ingest_only", False)),
-            "live_bio_pull": bool(fields.get("live_bio_pull", False)),
-            "staged_files": staged_names,
-        }
+            return {
+                "folder_path": resolved_folder,
+                "source_url": url_raw,
+                "join_txt_path": resolved_join,
+                "input_source": resolved_input_src,
+                "patient_question_override": question,
+                "page_code": page_code,
+                "policy_mode_override": policy_mode,
+                "case_id_override": case_id_raw,
+                "model_slug_override": model_slug,
+                "multi_model": _parse_bool_field(fields.get("multi_model"), default=False),
+                "ingest_only": _parse_bool_field(fields.get("ingest_only"), default=False),
+                "live_bio_pull": _parse_bool_field(fields.get("live_bio_pull"), default=False),
+                "staged_files": staged_names,
+                "staged_dir": staged_dir,
+            }
+        except BaseException:
+            if staged_dir is not None:
+                shutil.rmtree(staged_dir, ignore_errors=True)
+            raise
 
     def do_GET(self) -> None:  # noqa: N802
+        if not self._verify_host_header():
+            return
         raw_path = self.path
         parsed = urlparse(raw_path)
         path = parsed.path
@@ -1874,6 +2504,10 @@ class SecondLookRequestHandler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._verify_host_header():
+            return
+        if not self._verify_origin_header():
+            return
         path = urlparse(self.path).path
         if path not in {"/api/ingest-check", "/api/run"}:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found."})
@@ -1889,8 +2523,10 @@ class SecondLookRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_ingest_check(self) -> None:
         upload_id = f"ingest_{uuid.uuid4().hex[:12]}"
+        staged_dir: Optional[Path] = None
         try:
             parsed = self._parse_input_payload(upload_job_id=upload_id)
+            staged_dir = parsed.get("staged_dir")
             result = self.server.pipeline_runner(
                 input_source=parsed["input_source"],
                 folder_path=parsed["folder_path"],
@@ -1904,6 +2540,15 @@ class SecondLookRequestHandler(BaseHTTPRequestHandler):
                 http_transport=self.server.http_transport,
                 runs_dir=self.server.runs_dir,
             )
+            if staged_dir is not None:
+                shutil.rmtree(staged_dir, ignore_errors=True)
+                staged_dir = None
+            result_run_dir = Path(result.run_dir) if result.run_dir else (self.server.runs_dir / result.case_id)
+            enriched_summary, workup_gaps, comparability_hints = _enrich_ingestion_summary_and_gaps(
+                result_run_dir,
+                self.server.runs_dir,
+                result.ingestion_summary,
+            )
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -1912,7 +2557,9 @@ class SecondLookRequestHandler(BaseHTTPRequestHandler):
                     "case_id": result.case_id,
                     "run_id": result.run_id,
                     "policy_mode": result.policy_mode.value,
-                    "ingestion_summary": result.ingestion_summary,
+                    "ingestion_summary": enriched_summary,
+                    "workup_completeness_gaps": workup_gaps,
+                    "imaging_comparability_hints": comparability_hints,
                     "stages_summary": result.stages_summary,
                     "staged_files": parsed["staged_files"],
                     "tokens_in": int(result.tokens_in),
@@ -1921,15 +2568,23 @@ class SecondLookRequestHandler(BaseHTTPRequestHandler):
             )
         except _PayloadTooLargeError as exc:
             self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": redact_text(str(exc))})
+        except _ForbiddenError as exc:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": redact_text(str(exc))})
         except (_BadRequestError, UnsafeUrlError, ZipSlipError, FileNotFoundError, ValueError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_text(str(exc))})
         except Exception as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": redact_text(str(exc))[:500]})
+        finally:
+            if staged_dir is not None:
+                shutil.rmtree(staged_dir, ignore_errors=True)
 
     def _handle_run(self) -> None:
         job_id = f"job_{uuid.uuid4().hex[:12]}"
+        staged_dir: Optional[Path] = None
+        launched = False
         try:
             parsed = self._parse_input_payload(upload_job_id=job_id)
+            staged_dir = parsed.get("staged_dir")
             effective_case_id = parsed["case_id_override"] or job_id
             pipeline_kwargs: dict[str, Any] = {
                 "input_source": parsed["input_source"],
@@ -1951,7 +2606,9 @@ class SecondLookRequestHandler(BaseHTTPRequestHandler):
                 job_id=job_id,
                 case_id=effective_case_id,
                 pipeline_kwargs=pipeline_kwargs,
+                staged_dir=staged_dir,
             )
+            launched = True
             self._send_json(
                 HTTPStatus.ACCEPTED,
                 {
@@ -1964,10 +2621,17 @@ class SecondLookRequestHandler(BaseHTTPRequestHandler):
             )
         except _PayloadTooLargeError as exc:
             self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": redact_text(str(exc))})
+        except _ConflictError as exc:
+            self._send_json(HTTPStatus.CONFLICT, {"error": redact_text(str(exc))})
+        except _ForbiddenError as exc:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": redact_text(str(exc))})
         except (_BadRequestError, UnsafeUrlError, ZipSlipError, FileNotFoundError, ValueError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_text(str(exc))})
         except Exception as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": redact_text(str(exc))[:500]})
+        finally:
+            if not launched and staged_dir is not None:
+                shutil.rmtree(staged_dir, ignore_errors=True)
 
 
 def create_local_ui_server(

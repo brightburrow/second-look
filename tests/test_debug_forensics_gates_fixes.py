@@ -1160,3 +1160,465 @@ def test_items_07_21_transactional_poster_fixes(tmp_path: Path) -> None:
         ],
     )
     assert res_safe.passed is True
+
+
+def test_fc_slice3_forensics_and_gates_regressions() -> None:
+    """Regression coverage for FC-01..FC-04, FC-09..FC-11, FC-14..FC-20, FC-22, FC-23, FC-26, FC-28."""
+    from patient_harness.bio_apis.openalex_and_alphagenome import AlphaGenomeVariantResult
+    from patient_harness.forensics.alphagenome_runner import (
+        AlphaGenomeTrackRecord,
+        AlphaGenomeVusCandidate,
+        _is_lcl_identifier,
+        run_alphagenome_vus_funnel,
+        validate_grch38_snv,
+    )
+    from patient_harness.forensics.lab_forensics import (
+        _normalize_count_per_ul,
+        _normalize_protein_g_dl,
+        _normalize_value_to_unit,
+    )
+    from patient_harness.forensics.local_omics_forensics import (
+        _is_clinvar_benign_sig,
+        _looks_like_indel_or_frameshift,
+        detect_paralog_mapq_drop,
+    )
+    from patient_harness.gates.artifact_forensics import detect_chembl_unit_mismap_pains
+    from patient_harness.gates.pharmacology_gate import (
+        _has_documented_elevated_alt,
+        evaluate_aso_gate,
+    )
+
+    # FC-01: Unknown units must return None instead of silently reusing raw value
+    plt_gl = _draw(date(2026, 5, 1), 200.0, "G/L")
+    anc_gl = _draw(date(2026, 5, 1), 3.5, "G/L")
+    hgb_mmol = _draw(date(2026, 5, 1), 6.8, "mmol/L")
+    alt_ukat = _draw(date(2026, 5, 1), 4.0, "ukat/L")
+    alb_umol = _draw(date(2026, 5, 1), 600.0, "umol/L")
+    assert _normalize_count_per_ul(plt_gl, "Platelets") is None
+    assert _normalize_count_per_ul(anc_gl, "ANC") is None
+    assert _normalize_value_to_unit("Hemoglobin", 6.8, "mmol/L", "g/dL") is None
+    assert _normalize_value_to_unit("ALT", 4.0, "ukat/L", "U/L") is None
+    assert _normalize_protein_g_dl(alb_umol, "Albumin") is None
+    assert run_acute_red_flag_triage(
+        {
+            "Platelets": _audit("Platelets", "G/L", [plt_gl]),
+            "ANC": _audit("ANC", "G/L", [anc_gl]),
+            "Hemoglobin": _audit("Hemoglobin", "mmol/L", [hgb_mmol]),
+            "ALT": _audit("ALT", "ukat/L", [alt_ukat]),
+        }
+    ) == []
+
+    # FC-02: ": no <other finding>" must NOT suppress hard contraindications
+    p_cpb = PatientSafetyProfile(age_years_or_bracket="40s", hepatic_status_summary="Child-Pugh B: no ascites, bilirubin 2.5 mg/dL")
+    assert any("CHILD_PUGH_B" in c for c in check_patient_safety_collisions("Vorasidenib", p_cpb).hard_contraindications)
+    p_cpc = PatientSafetyProfile(age_years_or_bracket="40s", hepatic_status_summary="Child-Pugh C: no hepatic encephalopathy")
+    assert any("CHILD_PUGH_C" in c for c in check_patient_safety_collisions("Vorasidenib", p_cpc).hard_contraindications)
+    p_bld = PatientSafetyProfile(age_years_or_bracket="40s", platelet_bleeding_risk_note="Thrombocytopenia: no active bleeding")
+    assert any("BLEEDING_PLATELET" in c for c in check_patient_safety_collisions("Aspirin", p_bld, increases_bleeding_risk=True).hard_contraindications)
+
+    # FC-03: "No <other>, acute <emergency>." must NOT be negated
+    for txt, kw in (
+        ("No midline shift, acute hemorrhage.", "acute hemorrhage"),
+        ("No hydrocephalus, acute mass effect.", "acute mass effect"),
+        ("No mass effect, acute hydrocephalus.", "acute hydrocephalus"),
+    ):
+        assert _keyword_is_negated(txt, txt.lower().index(kw)) is False
+    assert _keyword_is_negated("No midline shift, no acute hemorrhage.", len("No midline shift, no ")) is True
+    assert run_acute_red_flag_triage({}, radiology_texts=[("CT1", date(2026, 5, 1), "No midline shift, acute hemorrhage.")])
+
+    # FC-04 & FC-15 & FC-17 & FC-18: AlphaGenome runner fixes
+    ag_res = AlphaGenomeVariantResult(
+        variant_grch38="chr17:7674220:C>T",
+        backend="offline_replay",
+        ag2_tissue_scores={"UBERON:0000955:rna_seq": 0.05},
+        ag2_lcl_scores={"EFO:0002784:splice_junctions": 0.65},
+        splice_scores={"EFO:0002784:splice_junctions": 0.65},
+    )
+    rep_ag = run_alphagenome_vus_funnel(
+        [AlphaGenomeVusCandidate(gene="TP53", variant_grch38="chr17:7674220:C>T")],
+        scorer=lambda _c: ag_res,
+    )
+    assert "EFO:splice_junctions" not in rep_ag.results[0].ag2_tissue_scores
+    assert rep_ag.results[0].status == "MONITOR_OR_LOW_EFFECT"
+
+    rep_dj = run_alphagenome_vus_funnel(
+        [
+            AlphaGenomeVusCandidate(
+                gene="GENE1",
+                variant_grch38="chr1:100:A>G",
+                tracks=[
+                    AlphaGenomeTrackRecord(track_type="SPLICE_JUNCTIONS", ontology_id="UBERON:0000955", score=0.01, track_strand="+"),
+                    AlphaGenomeTrackRecord(track_type="SPLICE_JUNCTIONS", ontology_id="EFO:0002784", score=0.55, track_strand="+"),
+                ],
+            )
+        ]
+    )
+    assert rep_dj.results[0].status == "MONITOR_OR_LOW_EFFECT"
+    assert rep_dj.results[0].pseudoexon_nmd_spec is not None
+    assert rep_dj.results[0].pseudoexon_nmd_spec.max_abs_delta_junction == pytest.approx(0.01)
+
+    for v in ("GRCh38:chr1:12345:A>G", "HG38:chr1:12345:A>G", "chrx:12345:A>G", "CHR1:12345:A>G"):
+        validate_grch38_snv(v)
+    assert _is_lcl_identifier("alcl_tumor:rna_seq", ("EFO:0002784", "EFO:0000572")) is False
+    assert _is_lcl_identifier("DLCL_cell_line", ("EFO:0002784", "EFO:0000572")) is False
+    assert _is_lcl_identifier("lcl_score", ("EFO:0002784", "EFO:0000572")) is True
+
+    # FC-09: audit_zero_ae_claim cross-AE & modifier protections
+    for s in (
+        "Hepatotoxicity (unknown incidence) and seizure occurred in 0/30 patients.",
+        "Seizure occurred in 0/30 patients and hepatotoxicity led to discontinuation.",
+        "Seizure occurred in 0/30 patients while hepatotoxicity was common.",
+    ):
+        assert audit_zero_ae_claim(event_name="Hepatotoxicity", claimed_zero=True, source_text=s, claimed_denominator_n=30, actual_cohort_n=30).compliant is False
+    assert audit_zero_ae_claim(event_name="edema", claimed_zero=True, source_text="Peripheral edema 0/30, cerebral edema 5/30.", claimed_denominator_n=30, actual_cohort_n=30).compliant is False
+    assert audit_zero_ae_claim(event_name="Hepatotoxicity", claimed_zero=True, source_text="Hepatotoxicity (grade 3 and 4) occurred in 0/30 patients.", claimed_denominator_n=30, actual_cohort_n=30).compliant is True
+
+    # FC-10, FC-16, FC-28: pharmacology_gate fixes
+    assert _has_documented_elevated_alt("ALT in 2026 was 28 U/L") is False
+    assert _has_documented_elevated_alt("ALT 2025-04-28: 35 U/L") is False
+    assert _has_documented_elevated_alt("ALT 2025-04-28: 171 U/L") is True
+    p_norm_liv = PatientSafetyProfile(age_years_or_bracket="40s", hepatic_status_summary="No prior ALT elevation, no transaminitis, no hepatotoxicity.")
+    col_norm = check_patient_safety_collisions("Vorasidenib", p_norm_liv, active_medications=["valproate"])
+    assert not col_norm.hard_contraindications and col_norm.manageable_caveats
+    p_alg = PatientSafetyProfile(age_years_or_bracket="40s", documented_allergies_hypersensitivities=["Morphine hydrochloride severe rash"])
+    assert not check_patient_safety_collisions("Erlotinib hydrochloride", p_alg).hard_contraindications
+    p_neg_lfs = PatientSafetyProfile(age_years_or_bracket="40s", germline_predisposition_hazards=["No germline TP53 mutation detected"])
+    assert not check_patient_safety_collisions("Temozolomide", p_neg_lfs).hard_contraindications
+    sref = SentenceRef(doc_id="fda", sentence_ids=[1], provenance="BIO_API_GROUNDED", hydrated_verbatim="fu = 0.1.")
+    with pytest.raises(ValueError, match="efflux_ratio"):
+        evaluate_small_molecule_gate(
+            candidate_name="DrugNegEr", potency_nm=10.0, fu_primary=0.1, fu_source_ref=sref, cmax_total_um=1.0, efflux_ratio=-2.0
+        )
+    assert evaluate_aso_gate(
+        candidate_name="ASO-1", splice_or_aso_invariants_verified=True, delivery_or_cns_route_verified=True, active_medications=["valproate"]
+    ).verdict == "PASS"
+
+    # FC-11, FC-19, FC-26: lab_forensics fixes
+    assert run_acute_red_flag_triage({"Absolute Neutrophils": _audit("Absolute Neutrophils", "/uL", [_draw(date(2026, 5, 1), 200.0, "/uL")])})
+    med = MedicationTimelineEntry(canonical_name="DrugX", dose_and_schedule="10 mg", status="ACTIVE", start_date=date(2026, 1, 1))
+    assert audit_medications_against_lab_peaks([med], {"Total_Bilirubin": _audit("Total_Bilirubin", "umol/L", [_draw(date(2026, 2, 1), 15.0, "umol/L")])}) == []
+    k_sd = _audit("Potassium", "mmol/L", [_draw(date(2026, 5, 1), 6.5, "mmol/L", "LabA", "k1"), _draw(date(2026, 5, 1), 4.2, "mmol/L", "LabB", "k2")])
+    h_sd = _audit("Hemolysis Index", "grade", [_draw(date(2026, 5, 1), 2.0, "grade", "LabA", "h1"), _draw(date(2026, 5, 1), 0.0, "grade", "LabB", "h2")])
+    assert len(detect_analytical_lab_offsets({"Potassium": k_sd, "Hemolysis Index": h_sd})) == 1
+    assert run_acute_red_flag_triage({"Potassium": k_sd, "Hemolysis Index": h_sd}) == []
+    h_zero = harmonize_raw_lab_series([{"name": "ANC", "unit": "K/uL", "points": [{"at": "2026-05-01", "number": 0.0}]}])[0]
+    assert h_zero["draws_2025_2026"] == ["2026-05-01:0.0"] and h_zero["range"] == "0-0"
+    h_sp = harmonize_raw_lab_series([
+        {"name": "Hemoglobin", "unit": "g/dL", "points": [{"at": "2026-05-01", "number": 14.0}]},
+        {"name": "Hemoglobin", "unit": "g / L", "points": [{"at": "2026-05-02", "number": 140.0}]},
+    ])
+    assert h_sp[0]["range"] == "14-14" and h_sp[0]["unit"] == "g/dL"
+
+    # FC-14, FC-22, FC-23: local_omics_forensics fixes
+    assert _is_clinvar_benign_sig("Not benign") is False
+    assert _is_clinvar_benign_sig("Non-benign") is False
+    for name in ("GINS1_chr16_12345", "MODEL_1", "OFFSET_locus", "FSTL1_chr3_100"):
+        assert _looks_like_indel_or_frameshift(name) is False
+    assert _looks_like_indel_or_frameshift("TDG_I98fs_12_104373728_G_GA") is True
+    assert detect_paralog_mapq_drop(gene="CYP2B6", by_mapq={"MQ>=60": {"A": 50}, "MQ0-19": {"G": 10}}) is not None
+    vv_pop, ro_pop, _ = audit_variant_candidate(
+        VariantAuditCandidate(
+            gene="GENE_X", hgvs_c="c.100A>G", grch38_coord="chr1:100:A>G", origin="germline", caller_filter="PASS",
+            gnomad_global_af=0.0005, gnomad_max_pop_af=0.06, gnomad_hom_count=0,
+        )
+    )
+    assert vv_pop.verdict == "VUS_FRONTIER_CANDIDATE" and ro_pop is None
+
+    # FC-20: ChEMBL non-finite guard
+    f_inf = detect_chembl_unit_mismap_pains(compound_name="DrugX", chembl_standard_value_nm=10.0, published_value=float("inf"), published_unit="nM")[0]
+    assert f_inf.triggered is False and f_inf.metrics["unit_ratio"] is None
+
+
+def test_swarm_audit_forensics_gates_compute_grounding_ideation_regressions(tmp_path: Path) -> None:
+    """Comprehensive regression coverage for Swarm audit fixes across our entire slice."""
+    import subprocess
+    from patient_harness.compute.backends import ColabComputeBackend, check_ssh_key_compatibility
+    from patient_harness.compute.bam_forensics import (
+        BamLocusQuery,
+        generate_remote_stage2c_script,
+        parse_mpileup_base_counts,
+        stratify_locus_by_mapq,
+    )
+    from patient_harness.forensics.lab_forensics import (
+        _is_hemolyzed_draw,
+        _is_test_documented,
+        _normalize_ctcae_value,
+        detect_alp_bone_vs_hepatic_hint,
+        detect_cumulative_qtc_burden,
+        detect_herbal_otc_interferences,
+        run_oncology_pharmacy_and_calculator_forensics,
+    )
+    from patient_harness.forensics.local_omics_forensics import (
+        SpecimenAssayMetadata,
+        _assay_has_rna_or_fish,
+        _assay_is_dna_only,
+        _is_clinvar_benign_sig,
+        _is_clinvar_pathogenic_sig,
+        _is_fusion_variant_record,
+        _looks_like_indel_or_frameshift,
+        _normalize_assay_type,
+        _is_truncating_variant,
+        audit_preanalytical_tissue_and_assay_adequacy,
+        build_pan_tumor_biomarker_matrix,
+        detect_clingen_expert_benign,
+        detect_paralog_mapq_drop,
+        triage_tumor_only_germline_conversion,
+    )
+    from patient_harness.forensics.response_criteria import (
+        compute_serial_response_assessments,
+        summarize_response_trajectory,
+    )
+    from patient_harness.gates.artifact_forensics import clopper_pearson_upper_bound
+    from patient_harness.gates.pharmacology_gate import evaluate_combination_gate
+    from patient_harness.ideation.divergent_engine import (
+        RawModelProposal,
+        _normalize_day1_falsification_dict,
+        is_negated_nct_mention,
+    )
+    from patient_harness.ideation.reconciler import (
+        _NormalizedVeto,
+        _veto_matches_proposal,
+        canonicalize_action_dedup_key,
+        canonicalize_entity_key,
+        is_defensive_non_action_memo,
+    )
+    from patient_harness.schemas.contracts import SerialLesionRecord
+
+    # 1. response_criteria: Lugano CT-only CR with node <=15 mm + extranodal target at 0 mm; tie-broken trajectory
+    lug_res = compute_serial_response_assessments(
+        [
+            SerialLesionRecord(scan_date=date(2026, 1, 1), modality="CT", criteria_system="LUGANO", lesion_id="LN1", longest_diameter_mm=30.0, perpendicular_diameter_mm=20.0, is_lymph_node=True),
+            SerialLesionRecord(scan_date=date(2026, 1, 1), modality="CT", criteria_system="LUGANO", lesion_id="EX1", longest_diameter_mm=25.0, perpendicular_diameter_mm=20.0, is_lymph_node=False),
+            SerialLesionRecord(scan_date=date(2026, 4, 1), modality="CT", criteria_system="LUGANO", lesion_id="LN1", longest_diameter_mm=12.0, perpendicular_diameter_mm=8.0, is_lymph_node=True),
+            SerialLesionRecord(scan_date=date(2026, 4, 1), modality="CT", criteria_system="LUGANO", lesion_id="EX1", longest_diameter_mm=0.0, perpendicular_diameter_mm=0.0, is_lymph_node=False),
+        ]
+    )
+    assert lug_res[1].response_call == "CR"
+    mixed_a = compute_serial_response_assessments([SerialLesionRecord(scan_date=date(2026, 1, 1), criteria_system="RECIST_1_1", lesion_id="L1", longest_diameter_mm=20.0)])
+    mixed_b = compute_serial_response_assessments([SerialLesionRecord(scan_date=date(2026, 1, 1), criteria_system="LUGANO", lesion_id="N1", longest_diameter_mm=20.0, perpendicular_diameter_mm=10.0, is_lymph_node=True)])
+    assert summarize_response_trajectory([*mixed_a, *mixed_b]) == summarize_response_trajectory([*mixed_b, *mixed_a])
+
+    # 2. artifact_forensics: Grade 3/4 in 0/N AE text & alpha validation
+    assert audit_zero_ae_claim(
+        event_name="Hepatotoxicity",
+        claimed_zero=True,
+        source_text="Hepatotoxicity (Grade 3/4): 0/30.",
+        claimed_denominator_n=30,
+        actual_cohort_n=30,
+    ).compliant is True
+    assert audit_zero_ae_claim(
+        event_name="Hepatotoxicity",
+        claimed_zero=True,
+        source_text="Hepatotoxicity, Grade 3/4: 0/30.",
+        claimed_denominator_n=30,
+        actual_cohort_n=30,
+    ).compliant is True
+    with pytest.raises(ValueError, match="alpha"):
+        clopper_pearson_upper_bound(0, 30, alpha=0.0)
+
+    # 3. pharmacology_gate: germline list negation isolation, allergy negation, combo zero_inference_ae propagation, Unicode >=
+    p_lfs_isolated = PatientSafetyProfile(
+        age_years_or_bracket="40s",
+        germline_predisposition_hazards=["No BRCA1 mutation", "TP53 germline pathogenic variant"],
+        hepatic_status_summary="ALT ≥ 3x ULN",
+        documented_allergies_hypersensitivities=["No history of cisplatin allergy", "Carboplatin anaphylaxis"],
+    )
+    assert any("GERMLINE_TP53_LFS_HAZARD" in c for c in check_patient_safety_collisions("temozolomide", p_lfs_isolated).hard_contraindications)
+    assert any("HEPATOTOXICITY_ACTIVE_LFT_COLLISION" in c for c in check_patient_safety_collisions("vorasidenib", p_lfs_isolated).hard_contraindications)
+    assert not any("ALLERGY_HYPERSENSITIVITY_COLLISION" in c for c in check_patient_safety_collisions("cisplatin", p_lfs_isolated).hard_contraindications)
+    assert any("ALLERGY_HYPERSENSITIVITY_COLLISION" in c for c in check_patient_safety_collisions("carboplatin", p_lfs_isolated).hard_contraindications)
+    sref = SentenceRef(doc_id="fda", sentence_ids=[1], provenance="BIO_API_GROUNDED", hydrated_verbatim="fu = 0.1.")
+    c_bad_ae = evaluate_small_molecule_gate(candidate_name="A", potency_nm=10.0, fu_primary=0.1, fu_source_ref=sref, cmax_total_um=1.0, zero_inference_ae_compliant=False)
+    c_ok = evaluate_small_molecule_gate(candidate_name="B", potency_nm=10.0, fu_primary=0.1, fu_source_ref=sref, cmax_total_um=1.0)
+    combo = evaluate_combination_gate(candidate_name="A+B", component_gates=[c_bad_ae, c_ok])
+    assert combo.verdict == "REJECT_ARTIFACT" and combo.zero_inference_ae_compliant is False
+    with pytest.raises(ValueError, match="cns_kpuu_brain"):
+        evaluate_small_molecule_gate(candidate_name="C", potency_nm=10.0, fu_primary=0.1, fu_source_ref=sref, cmax_total_um=1.0, cns_kpuu_brain=-0.1)
+
+    # 4. bibtex_builder: escaped braces, parenthesis entry with inner ')', empty DOI/PMID guard
+    bib_esc = (
+        '@article(parenkey, author={Smith, Jane}, title={{Model \\{A\\} (Phase 1) Study}}, year={2024}, doi={10.1000/abc})\n'
+    )
+    parsed_esc = parse_bibtex(bib_esc)
+    assert len(parsed_esc) == 1 and parsed_esc[0].cite_key == "parenkey"
+    rendered_esc = render_bibtex([BibEntry(cite_key="k1", title="Model \\{A\\} Study", authors=["Smith, Jane"], year=2024)])
+    assert "\\{A\\}" in rendered_esc
+    with pytest.raises(ValueError, match="DOI"):
+        BibTeXBuilder(None).fetch_from_doi("doi:   ")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="PMID"):
+        BibTeXBuilder(None).fetch_from_pmid("PMID: ")  # type: ignore[arg-type]
+
+    # 5. compute/backends: pub-only ed25519 does not mask valid ecdsa; host validation; rsync -s
+    ssh_dir = tmp_path / "ssh_keys"
+    ssh_dir.mkdir()
+    (ssh_dir / "id_ed25519.pub").write_text("ssh-ed25519 AAAAC3 test\n", encoding="utf-8")
+    (ssh_dir / "id_ecdsa").write_text("PRIVATE\n", encoding="utf-8")
+    ok_ssh, ktype, kpath, _ = check_ssh_key_compatibility(ssh_dir)
+    assert ok_ssh is True and ktype == "ecdsa" and kpath == ssh_dir / "id_ecdsa"
+    with pytest.raises(ValueError, match="ssh_host"):
+        ColabComputeBackend(ssh_host="-oProxyCommand=id")
+    big_bam = tmp_path / "my sample.bam"
+    big_bam.write_bytes(b"0")
+    cb = ColabComputeBackend(max_upload_download_mb=0, transfer_tool="rsync")
+    plan = cb.plan_file_transfers([big_bam])
+    assert "-s" in plan[0]["command"]
+
+    # 6. compute/bam_forensics: multi-BAM depth-0 line, indel exact key (no aggregate fallback), ref="N" resolution, remote script merge
+    mp_multi = parse_mpileup_base_counts("chr1\t100\tA\t0\t*\t*\t5\t.....\tIIIII\n", ref_base="A")
+    assert mp_multi["depth"] == 5 and mp_multi["A"] == 5 and mp_multi["del"] == 0
+    def _fake_indel(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, "chr1\t10\tA\t4\t.+2CC**\tIIII\n", "")
+    st_ins = stratify_locus_by_mapq("t.bam", "chr1", 10, "A", "AG", runner=_fake_indel)
+    st_del = stratify_locus_by_mapq("t.bam", "chr1", 10, "AT", "A", runner=_fake_indel)
+    assert st_ins["raw_alt"] == 0 and st_del["raw_alt"] == 0
+    def _fake_refn(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, "chr1\t10\tG\t3\t...\tIII\n", "")
+    st_refn = stratify_locus_by_mapq("t.bam", "chr1", 10, "N", "A", runner=_fake_refn)
+    assert st_refn["raw_ref"] == 3 and st_refn["clean_ref"] == 3
+    remote_src = generate_remote_stage2c_script([BamLocusQuery(gene="G1", chrom="chr1", start_1b=1, end_1b=100, exon_pairs=[(10, 50, "j1")], query_kind="splice_junctions")])
+    assert "out_path.with_name" in remote_src and "m_jc" in remote_src
+
+    # 7. ideation/divergent_engine & reconciler
+    assert is_negated_nct_mention("NCT01111111 was terminated.\nConsider NCT02222222.", 37) is False
+    assert is_negated_nct_mention("Distinct from NCT01111111, consider NCT02222222.", 35) is False
+    assert _normalize_day1_falsification_dict({"turnaround_days": "2 weeks"})["turnaround_days"] == 14
+    assert _normalize_day1_falsification_dict({"turnaround_days": "1 month"})["turnaround_days"] == 30
+    assert _normalize_day1_falsification_dict({"turnaround_days": "30 hours"})["turnaround_days"] == 2
+    def _prop(pid: str, title: str, entity_name: str, lane: str = "LANE4_CONFIRMATORY_ASSAY") -> RawModelProposal:
+        return RawModelProposal(
+            proposal_id=pid,
+            lane=lane,  # type: ignore[arg-type]
+            title=title,
+            summary="x",
+            entity_name=entity_name,
+            epistemic_tier=EpistemicTier.TIER_1_CLINICAL_RECORD,
+            access_tier=AccessTier.T1_ON_LABEL_SOC,
+            evidence_stratum=EvidenceStratum.E1_GUIDELINE_OR_MISSED_SOC,
+            target_channel="CHANNEL_A_CLINICAL",
+            proposing_family=ModelFamily.GEMINI,
+            sentence_refs=[sref],
+        )
+
+    p_dll3 = _prop("p1", "Order RT-PCR for DLL3", "DLL3")
+    p_sez6 = _prop("p2", "Order RT-PCR for SEZ6", "SEZ6")
+    assert canonicalize_action_dedup_key(p_dll3) == "action:rt_pcr:dll3"
+    assert canonicalize_action_dedup_key(p_sez6) == "action:rt_pcr:sez6"
+    p_sbrt = _prop("p3", "Consider SBRT once washout criteria met", "SBRT", lane="LANE1_SOC_AUDIT")
+    v_met = _NormalizedVeto(target_entity="MET", canonical_key="gene:MET", trap_category="SILENT_CNV_GAIN", reason="silent", severity="CRITICAL", source="kimi")
+    assert _veto_matches_proposal(v_met, p_sbrt) is False
+    p_ihc_ok = _prop("p4", "Order archival IHC for DLL3 (do not rely on CNV alone)", "DLL3")
+    assert is_defensive_non_action_memo(p_ihc_ok)[0] is False
+    assert canonicalize_entity_key("Unlike terminated NCT01111111, evaluate NCT02222222") == "NCT02222222"
+
+    # 8. lab_forensics: hemolysis regex/flag, biotin dose proximity & multi-entry, screening negation, unit variants,
+    #    negated finding verb, ALP ALT check, QTc cue, Child-Pugh B/C summary & ODWG safe coercion
+    assert _is_hemolyzed_draw(LabDraw(draw_date=date(2026, 1, 1), value_raw="2+ hemolysis", value_num=None, unit_canonical="grade", raw_series_id="h")) is True
+    assert _is_hemolyzed_draw(LabDraw(draw_date=date(2026, 1, 1), value_raw="5", value_num=5.0, unit_canonical="mg/dL", abnormal_flag="N", raw_series_id="h")) is False
+    b_low_then_hi = detect_herbal_otc_interferences(["Multivitamin (biotin 30 mcg, Vitamin C 60 mg)", "Biotin 10 mg daily"])
+    assert any(f.flag_code == "BIOTIN_IMMUNOASSAY_INTERFERENCE" and f.parsed_dose_mg == pytest.approx(10.0) for f in b_low_then_hi)
+    b_only_low = detect_herbal_otc_interferences(["Multivitamin (biotin 30 mcg, Vitamin C 60 mg)"])
+    assert not any(f.flag_code == "BIOTIN_IMMUNOASSAY_INTERFERENCE" for f in b_only_low)
+    assert _is_test_documented("DPYD", ("dpyd",), {"DPYD": "not performed"}, None, "") is False
+    assert _is_test_documented("HBsAg", ("hbsag",), None, None, "HBsAg, anti-HBc, and anti-HBs not done.") is False
+    assert _is_test_documented("DPYD", ("dpyd",), None, None, "Baseline DPYD ordered.") is False
+    assert _normalize_ctcae_value("Platelets", 250.0, "10×3/uL") == pytest.approx(250000.0)
+    assert _normalize_ctcae_value("ANC", 1.5, "10x9/L") == pytest.approx(1500.0)
+    assert _keyword_is_negated("No imaging shows midline shift.", 17) is True
+    assert _keyword_is_negated("Acute hemorrhage absent.", 0) is True
+    assert _keyword_is_negated("Spinal cord compression ruled out.", 0) is True
+    alp_alt_hi = detect_alp_bone_vs_hepatic_hint(
+        {
+            "ALP": _audit("ALP", "U/L", [_draw(date(2026, 4, 1), 300.0, "U/L")]),
+            "ALT": _audit("ALT", "U/L", [_draw(date(2026, 4, 1), 500.0, "U/L")]),
+        },
+        has_bone_metastases=True,
+    )
+    assert alp_alt_hi is None
+    qtc_zero = detect_cumulative_qtc_burden([], qtc_ms=485.0)
+    assert "485" in qtc_zero.discussion_cue
+    pharm = run_oncology_pharmacy_and_calculator_forensics(
+        lab_audits={
+            "Total_Bilirubin": _audit("Total_Bilirubin", "mg/dL", [_draw(date(2026, 4, 1), 2.5, "mg/dL")]),
+            "Albumin": _audit("Albumin", "g/dL", [_draw(date(2026, 4, 1), 2.6, "g/dL")]),
+            "AST": _audit("AST", "U/L", [_draw(date(2026, 4, 1), 35.0, "U/L")]),
+        },
+        patient_demographics={"inr": 1.8, "ascites": None, "encephalopathy": None, "tbil_uln_mg_dl": None, "ast_uln_u_l": 0.0},
+    )
+    assert pharm.child_pugh is not None and f"CHILD_PUGH_CLASS_{pharm.child_pugh.child_pugh_class}" in pharm.summary_flags
+
+    # 9. local_omics_forensics: underscore CLNSIG, word-bounded RNA, unmatched normal, biomarker polarities,
+    #    MAPQ=60/0, indel regex, WT peptide mismatch, acid decalc negation, hyphenated fusion, caller_filter FAIL
+    assert _is_clinvar_benign_sig("Likely_benign") is True
+    assert _is_clinvar_pathogenic_sig("Likely_pathogenic") is True
+    assert _is_clinvar_benign_sig("Not likely benign") is False
+    assert detect_clingen_expert_benign(gene="RYR1", clinvar_sig="Likely_benign", clinvar_review_stars=3) is not None
+    assert _assay_has_rna_or_fish("External DNA panel") is False
+    assert _assay_is_dna_only("External DNA panel") is True
+    adeq = audit_preanalytical_tissue_and_assay_adequacy(
+        SpecimenAssayMetadata(
+            specimen_id="S1",
+            sequencing_panel_type="external_dna_only",
+            dna_ngs_performed=True,
+            decalcification_method="EDTA (no strong-acid decalcification)",
+            is_bone_specimen=True,
+        )
+    )
+    assert "DNA_ONLY_NGS_RNA_FUSION_BLIND_SPOT" in adeq.flagged_codes
+    assert "BONE_BIOPSY_ACID_DECALCIFICATION_RISK" not in adeq.flagged_codes
+    assert _normalize_assay_type("without matched normal") == "tumor_only"
+    assert _normalize_assay_type("unmatched normal") == "tumor_only"
+    assert _looks_like_indel_or_frameshift("p.Arg100His model") is False
+    assert _is_truncating_variant(hgvs_p="p.E23fsX17") is True
+    assert _is_fusion_variant_record({"variant": "KIF5B-RET"}) is True
+    assert _is_fusion_variant_record({"variant": "BRCA1-DEL"}) is False
+    assert detect_paralog_mapq_drop(gene="G", by_mapq={"MQ=60": {"C": 10, "T": 8}, "MQ<20": {"C": 10, "T": 5}}) is None
+    assert detect_paralog_mapq_drop(gene="G", by_mapq={"MQ>=60": {"C": 10, "T": 0}, "MQ=0": {"C": 10, "T": 5}}) is not None
+    wt_pep = audit_vaccine_peptides_against_uniprot([VaccinePeptideCandidate(peptide_id="WT1", gene="IDH1", printed_sequence="GWVKPIIIGRHAYGDQYRAT", expected_mutation="p.R132C")])
+    assert wt_pep[0].status == "TYPO_OR_MISMATCH_DETECTED"
+    gt = triage_tumor_only_germline_conversion([{"gene": "BRCA2", "variant": "c.5946delT", "caller_filter": "FAIL", "vaf": 0.45, "assay_type": "tumor_only"}])
+    assert gt.flags == []
+    mat_pol = build_pan_tumor_biomarker_matrix(
+        biomarker_results={
+            "MSI": "MLH1/PMS2 absent",
+            "TMB": "<10 mut/Mb",
+            "HER2_IHC": "IHC not 3+",
+            "ERBB2_CNV": "amplified",
+            "POLE": "POLE/POLD1 p.S478N",
+        },
+        specimen_metadata={"her2_ihc_performed": True},
+    )
+    by_bm = {e.biomarker_id: e for e in mat_pol.entries}
+    assert by_bm["MSI_H_DMMR"].status == "TESTED_POSITIVE"
+    assert by_bm["TMB_H"].status == "TESTED_NEGATIVE"
+    assert by_bm["HER2_IHC_3PLUS"].status == "TESTED_NEGATIVE"
+    assert by_bm["POLE_POLD1"].status == "TESTED_POSITIVE"
+    for pole_dict in (
+        {"POLE": "p.P286R"},
+        {"POLE": "p.P286R", "POLD1": "negative"},
+        {"POLE": "p.P286R", "POLD1": "p.S478N"},
+        {"POLE": "POLE p.P286R", "POLD1": "negative"},
+    ):
+        m_p = build_pan_tumor_biomarker_matrix(
+            biomarker_results=pole_dict,
+            specimen_metadata={"dna_ngs_performed": True},
+        )
+        assert {e.biomarker_id: e for e in m_p.entries}["POLE_POLD1"].status == "TESTED_POSITIVE", pole_dict
+    m_syn = build_pan_tumor_biomarker_matrix(
+        biomarker_results={"POLE": "p.pro286pro"},
+        specimen_metadata={"dna_ngs_performed": True},
+    )
+    assert {e.biomarker_id: e for e in m_syn.entries}["POLE_POLD1"].status == "TESTED_NEGATIVE"
+    m_pole_single = build_pan_tumor_biomarker_matrix(
+        biomarker_results={"POLE": "p.P286R"},
+        specimen_metadata={"dna_ngs_performed": True},
+    )
+    assert {e.biomarker_id: e for e in m_pole_single.entries}["POLE_POLD1"].observed_value == "p.P286R"
+    mat_neg = build_pan_tumor_biomarker_matrix(
+        clinical_notes_text="MSI-H negative. HER2 assay negative for IHC 3+. POLE assay negative for P286R."
+    )
+    by_neg = {e.biomarker_id: e for e in mat_neg.entries}
+    assert by_neg["MSI_H_DMMR"].status != "TESTED_POSITIVE"
+    assert by_neg["HER2_IHC_3PLUS"].status != "TESTED_POSITIVE"
+    assert by_neg["POLE_POLD1"].status != "TESTED_POSITIVE"
+
+

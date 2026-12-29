@@ -3,21 +3,84 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Literal, Mapping, Optional, Sequence
+from typing import Any, Literal, Mapping, Optional, Sequence, get_args
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from patient_harness.grounding.ontology_tables import resolve_hgnc_symbol
-from patient_harness.ideation.divergent_engine import ArtifactVetoEntry, RawModelProposal
+from patient_harness.ideation.divergent_engine import (
+    ArtifactVetoEntry,
+    RawModelProposal,
+    is_negated_nct_mention,
+)
 from patient_harness.ingest.lab_normalizer import load_medication_aliases
 from patient_harness.schemas.contracts import (
     EpistemicTier,
     EvidenceStratum,
     FrontierHypothesis,
+    MistakeAdapter,
     ModelFamily,
 )
 from patient_harness.verifiers.mistake_ledger import MistakeLedger
+
+_VALID_MISTAKE_ADAPTERS: frozenset[str] = frozenset(get_args(MistakeAdapter))
+
+_DRUG_FILLER_TOKENS: frozenset[str] = frozenset(
+    {
+        "mg",
+        "mcg",
+        "ug",
+        "g",
+        "ml",
+        "iu",
+        "daily",
+        "qd",
+        "bid",
+        "tid",
+        "qid",
+        "weekly",
+        "monthly",
+        "po",
+        "iv",
+        "sc",
+        "sq",
+        "im",
+        "oral",
+        "tablet",
+        "tablets",
+        "capsule",
+        "capsules",
+        "infusion",
+        "injection",
+        "dose",
+        "dosing",
+        "therapy",
+        "regimen",
+        "maintenance",
+        "treatment",
+        "agent",
+        "continue",
+        "continuing",
+        "maintain",
+        "maintaining",
+        "stay",
+        "course",
+        "current",
+        "active",
+        "on",
+        "the",
+        "of",
+        "with",
+        "and",
+        "for",
+        "in",
+        "per",
+        "day",
+        "once",
+        "twice",
+    }
+)
 
 _DIAGNOSTIC_ENTITY_SYNONYMS: dict[str, str] = {
     "2-hg mrs": "2hg_mrs",
@@ -143,9 +206,12 @@ def is_defensive_non_action_memo(prop: RawModelProposal) -> tuple[bool, Optional
     summary = (prop.summary or "").strip()
 
     for label, pat in _DEFENSIVE_TITLE_PATTERNS:
-        if pat.search(title):
+        m = pat.search(title)
+        if m:
             # Allow genuine affirmative stay-the-course / confirmatory orders that only mention caution parenthetically
             if label == "no_action_title" and _AFFIRMATIVE_ORDER_IN_TITLE_RE.search(title):
+                continue
+            if label == "do_not_overinterpret_title" and _AFFIRMATIVE_ORDER_IN_TITLE_RE.search(title[: m.start()]):
                 continue
             return True, f"defensive memo pattern '{label}' in title"
 
@@ -578,11 +644,20 @@ def _veto_matches_proposal(veto: _NormalizedVeto, prop: RawModelProposal) -> boo
         return False
 
     prop_key = canonicalize_entity_key(prop.entity_name or prop.title)
-    if (
-        veto.canonical_key != "unspecified_entity"
-        and prop_key != "unspecified_entity"
-        and veto.canonical_key == prop_key
-    ):
+    v_key = veto.canonical_key
+    key_match = False
+    if v_key != "unspecified_entity" and prop_key != "unspecified_entity":
+        if v_key == prop_key:
+            key_match = True
+        elif not v_key.startswith(("gene:", "trial:", "action:")) and not prop_key.startswith(("gene:", "trial:", "action:")):
+            v_base, v_rest = v_key.split(":", 1) if ":" in v_key else (v_key, "")
+            p_base, p_rest = prop_key.split(":", 1) if ":" in prop_key else (prop_key, "")
+            if v_base == p_base:
+                v_toks = {t for t in v_rest.split("_") if t}
+                p_toks = {t for t in p_rest.split("_") if t}
+                if not v_toks or v_toks <= p_toks:
+                    key_match = True
+    if key_match:
         # Guard against broad therapy-name synonym collapse across distinct actions
         # (e.g., a printed-sequence caveat on a therapy colliding with a hypersensitivity referral)
         prop_cats = {cat_id for cat_id, _ in _detect_order_categories(f"{prop.entity_name} {prop.title}")}
@@ -595,14 +670,24 @@ def _veto_matches_proposal(veto: _NormalizedVeto, prop: RawModelProposal) -> boo
     if len(target) < 2:
         return False
 
-    # Direct NCT match anywhere in entity/title/summary
+    # Direct NCT match in entity_name, or affirmatively (non-negated) in title/summary
     if _NCT_RE.fullmatch(target):
         pat = re.compile(rf"\b{re.escape(target)}\b", re.IGNORECASE)
-        return bool(pat.search(prop.entity_name) or pat.search(prop.title) or pat.search(prop.summary))
+        if pat.search(prop.entity_name):
+            return True
+        if any(not is_negated_nct_mention(prop.title, m.start()) for m in pat.finditer(prop.title)):
+            return True
+        return any(not is_negated_nct_mention(prop.summary, m.start()) for m in pat.finditer(prop.summary))
 
-    # Case-insensitive word-boundary match in entity_name or title
-    pat = re.compile(rf"(?<![A-Za-z0-9]){re.escape(target)}(?![A-Za-z0-9])", re.IGNORECASE)
-    if pat.search(prop.entity_name) or pat.search(prop.title):
+    # Case-insensitive word-boundary match in entity_name; case-sensitive in title for short uppercase gene symbols (e.g. "MET" vs "met")
+    pat_ci = re.compile(rf"(?<![A-Za-z0-9]){re.escape(target)}(?![A-Za-z0-9])", re.IGNORECASE)
+    if pat_ci.search(prop.entity_name):
+        return True
+    if target.isalpha() and target.isupper() and len(target) <= 4:
+        pat_title = re.compile(rf"(?<![A-Za-z0-9]){re.escape(target)}(?![A-Za-z0-9])")
+    else:
+        pat_title = pat_ci
+    if pat_title.search(prop.title):
         return True
 
     # Also check canonical gene symbol match if both resolve to the same HGNC symbol
@@ -922,15 +1007,25 @@ class ReconciliationResult(BaseModel):
     zero_survivor_honesty: bool = False
 
 
+def _first_affirmative_nct(text: str) -> Optional[str]:
+    matches = list(_NCT_RE.finditer(text or ""))
+    if not matches:
+        return None
+    for m in matches:
+        if not is_negated_nct_mention(text, m.start()):
+            return m.group(0).upper()
+    return matches[0].group(0).upper()
+
+
 def canonicalize_entity_key(raw_entity: str) -> str:
     """Normalize drug aliases, NCT IDs, HGNC gene symbols, and assay labels into a canonical dedup key."""
     text = (raw_entity or "").strip()
     if not text:
         return "unspecified_entity"
 
-    nct_m = _NCT_RE.search(text)
-    if nct_m:
-        return nct_m.group(0).upper()
+    nct_hit = _first_affirmative_nct(text)
+    if nct_hit:
+        return nct_hit
 
     # Check direct synonym match after stripping parenthetical aliases and salts
     cleaned = re.sub(r"\([^)]*\)", " ", text)
@@ -946,10 +1041,25 @@ def canonicalize_entity_key(raw_entity: str) -> str:
         if p_norm in _ENTITY_SYNONYMS:
             return _ENTITY_SYNONYMS[p_norm]
 
-    # Check substring match against known canonical oncology drugs
+    # Check substring match against known canonical oncology drugs only when residual text is dose/filler
+    low_cleaned = cleaned_norm
     for alias, canon in _ENTITY_SYNONYMS.items():
-        if len(alias) >= 5 and re.search(rf"\b{re.escape(alias)}\b", text.lower()):
-            return canon
+        if len(alias) >= 5:
+            m_alias = re.search(rf"\b{re.escape(alias)}\b", low_cleaned)
+            if m_alias:
+                residual_raw = f"{low_cleaned[:m_alias.start()]} {low_cleaned[m_alias.end():]}"
+                residual_tokens = [
+                    tok
+                    for tok in re.split(r"[^a-z0-9]+", residual_raw)
+                    if tok
+                    and not tok.isdigit()
+                    and not re.fullmatch(r"\d+(?:mg|mcg|g|ml|w|d)", tok)
+                    and not re.fullmatch(r"q\d+[wdh]", tok)
+                    and tok not in _DRUG_FILLER_TOKENS
+                ]
+                if not residual_tokens:
+                    return canon
+                return f"{canon}:{'_'.join(residual_tokens[:6])}"
 
     # Check HGNC symbol/alias normalization for single-gene targets (e.g. "LAT1" -> "SLC7A5")
     first_token = re.split(r"[\s:/-]+", cleaned_norm)[0] if cleaned_norm else ""
@@ -1021,6 +1131,21 @@ _IHC_SKIP_TOKENS: frozenset[str] = frozenset(
         "TO",
         "OF",
         "IN",
+        "RT-PCR",
+        "RT-QPCR",
+        "RT-DDPCR",
+        "QPCR",
+        "DDPCR",
+        "PCR",
+        "NCCN",
+        "NGS",
+        "FDA",
+        "ADC",
+        "TMB",
+        "MSI",
+        "VAF",
+        "SOC",
+        "MRD",
     }
 )
 
@@ -1059,18 +1184,22 @@ def _extract_target_symbol_from_text(text: str) -> Optional[str]:
         return "MHC_CLASS_I"
     if re.search(r"\b(?:mhc\s+class\s+(?:ii|2)|class\s+(?:ii|2)\s+hla)\b", text, re.IGNORECASE):
         return "MHC_CLASS_II"
-    # Scan for gene/protein symbols via HGNC alias table or uppercase molecular-symbol tokens
-    for tok in re.findall(r"\b[A-Za-z][A-Za-z0-9-]{1,12}\b", text):
+    # Pass 1: prefer canonical HGNC gene/protein symbols anywhere in text (avoids stopping on assay acronyms like "RT-PCR" or "NCCN")
+    tokens = re.findall(r"\b[A-Za-z][A-Za-z0-9-]{1,12}\b", text)
+    for tok in tokens:
         up = tok.upper()
         if up in _IHC_SKIP_TOKENS or up.isdigit() or len(up) < 2:
             continue
         hgnc = resolve_hgnc_symbol(up)
         if hgnc is not None:
             return str(hgnc["symbol"]).upper()
-        # Accept uppercase gene-like tokens containing a digit or >=3 uppercase chars in raw text
+    # Pass 2: accept uppercase gene-like tokens containing a digit or >=3 uppercase chars in raw text
+    for tok in tokens:
+        up = tok.upper()
+        if up in _IHC_SKIP_TOKENS or up.isdigit() or len(up) < 2 or up.startswith("NCT"):
+            continue
         if tok == up and (any(c.isdigit() for c in tok) or len(tok) >= 3):
-            if up not in _IHC_SKIP_TOKENS and not up.startswith("NCT"):
-                return up
+            return up
     return None
 
 
@@ -1096,9 +1225,9 @@ def canonicalize_action_dedup_key(prop: RawModelProposal) -> str:
 
     # 0. Direct NCT trial referral / enrollment (check BEFORE organ imaging so "MDT consult (NCT...) gated by liver MRI"
     # never clobbers the dedicated liver MRI diagnostic order!)
-    nct_m_title = _NCT_RE.search(title)
-    if nct_m_title and not re.search(r"\b(?:ihc|immunohistochem|hla|pgx|ctdna|liquid\s+biopsy)\b", title, re.IGNORECASE):
-        return f"trial:{nct_m_title.group(0).upper()}"
+    nct_title = _first_affirmative_nct(title)
+    if nct_title and not re.search(r"\b(?:ihc|immunohistochem|hla|pgx|ctdna|liquid\s+biopsy)\b", title, re.IGNORECASE):
+        return f"trial:{nct_title}"
 
     # 1. Imaging disambiguation: keep PET/MRI, volumetric MRI, MRS, and organ MRI/MRCP distinct & deduplicated
     if _PET_IMAGING_RE.search(title):
@@ -1214,9 +1343,9 @@ def canonicalize_action_dedup_key(prop: RawModelProposal) -> str:
         return "action:ffpe_block_inventory"
 
     # 10. Direct NCT trial referral / enrollment
-    nct_m = _NCT_RE.search(header)
-    if nct_m:
-        return f"trial:{nct_m.group(0).upper()}"
+    nct_hdr = _first_affirmative_nct(header)
+    if nct_hdr:
+        return f"trial:{nct_hdr}"
 
     return canonicalize_entity_key(entity or title)
 
@@ -1237,24 +1366,39 @@ def _merge_evidence_ids(proposals: Sequence[RawModelProposal]) -> list[str]:
             merged.append(clean)
 
     for p in proposals:
+        scan_text = f"{p.title} {p.summary}"
+        affirmative_ncts: set[str] = {
+            m.group(0).upper()
+            for m in _NCT_RE.finditer(p.entity_name or "")
+        }
+        negated_ncts: set[str] = set()
+        for sr in p.sentence_refs:
+            if sr.doc_id.startswith("ctgov:"):
+                ref_nct = sr.doc_id.split(":", 1)[1].strip().upper()
+                if _NCT_RE.fullmatch(ref_nct):
+                    affirmative_ncts.add(ref_nct)
+        for m in _EVIDENCE_TOKEN_RE.finditer(scan_text):
+            tok = m.group(0).strip().rstrip(".,;)]")
+            if _NCT_RE.fullmatch(tok):
+                if is_negated_nct_mention(scan_text, m.start()):
+                    negated_ncts.add(tok.upper())
+                else:
+                    affirmative_ncts.add(tok.upper())
         for ev in getattr(p, "evidence_ids", ()) or ():
+            ev_up = str(ev).strip().rstrip(".,;)]").upper()
+            if _NCT_RE.fullmatch(ev_up) and ev_up in negated_ncts and ev_up not in affirmative_ncts:
+                continue
             _add(str(ev))
         for sr in p.sentence_refs:
             if sr.doc_id.startswith("ctgov:"):
                 _add(sr.doc_id.split(":", 1)[1])
             elif sr.doc_id.startswith(("PMID:", "DOI:")):
                 _add(sr.doc_id)
-        scan_text = f"{p.title} {p.summary}"
         for m in _EVIDENCE_TOKEN_RE.finditer(scan_text):
             tok = m.group(0)
             # Do not pull negated/ruled-out NCT mentions from prose into positive grounded citations
-            if _NCT_RE.fullmatch(tok.strip()):
-                pre = scan_text[max(0, m.start() - 60) : m.start()].lower()
-                if re.search(
-                    r"\b(?:distinct\s+from|unlike|rather\s+than|ruled\s+out|exclud\w*|ineligib\w*|terminated|inactive|stale|0\s+us\s+sites)\b",
-                    pre,
-                ):
-                    continue
+            if _NCT_RE.fullmatch(tok.strip()) and is_negated_nct_mention(scan_text, m.start()):
+                continue
             _add(tok)
     return merged
 
@@ -1407,11 +1551,7 @@ def reconcile_hypotheses(
                 }
             )
             if mistake_ledger is not None:
-                safe_adapter = (
-                    prop.adapter
-                    if prop.adapter in {"agy_cli", "kimi_code_cli", "kimi_platform_api", "deterministic_code"}
-                    else "deterministic_code"
-                )
+                safe_adapter = prop.adapter if prop.adapter in _VALID_MISTAKE_ADAPTERS else "deterministic_code"
                 mistake_ledger.record(
                     {
                         "event_id": f"inj_{uuid.uuid4().hex[:12]}",
@@ -1522,11 +1662,7 @@ def reconcile_hypotheses(
                 }
             )
             if mistake_ledger is not None and primary_veto.severity == "CRITICAL":
-                safe_adapter = (
-                    prop.adapter
-                    if prop.adapter in {"agy_cli", "kimi_code_cli", "kimi_platform_api", "deterministic_code"}
-                    else "deterministic_code"
-                )
+                safe_adapter = prop.adapter if prop.adapter in _VALID_MISTAKE_ADAPTERS else "deterministic_code"
                 tax_code: Literal[
                     "TRIAL_EXCLUSION_MISS",
                     "PK_UNBOUND_OVERCLAIM",
@@ -1588,13 +1724,19 @@ def reconcile_hypotheses(
     hypotheses: list[FrontierHypothesis] = []
     disagreement_map: list[dict[str, object]] = []
 
+    entity_groups: dict[str, list[RawModelProposal]] = {}
+    for action_key, group in grouped.items():
+        base_key = action_key.removeprefix("stay_the_course:")
+        entity_groups.setdefault(base_key, []).extend(group)
+
     for idx, (action_key, group) in enumerate(sorted(grouped.items()), start=1):
         # Deterministic ordering of unique proposing model families
         unique_families: list[ModelFamily] = sorted(
             {p.proposing_family for p in group},
             key=lambda f: f.value,
         )
-        conflict = _stances_conflict(group)
+        base_key = action_key.removeprefix("stay_the_course:")
+        conflict = _stances_conflict(group) or _stances_conflict(entity_groups.get(base_key, group))
         consensus_status: Literal[
             "CONSENSUS_MULTI_FAMILY", "SINGLE_FAMILY_DIVERGENT", "CONFLICTING_INTERPRETATION"
         ]

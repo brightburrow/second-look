@@ -20,9 +20,10 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any, Literal, Mapping, Optional
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlencode, urlparse, urlsplit, urlunsplit
 
 import httpx
 
@@ -62,7 +63,7 @@ DIRECT_PROVIDER_KEY_NAMES: dict[str, tuple[str, ...]] = {
 # schemas/contracts.py, while remaining 100% Pydantic-valid against the 3-family enum today.
 _OPENAI_MODEL_FAMILY: ModelFamily = getattr(ModelFamily, "OPENAI", ModelFamily.GEMINI)
 
-_OPENAI_REASONING_PREFIXES: tuple[str, ...] = ("o1", "o3", "o4", "gpt-5")
+_OPENAI_REASONING_PREFIXES: tuple[str, ...] = ("o1", "o3", "o4", "gpt-5", "gpt-6")
 _ANTHROPIC_KEY_HEADER: str = "x-api-key"
 _GEMINI_KEY_HEADER: str = "x-goog-api-key"
 _OPENAI_EFFORT_MAP: dict[str, str] = {
@@ -157,9 +158,15 @@ def _load_schema_dict(json_schema: Any, *, adapter_name: str) -> dict[str, Any]:
         if isinstance(loaded, Mapping):
             return dict(loaded)
     if isinstance(json_schema, str):
-        p = Path(json_schema)
-        if p.is_file():
-            loaded = json.loads(p.read_text(encoding="utf-8"))
+        stripped = json_schema.strip()
+        is_file = False
+        if stripped and not stripped.startswith(("{", "[")):
+            try:
+                is_file = Path(json_schema).is_file()
+            except OSError:
+                is_file = False
+        if is_file:
+            loaded = json.loads(Path(json_schema).read_text(encoding="utf-8"))
         else:
             loaded = json.loads(json_schema)
         if isinstance(loaded, Mapping):
@@ -171,11 +178,20 @@ def _load_schema_dict(json_schema: Any, *, adapter_name: str) -> dict[str, Any]:
     )
 
 
+_OPENAI_DETECT_SLUG_RE = re.compile(r"^(?:gpt-|chatgpt-|o[134](?:$|[-._]))")
+
+
+def _strip_url_query(raw_url: str) -> str:
+    parsed = urlsplit(raw_url or "")
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+
+
 def _build_openai_response_format(json_schema: Any, *, adapter_name: str) -> dict[str, Any]:
     schema_dict = _load_schema_dict(json_schema, adapter_name=adapter_name)
     if schema_dict.get("type") in {"json_schema", "json_object"}:
         return schema_dict
-    name = str(schema_dict.get("title") or "structured_response")
+    raw_name = str(schema_dict.get("title") or "structured_response")
+    name = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_name).strip("_-")[:64] or "structured_response"
     return {
         "type": "json_schema",
         "json_schema": {
@@ -305,6 +321,25 @@ class _BaseDirectApiAdapter:
                 raw_error=safe_err[:1000],
             ) from exc
 
+    def _raise_for_redirect(
+        self,
+        response: httpx.Response,
+        *,
+        model_slug: str,
+        secret: str,
+    ) -> None:
+        if 300 <= response.status_code < 400:
+            raw_loc = response.headers.get("location", "")
+            safe_loc = _scrub_secret_text(_strip_url_query(raw_loc), secret=secret) if raw_loc else ""
+            raise FailClosedAdapterError(
+                f"{self.adapter_name} refused HTTP {response.status_code} redirect"
+                + (f" to {safe_loc}" if safe_loc else ""),
+                reason_code="redirect_blocked",
+                adapter=self.adapter_name,
+                model_slug=model_slug,
+                details={"status_code": response.status_code},
+            )
+
     def close(self) -> None:
         """No-op close hook matching `KimiPlatformApiAdapter` context-manager contract."""
 
@@ -377,6 +412,21 @@ class OpenAiDirectAdapter(_BaseDirectApiAdapter):
 
         if request.messages is not None:
             messages = [dict(m) for m in request.messages]
+            if request.system_prompt and request.system_prompt.strip():
+                has_same_system = (
+                    bool(messages)
+                    and str(messages[0].get("role") or "").strip().lower() == "system"
+                    and str(messages[0].get("content") or "").strip() == request.system_prompt.strip()
+                )
+                if not has_same_system:
+                    messages.insert(0, {"role": "system", "content": request.system_prompt})
+            if not messages:
+                raise FailClosedAdapterError(
+                    "Empty messages list passed to OpenAiDirectAdapter",
+                    reason_code="empty_prompt",
+                    adapter=self.adapter_name,
+                    model_slug=model_slug,
+                )
         else:
             if not (request.prompt or "").strip():
                 raise FailClosedAdapterError(
@@ -504,6 +554,7 @@ class OpenAiDirectAdapter(_BaseDirectApiAdapter):
                 },
             )
 
+        self._raise_for_redirect(response, model_slug=model_slug, secret=token)
         if response.status_code >= 400:
             self._raise_for_http_error(response, model_slug=model_slug, secret=token)
 
@@ -519,8 +570,12 @@ class OpenAiDirectAdapter(_BaseDirectApiAdapter):
         choices = data.get("choices")
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        finish_reason: Optional[str] = None
         if isinstance(choices, list) and choices:
             first = choices[0] if isinstance(choices[0], Mapping) else {}
+            raw_fr = first.get("finish_reason")
+            if isinstance(raw_fr, str) and raw_fr.strip():
+                finish_reason = raw_fr.strip().lower()
             message = first.get("message") if isinstance(first.get("message"), Mapping) else {}
             raw_content = message.get("content")
             if isinstance(raw_content, str):
@@ -559,6 +614,13 @@ class OpenAiDirectAdapter(_BaseDirectApiAdapter):
         text = "".join(content_parts).strip()
         reasoning_text = "".join(reasoning_parts).strip() or None
         structured = extract_json_from_text(text) if request.json_schema is not None else None
+        if finish_reason == "length":
+            raise FailClosedAdapterError(
+                "OpenAI Direct API response was truncated (finish_reason='length')",
+                reason_code="truncated_response",
+                adapter=self.adapter_name,
+                model_slug=model_slug,
+            )
         if not text and structured is None:
             raise FailClosedAdapterError(
                 "OpenAI Direct API returned empty response content",
@@ -567,6 +629,13 @@ class OpenAiDirectAdapter(_BaseDirectApiAdapter):
                 model_slug=model_slug,
             )
 
+        raw_meta: dict[str, Any] = {
+            "provider": "openai",
+            "base_url": self.base_url,
+            "response_id": data.get("id"),
+        }
+        if finish_reason:
+            raw_meta["finish_reason"] = finish_reason
         return ModelResponse(
             text=text,
             structured_output=structured,
@@ -577,11 +646,7 @@ class OpenAiDirectAdapter(_BaseDirectApiAdapter):
             status="SUCCESS",
             usage=usage,
             duration_seconds=elapsed,
-            raw_metadata={
-                "provider": "openai",
-                "base_url": self.base_url,
-                "response_id": data.get("id"),
-            },
+            raw_metadata=raw_meta,
         )
 
 
@@ -733,7 +798,12 @@ class AnthropicDirectAdapter(_BaseDirectApiAdapter):
     def invoke(self, request: ModelRequest) -> ModelResponse:
         payload = self.build_payload(request)
         model_slug = str(payload["model"])
-        self._check_packet_cap(request, payload["messages"], model_slug=model_slug)
+        cap_obj = (
+            {"system": payload["system"], "messages": payload["messages"]}
+            if "system" in payload
+            else payload["messages"]
+        )
+        self._check_packet_cap(request, cap_obj, model_slug=model_slug)
         self._assert_network_allowed(model_slug=model_slug)
         token = self._resolve_api_key(model_slug=model_slug)
 
@@ -772,6 +842,7 @@ class AnthropicDirectAdapter(_BaseDirectApiAdapter):
                 },
             )
 
+        self._raise_for_redirect(response, model_slug=model_slug, secret=token)
         if response.status_code >= 400:
             self._raise_for_http_error(response, model_slug=model_slug, secret=token)
 
@@ -813,6 +884,14 @@ class AnthropicDirectAdapter(_BaseDirectApiAdapter):
         text = "".join(content_parts).strip()
         reasoning_text = "".join(reasoning_parts).strip() or None
         structured = extract_json_from_text(text) if request.json_schema is not None else None
+        stop_reason = str(data.get("stop_reason") or "").strip().lower() or None
+        if stop_reason == "max_tokens":
+            raise FailClosedAdapterError(
+                "Anthropic Direct API response was truncated (stop_reason='max_tokens')",
+                reason_code="truncated_response",
+                adapter=self.adapter_name,
+                model_slug=model_slug,
+            )
         if not text and structured is None:
             raise FailClosedAdapterError(
                 "Anthropic Direct API returned empty response content",
@@ -821,6 +900,14 @@ class AnthropicDirectAdapter(_BaseDirectApiAdapter):
                 model_slug=model_slug,
             )
 
+        raw_meta = {
+            "provider": "anthropic",
+            "base_url": self.base_url,
+            "anthropic_version": self.anthropic_version,
+            "response_id": data.get("id"),
+        }
+        if stop_reason:
+            raw_meta["stop_reason"] = stop_reason
         return ModelResponse(
             text=text,
             structured_output=structured,
@@ -831,12 +918,7 @@ class AnthropicDirectAdapter(_BaseDirectApiAdapter):
             status="SUCCESS",
             usage=usage,
             duration_seconds=elapsed,
-            raw_metadata={
-                "provider": "anthropic",
-                "base_url": self.base_url,
-                "anthropic_version": self.anthropic_version,
-                "response_id": data.get("id"),
-            },
+            raw_metadata=raw_meta,
         )
 
 
@@ -997,7 +1079,12 @@ class GeminiDirectAdapter(_BaseDirectApiAdapter):
         clean_slug = self._clean_model_slug(request.model_slug)
         payload = self.build_payload(request)
         endpoint_url = self.build_endpoint_url(clean_slug)
-        self._check_packet_cap(request, payload["contents"], model_slug=clean_slug)
+        cap_obj = (
+            {"systemInstruction": payload["systemInstruction"], "contents": payload["contents"]}
+            if "systemInstruction" in payload
+            else payload["contents"]
+        )
+        self._check_packet_cap(request, cap_obj, model_slug=clean_slug)
         self._assert_network_allowed(model_slug=clean_slug)
         token = self._resolve_api_key(model_slug=clean_slug)
 
@@ -1036,6 +1123,7 @@ class GeminiDirectAdapter(_BaseDirectApiAdapter):
                 },
             )
 
+        self._raise_for_redirect(response, model_slug=clean_slug, secret=token)
         if response.status_code >= 400:
             self._raise_for_http_error(response, model_slug=clean_slug, secret=token)
 
@@ -1050,9 +1138,13 @@ class GeminiDirectAdapter(_BaseDirectApiAdapter):
 
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        finish_reason: Optional[str] = None
         candidates = data.get("candidates")
         if isinstance(candidates, list) and candidates:
             first = candidates[0] if isinstance(candidates[0], Mapping) else {}
+            raw_fr = first.get("finishReason")
+            if isinstance(raw_fr, str) and raw_fr.strip():
+                finish_reason = raw_fr.strip().upper()
             content_obj = first.get("content") if isinstance(first.get("content"), Mapping) else {}
             parts = content_obj.get("parts") if isinstance(content_obj.get("parts"), list) else []
             for part in parts:
@@ -1084,6 +1176,13 @@ class GeminiDirectAdapter(_BaseDirectApiAdapter):
         text = "".join(content_parts).strip()
         reasoning_text = "".join(reasoning_parts).strip() or None
         structured = extract_json_from_text(text) if request.json_schema is not None else None
+        if finish_reason == "MAX_TOKENS":
+            raise FailClosedAdapterError(
+                "Gemini Direct API response was truncated (finishReason='MAX_TOKENS')",
+                reason_code="truncated_response",
+                adapter=self.adapter_name,
+                model_slug=clean_slug,
+            )
         if not text and structured is None:
             raise FailClosedAdapterError(
                 "Gemini Direct API returned empty response content",
@@ -1092,6 +1191,13 @@ class GeminiDirectAdapter(_BaseDirectApiAdapter):
                 model_slug=clean_slug,
             )
 
+        raw_meta = {
+            "provider": "gemini",
+            "base_url": self.base_url,
+            "model_version": data.get("modelVersion"),
+        }
+        if finish_reason:
+            raw_meta["finish_reason"] = finish_reason
         return ModelResponse(
             text=text,
             structured_output=structured,
@@ -1102,11 +1208,7 @@ class GeminiDirectAdapter(_BaseDirectApiAdapter):
             status="SUCCESS",
             usage=usage,
             duration_seconds=elapsed,
-            raw_metadata={
-                "provider": "gemini",
-                "base_url": self.base_url,
-                "model_version": data.get("modelVersion"),
-            },
+            raw_metadata=raw_meta,
         )
 
 
@@ -1136,7 +1238,7 @@ def detect_direct_api_adapter_for_model(
         return "gemini_direct" if _has_any_key("GEMINI_API_KEY", "GOOGLE_API_KEY") else None
     if slug.startswith("claude"):
         return "anthropic_direct" if _has_any_key("ANTHROPIC_API_KEY") else None
-    if slug.startswith(("gpt-", "o1", "o3", "o4", "chatgpt-")):
+    if _OPENAI_DETECT_SLUG_RE.match(slug):
         return "openai_direct" if _has_any_key("OPENAI_API_KEY") else None
     if slug.startswith(("kimi", "k3", "moonshot")):
         return "kimi_platform_api" if _has_any_key("MOONSHOT_API_KEY") else None

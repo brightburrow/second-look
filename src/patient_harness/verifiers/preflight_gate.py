@@ -13,6 +13,8 @@ import uuid
 
 from patient_harness.core.log_redactor import get_runtime_secrets, redact_text
 from patient_harness.schemas.contracts import (
+    ONCOKB_ATTRIBUTION_BANNER,
+    ONCOKB_TERMS_URL,
     CaseLedger,
     CasePolicyMode,
     EpistemicTier,
@@ -20,6 +22,9 @@ from patient_harness.schemas.contracts import (
     MistakeTaxonomy,
     ModelFamily,
     PreflightReport,
+    _is_valid_oncokb_terms_url,
+    _ledger_has_oncokb_terms_attribution,
+    _ledger_references_oncokb,
 )
 from patient_harness.verifiers.audit_prose_numbers import (
     audit_prose_numbers,
@@ -53,7 +58,32 @@ _DIRECTIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "recommend_stop_or_start",
         re.compile(
-            r"\bwe\s+(?:recommend|advise)\s+(?:that\s+you\s+)?(?:stop|discontinue|start)(?:\s+(?:taking|using))?\b",
+            r"\b(?:we|i)\s+(?:recommend|advise)\s+(?:that\s+you\s+)?"
+            r"(?:stop(?:ping)?|discontinu(?:e|ing)|start(?:ing)?|hold(?:ing)?|adjust(?:ing)?)"
+            r"(?:\s+(?:taking|using))?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "imperative_stop_drug",
+        re.compile(
+            r"(?:^|[.!?;:\n]\s*|\band\s+|\bthen\s+)(?:stop|halt|pause)\s+"
+            r"(?!(?:by|in|at|for|to|and|or|if|when|the|a|an|it|this|that|these|those|"
+            r"rule|rules|criterion|criteria|condition|conditions|signal|signals|point|line|"
+            r"reading|reviewing|here|there|now|progression|growth|tumor|disease|cancer|"
+            r"bleeding|smoking|alcohol|before|after|until|only|unless|without)\b)"
+            r"[A-Za-z][A-Za-z0-9_-]{2,}\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "imperative_take_drug",
+        re.compile(
+            r"(?:^|[.!?;:\n]\s*|\band\s+|\bthen\s+)take\s+"
+            r"(?!(?:a|an|the|care|note|notes|time|part|place|into|advantage|action|steps|"
+            r"effect|priority|precedence|stock|home|off|on|out|over|up|it|this|that|these|those|"
+            r"into|with|before|after|your\s+time)\b)"
+            r"[A-Za-z][A-Za-z0-9_-]{2,}\b",
             re.IGNORECASE,
         ),
     ),
@@ -114,7 +144,7 @@ _NEGATED_STOP_PREFIX_RE = re.compile(
 )
 
 _STOP_DIRECTIVE_RULES: frozenset[str] = frozenset(
-    {"imperative_stop_taking", "imperative_discontinue_therapy"}
+    {"imperative_stop_taking", "imperative_discontinue_therapy", "imperative_stop_drug"}
 )
 # Non-therapy diagnostic/screening objects (e.g. "Discontinue biomarker trial pre-screening" in a kill-switch)
 # while keeping any drug/therapy stop ("Discontinue maintenance therapy", "Discontinue targeted therapy before screening") strictly blocked.
@@ -128,7 +158,9 @@ _META_DISCLAIMER_EXEMPT_RULES: frozenset[str] = frozenset(
     {
         "imperative_stop_taking",
         "imperative_discontinue_therapy",
+        "imperative_stop_drug",
         "imperative_start_taking",
+        "imperative_take_drug",
         "change_your_dose",
         "replace_your_therapy",
     }
@@ -210,7 +242,7 @@ _SECRET_OR_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "secret_env_assignment",
         re.compile(
-            r"(?i)[\"']?\b(?:FDA|ALPHAGENOME|ALPHA_GENOME|NCBI|OPENALEX|MOONSHOT|TRIANGLE|KIMI|ANTHROPIC|OPENAI)_API_KEY\b[\"']?"
+            r"(?i)[\"']?\b(?:(?:FDA|ALPHAGENOME|ALPHA_GENOME|NCBI|OPENALEX|MOONSHOT|TRIANGLE|KIMI|ANTHROPIC|OPENAI|GEMINI|GOOGLE|ONCOKB|NCI_TRIALS)_API_KEY|HF_TOKEN|HARNESS_HUMAN_APPROVAL_TOKEN)\b[\"']?"
             r"\s*[:=]\s*[\"']?(?!\[REDACTED(?:_[A-Za-z0-9_]+|:[A-Za-z0-9_]+)?\])[A-Za-z0-9._~+/=-]{4,}[\"']?"
         ),
     ),
@@ -259,8 +291,8 @@ _SECTION_HEADING_RE = re.compile(r"^#{1,4}\s+")
 def _inactive_nct_line_flags(
     text: str,
     verified_hydrated_quotes: set[str],
-) -> list[tuple[int, int, bool, bool]]:
-    """Return ``(line_start, line_end, in_ruled_out_section, in_verbatim_quote)`` per line."""
+) -> tuple[list[tuple[int, int, bool, bool]], list[tuple[int, int]]]:
+    """Return ``(line_rows, quote_spans)`` with ``(line_start, line_end, in_ruled_out_section, in_quote_header_line)``."""
     # Pre-compute character spans of verified hydrated verbatim quotes inside `text`
     quote_spans: list[tuple[int, int]] = []
     for vq in verified_hydrated_quotes:
@@ -284,13 +316,19 @@ def _inactive_nct_line_flags(
         stripped = line.strip()
         if _SECTION_HEADING_RE.match(stripped):
             in_ruled_out = bool(_RULED_OUT_SECTION_HEADING_RE.match(stripped))
-        in_quote = any(qs <= line_start < qe or qs < line_end <= qe or (line_start <= qs and qe <= line_end) for qs, qe in quote_spans)
-        if not in_quote and re.match(
-            r"^\s*-\s+\*\*(?:Source|Verbatim\s+(?:Evidence|Record))\b", line, re.IGNORECASE
-        ):
-            in_quote = True
-        rows.append((line_start, line_end, in_ruled_out, in_quote))
-    return rows
+        in_quote_hdr = bool(
+            re.match(
+                r"^\s*-\s+\*\*(?:Source|Verbatim\s+(?:Evidence|Record))\b",
+                line,
+                re.IGNORECASE,
+            )
+            and any(
+                qs <= line_start < qe or qs < line_end <= qe or (line_start <= qs and qe <= line_end)
+                for qs, qe in quote_spans
+            )
+        )
+        rows.append((line_start, line_end, in_ruled_out, in_quote_hdr))
+    return rows, quote_spans
 
 
 def _enclosing_sentence_window(text: str, start: int, end: int) -> str:
@@ -308,6 +346,50 @@ def _enclosing_sentence_window(text: str, start: int, end: int) -> str:
 
 # (e) AlphaGenome presence detection
 _AG2_MENTION_RE = re.compile(r"\b(?:AlphaGenome(?:\s*2)?|ag2_(?:tissue|lcl|[a-z0-9_]+))\b", re.IGNORECASE)
+
+# (e2) MSKCC OncoKB presence detection (opt-in non-commercial attribution gate)
+_ONCOKB_TERMS_URL_BOUNDARY_RE = re.compile(
+    r"(?:^|(?<=[\s(\[{\"'<>`]))https://www\.oncokb\.org/terms"
+    r"(?=$|[\s/#?,;)\]}\"'<>`]|\.(?=$|[\s)\]}\"'<>`]))",
+    re.IGNORECASE,
+)
+_ONCOKB_EXPLICIT_ANNOTATION_RE = re.compile(
+    r"(?:\boncokb\s*:\s*(?!(?:not\s+(?:enabled|used|queried|configured|available|run)|"
+    r"disabled|skipped|skipped_no_key|omitted|unavailable|unset|none|n/a)\b)[A-Za-z0-9_.-]+|"
+    r"\boncokb\s+levels?\b)",
+    re.IGNORECASE,
+)
+_ONCOKB_MENTION_RE = re.compile(r"\boncokb\b", re.IGNORECASE)
+_ONCOKB_TERMS_OR_SIGNUP_URL_RE = re.compile(
+    r"https?://(?:www\.)?oncokb\.org/(?:terms|apiAccess)\b",
+    re.IGNORECASE,
+)
+_ONCOKB_NON_USE_CONTEXT_RE = re.compile(
+    r"(?:\boncokb\b[^.!?\n]{0,60}\b(?:not\s+(?:enabled|used|queried|configured|available|run|consulted)|"
+    r"disabled|skipped|skipped_no_key|omitted|unavailable|unset|unconfigured)\b|"
+    r"\b(?:without|omitting|skipping|excluding)\s+(?:mskcc\s+)?oncokb\b)",
+    re.IGNORECASE,
+)
+
+
+def _text_has_oncokb_terms_url(text: str) -> bool:
+    """Return True iff `text` contains a properly bounded https://www.oncokb.org/terms URL."""
+    return bool(_ONCOKB_TERMS_URL_BOUNDARY_RE.search(text))
+
+
+def _text_references_oncokb(text: str) -> bool:
+    """Return True when deliverable prose/citations reference OncoKB annotations."""
+    if not text:
+        return False
+    if _ONCOKB_EXPLICIT_ANNOTATION_RE.search(text):
+        return True
+    cleaned = _ONCOKB_TERMS_OR_SIGNUP_URL_RE.sub("", text)
+    for m in _ONCOKB_MENTION_RE.finditer(cleaned):
+        sent = _enclosing_sentence_window(cleaned, m.start(), m.end())
+        if _ONCOKB_NON_USE_CONTEXT_RE.search(sent):
+            continue
+        return True
+    return False
 
 # (f) PDF mojibake / broken glyph detection
 _MOJIBAKE_RE = re.compile(r"(?:\[\?\]|\ufffd|â€[™œ”–—]|Ã[\x80-\xbf])")
@@ -756,11 +838,23 @@ def check_verbatim_quotes(
     )
     for ch, text in channel_texts.items():
         for line in text.splitlines():
-            if _verified_ref_line_re.match(line) and any(vq in line for vq in verified_hydrated_quotes):
-                continue
+            verified_spans_on_line: list[tuple[int, int]] = []
+            if _verified_ref_line_re.match(line):
+                for vq in verified_hydrated_quotes:
+                    if not vq:
+                        continue
+                    s_pos = 0
+                    while True:
+                        idx = line.find(vq, s_pos)
+                        if idx == -1:
+                            break
+                        verified_spans_on_line.append((idx, idx + len(vq)))
+                        s_pos = idx + len(vq)
             for m in _QUOTED_EVIDENCE_RE.finditer(line):
                 quote_body = m.group(1)
                 if quote_body.strip() in verified_hydrated_quotes:
+                    continue
+                if any(vs <= m.start(1) and m.end(1) <= ve for vs, ve in verified_spans_on_line):
                     continue
                 trunc_err = _is_mid_sentence_truncated(quote_body)
                 if trunc_err:
@@ -800,6 +894,8 @@ def stage6a_passed(report: PreflightReport) -> bool:
         and report.live_nct_checks_passed
         and report.zero_leak_secret_passed
         and report.alphagenome_terms_compliant
+        and report.oncokb_terms_compliant
+        and report.oncokb_terms_attributed is not False
         and report.triangle_dry_run_passed is not False
     )
 
@@ -834,6 +930,7 @@ def run_preflight_gate(
       (c) Meta-jargon ban + ``OPEN_BOARD_CASE`` URL/Zod-limit validation
       (d) Channel A epistemic quarantine (zero TIER_3/TIER_4, zero REJECT_* drugs, zero INACTIVE_TRIAL)
       (e) AlphaGenome 2 non-commercial terms URL (``https://alphagenome.google/terms``) when AG2 present
+      (e2) MSKCC OncoKB opt-in non-commercial terms URL (``https://www.oncokb.org/terms``) when OncoKB used
       (f) Numeric/ID/lab-window/SI-swap parity via ``audit_prose_numbers``
       (g) Verbatim quote & sentence-boundary check (rejects mid-sentence truncation)
       (h) Optional RFC-4180 CSV sanity checks
@@ -847,6 +944,8 @@ def run_preflight_gate(
     live_nct_checks_passed = True
     zero_leak_secret_passed = True
     alphagenome_terms_compliant = True
+    oncokb_terms_compliant = True
+    oncokb_terms_attributed: Optional[bool] = None
     resolved_triangle_dry_run = triangle_dry_run_passed
 
     def _emit_mistake(
@@ -1049,13 +1148,26 @@ def run_preflight_gate(
         # Check ruled-out REJECT_* drug candidates leaked into Channel A
         for ro in ledger.ruled_out:
             ro_reason = " ".join(str(v) for v in ro.values())
-            candidate = ro.get("candidate") or ro.get("drug") or ro.get("item") or ""
+            candidate = (
+                ro.get("candidate")
+                or ro.get("entity_name")
+                or ro.get("target_entity")
+                or ro.get("entity")
+                or ro.get("drug")
+                or ro.get("item")
+                or ro.get("finding")
+                or ""
+            )
             if (
                 candidate
                 and len(candidate) >= 4
                 and re.search(r"REJECT_(?:PK_EXPOSURE|CNS_EFFLUX|SAFETY_COLLISION|ARTIFACT)", ro_reason)
             ):
-                cand_m = re.search(rf"\b{re.escape(candidate)}\b", channel_a_text, re.IGNORECASE)
+                cand_m = re.search(
+                    rf"(?<![A-Za-z0-9_]){re.escape(candidate)}(?![A-Za-z0-9_])",
+                    channel_a_text,
+                    re.IGNORECASE,
+                )
                 if cand_m:
                     exc = _excerpt(channel_a_text, cand_m.start(), cand_m.end())
                     tax = "CNS_EFFLUX_MISS" if "REJECT_CNS_EFFLUX" in ro_reason else "PK_UNBOUND_OVERCLAIM"
@@ -1071,27 +1183,31 @@ def run_preflight_gate(
             for _, sr in _collect_ledger_sentence_refs(ledger)
             if sr.hydrated_verbatim and sr.hydrated_verbatim.strip()
         }
-        ch_a_line_meta = _inactive_nct_line_flags(channel_a_text, hydrated_quote_texts)
+        ch_a_line_meta, ch_a_quote_spans = _inactive_nct_line_flags(
+            channel_a_text, hydrated_quote_texts
+        )
 
         # Check INACTIVE_TRIAL / non-RECRUITING trial cards leaked into Channel A
         for tc in ledger.trial_cards:
             if tc.verdict == "INACTIVE_TRIAL" or tc.overall_status.upper() != "RECRUITING":
                 for nct_m in re.finditer(rf"\b{re.escape(tc.nct_id)}\b", channel_a_text, re.IGNORECASE):
                     pos = nct_m.start()
+                    end_pos = nct_m.end()
                     in_ruled_out = False
-                    in_quote = False
+                    in_quote_hdr = False
                     for ls, le, ro_flag, q_flag in ch_a_line_meta:
                         if ls <= pos < le:
                             in_ruled_out = ro_flag
-                            in_quote = q_flag
+                            in_quote_hdr = q_flag
                             break
-                    if in_ruled_out or in_quote:
+                    in_quote_span = any(qs <= pos and end_pos <= qe for qs, qe in ch_a_quote_spans)
+                    if in_ruled_out or in_quote_hdr or in_quote_span:
                         continue
-                    sent_ctx = _enclosing_sentence_window(channel_a_text, nct_m.start(), nct_m.end())
+                    sent_ctx = _enclosing_sentence_window(channel_a_text, pos, end_pos)
                     if _INACTIVE_TRIAL_QUALIFIER_RE.search(sent_ctx):
                         continue
                     live_nct_checks_passed = False
-                    exc = _excerpt(channel_a_text, nct_m.start(), nct_m.end())
+                    exc = _excerpt(channel_a_text, pos, end_pos)
                     msg = (
                         f"CHANNEL_A_INACTIVE_TRIAL_LEAK: inactive trial '{tc.nct_id}' "
                         f"({tc.overall_status}/{tc.verdict}) appeared in Channel A"
@@ -1110,26 +1226,25 @@ def run_preflight_gate(
         ch_text = normalized_channels.get(ch, "")
         if not ch_text:
             continue
-        ch_line_meta = _inactive_nct_line_flags(ch_text, hydrated_quote_texts_bc)
+        ch_line_meta, ch_quote_spans = _inactive_nct_line_flags(ch_text, hydrated_quote_texts_bc)
         for tc in ledger.trial_cards:
             if tc.verdict == "INACTIVE_TRIAL" or tc.overall_status.upper() != "RECRUITING":
                 for nct_m in re.finditer(rf"\b{re.escape(tc.nct_id)}\b", ch_text, re.IGNORECASE):
                     pos = nct_m.start()
+                    end_pos = nct_m.end()
                     in_ruled_out = False
-                    in_quote = False
+                    in_quote_hdr = False
                     for ls, le, ro_flag, q_flag in ch_line_meta:
                         if ls <= pos < le:
                             in_ruled_out = ro_flag
-                            in_quote = q_flag
+                            in_quote_hdr = q_flag
                             break
-                    if in_ruled_out or in_quote:
+                    in_quote_span = any(qs <= pos and end_pos <= qe for qs, qe in ch_quote_spans)
+                    if in_ruled_out or in_quote_hdr or in_quote_span:
                         continue
-                    sent_ctx = _enclosing_sentence_window(ch_text, nct_m.start(), nct_m.end())
-                    ctx = ch_text[max(0, nct_m.start() - 180) : min(len(ch_text), nct_m.end() + 140)]
-                    if not (
-                        _INACTIVE_TRIAL_QUALIFIER_RE.search(sent_ctx)
-                        or _INACTIVE_TRIAL_QUALIFIER_RE.search(ctx)
-                    ):
+                    sent_ctx = _enclosing_sentence_window(ch_text, pos, end_pos)
+                    if not _INACTIVE_TRIAL_QUALIFIER_RE.search(sent_ctx):
+                        ctx = ch_text[max(0, pos - 180) : min(len(ch_text), end_pos + 140)]
                         live_nct_checks_passed = False
                         msg = (
                             f"INACTIVE_TRIAL_RECOMMENDED[Channel_{ch}]: '{tc.nct_id}' "
@@ -1142,23 +1257,44 @@ def run_preflight_gate(
     ledger_has_ag2 = any(
         bool(v.ag2_tissue_scores or v.ag2_lcl_scores) for v in ledger.verified_variants
     )
-    prose_has_ag2 = any(_AG2_MENTION_RE.search(txt) for txt in all_surfaces.values())
+    pq_norm = " ".join((ledger.patient_question or "").split())
+
+    def _strip_patient_question_echo(txt: str) -> str:
+        if not pq_norm or not _AG2_MENTION_RE.search(pq_norm):
+            return txt
+        pat = re.compile(r"\s+".join(re.escape(tok) for tok in pq_norm.split()))
+        return pat.sub("", txt)
+
+    ag2_surfaces = [
+        surf
+        for surf, txt in all_surfaces.items()
+        if _AG2_MENTION_RE.search(_strip_patient_question_echo(txt))
+    ]
+    prose_has_ag2 = bool(ag2_surfaces)
     if ledger_has_ag2 or prose_has_ag2:
         combined_deliverables = "\n".join(all_surfaces.values())
-        terms_in_prose = ALPHAGENOME_TERMS_URL in combined_deliverables
+        missing_url_surfaces = [
+            surf for surf in ag2_surfaces if ALPHAGENOME_TERMS_URL not in all_surfaces[surf]
+        ]
+        terms_in_prose = (
+            (len(missing_url_surfaces) == 0)
+            if prose_has_ag2
+            else (ALPHAGENOME_TERMS_URL in combined_deliverables)
+        )
         terms_in_provenance = any(
             ALPHAGENOME_TERMS_URL in p.license_or_terms_url
             for p in ledger.provenance_attributions
         )
         if not terms_in_prose:
             alphagenome_terms_compliant = False
-            msg = f"ALPHAGENOME_TERMS_URL_MISSING_IN_PROSE: required '{ALPHAGENOME_TERMS_URL}'"
+            surf_note = f" in {','.join(missing_url_surfaces)}" if missing_url_surfaces else ""
+            msg = f"ALPHAGENOME_TERMS_URL_MISSING_IN_PROSE{surf_note}: required '{ALPHAGENOME_TERMS_URL}'"
             hard_fails.append(msg)
             _emit_mistake(
                 "SCHEMA_VIOLATION",
                 "CRITICAL",
                 msg,
-                "AlphaGenome 2 scores/references present without mandatory non-commercial terms URL in deliverables",
+                f"AlphaGenome 2 scores/references present without mandatory non-commercial terms URL{surf_note}",
             )
         if ledger_has_ag2 and not terms_in_provenance:
             alphagenome_terms_compliant = False
@@ -1213,9 +1349,9 @@ def run_preflight_gate(
                                 re.IGNORECASE,
                             ):
                                 continue
-                            ctx = ch_txt[max(0, m.start() - 70) : min(len(ch_txt), m.end() + 40)]
+                            ctx = _enclosing_sentence_window(ch_txt, m.start(), m.end())
                             if re.search(r"\b(?:tissue|brain|tumor|glioma)\b", ctx, re.IGNORECASE) and not re.search(
-                                r"\b(?:lcl|efo:0002784|lymphoblastoid)\b", ctx, re.IGNORECASE
+                                r"\b(?:lcl|efo:0002784|efo:0000572|lymphoblastoid)\b", ctx, re.IGNORECASE
                             ):
                                 flagged_spans.add(span)
                                 msg = (
@@ -1224,6 +1360,81 @@ def run_preflight_gate(
                                 )
                                 hard_fails.append(msg)
                                 _emit_mistake("NUMERIC_DRIFT", "CRITICAL", msg, ctx)
+
+    # (e2) MSKCC OncoKB opt-in non-commercial terms URL check (mirrors AlphaGenome 2)
+    def _strip_patient_question_oncokb_echo(txt: str) -> str:
+        if not pq_norm or not _ONCOKB_MENTION_RE.search(pq_norm):
+            return txt
+        pat = re.compile(r"\s+".join(re.escape(tok) for tok in pq_norm.split()))
+        return pat.sub("", txt)
+
+    oncokb_url_explicitly_invalid = bool(
+        ledger.oncokb_terms_url is not None
+        and ledger.oncokb_terms_url.strip()
+        and not _is_valid_oncokb_terms_url(ledger.oncokb_terms_url)
+    )
+    ledger_has_oncokb = _ledger_references_oncokb(ledger)
+    oncokb_surfaces = [
+        surf
+        for surf, txt in all_surfaces.items()
+        if _text_references_oncokb(_strip_patient_question_oncokb_echo(txt))
+    ]
+    prose_has_oncokb = bool(oncokb_surfaces)
+
+    if oncokb_url_explicitly_invalid:
+        oncokb_terms_compliant = False
+        oncokb_terms_attributed = False
+        msg = (
+            f"ONCOKB_TERMS_URL_INVALID: ledger.oncokb_terms_url must reference '{ONCOKB_TERMS_URL}'"
+        )
+        hard_fails.append(msg)
+        _emit_mistake(
+            "SCHEMA_VIOLATION",
+            "CRITICAL",
+            msg,
+            f"CaseLedger.oncokb_terms_url invalid ({ledger.oncokb_terms_url!r}); expected '{ONCOKB_TERMS_URL}'",
+        )
+
+    if ledger_has_oncokb or prose_has_oncokb:
+        combined_deliverables = "\n".join(all_surfaces.values())
+        missing_oncokb_url_surfaces = [
+            surf for surf in oncokb_surfaces if not _text_has_oncokb_terms_url(all_surfaces[surf])
+        ]
+        oncokb_terms_in_prose = (
+            (len(missing_oncokb_url_surfaces) == 0)
+            if prose_has_oncokb
+            else _text_has_oncokb_terms_url(combined_deliverables)
+        )
+        oncokb_terms_in_provenance = _ledger_has_oncokb_terms_attribution(ledger)
+        if not oncokb_terms_in_prose:
+            oncokb_terms_compliant = False
+            oncokb_terms_attributed = False
+            surf_note = (
+                f" in {','.join(missing_oncokb_url_surfaces)}"
+                if missing_oncokb_url_surfaces
+                else ""
+            )
+            msg = f"ONCOKB_TERMS_URL_MISSING_IN_PROSE{surf_note}: required '{ONCOKB_TERMS_URL}'"
+            hard_fails.append(msg)
+            _emit_mistake(
+                "SCHEMA_VIOLATION",
+                "CRITICAL",
+                msg,
+                f"OncoKB annotations/references present without mandatory non-commercial terms URL{surf_note}",
+            )
+        if ledger_has_oncokb and not oncokb_terms_in_provenance and not oncokb_url_explicitly_invalid:
+            oncokb_terms_compliant = False
+            oncokb_terms_attributed = False
+            msg = f"ONCOKB_TERMS_URL_MISSING_IN_PROVENANCE: required '{ONCOKB_TERMS_URL}'"
+            hard_fails.append(msg)
+            _emit_mistake(
+                "SCHEMA_VIOLATION",
+                "CRITICAL",
+                msg,
+                "CaseLedger has OncoKB enabled/referenced without https://www.oncokb.org/terms provenance attribution",
+            )
+        if oncokb_terms_compliant:
+            oncokb_terms_attributed = True
 
     # (f) Numeric / ID / lab-window / SI-swap parity via audit_prose_numbers
     truth_index = build_canonical_truth_index(ledger)
@@ -1270,6 +1481,8 @@ def run_preflight_gate(
         and live_nct_checks_passed
         and zero_leak_secret_passed
         and alphagenome_terms_compliant
+        and oncokb_terms_compliant
+        and oncokb_terms_attributed is not False
         and resolved_triangle_dry_run is not False
     )
     has_critic = blind_critic_family is not None or bool(critic_assignment)
@@ -1285,6 +1498,8 @@ def run_preflight_gate(
         live_nct_checks_passed=live_nct_checks_passed,
         zero_leak_secret_passed=zero_leak_secret_passed,
         alphagenome_terms_compliant=alphagenome_terms_compliant,
+        oncokb_terms_compliant=oncokb_terms_compliant,
+        oncokb_terms_attributed=oncokb_terms_attributed,
         triangle_dry_run_passed=resolved_triangle_dry_run,
         blind_critic_family=blind_critic_family,
         critic_mode=critic_mode,

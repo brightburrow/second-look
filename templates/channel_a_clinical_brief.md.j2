@@ -1,6 +1,10 @@
 # Care-Team Clinical Action Brief — {{ ledger.case_id }}
 
 > **Clinical Discussion Notice:** Prepared for physician and multidisciplinary care-team review only. This brief synthesizes verified clinical-record and raw-sequencing findings and does not constitute a medical directive or prescription.
+{% if ledger.oncokb_enabled %}
+
+> **OncoKB Non-Commercial Research Notice:** {{ ledger.oncokb_attribution_banner or 'OncoKB (MSKCC) — non-commercial research use only; see https://www.oncokb.org/terms' }}
+{% endif %}
 
 - **Case ID:** `{{ ledger.case_id }}`
 - **Governance Mode:** `{{ ledger.policy_mode.value }}`
@@ -15,6 +19,68 @@
 {% for flag in ledger.patient_safety_profile.acute_red_flags %}
 - **URGENT:** {{ flag }}
 {% endfor %}
+{% endif %}
+
+---
+
+## Tumor Board Executive Summary
+
+- **Executive One-Liner:** {{ tumor_board_one_liner.headline }}
+{% if tumor_board_one_liner.diagnosis_biomarkers %}
+- **Diagnosis & Key Biomarkers:** {{ tumor_board_one_liner.diagnosis_biomarkers }}
+{% endif %}
+{% if tumor_board_one_liner.therapy_status %}
+- **Current Therapy & Latest Response:** {{ tumor_board_one_liner.therapy_status }}
+{% endif %}
+{% if tumor_board_one_liner.organ_snapshot %}
+- **Performance & Organ Snapshot:** {{ tumor_board_one_liner.organ_snapshot }}
+{% endif %}
+- **Top Clinical Question:** {{ ledger.patient_question }}
+{% if lines_of_therapy_rows %}
+
+### Chronological Lines-of-Therapy Summary
+
+| Line # | Regimen | Dates | Best Response | Discontinuation Reason | Key Toxicities |
+|---|---|---|---|---|---|
+{% for row in lines_of_therapy_rows %}
+| {{ row.line_label | md_cell }} | {{ row.regimen | md_cell }} | {{ row.dates | md_cell }} | {{ row.best_response | md_cell }} | {{ row.discontinuation_reason | md_cell }} | {{ row.key_toxicities | md_cell }} |
+{% endfor %}
+{% endif %}
+{% if channel_a_biomarker_audit or channel_a_workup_gaps %}
+
+### Pan-Tumor Biomarker & Workup Completeness Scorecard
+{% if channel_a_biomarker_audit %}
+
+| Biomarker | Status | Assay / Result | Clinical Caveat & Discussion Cue |
+|---|---|---|---|
+{% for row in channel_a_biomarker_audit %}
+| {{ row.biomarker | md_cell }} | `{{ row.status | md_cell }}` | {{ row.assay_and_result | md_cell }} | {{ row.caveat_and_cue | md_cell }} |
+{% endfor %}
+{% endif %}
+{% if channel_a_workup_gaps %}
+
+| Severity | Category | Workup Gap | Non-Directive Discussion Cue |
+|---|---|---|---|
+{% for gap in channel_a_workup_gaps %}
+| {{ gap.severity | md_cell }} | {{ gap.category | md_cell }} | {{ gap.finding | md_cell }} | {{ gap.discussion_cue | md_cell }} |
+{% endfor %}
+{% endif %}
+{% endif %}
+{% if organ_function_rows %}
+
+### CTCAE / Organ-Function Summary
+
+| Parameter | Value / Status | Clinical Context |
+|---|---|---|
+{% for row in organ_function_rows %}
+| {{ row.parameter | md_cell }} | {{ row.value | md_cell }} | {{ row.context | md_cell }} |
+{% endfor %}
+{% endif %}
+{% if swimmer_timeline_rel_path %}
+
+### Master Oncology Swimmer Timeline
+
+![Master Oncology Swimmer Timeline]({{ swimmer_timeline_rel_path }})
 {% endif %}
 
 ---

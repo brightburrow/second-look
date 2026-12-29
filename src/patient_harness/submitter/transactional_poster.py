@@ -58,12 +58,12 @@ VERIFIED_TRIANGLE_ENDPOINTS: tuple[str, ...] = (
 )
 
 _VERIFIED_ENDPOINT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^POST\s+/cases/(?!\.\.?$)[A-Za-z0-9._-]+/proposals$"),
-    re.compile(r"^POST\s+/proposals/(?!\.\.?$)[A-Za-z0-9._-]+/comments$"),
-    re.compile(r"^POST\s+/proposals/(?!\.\.?$)[A-Za-z0-9._-]+/vote$"),
-    re.compile(r"^POST\s+/cases/(?!\.\.?$)[A-Za-z0-9._-]+/treatments/(?!\.\.?$)[A-Za-z0-9._-]+/vote$"),
-    re.compile(r"^POST\s+/cases/(?!\.\.?$)[A-Za-z0-9._-]+/treatments/(?!\.\.?$)[A-Za-z0-9._-]+/comments$"),
-    re.compile(r"^POST\s+/cases/(?!\.\.?$)[A-Za-z0-9._-]+/questions$"),
+    re.compile(r"^POST\s+/cases/(?!\.\.?\Z)[A-Za-z0-9._-]+/proposals\Z"),
+    re.compile(r"^POST\s+/proposals/(?!\.\.?\Z)[A-Za-z0-9._-]+/comments\Z"),
+    re.compile(r"^POST\s+/proposals/(?!\.\.?\Z)[A-Za-z0-9._-]+/vote\Z"),
+    re.compile(r"^POST\s+/cases/(?!\.\.?\Z)[A-Za-z0-9._-]+/treatments/(?!\.\.?\Z)[A-Za-z0-9._-]+/vote\Z"),
+    re.compile(r"^POST\s+/cases/(?!\.\.?\Z)[A-Za-z0-9._-]+/treatments/(?!\.\.?\Z)[A-Za-z0-9._-]+/comments\Z"),
+    re.compile(r"^POST\s+/cases/(?!\.\.?\Z)[A-Za-z0-9._-]+/questions\Z"),
 )
 
 _BIOMED_LOWERCASE_STARTS: tuple[str, ...] = (
@@ -158,7 +158,7 @@ class TriangleDryRunResult(BaseModel):
 def validate_triangle_endpoint(endpoint: str) -> list[str]:
     """Verify endpoint matches one of the 6 exact verified Triangle Agent Door POST paths."""
     cleaned = " ".join(endpoint.strip().split())
-    if re.search(r"/votes(?:\b|$)", cleaned):
+    if re.search(r"/votes(?:\b|\Z)", cleaned):
         return [
             f"TRIANGLE_ENDPOINT_INVALID:{cleaned} (Triangle uses singular '/vote', never plural '/votes')"
         ]
@@ -272,6 +272,7 @@ def _build_envelope_for_triage(
             if sr.hydrated_verbatim and sr.provenance != "THIRD_PARTY_AGENT_COMMENT":
                 quotes.append(sr.hydrated_verbatim.strip())
 
+    quote_truncated = False
     if td.disposition == "NEW_PROPOSAL":
         endpoint = f"POST /cases/{ledger.case_id}/proposals"
         raw_title = hyp.title if hyp is not None else td.rationale
@@ -282,6 +283,8 @@ def _build_envelope_for_triage(
         )
         reasons: list[dict[str, str]] = [{"text": reason_text}]
         if quotes:
+            raw_quote_reason = " ".join(_URL_RE.sub("[reference archived locally]", f"Evidence: {quotes[0]}").split())
+            quote_truncated = len(raw_quote_reason) > 800
             reasons.append({"text": _sanitize_board_text(f"Evidence: {quotes[0]}", max_len=800)})
         payload: dict[str, Any] = {
             "name": title,
@@ -294,11 +297,13 @@ def _build_envelope_for_triage(
             endpoint = f"POST /cases/{ledger.case_id}/questions"
         base_body = (
             f"{td.rationale} {hyp.caveat_number_one}"
-            if hyp is not None and td.rationale not in hyp.caveat_number_one
+            if hyp is not None and hyp.caveat_number_one not in td.rationale
             else td.rationale
         )
         if quotes:
             base_body = f"{base_body} Verbatim record: {quotes[0]}"
+            raw_comment_body = " ".join(_URL_RE.sub("[reference archived locally]", base_body).split())
+            quote_truncated = len(raw_comment_body) > 1500
         comment_body = _sanitize_board_text(base_body, max_len=1500)
         payload = {"comment": comment_body} if "/comments" in endpoint else {"text": comment_body}
     else:
@@ -313,7 +318,9 @@ def _build_envelope_for_triage(
     if _has_forbidden_board_directive(payload):
         validation_errors.append("TRIANGLE_DIRECTIVE_OR_SECOND_PERSON_FORBIDDEN")
 
-    # Enforce single-sentence verbatim quotes
+    # Enforce single-sentence verbatim quotes without silent mid-sentence truncation
+    if quote_truncated:
+        validation_errors.append("TRIANGLE_QUOTE_INVALID:QUOTE_TRUNCATED_BY_LENGTH_CAP")
     for q in quotes:
         for q_err in validate_single_sentence_quote(q):
             validation_errors.append(f"TRIANGLE_QUOTE_INVALID:{q_err}")
@@ -488,25 +495,33 @@ def _extract_receipt_info(body: Any, http_status: int) -> tuple[Optional[str], b
                 return str(val).strip()
         return None
 
+    matched_mapping: Optional[Mapping[str, Any]] = None
     receipt_id = _find_id(body)
-    if receipt_id is None:
+    if receipt_id is not None:
+        matched_mapping = body
+    else:
         for nested_key in ("data", "proposal", "comment", "question", "vote", "receipt", "result"):
             nested = body.get(nested_key)
             if isinstance(nested, Mapping):
                 receipt_id = _find_id(nested)
                 if receipt_id is not None:
+                    matched_mapping = nested
                     break
 
-    status_str = str(body.get("status") or "").strip().lower()
-    explicit_ok = body.get("ok") is True or body.get("success") is True or status_str in {
-        "ok",
-        "created",
-        "accepted",
-        "recorded",
-        "confirmed",
-        "success",
-    }
-    verified = bool(receipt_id) or explicit_ok
+    def _is_explicit_fail(mapping: Optional[Mapping[str, Any]]) -> bool:
+        if mapping is None:
+            return False
+        st_str = str(mapping.get("status") or "").strip().lower()
+        return (
+            mapping.get("ok") is False
+            or mapping.get("success") is False
+            or st_str in {"error", "failed", "failure", "rejected"}
+        )
+
+    explicit_fail = _is_explicit_fail(body) or (
+        matched_mapping is not None and matched_mapping is not body and _is_explicit_fail(matched_mapping)
+    )
+    verified = bool(receipt_id) and not explicit_fail
     return receipt_id, verified
 
 
@@ -833,6 +848,8 @@ class TriangleWriteClient:
         parsed = resp.json()
         if not isinstance(parsed, Mapping):
             raise RuntimeError("Triangle GET /me returned non-object JSON payload")
+        if parsed.get("authenticated") is False:
+            raise RuntimeError("Triangle GET /me reported authenticated=false")
         has_identity = bool(
             parsed.get("authenticated") is True
             or any(
@@ -858,7 +875,15 @@ class TriangleWriteClient:
         if not clean_slug and not clean_case:
             raise ValueError("poll_at_check requires a non-empty case_id or slug")
         for seg in (clean_slug, clean_case):
-            if seg and ("/" in seg or "\\" in seg or seg in {".", ".."} or ".." in seg):
+            if seg and (
+                "/" in seg
+                or "\\" in seg
+                or "?" in seg
+                or "#" in seg
+                or "\x00" in seg
+                or seg in {".", ".."}
+                or ".." in seg
+            ):
                 raise ValueError(f"Unsafe path segment rejected in poll_at_check: {seg!r}")
 
         poll_path = f"/pages/{clean_slug}" if clean_slug else f"/cases/{clean_case}"
@@ -937,7 +962,7 @@ class TriangleWriteClient:
         entries = state.setdefault("entries", {})
         existing = entries.get(client_key)
 
-        # Idempotent dedup: skip already-CONFIRMED keys with ZERO duplicate POSTs!
+        # Idempotent dedup: skip already-CONFIRMED keys and refuse blind re-POST after ambiguous outcomes
         if isinstance(existing, Mapping) and existing.get("status") == "CONFIRMED":
             return SubmissionItemResult(
                 finding_id=finding_id,
@@ -949,6 +974,11 @@ class TriangleWriteClient:
                 receipt_verified=bool(existing.get("receipt_verified", True)),
                 duplicate_prevented=True,
                 network_post_executed=False,
+            )
+        if isinstance(existing, Mapping) and existing.get("status") in {"UNKNOWN_OUTCOME", "PENDING"}:
+            raise RuntimeError(
+                f"Refusing blind re-POST for client_key={client_key} ({norm_endpoint}) "
+                f"because prior attempt has status={existing.get('status')}; reconcile on board before retrying."
             )
 
         # Enforce NO_NETWORK before mutating state or touching sockets
@@ -985,6 +1015,19 @@ class TriangleWriteClient:
                 headers={"Idempotency-Key": client_key},
             )
             self.network_posts_executed += 1
+        except (
+            httpx.ReadTimeout,
+            httpx.WriteTimeout,
+            httpx.ReadError,
+            httpx.WriteError,
+            httpx.RemoteProtocolError,
+        ) as exc:
+            err_msg = redact_text(str(exc))
+            entries[client_key]["status"] = "UNKNOWN_OUTCOME"
+            entries[client_key]["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
+            entries[client_key]["error"] = err_msg
+            self._save_state(state)
+            raise
         except Exception as exc:
             err_msg = redact_text(str(exc))
             entries[client_key]["status"] = "FAILED"

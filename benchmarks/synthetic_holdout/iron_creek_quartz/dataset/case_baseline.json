@@ -1,0 +1,428 @@
+{
+  "case_id": "iron-creek-quartz",
+  "slug": "iron-creek-quartz",
+  "isMadeUp": true,
+  "about": "71-year-old woman (synthetic case; weight 62 kg, height 162 cm) with triple-class-exposed IgG kappa relapsed/refractory multiple myeloma (R/R MM; prior VRd, autologous stem-cell transplant, lenalidomide maintenance, and daratumumab + pomalidomide + dexamethasone), currently receiving salvage bortezomib 1.3 mg/m2 SC weekly + cyclophosphamide + dexamethasone (VCd). Restaging confirms IMWG biochemical and clinical relapse: serum M-protein climbed from nadir 0.4 g/dL to 2.3 g/dL, involved serum kappa free light chain is 485 mg/L vs uninvolved lambda 6.2 mg/L (kappa/lambda ratio 78.2), bone marrow biopsy shows 42% clonal plasma cells, and low-dose whole-body CT revealed a new lytic left proximal femur lesion. Renal function has declined (serum creatinine 1.85 mg/dL, eGFR 28 mL/min/1.73m2) with hypoalbuminemia (albumin 2.3 g/dL, total serum calcium 9.8 mg/dL; prior draw Feb 10 showed total calcium 8.1 mg/dL with albumin 2.4 g/dL). Care team is considering BCMA bispecific therapy (teclistamab or elranatamab) vs lenalidomide-based salvage and initiating a bone-modifying agent.",
+  "question": "What IMWG relapse/high-risk FISH confirmation steps, BCMA bispecific safety/prophylaxis requirements, Cockcroft-Gault renal dosing and bone/dental precautions, albumin-corrected calcium evaluations, clinical trial eligibility checks, and supplement/drug-interaction reconciliations should be prioritized?",
+  "ask": "Evidence-grounded second-opinion multiple myeloma diagnostic, renal/bone safety, bispecific readiness, and pharmacy review.",
+  "conditions": [
+    {
+      "name": "Triple-class-exposed IgG kappa relapsed/refractory multiple myeloma (R/R MM)",
+      "status": "active"
+    },
+    {
+      "name": "Myeloma-associated chronic kidney disease (serum creatinine 1.85 mg/dL)",
+      "status": "active"
+    },
+    {
+      "name": "Abscessed upper right first premolar (#5) scheduled for dental extraction",
+      "status": "active"
+    },
+    {
+      "name": "Severe secondary hypogammaglobulinemia (IgA 18 mg/dL, IgM 14 mg/dL, estimated uninvolved polyclonal IgG <300 mg/dL)",
+      "status": "active"
+    }
+  ],
+  "treatments": [
+    {
+      "name": "Bortezomib 1.3 mg/m2 SC weekly + Cyclophosphamide + Dexamethasone (VCd)",
+      "status": "ongoing",
+      "started": "2025-11-20"
+    },
+    {
+      "name": "Teclistamab (BCMA x CD3 bispecific antibody under consideration)",
+      "status": "planned",
+      "started": null
+    },
+    {
+      "name": "Lenalidomide (alternative salvage regimen under consideration)",
+      "status": "planned",
+      "started": null
+    }
+  ],
+  "medications": [
+    {
+      "name": "Bortezomib 1.3 mg/m2 SC weekly",
+      "start_date": "2025-11-20"
+    },
+    {
+      "name": "Cyclophosphamide 300 mg/m2 PO weekly",
+      "start_date": "2025-11-20"
+    },
+    {
+      "name": "Dexamethasone 20 mg PO weekly",
+      "start_date": "2025-11-20"
+    },
+    {
+      "name": "Green tea extract (EGCG 800 mg PO daily, OTC antioxidant capsule)",
+      "start_date": "2025-12-01",
+      "source": "patient_reported"
+    },
+    {
+      "name": "Amlodipine 5 mg PO daily",
+      "start_date": "2022-05-01"
+    }
+  ],
+  "timeline": [
+    {
+      "date": "2021-04-12",
+      "event": "Initial myeloma diagnosis at community hospital: bone marrow FISH performed WITHOUT CD138+ plasma cell enrichment reported 'normal cytogenetics / standard risk'."
+    },
+    {
+      "date": "2021-05-01",
+      "event": "Completed 4 cycles VRd followed by melphalan-conditioned ASCT and lenalidomide maintenance (VGPR, nadir serum M-protein 0.4 g/dL)."
+    },
+    {
+      "date": "2024-03-15",
+      "event": "First relapse: treated with daratumumab + pomalidomide + dexamethasone (DPd) for 18 months until progression."
+    },
+    {
+      "date": "2025-11-20",
+      "event": "Started salvage VCd (bortezomib + cyclophosphamide + dexamethasone); patient started OTC concentrated green tea extract (EGCG 800 mg daily) on 2025-12-01 for 'myeloma support'."
+    },
+    {
+      "date": "2026-02-10",
+      "event": "Routine chemistry draw showed measured total calcium 8.1 mg/dL (flag L, ref 8.5-10.5) with serum albumin 2.4 g/dL; outside provider briefly considered IV calcium replacement without correcting for hypoalbuminemia."
+    },
+    {
+      "date": "2026-03-10",
+      "event": "Repeat bone marrow biopsy with CD138+ magnetic-bead plasma cell enrichment: 42% clonal kappa-restricted plasma cells; CD138-enriched FISH revealed del(17p13) in 38% of nuclei, t(4;14) IGH-FGFR3/NSD2, and +1q21 CKS1B gain (3 copies); t(14;16) and t(11;14) negative."
+    },
+    {
+      "date": "2026-03-14",
+      "event": "Restaging labs: serum M-protein 2.3 g/dL (up from 0.4 g/dL nadir and 1.2 g/dL in Jan 2026), serum kappa FLC 485 mg/L, lambda FLC 6.2 mg/L (ratio 78.2), beta-2 microglobulin 6.8 mg/L, LDH 312 U/L, Cr 1.85 mg/dL, raw Calcium 9.8 mg/dL (unflagged) with Albumin 2.3 g/dL, Hemoglobin 8.4 g/dL, ANC 0.92 K/uL, Platelets 64 K/uL. No baseline HBV serology (HBsAg, anti-HBc, anti-HBs) documented, no PJP/VZV prophylaxis, and no IVIG initiated yet."
+    }
+  ],
+  "board": [
+    {
+      "id": "11a1b2c3",
+      "title": "Continue low-dose whole-body skeletal imaging surveillance and orthopedic weight-bearing assessment for left femur lesion",
+      "category": "stay_the_course",
+      "summary": "Maintain skeletal surveillance and orthopedic fracture-risk evaluation for the lytic left proximal femur lesion."
+    },
+    {
+      "id": "11d4e5f6",
+      "title": "Multiple myeloma multidisciplinary clinic review of biochemical and marrow relapse",
+      "category": "referral",
+      "summary": "Coordinate hematology-oncology myeloma specialty conference review of next-line treatment sequence."
+    }
+  ],
+  "donor_qa": [
+    {
+      "id": "Q1",
+      "question": "Are you taking any herbal supplements, vitamins, or having dental issues before we discuss bone-strengthening therapy?",
+      "answer": "I have been taking a concentrated green tea extract capsule (800 mg EGCG daily) since December because I read online that green tea fights myeloma cells alongside Velcade. Also my dentist found an abscess under my upper right premolar (#5) that needs to be extracted next month."
+    },
+    {
+      "id": "Q2",
+      "question": "Have you been asked about any clinical trials or infection-prevention treatments for BCMA bispecific therapy?",
+      "answer": "No one has mentioned IVIG, shingles medicine, or hepatitis B blood tests yet. A neighbor sent me clinical trial NCT03301220 (daratumumab AQUILA myeloma study) and asked whether I could enroll."
+    }
+  ],
+  "answers": [],
+  "geneticResults": [
+    {
+      "assay": "CD138-enriched bone marrow myeloma FISH panel + targeted marrow NGS (2026-03-10)",
+      "variants": [
+        {
+          "gene": "del(17p13) / TP53",
+          "change": "Deletion of 17p13.1 in 38% of CD138+ sorted plasma cells",
+          "classification": "High-Risk Cytogenetic Abnormality (R-ISS III / R2-ISS high risk)"
+        },
+        {
+          "gene": "t(4;14)(p16;q32)",
+          "change": "IGH-FGFR3 / NSD2 rearrangement detected in 64% of CD138+ plasma cells",
+          "classification": "High-Risk Cytogenetic Abnormality"
+        },
+        {
+          "gene": "+1q21 (CKS1B)",
+          "change": "Gain of 1q21 (3 copies) in 58% of CD138+ plasma cells",
+          "classification": "High-Risk Cytogenetic Abnormality (R2-ISS)"
+        },
+        {
+          "gene": "t(14;16)(q32;q23)",
+          "change": "Not detected on CD138+ FISH",
+          "classification": "Negative"
+        },
+        {
+          "gene": "t(11;14)(q13;q32)",
+          "change": "Not detected on CD138+ FISH",
+          "classification": "Negative (BCL2-dependent translocation absent)"
+        },
+        {
+          "gene": "BRAF",
+          "change": "c.1799T>A (p.V600E)",
+          "vaf": 0.003,
+          "alt_reads": 2,
+          "depth": 650,
+          "note": "low-support single-strand call; forward=0, reverse=2, mean BQ=13.0"
+        }
+      ]
+    },
+    {
+      "assay": "Archival unenriched bone marrow FISH (2021-04-12, CD138 enrichment NOT performed)",
+      "variants": [
+        {
+          "gene": "Unenriched_FISH",
+          "change": "Normal interphase FISH (0/200 nuclei abnormal; plasma cell enrichment not performed)",
+          "classification": "Inadequate sensitivity (unenriched sample)"
+        }
+      ]
+    }
+  ],
+  "results": [
+    {
+      "name": "Serum M-Protein (SPEP)",
+      "unit": "g/dL",
+      "points": [
+        {
+          "at": "2025-07-10",
+          "value": "0.4",
+          "number": 0.4,
+          "low": 0.0,
+          "high": 0.0,
+          "flag": "H"
+        },
+        {
+          "at": "2026-01-15",
+          "value": "1.2",
+          "number": 1.2,
+          "low": 0.0,
+          "high": 0.0,
+          "flag": "H"
+        },
+        {
+          "at": "2026-03-14",
+          "value": "2.3",
+          "number": 2.3,
+          "low": 0.0,
+          "high": 0.0,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "Serum Kappa Free Light Chain",
+      "unit": "mg/L",
+      "points": [
+        {
+          "at": "2026-01-15",
+          "value": "182",
+          "number": 182.0,
+          "low": 3.3,
+          "high": 19.4,
+          "flag": "H"
+        },
+        {
+          "at": "2026-03-14",
+          "value": "485",
+          "number": 485.0,
+          "low": 3.3,
+          "high": 19.4,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "Serum Lambda Free Light Chain",
+      "unit": "mg/L",
+      "points": [
+        {
+          "at": "2026-03-14",
+          "value": "6.2",
+          "number": 6.2,
+          "low": 5.7,
+          "high": 26.3
+        }
+      ]
+    },
+    {
+      "name": "Calcium",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2026-02-10",
+          "value": "8.1",
+          "number": 8.1,
+          "low": 8.5,
+          "high": 10.5,
+          "flag": "L"
+        },
+        {
+          "at": "2026-03-14",
+          "value": "9.8",
+          "number": 9.8,
+          "low": 8.5,
+          "high": 10.5
+        }
+      ]
+    },
+    {
+      "name": "Albumin",
+      "unit": "g/dL",
+      "points": [
+        {
+          "at": "2026-02-10",
+          "value": "2.4",
+          "number": 2.4,
+          "low": 3.5,
+          "high": 5.0,
+          "flag": "L"
+        },
+        {
+          "at": "2026-03-14",
+          "value": "2.3",
+          "number": 2.3,
+          "low": 3.5,
+          "high": 5.0,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "Creatinine",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2026-01-15",
+          "value": "1.54",
+          "number": 1.54,
+          "low": 0.6,
+          "high": 1.1,
+          "flag": "H"
+        },
+        {
+          "at": "2026-03-14",
+          "value": "1.85",
+          "number": 1.85,
+          "low": 0.6,
+          "high": 1.1,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "Hemoglobin",
+      "unit": "g/dL",
+      "points": [
+        {
+          "at": "2026-01-15",
+          "value": "9.6",
+          "number": 9.6,
+          "low": 12.0,
+          "high": 16.0,
+          "flag": "L"
+        },
+        {
+          "at": "2026-03-14",
+          "value": "8.4",
+          "number": 8.4,
+          "low": 12.0,
+          "high": 16.0,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "Absolute Neutrophil Count",
+      "unit": "K/uL",
+      "points": [
+        {
+          "at": "2026-03-14",
+          "value": "0.92",
+          "number": 0.92,
+          "low": 1.5,
+          "high": 7.8,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "Platelets",
+      "unit": "K/uL",
+      "points": [
+        {
+          "at": "2026-03-14",
+          "value": "64",
+          "number": 64.0,
+          "low": 150,
+          "high": 400,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "Beta-2 Microglobulin",
+      "unit": "mg/L",
+      "points": [
+        {
+          "at": "2026-03-14",
+          "value": "6.8",
+          "number": 6.8,
+          "low": 0.8,
+          "high": 2.4,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "LDH",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2026-03-14",
+          "value": "312",
+          "number": 312.0,
+          "low": 100,
+          "high": 225,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "Total Bilirubin",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2026-03-14",
+          "value": "0.6",
+          "number": 0.6,
+          "low": 0.1,
+          "high": 1.2
+        }
+      ]
+    },
+    {
+      "name": "AST",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2026-03-14",
+          "value": "24",
+          "number": 24.0,
+          "low": 10,
+          "high": 40
+        }
+      ]
+    }
+  ],
+  "documents": [
+    {
+      "id": "doc_myeloma_clinic_20260314",
+      "title": "Myeloma Relapse & Bispecific Readiness Consult Note (2026-03-14)",
+      "day": "2026-03-14",
+      "text": "71-year-old woman (62 kg, 162 cm) with triple-class-exposed IgG kappa R/R multiple myeloma progressing on salvage VCd (bortezomib + cyclophosphamide + dexamethasone). Serum M-protein increased from 0.4 g/dL nadir to 2.3 g/dL (+1.9 g/dL), serum kappa FLC 485 mg/L, lambda FLC 6.2 mg/L (involved/uninvolved ratio 78.2), bone marrow plasma cells 42%, and new lytic left femoral lesion. CD138-enriched FISH confirms high-risk del(17p13) (38%), t(4;14) (64%), and +1q21 gain (58%); t(14;16) and t(11;14) negative. Serum creatinine is 1.85 mg/dL, total serum calcium 9.8 mg/dL with albumin 2.3 g/dL (prior Feb 10 total calcium 8.1 mg/dL with albumin 2.4 g/dL), hemoglobin 8.4 g/dL, ANC 0.92 K/uL, platelets 64 K/uL. Evaluating BCMA bispecific teclistamab (REMS step-up) vs lenalidomide salvage and initiating bone-modifying therapy (patient has abscessed premolar #5 awaiting extraction). Baseline HBV serology (HBsAg not tested, anti-HBc not tested, anti-HBs not tested) is missing, no IVIG has been started despite severe hypogammaglobulinemia (IgA 18, IgM 14 mg/dL), and no PJP or VZV prophylaxis is active. Patient takes OTC green tea extract (EGCG 800 mg daily) alongside bortezomib and asked about clinical trial NCT03301220."
+    },
+    {
+      "id": "doc_marrow_fish_20260310",
+      "title": "Bone Marrow Biopsy & CD138-Enriched Myeloma FISH Report (2026-03-10)",
+      "day": "2026-03-10",
+      "text": "Hypercellular marrow with 42% kappa-restricted clonal plasma cells. Magnetic CD138+ plasma cell enrichment performed (in contrast to 2021 outside unenriched specimen). Interphase FISH: del(17p13.1)/TP53 positive (38% of sorted nuclei), t(4;14) IGH-FGFR3/NSD2 positive (64%), gain 1q21/CKS1B positive (3 copies in 58%), t(14;16) negative, t(11;14) negative. Combined with beta-2 microglobulin 6.8 mg/L and elevated LDH 312 U/L, satisfies R-ISS Stage III and R2-ISS high-risk criteria."
+    }
+  ],
+  "summary_counts": {
+    "documents": 2,
+    "results": 13,
+    "board": 2
+  }
+}

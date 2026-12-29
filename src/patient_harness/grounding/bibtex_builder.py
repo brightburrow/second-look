@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 import unicodedata
 from typing import Any, Mapping, Optional, Sequence
@@ -58,7 +59,8 @@ class BibVerificationResult(BaseModel):
 
 def normalize_title(title: str) -> str:
     """Normalize a paper title for strict `norm_title(bib) == norm_title(api)` comparison."""
-    text = unicodedata.normalize("NFKD", title or "")
+    text = html.unescape(title or "")
+    text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text if not unicodedata.combining(ch))
     text = _HTML_TAG_RE.sub(" ", text)
     text = _LATEX_CMD_RE.sub(" ", text)
@@ -100,6 +102,11 @@ def normalize_author_key(author: str) -> tuple[str, str]:
     return (surname, first_initial)
 
 
+_SURNAME_PARTICLES: frozenset[str] = frozenset(
+    {"van", "von", "der", "den", "de", "del", "della", "di", "da", "du", "la", "le", "ter", "ten", "st", "bin", "al"}
+)
+
+
 def _normalize_author_components(author: str) -> tuple[str, str, list[str], bool]:
     """Extract `(surname, first_token, middle_tokens, first_is_initials)` for strict author comparison."""
     raw = unicodedata.normalize("NFKD", author or "")
@@ -108,30 +115,35 @@ def _normalize_author_components(author: str) -> tuple[str, str, list[str], bool
     if not raw:
         return ("", "", [], False)
 
+    def _parse_given_tokens(raw_tokens: list[str]) -> list[tuple[str, bool]]:
+        out: list[tuple[str, bool]] = []
+        for tok in raw_tokens:
+            if "." in tok:
+                sub_parts = [p for p in re.split(r"[.\-]+", tok) if p] if "-" in tok and all(
+                    len(x) <= 1 for x in re.split(r"[.\-]+", tok) if x
+                ) else [p for p in tok.split(".") if p]
+                for p in sub_parts:
+                    cleaned = _NON_ALNUM_RE.sub("", p.lower())
+                    if cleaned:
+                        out.append((cleaned, len(cleaned) == 1 or p.isupper()))
+            else:
+                cleaned = _NON_ALNUM_RE.sub("", tok.lower())
+                if cleaned:
+                    is_init = len(cleaned) == 1 or (tok.isalpha() and tok.isupper() and len(cleaned) <= 3)
+                    out.append((cleaned, is_init))
+        return out
+
     if "," in raw:
         last_part, first_part = [p.strip() for p in raw.split(",", 1)]
         surname = _NON_ALNUM_RE.sub("", last_part.lower())
-        raw_given_tokens = [t for t in re.split(r"[\s-]+", first_part) if t]
+        raw_given_tokens = [t for t in re.split(r"\s+", first_part) if t]
         # Handle PubMed-like "Smith, IK" (single compact 2-3 uppercase initial block without periods)
         if len(raw_given_tokens) == 1:
             single = raw_given_tokens[0].replace(".", "")
             if single.isalpha() and single.isupper() and 1 <= len(single) <= 3:
                 chars = [ch.lower() for ch in single]
                 return (surname, chars[0], chars[1:], True)
-        # Split dotted initials like "I.K." into ["I", "K"] while preserving full names
-        parsed_given: list[tuple[str, bool]] = []
-        for tok in raw_given_tokens:
-            if "." in tok:
-                sub_parts = [p for p in tok.split(".") if p]
-                for p in sub_parts:
-                    cleaned = _NON_ALNUM_RE.sub("", p.lower())
-                    if cleaned:
-                        parsed_given.append((cleaned, len(cleaned) == 1 or p.isupper()))
-            else:
-                cleaned = _NON_ALNUM_RE.sub("", tok.lower())
-                if cleaned:
-                    is_init = len(cleaned) == 1 or (tok.isalpha() and tok.isupper() and len(cleaned) <= 3)
-                    parsed_given.append((cleaned, is_init))
+        parsed_given = _parse_given_tokens(raw_given_tokens)
         if not parsed_given:
             return (surname, "", [], False)
         first_tok, first_is_init = parsed_given[0]
@@ -148,19 +160,12 @@ def _normalize_author_components(author: str) -> tuple[str, str, list[str], bool
         chars = [ch.lower() for ch in last_clean]
         return (surname, chars[0], chars[1:], True)
 
-    surname = _NON_ALNUM_RE.sub("", tokens[-1].lower())
-    parsed_given = []
-    for tok in tokens[:-1]:
-        if "." in tok:
-            for p in [x for x in tok.split(".") if x]:
-                cleaned = _NON_ALNUM_RE.sub("", p.lower())
-                if cleaned:
-                    parsed_given.append((cleaned, len(cleaned) == 1 or p.isupper()))
-        else:
-            cleaned = _NON_ALNUM_RE.sub("", tok.lower())
-            if cleaned:
-                is_init = len(cleaned) == 1 or (tok.isalpha() and tok.isupper() and len(cleaned) <= 3)
-                parsed_given.append((cleaned, is_init))
+    # Fold multi-word surname particles (e.g., "Johannes van der Waals" -> surname "vanderwaals")
+    split_idx = len(tokens) - 1
+    while split_idx > 1 and tokens[split_idx - 1].lower().rstrip(".") in _SURNAME_PARTICLES:
+        split_idx -= 1
+    surname = _NON_ALNUM_RE.sub("", "".join(tokens[split_idx:]).lower())
+    parsed_given = _parse_given_tokens(tokens[:split_idx])
     if not parsed_given:
         return (surname, "", [], False)
     first_tok, first_is_init = parsed_given[0]
@@ -367,10 +372,17 @@ def _strip_balanced_outer_braces(text: str) -> str:
 def _sanitize_bibtex_field_value(value: str) -> str:
     """Normalize whitespace and strip unbalanced braces so rendered BibTeX always parses cleanly."""
     compact = " ".join((value or "").split()).strip()
-    # Balance braces by dropping stray unmatched '}' and closing any unclosed '{'
+    # Balance braces by dropping stray unmatched '}' and closing any unclosed '{', preserving escaped \{/\}
     out_chars: list[str] = []
     depth = 0
-    for ch in compact:
+    idx = 0
+    n_chars = len(compact)
+    while idx < n_chars:
+        ch = compact[idx]
+        if ch == "\\" and idx + 1 < n_chars and compact[idx + 1] in {"{", "}", "\\"}:
+            out_chars.append(compact[idx : idx + 2])
+            idx += 2
+            continue
         if ch == "{":
             depth += 1
             out_chars.append(ch)
@@ -380,6 +392,7 @@ def _sanitize_bibtex_field_value(value: str) -> str:
                 out_chars.append(ch)
         else:
             out_chars.append(ch)
+        idx += 1
     if depth > 0:
         out_chars.append("}" * depth)
     return "".join(out_chars)
@@ -480,6 +493,9 @@ def _parse_bibtex_fields(body: str) -> dict[str, str]:
                 start = i
                 depth = 1
                 while i < n and depth > 0:
+                    if body[i] == "\\" and i + 1 < n and body[i + 1] in {"{", "}", "\\"}:
+                        i += 2
+                        continue
                     if body[i] == "{":
                         depth += 1
                     elif body[i] == "}":
@@ -545,13 +561,19 @@ def parse_bibtex_raw_entries(bib_text: str) -> list[tuple[str, str, dict[str, st
         m = _BIB_ENTRY_START_RE.search(text, pos)
         if not m:
             break
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        if text[line_start : m.start()].lstrip().startswith("%"):
+            next_nl = text.find("\n", m.start())
+            pos = next_nl + 1 if next_nl != -1 else n
+            continue
         entry_type = m.group(1).strip().lower()
         open_delim = m.group(2)
         close_delim = "}" if open_delim == "{" else ")"
 
-        # Find matching closing delimiter tracking braces and top-level quotes
+        # Find matching closing delimiter tracking braces, escapes, and top-level quotes
         i = m.end()
         depth = 1
+        brace_depth = 1 if open_delim == "{" else 0
         in_quote = False
         while i < n and depth > 0:
             ch = text[i]
@@ -563,14 +585,27 @@ def parse_bibtex_raw_entries(bib_text: str) -> list[tuple[str, str, dict[str, st
                     in_quote = False
                 i += 1
                 continue
+            if ch == "\\" and i + 1 < n and text[i + 1] in {"{", "}", "\\", '"', "(", ")"}:
+                i += 2
+                continue
             if ch == '"' and depth == 1:
                 in_quote = True
-            elif ch == open_delim or ch == "{":
+            elif ch == "{":
+                brace_depth += 1
                 depth += 1
-            elif ch == close_delim or ch == "}":
-                depth -= 1
-                if depth == 0:
-                    break
+            elif ch == "}":
+                if brace_depth > 0:
+                    brace_depth -= 1
+                    depth -= 1
+                    if depth == 0:
+                        break
+            elif open_delim == "(" and brace_depth == 0:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
             i += 1
 
         content = text[m.end() : i]
@@ -627,11 +662,17 @@ def parse_bibtex(bib_text: str) -> list[BibEntry]:
     entries: list[BibEntry] = []
     for entry_type, cite_key, fields in parse_bibtex_raw_entries(bib_text):
         authors = split_bibtex_authors(fields.get("author", ""))
-        year_str = _strip_balanced_outer_braces(fields.get("year", "0"))
+        if not authors:
+            raise ValueError(f"BibTeX entry '{cite_key}' is missing required 'author' field")
+        year_str = _strip_balanced_outer_braces(fields.get("year", ""))
         ym = re.search(r"\b(18|19|20)\d{2}\b", year_str)
-        year = int(ym.group(0)) if ym else 1900
+        if not ym:
+            raise ValueError(f"BibTeX entry '{cite_key}' is missing valid 'year' field")
+        year = int(ym.group(0))
 
-        title = _strip_balanced_outer_braces(fields.get("title", "")) or cite_key
+        title = _strip_balanced_outer_braces(fields.get("title", ""))
+        if not title:
+            raise ValueError(f"BibTeX entry '{cite_key}' is missing required 'title' field")
         journal = _strip_balanced_outer_braces(fields.get("journal", ""))
         doi = _strip_balanced_outer_braces(fields.get("doi", "")) or None
         pmid = _strip_balanced_outer_braces(fields.get("pmid", "")) or None
@@ -645,7 +686,7 @@ def parse_bibtex(bib_text: str) -> list[BibEntry]:
                 cite_key=cite_key,
                 entry_type=entry_type,
                 title=title,
-                authors=authors or ["Unknown"],
+                authors=authors,
                 year=year,
                 journal=journal,
                 doi=doi,
@@ -692,6 +733,14 @@ def verify_bibtex_entry(
                 f"DOI_MISMATCH[{bib_entry.cite_key}]: bib DOI {bib_entry.doi!r} != api DOI {api_entry.doi!r}"
             )
 
+    if bib_entry.pmid and api_entry.pmid:
+        bib_pmid_norm = re.sub(r"^PMID:\s*", "", bib_entry.pmid.strip(), flags=re.IGNORECASE).strip()
+        api_pmid_norm = re.sub(r"^PMID:\s*", "", api_entry.pmid.strip(), flags=re.IGNORECASE).strip()
+        if bib_pmid_norm != api_pmid_norm:
+            errors.append(
+                f"PMID_MISMATCH[{bib_entry.cite_key}]: bib PMID {bib_entry.pmid!r} != api PMID {api_entry.pmid!r}"
+            )
+
     authors_exact_match = True
     if len(bib_entry.authors) != len(api_entry.authors):
         authors_exact_match = False
@@ -728,12 +777,16 @@ class BibTeXBuilder:
 
     def fetch_from_doi(self, doi: str, *, cite_key: Optional[str] = None) -> BibEntry:
         clean_doi = _DOI_PREFIX_RE.sub("", (doi or "").strip()).strip()
+        if not clean_doi:
+            raise ValueError("DOI must be non-empty")
         url = CROSSREF_WORK_URL.format(doi=quote(clean_doi, safe="/"))
         payload = self.bio_client.get_json(url)
         return entry_from_crossref(payload, cite_key=cite_key)
 
     def fetch_from_pmid(self, pmid: str, *, cite_key: Optional[str] = None) -> BibEntry:
-        clean_pmid = re.sub(r"^PMID:\s*", "", str(pmid).strip(), flags=re.IGNORECASE)
+        clean_pmid = re.sub(r"^PMID:\s*", "", str(pmid).strip(), flags=re.IGNORECASE).strip()
+        if not clean_pmid:
+            raise ValueError("PMID must be non-empty")
         payload = self.bio_client.get_json(
             PUBMED_ESUMMARY_URL,
             params={"db": "pubmed", "id": clean_pmid, "retmode": "json"},

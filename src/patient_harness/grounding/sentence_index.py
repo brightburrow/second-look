@@ -48,12 +48,32 @@ _NON_BREAKING_ABBREV: frozenset[str] = frozenset(
         "st",
         "u.s",
         "u.s.a",
-        "p",
-        "c",
-        "g",
-        "m",
-        "n",
-        "r",
+    }
+)
+
+_SINGLE_LETTER_BREAK_PREFIXES: frozenset[str] = frozenset(
+    {
+        "stage",
+        "grade",
+        "type",
+        "group",
+        "arm",
+        "phase",
+        "cohort",
+        "class",
+        "vitamin",
+        "hepatitis",
+        "level",
+        "part",
+        "section",
+        "appendix",
+        "figure",
+        "table",
+        "exon",
+        "lane",
+        "channel",
+        "tier",
+        "point",
     }
 )
 
@@ -105,12 +125,13 @@ def _is_non_breaking_period(text: str, punct_start: int, punct_end: int) -> bool
         token = m.group(1).lower()
         if token in _NON_BREAKING_ABBREV:
             return True
-        # Single-letter middle initial or biomedical prefix like "J. Smith" or "p. R132C"
-        if len(token) == 1 and token.isalpha():
-            # Only treat as non-breaking if preceded by whitespace/start (avoid ending a sentence on "A.")
+        # Single-letter uppercase middle initial like "J. Smith" (NOT "/L.", "5 g.", "Stage A.", etc.)
+        if len(token) == 1 and text[punct_start - 1].isupper():
             before_pos = punct_start - 1
-            if before_pos == 0 or not text[before_pos - 1].isalnum():
-                # Look ahead: if next non-space token starts with a capital letter and token is uppercase initial
+            if before_pos == 0 or text[before_pos - 1].isspace():
+                prev_word_m = re.search(r"([A-Za-z]+)\s+$", text[:before_pos])
+                if prev_word_m and prev_word_m.group(1).lower() in _SINGLE_LETTER_BREAK_PREFIXES:
+                    return False
                 after = text[punct_end:].lstrip()
                 if after and after[0].isupper():
                     return True

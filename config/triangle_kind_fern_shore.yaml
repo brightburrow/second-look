@@ -74,7 +74,6 @@ bio_api_allowlist:
   - "api.crossref.org"
   - "clinicaltrials.gov"
   - "api.fda.gov"
-  - "www.ebi.ac.uk/chembl"
   - "api.platform.opentargets.org"
   - "civicdb.org"
   - "www.oncokb.org"

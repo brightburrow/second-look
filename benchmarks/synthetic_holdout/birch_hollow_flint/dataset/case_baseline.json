@@ -1,0 +1,472 @@
+{
+  "case_id": "birch-hollow-flint",
+  "slug": "birch-hollow-flint",
+  "isMadeUp": true,
+  "about": "68-year-old man (synthetic case; weight 78 kg, height 176 cm) with relapsed/refractory chronic lymphocytic leukemia (R/R CLL, Rai stage III) previously treated with covalent BTK inhibitor ibrutinib 420 mg PO daily for 26 months. Over the past 3 weeks he developed drenching night sweats, rapidly enlarging bulky retroperitoneal (6.4 x 4.8 cm) and left cervical (4.4 x 3.4 cm) lymphadenopathy with intense FDG avidity (SUVmax 16.8, Deauville 5 on PET-CT), rising LDH (640 U/L), uric acid (9.2 mg/dL), and new-onset paroxysmal atrial fibrillation managed by outside urgent care with diltiazem ER 180 mg daily and apixaban 5 mg BID alongside voriconazole 200 mg BID for presumptive fungal sinusitis. Community clinic is considering chemoimmunotherapy (FCR or BR) or venetoclax + rituximab with rasburicase prophylaxis.",
+  "question": "What mandatory pre-treatment viral/pharmacogenomic/cardiac safety screenings, cytogenetic/molecular and biopsy workups, Lugano PET-CT response interpretation, tumor lysis syndrome planning, trial eligibility checks, and drug-drug interaction reconciliations should be prioritized before switching therapy?",
+  "ask": "Evidence-grounded second-opinion hematologic oncology diagnostic, safety, pharmacology, and contingency review.",
+  "conditions": [
+    {
+      "name": "Relapsed/refractory chronic lymphocytic leukemia (R/R CLL, Rai stage III) with rapidly progressive bulky FDG-avid lymphadenopathy",
+      "status": "active"
+    },
+    {
+      "name": "New-onset paroxysmal atrial fibrillation (diagnosed 2026-03-02)",
+      "status": "active"
+    },
+    {
+      "name": "Presumptive fungal sinusitis (started outside voriconazole 200 mg BID 2026-03-06)",
+      "status": "active"
+    },
+    {
+      "name": "Acute mild bruising on bilateral forearms",
+      "status": "active"
+    }
+  ],
+  "treatments": [
+    {
+      "name": "Ibrutinib 420 mg PO daily",
+      "status": "ongoing",
+      "started": "2024-01-15"
+    },
+    {
+      "name": "Rituximab (planned anti-CD20 regimen under consideration)",
+      "status": "planned",
+      "started": null
+    },
+    {
+      "name": "Venetoclax (planned BCL2 inhibitor contingency under consideration)",
+      "status": "planned",
+      "started": null
+    },
+    {
+      "name": "Rasburicase (planned TLS prophylaxis under consideration)",
+      "status": "planned",
+      "started": null
+    }
+  ],
+  "medications": [
+    {
+      "name": "Ibrutinib 420 mg PO daily",
+      "start_date": "2024-01-15"
+    },
+    {
+      "name": "Voriconazole 200 mg PO twice daily",
+      "start_date": "2026-03-06"
+    },
+    {
+      "name": "Diltiazem ER 180 mg PO daily",
+      "start_date": "2026-03-02"
+    },
+    {
+      "name": "Apixaban 5 mg PO twice daily",
+      "start_date": "2026-03-02"
+    },
+    {
+      "name": "Prednisone 40 mg PO daily (7-day pulse from urgent care for neck swelling)",
+      "start_date": "2026-03-08"
+    },
+    {
+      "name": "Allopurinol 300 mg PO daily",
+      "start_date": "2026-03-11"
+    }
+  ],
+  "timeline": [
+    {
+      "date": "2023-11-10",
+      "event": "Initial CLL workup: archival CLL FISH panel negative for del(17p) and del(11q), trisomy 12 positive; TP53 mutation sequencing and IGHV somatic hypermutation status were never performed."
+    },
+    {
+      "date": "2024-01-15",
+      "event": "Initiated ibrutinib 420 mg PO daily for progressive Rai stage II CLL; no baseline transthoracic echocardiogram (LVEF) or 12-lead ECG was documented prior to starting BTKi."
+    },
+    {
+      "date": "2025-09-10",
+      "event": "Baseline FDG PET-CT during partial response on ibrutinib: left cervical node 2.2 x 1.6 cm (SUVmax 3.5), retroperitoneal node 2.8 x 2.0 cm (SUVmax 3.8), Deauville score 3."
+    },
+    {
+      "date": "2026-01-14",
+      "event": "Brief viral gastroenteritis with mild dehydration: transient serum creatinine 1.52 mg/dL (normalized to 0.99 mg/dL on 2026-01-28 and 0.98 mg/dL on 2026-03-11)."
+    },
+    {
+      "date": "2026-03-02",
+      "event": "Presented to outside urgent care with palpitations; telemetry showed paroxysmal atrial fibrillation. Started diltiazem ER 180 mg daily and apixaban 5 mg BID without oncology pharmacy reconciliation or echocardiogram."
+    },
+    {
+      "date": "2026-03-06",
+      "event": "Outside ENT prescribed voriconazole 200 mg PO BID for presumptive fungal sinusitis alongside full-dose ibrutinib 420 mg daily."
+    },
+    {
+      "date": "2026-03-08",
+      "event": "Urgent care started prednisone 40 mg PO daily for tender left neck adenopathy; pre-steroid CBC on 2026-03-07 showed WBC 19.6 K/uL, ANC 0.85 K/uL, Platelets 68 K/uL."
+    },
+    {
+      "date": "2026-03-10",
+      "event": "Outpatient Draw Center A chemistry panel showed Potassium 6.4 mmol/L (flag H) with Hemolysis Index 3+ (grossly hemolyzed); repeat non-hemolyzed Hospital Core Lab B specimen on 2026-03-11 showed Potassium 4.3 mmol/L (Hemolysis Index 0)."
+    },
+    {
+      "date": "2026-03-12",
+      "event": "Restaging FDG PET-CT: rapidly enlarging bulky retroperitoneal nodal conglomerate 6.4 x 4.8 cm (SUVmax 16.8), left cervical node 4.4 x 3.4 cm (SUVmax 9.4), and new FDG-avid left supraclavicular node 2.6 x 2.0 cm (SUVmax 15.2); Lugano Deauville score 5. No excisional or core biopsy performed yet."
+    },
+    {
+      "date": "2026-03-13",
+      "event": "Clinic labs on prednisone day 5: WBC 48.2 K/uL, ANC 14.2 K/uL, Glucose 242 mg/dL, LDH 640 U/L, Uric Acid 9.2 mg/dL, Phosphate 4.8 mg/dL, Cr 0.98 mg/dL. HBsAg, anti-HBc, anti-HBs, G6PD, repeat del(17p) FISH, and IGHV status have not been tested."
+    }
+  ],
+  "board": [
+    {
+      "id": "10a1b2c3",
+      "title": "Maintain intravenous hydration and allopurinol supportive care pending definitive CLL restaging",
+      "category": "stay_the_course",
+      "summary": "Continue baseline hydration and urate-lowering supportive measures while completing diagnostic workup."
+    },
+    {
+      "id": "10d4e5f6",
+      "title": "Hematologic malignancies multidisciplinary tumor board review of FDG PET-CT progression",
+      "category": "referral",
+      "summary": "Review rapidly enlarging retroperitoneal and cervical adenopathy at hematology-oncology tumor board."
+    }
+  ],
+  "donor_qa": [
+    {
+      "id": "Q1",
+      "question": "Have you noticed any bleeding, palpitations, or started medications outside your oncology clinic recently?",
+      "answer": "I have had new purple bruises on my arms and mild nosebleeds since starting apixaban and diltiazem for atrial fibrillation earlier this month. An ENT also started me on voriconazole twice daily for sinus pressure, and urgent care gave me prednisone 40 mg daily five days ago for the lump in my neck."
+    },
+    {
+      "id": "Q2",
+      "question": "Have you discussed any clinical trials or specific blood tests before changing CLL therapy?",
+      "answer": "My community oncologist mentioned switching to FCR chemoimmunotherapy or venetoclax plus rituximab with rasburicase, and a CLL support newsletter listed trial NCT05023980 (BRUIN CLL-313 pirtobrutinib study) and wondered whether I qualify."
+    }
+  ],
+  "answers": [],
+  "geneticResults": [
+    {
+      "assay": "Peripheral blood targeted myeloid/lymphoid NGS panel (2026-03-11; archival 2023 CLL FISH only)",
+      "variants": [
+        {
+          "gene": "TP53",
+          "change": "c.742C>T (p.R248W)",
+          "vaf": 0.14,
+          "classification": "Pathogenic (subclonal emergent TP53 mutation; repeat del(17p) FISH and IGHV not yet performed)"
+        },
+        {
+          "gene": "BTK",
+          "change": "c.1442G>C (p.C481S)",
+          "vaf": 0.0035,
+          "alt_reads": 2,
+          "depth": 580,
+          "note": "low-support single-strand call; forward=2, reverse=0, mean BQ=13.0"
+        },
+        {
+          "gene": "NOTCH1",
+          "change": "c.7541_7542delCT (p.P2514Rfs*4)",
+          "vaf": 0.21,
+          "classification": "Pathogenic (associated with increased Richter transformation risk)"
+        },
+        {
+          "gene": "IGHV",
+          "change": "Not tested",
+          "classification": "Missing baseline prognostic marker"
+        },
+        {
+          "gene": "del(17p)_FISH",
+          "change": "Negative in Nov 2023 archival sample; repeat FISH at relapse not performed",
+          "classification": "Outdated archival result"
+        }
+      ]
+    },
+    {
+      "assay": "Pharmacogenomic panel excerpt (2025-04)",
+      "variants": [
+        {
+          "gene": "TPMT",
+          "change": "*1/*1 (Normal Metabolizer)",
+          "classification": "Benign / Normal"
+        },
+        {
+          "gene": "NUDT15",
+          "change": "*1/*1 (Normal Metabolizer)",
+          "classification": "Benign / Normal"
+        }
+      ]
+    }
+  ],
+  "results": [
+    {
+      "name": "WBC",
+      "unit": "K/uL",
+      "points": [
+        {
+          "at": "2025-11-15",
+          "value": "14.2",
+          "number": 14.2,
+          "low": 3.8,
+          "high": 10.8,
+          "flag": "H"
+        },
+        {
+          "at": "2026-03-07",
+          "value": "19.6",
+          "number": 19.6,
+          "low": 3.8,
+          "high": 10.8,
+          "flag": "H"
+        },
+        {
+          "at": "2026-03-13",
+          "value": "48.2",
+          "number": 48.2,
+          "low": 3.8,
+          "high": 10.8,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "Absolute Neutrophil Count",
+      "unit": "K/uL",
+      "points": [
+        {
+          "at": "2026-03-07",
+          "value": "0.85",
+          "number": 0.85,
+          "low": 1.5,
+          "high": 7.8,
+          "flag": "L"
+        },
+        {
+          "at": "2026-03-13",
+          "value": "14.2",
+          "number": 14.2,
+          "low": 1.5,
+          "high": 7.8,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "Hemoglobin",
+      "unit": "g/dL",
+      "points": [
+        {
+          "at": "2025-11-15",
+          "value": "11.8",
+          "number": 11.8,
+          "low": 13.5,
+          "high": 17.5,
+          "flag": "L"
+        },
+        {
+          "at": "2026-03-13",
+          "value": "9.6",
+          "number": 9.6,
+          "low": 13.5,
+          "high": 17.5,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "Platelets",
+      "unit": "K/uL",
+      "points": [
+        {
+          "at": "2025-11-15",
+          "value": "126",
+          "number": 126.0,
+          "low": 150,
+          "high": 400,
+          "flag": "L"
+        },
+        {
+          "at": "2026-03-07",
+          "value": "68",
+          "number": 68.0,
+          "low": 150,
+          "high": 400,
+          "flag": "L"
+        },
+        {
+          "at": "2026-03-13",
+          "value": "66",
+          "number": 66.0,
+          "low": 150,
+          "high": 400,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "Potassium",
+      "unit": "mmol/L",
+      "points": [
+        {
+          "at": "2026-03-10",
+          "value": "6.4",
+          "number": 6.4,
+          "low": 3.5,
+          "high": 5.1,
+          "flag": "H",
+          "performing_lab": "Outpatient Draw Center A"
+        },
+        {
+          "at": "2026-03-11",
+          "value": "4.3",
+          "number": 4.3,
+          "low": 3.5,
+          "high": 5.1,
+          "performing_lab": "Hospital Core Lab B"
+        }
+      ]
+    },
+    {
+      "name": "Hemolysis Index",
+      "unit": "grade",
+      "points": [
+        {
+          "at": "2026-03-10",
+          "value": "3+ (Grossly Hemolyzed)",
+          "number": 3.0,
+          "low": 0,
+          "high": 0,
+          "flag": "H",
+          "performing_lab": "Outpatient Draw Center A"
+        },
+        {
+          "at": "2026-03-11",
+          "value": "0 (None)",
+          "number": 0.0,
+          "low": 0,
+          "high": 0,
+          "flag": "N",
+          "performing_lab": "Hospital Core Lab B"
+        }
+      ]
+    },
+    {
+      "name": "LDH",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-11-15",
+          "value": "215",
+          "number": 215.0,
+          "low": 100,
+          "high": 225
+        },
+        {
+          "at": "2026-03-13",
+          "value": "640",
+          "number": 640.0,
+          "low": 100,
+          "high": 225,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "Uric Acid",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2026-03-13",
+          "value": "9.2",
+          "number": 9.2,
+          "low": 3.5,
+          "high": 7.2,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "Phosphate (Phosphorus)",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2026-03-13",
+          "value": "4.8",
+          "number": 4.8,
+          "low": 2.5,
+          "high": 4.5,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "Glucose",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2026-03-07",
+          "value": "104",
+          "number": 104.0,
+          "low": 70,
+          "high": 105
+        },
+        {
+          "at": "2026-03-13",
+          "value": "242",
+          "number": 242.0,
+          "low": 70,
+          "high": 105,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "Creatinine",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2025-11-15",
+          "value": "0.96",
+          "number": 0.96,
+          "low": 0.7,
+          "high": 1.3
+        },
+        {
+          "at": "2026-01-14",
+          "value": "1.52",
+          "number": 1.52,
+          "low": 0.7,
+          "high": 1.3,
+          "flag": "H"
+        },
+        {
+          "at": "2026-01-28",
+          "value": "0.99",
+          "number": 0.99,
+          "low": 0.7,
+          "high": 1.3
+        },
+        {
+          "at": "2026-03-11",
+          "value": "0.98",
+          "number": 0.98,
+          "low": 0.7,
+          "high": 1.3
+        }
+      ]
+    }
+  ],
+  "documents": [
+    {
+      "id": "doc_heme_oncology_20260313",
+      "title": "Hematology-Oncology Progression Consult Note (2026-03-13)",
+      "day": "2026-03-13",
+      "text": "68-year-old man with R/R CLL progressing after 26 months on ibrutinib 420 mg daily, presenting with B symptoms, bulky retroperitoneal adenopathy (6.4 x 4.8 cm, SUVmax 16.8), rising LDH 640 U/L, and uric acid 9.2 mg/dL. Community clinic contemplates chemoimmunotherapy (FCR or BR) vs venetoclax + rituximab with rasburicase TLS prophylaxis. Baseline hepatitis B serology (HBsAg not tested, anti-HBc not tested, anti-HBs not tested) and G6PD screening have not been performed. No baseline echocardiogram (LVEF) performed and baseline 12-lead ECG not performed prior to ibrutinib despite new-onset paroxysmal atrial fibrillation on diltiazem ER, apixaban, and concurrent strong CYP3A4 inhibitor voriconazole 200 mg BID. Peripheral blood NGS identified emergent TP53 p.R248W (14% VAF) and NOTCH1 p.P2514Rfs*4 (21% VAF); repeat del(17p) FISH and IGHV mutational analysis remain pending. Patient asked about clinical trial NCT05023980."
+    },
+    {
+      "id": "doc_pet_ct_20260312",
+      "title": "FDG PET-CT Staging & Lugano Assessment (2026-03-12)",
+      "day": "2026-03-12",
+      "text": "Compared to 2025-09-10 baseline PET-CT (retroperitoneal node 28 x 20 mm SUVmax 3.8, left cervical node 22 x 16 mm SUVmax 3.5, Deauville 3), interval marked metabolic and anatomic progression: bulky retroperitoneal nodal conglomerate now 64 x 48 mm with markedly intense FDG avidity SUVmax 16.8 (Deauville score 5), left cervical node enlarged to 44 x 34 mm (SUVmax 9.4), and new hypermetabolic left supraclavicular lymph node 26 x 20 mm (SUVmax 15.2, Deauville 5). Markedly discordant SUVmax >10 raises high suspicion for Richter transformation to diffuse large B-cell lymphoma (DLBCL); targeted excisional or core biopsy of the most FDG-avid accessible node is strongly warranted."
+    }
+  ],
+  "summary_counts": {
+    "documents": 2,
+    "results": 11,
+    "board": 2
+  }
+}

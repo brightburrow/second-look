@@ -113,7 +113,8 @@ DEFAULT_CALIBRATION_THRESHOLDS: dict[str, Any] = {
 }
 
 _GRCH38_SNV_RE = re.compile(
-    r"^(?:(?:grch38|hg38):)?(?:chr)?([1-9]|1[0-9]|2[0-2]|X|Y|M|MT)[:\-_](\d+)[:\-_]([ACGTacgt]+)(?:>|/|[:\-_])([ACGTacgt]+)$"
+    r"^(?:(?:grch38|hg38):)?(?:chr)?([1-9]|1[0-9]|2[0-2]|X|Y|M|MT)[:\-_](\d+)[:\-_]([ACGTacgt]+)(?:>|/|[:\-_])([ACGTacgt]+)$",
+    re.IGNORECASE,
 )
 _NON_GRCH38_PREFIX_RE = re.compile(r"^(?:grch37|hg19)\b", re.IGNORECASE)
 _DNA_COMPLEMENT = str.maketrans({"A": "T", "T": "A", "C": "G", "G": "C"})
@@ -127,8 +128,8 @@ _DEFAULT_LCL_TEXT_MARKERS: tuple[str, ...] = (
     "lymphoblastoid",
     "ebv-transformed",
     "gm12878",
-    "lcl",
 )
+_LCL_TOKEN_RE = re.compile(r"(?:^|[^a-z0-9])lcl(?:$|[^a-z0-9])")
 
 _MODALITY_ALIASES: dict[str, str] = {
     "RNA_SEQ": "RNA_SEQ",
@@ -257,7 +258,9 @@ def _is_lcl_identifier(text: str, lcl_ontology_ids: Sequence[str]) -> bool:
         oid_low = oid.strip().lower()
         if oid_low and (oid_low in low or oid_low.replace(":", "_") in low):
             return True
-    return any(marker in low for marker in _DEFAULT_LCL_TEXT_MARKERS)
+    return any(marker in low for marker in _DEFAULT_LCL_TEXT_MARKERS) or bool(
+        _LCL_TOKEN_RE.search(low)
+    )
 
 
 def _contains_banned_imputation(text: str, banned_modes: Sequence[str]) -> bool:
@@ -678,7 +681,7 @@ def _invoke_optional_scorer(
             extra_tracks.append(
                 AlphaGenomeTrackRecord(
                     track_type=_extract_modality_from_label(k),
-                    ontology_id=k.split(":", 1)[0] if ":" in k else "consensus",
+                    ontology_id=k.rsplit(":", 1)[0] if ":" in k else "consensus",
                     score=float(v),
                     track_strand=candidate.gene_strand,
                     imputation_mode="observed",
@@ -978,9 +981,11 @@ def _evaluate_candidate(
     ag2_lcl_scores: dict[str, float] = {}
     modality_tissue_max: dict[str, float] = {}
     modality_any_max: dict[str, float] = {}
-    delta_j_candidates: list[float] = []
+    explicit_delta_j_candidates: list[float] = []
+    tissue_delta_j_candidates: list[float] = []
+    lcl_delta_j_candidates: list[float] = []
     if candidate.delta_junction is not None:
-        delta_j_candidates.append(abs(float(candidate.delta_junction)))
+        explicit_delta_j_candidates.append(abs(float(candidate.delta_junction)))
 
     def _record_modality(mod: str, val: float, *, is_lcl: bool) -> None:
         abs_v = abs(float(val))
@@ -1009,9 +1014,11 @@ def _evaluate_candidate(
         _record_modality(norm_mod, track.score, is_lcl=is_lcl)
         if norm_mod == "SPLICE_JUNCTIONS":
             dj = track.delta_junction if track.delta_junction is not None else track.score
-            delta_j_candidates.append(abs(float(dj)))
+            (lcl_delta_j_candidates if is_lcl else tissue_delta_j_candidates).append(abs(float(dj)))
         elif track.delta_junction is not None:
-            delta_j_candidates.append(abs(float(track.delta_junction)))
+            (lcl_delta_j_candidates if is_lcl else tissue_delta_j_candidates).append(
+                abs(float(track.delta_junction))
+            )
 
     # Partition any pre-supplied score dicts strictly into ag2_tissue_scores vs ag2_lcl_scores
     for key, val in raw_tissue_scores.items():
@@ -1019,11 +1026,13 @@ def _evaluate_candidate(
         if _is_lcl_identifier(key, lcl_ontology_ids):
             ag2_lcl_scores.setdefault(key, float(val))
             _record_modality(mod, val, is_lcl=True)
+            if mod == "SPLICE_JUNCTIONS":
+                lcl_delta_j_candidates.append(abs(float(val)))
         else:
             ag2_tissue_scores.setdefault(key, float(val))
             _record_modality(mod, val, is_lcl=False)
             if mod == "SPLICE_JUNCTIONS":
-                delta_j_candidates.append(abs(float(val)))
+                tissue_delta_j_candidates.append(abs(float(val)))
 
     for key, val in raw_lcl_scores.items():
         lcl_key = (
@@ -1032,12 +1041,19 @@ def _evaluate_candidate(
             else f"{lcl_ontology_ids[0]}:{key}"
         )
         ag2_lcl_scores.setdefault(lcl_key, float(val))
-        _record_modality(_extract_modality_from_label(key), val, is_lcl=True)
+        mod = _extract_modality_from_label(key)
+        _record_modality(mod, val, is_lcl=True)
+        if mod == "SPLICE_JUNCTIONS":
+            lcl_delta_j_candidates.append(abs(float(val)))
+
+    delta_j_candidates = explicit_delta_j_candidates + (
+        tissue_delta_j_candidates if modality_tissue_max else lcl_delta_j_candidates
+    )
 
     # Prefer disease-tissue modality magnitudes; fall back to any observed modality when tissue empty
-    modality_summary: dict[str, float] = dict(modality_any_max)
-    for mod, val in modality_tissue_max.items():
-        modality_summary[mod] = val
+    modality_summary: dict[str, float] = (
+        dict(modality_tissue_max) if modality_tissue_max else dict(modality_any_max)
+    )
 
     merged_splicing = max(
         modality_summary.get("MERGED_SPLICING", 0.0),

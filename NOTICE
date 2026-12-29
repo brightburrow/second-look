@@ -17,8 +17,10 @@ THIRD-PARTY API, MODEL, AND BIOMEDICAL DATA TERMS & ATTRIBUTIONS
 ================================================================================
 
 The core software package is licensed under Apache-2.0, while optional external
-biomedical APIs, datasets, and tools queried at runtime are governed by their
-respective providers' terms of use:
+biomedical APIs, datasets, and tools queried at runtime — covering 19 allowlisted
+read-only live evidence sources (17 open public databases plus 2 optional
+non-commercial research sources: Google DeepMind AlphaGenome 2 and MSKCC OncoKB)
+— are governed by their respective providers' terms of use:
 
 1. Google DeepMind AlphaGenome (Optional Extra: `.[alphagenome]`)
    - Terms of Use: https://alphagenome.google/terms
@@ -74,3 +76,62 @@ respective providers' terms of use:
 10. Prime Intellect `verifiers` (Optional Subpackage: `benchmarks/oncology_verifiers/`)
     - Integrates with `PrimeIntellect-ai/verifiers` (`verifiers.v1`) under its
       respective upstream license.
+
+11. CIViC (Clinical Interpretation of Variants in Cancer)
+    - Website & GraphQL API: https://civicdb.org (https://civicdb.org/api/graphql)
+    - License: CC0 1.0 Universal Public Domain Dedication
+      (https://creativecommons.org/publicdomain/zero/1.0/).
+    - Variant clinical evidence (sensitivity and resistance) and AMP/ASCO/CAP
+      assertions are queried on demand for research and tumor-board preparation.
+
+12. CPIC (Clinical Pharmacogenetics Implementation Consortium)
+    - Website & REST API: https://cpicpgx.org (https://api.cpicpgx.org/v1/)
+    - Pharmacogene allele-function tables and gene-drug dosing guidelines are
+      queried on demand (with offline Level A reference summaries for fallback)
+      and remain subject to CPIC attribution and licensing terms.
+
+13. ClinPGx (Clinical Pharmacogenomics Knowledgebase, successor to PharmGKB)
+    - Website & REST API: https://www.clinpgx.org (https://api.clinpgx.org)
+    - Clinical pharmacogenomics annotations, drug-label summaries, and dosing
+      guidelines are queried on demand subject to ClinPGx terms of use and
+      attribution requirements.
+
+14. Ensembl REST API (EMBL-EBI)
+    - REST API: https://rest.ensembl.org
+    - Variant Effect Predictor (VEP), MANE Select transcript annotations, and
+      genome-wide GRCh37/GRCh38 coordinate liftover are queried on demand from
+      EMBL-EBI (https://www.ensembl.org/info/about/legal/disclaimer.html).
+
+15. cBioPortal for Cancer Genomics
+    - Website & REST API: https://www.cbioportal.org (https://www.cbioportal.org/api)
+    - Public cancer genomics mutation prevalence and co-mutation summaries
+      across TCGA, AACR Project GENIE, and MSK public cohorts are queried on
+      demand and remain subject to the respective cohort data-use policies and
+      cBioPortal terms (https://www.cbioportal.org/about).
+
+16. NLM DailyMed (U.S. National Library of Medicine)
+    - Website & SPL REST API v2: https://dailymed.nlm.nih.gov
+    - Structured Product Labeling (SPL) drug-label sections (Boxed Warnings,
+      Contraindications, Dosage & Administration, and Drug Interactions) are
+      public domain data operated by the U.S. National Library of Medicine and
+      are queried on demand.
+
+17. NCI Clinical Trials Search API (National Cancer Institute)
+    - Website & REST API v2: https://clinicaltrialsapi.cancer.gov
+    - Operated by the U.S. National Cancer Institute for querying NCI-designated
+      cancer center and cooperative-group biomarker trials (e.g., ComboMATCH,
+      MyeloMATCH, TAPUR) and site-level recruitment status. Optional
+      `NCI_TRIALS_API_KEY` (`x-api-key`) may be configured if rate limits
+      require it; public queries work cleanly when unset.
+
+18. MSKCC OncoKB (Optional Opt-In Non-Commercial Integration via `ONCOKB_API_KEY`)
+    - Website: https://www.oncokb.org
+    - Terms of Use: https://www.oncokb.org/terms
+    - API Access: https://www.oncokb.org/apiAccess
+    - IMPORTANT: MSKCC OncoKB therapeutic and resistance evidence annotations
+      are strictly opt-in (`ONCOKB_API_KEY` unset by default) and governed by
+      non-commercial research terms. Users who configure `ONCOKB_API_KEY` are
+      solely responsible for complying with https://www.oncokb.org/terms and
+      retaining explicit OncoKB provenance attribution in outputs. Commercial
+      users must leave `ONCOKB_API_KEY` unset or obtain an appropriate license
+      directly from Memorial Sloan Kettering Cancer Center.

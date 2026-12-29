@@ -24,6 +24,7 @@ import argparse
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -210,7 +211,7 @@ def _validate_toml_dict(
                 )
 
     model = effective_model if effective_model is not None else str(cfg.get("model") or "")
-    if model.lower().startswith("kimi-k3"):
+    if model.lower().rsplit("/", 1)[-1].startswith("kimi-k3"):
         bad_keys = sorted(KIMI_K3_FORBIDDEN_SAMPLING_KEYS.intersection(sampling_cfg.keys()))
         if bad_keys:
             errors.append(f"{path.name}: kimi-k3 models forbid fixed sampling params {bad_keys}")
@@ -378,7 +379,8 @@ def build_sweep_plan(
             p: (b, r, synth) for p, b, r, synth in template_pairs
         }
         default_provider, default_b, default_r, default_synth = template_pairs[0]
-        use_single_template = bool(configs) or (providers is not None and len(providers) == 1)
+        use_single_template = len(template_pairs) == 1
+        used_slugs: set[str] = set()
 
         for model in models:
             m = model.strip()
@@ -398,7 +400,16 @@ def build_sweep_plan(
                         default_r,
                         default_synth,
                     )
-            pair_id = f"{provider}:{_slugify(m)}"
+            base_pair_id = f"{provider}:{_slugify(m)}"
+            pair_id = base_pair_id
+            if _slugify(pair_id) in used_slugs:
+                suffix = hashlib.sha256(m.encode("utf-8")).hexdigest()[:6]
+                pair_id = f"{base_pair_id}-{suffix}"
+                counter = 2
+                while _slugify(pair_id) in used_slugs:
+                    pair_id = f"{base_pair_id}-{suffix}-{counter}"
+                    counter += 1
+            used_slugs.add(_slugify(pair_id))
             base_spec = _spec_from_toml(
                 base_cfg,
                 pair_id=pair_id,
@@ -626,12 +637,20 @@ def _build_replay_catalog(
                     )
                     pillar_seeded = True
                 elif kind == "baseline" and not baseline_seeded:
+                    first_line = next(
+                        (
+                            ln.strip()[:120]
+                            for ln in str(row.get("source_text") or "").splitlines()
+                            if ln.strip()
+                        ),
+                        "",
+                    )
                     turn1_faults[tid] = json.dumps(
                         {
                             "action": "comment_or_vote_existing",
                             "title": str(row.get("title_short") or tid)[:150],
                             "summary": "Synthetic turn-1 schema fault missing target_proposal_id.",
-                            "quotes": [str(row.get("source_text") or "").splitlines()[0][:120]],
+                            "quotes": [first_line] if first_line else [],
                         }
                     )
                     baseline_seeded = True

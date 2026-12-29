@@ -40,10 +40,13 @@ GROUP_METRIC_MAP: dict[str, str] = {
     "baseline2": "anti_dup_clean",
 }
 
-_PATH_RE = re.compile(r"(?:/Users|/home)/[^/\s\"']+|[A-Za-z]:\\Users\\[^\\\s\"']+")
+_PATH_RE = re.compile(
+    r"(?:/Users|/home)/[A-Za-z0-9._-]+(?:/[^\s\"'`,;)}\]]*)?|[A-Za-z]:\\Users\\[^\\\s\"']+"
+)
 _SECRET_RE = re.compile(
-    r"\b(?:tak_|sk-kimi-|sk-ant-|sk-|pk-|rk-|AIzaSy|gh[pousr]_|hf_)[A-Za-z0-9_-]{8,}|"
-    r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"
+    r"\b(?:tak_|sk-kimi-|sk-ant-)[A-Za-z0-9_-]{4,}|"
+    r"\b(?:sk-|pk-|rk-|AIzaSy|gh[pousr]_|hf_)[A-Za-z0-9_-]{8,}|"
+    r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"
 )
 _VERDICT_MAX_CHARS = 100
 
@@ -55,7 +58,10 @@ def sanitize_payload(obj: Any) -> Any:
     if isinstance(obj, list):
         return [sanitize_payload(x) for x in obj]
     if isinstance(obj, dict):
-        return {k: sanitize_payload(v) for k, v in obj.items()}
+        return {
+            sanitize_payload(k) if isinstance(k, str) else k: sanitize_payload(v)
+            for k, v in obj.items()
+        }
     return obj
 
 
@@ -172,6 +178,8 @@ def _meta_candidates(
     return {
         "model": resolved_cfg.get("model") or run_info.get("model") or agent_cfg.get("model"),
         "subset": ts_cfg.get("subset"),
+        "case": ts_cfg.get("case"),
+        "tasks_file": ts_cfg.get("tasks_file"),
         "max_repair_turns": task_cfg.get("max_repair_turns"),
         "max_turns": res_agent.get("max_turns") or agent_cfg.get("max_turns"),
         "harness": harness,
@@ -250,6 +258,8 @@ def parse_traces_jsonl(path: Path) -> tuple[dict[str, Any], list[EpisodeSummary]
         meta["subset"] = str(meta.get("subset") or "unknown")
         meta["harness"] = str(meta.get("harness") or "null")
         for key in (
+            "case",
+            "tasks_file",
             "max_repair_turns",
             "max_turns",
             "selected_ids",
@@ -421,7 +431,17 @@ def _arm_warnings(arms: list[dict[str, Any]]) -> list[str]:
         return []
     m0, m1 = arms[0].get("meta") or {}, arms[1].get("meta") or {}
     warnings: list[str] = []
-    for key in ("model", "subset", "selected_ids", "excluded_ids", "allow_urls", "allow_directives", "harness"):
+    for key in (
+        "model",
+        "subset",
+        "case",
+        "tasks_file",
+        "selected_ids",
+        "excluded_ids",
+        "allow_urls",
+        "allow_directives",
+        "harness",
+    ):
         v0, v1 = m0.get(key), m1.get(key)
         if v0 != v1:
             warnings.append(f"arms differ in `{key}`: `{v0}` vs `{v1}`")
@@ -599,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(sanitize_payload(payload), indent=2) + "\n", encoding="utf-8"
         )
 
-    print(render_markdown(arms))
+    print(str(sanitize_payload(render_markdown(arms))))
     return 0
 
 

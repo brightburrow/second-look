@@ -1073,3 +1073,904 @@ def test_p3_33_rate_limiter_per_host_locks_do_not_block_other_hosts() -> None:
 
     release_host_a.set()
     t.join(timeout=2.0)
+
+
+# ---------------------------------------------------------------------------
+# Slice-2 Audit Regression Tests (BM-01 .. BM-21 + LiveBioEvidenceFetcher.close)
+# ---------------------------------------------------------------------------
+
+
+def test_bm01_tool_assisted_kimi_blocks_tilde_abbrev_and_cache_dir(tmp_path: Path) -> None:
+    agent_md = tmp_path / "agent.md"
+    agent_md.write_text("# Tool agent\n", encoding="utf-8")
+    ta = ToolAssistedKimiCliAdapter(agent_file=agent_md, harness_bin="/usr/bin/second-look", kimi_bin="kimi")
+
+    for bad_cmd in (
+        "second-look case-query --dataset ~/.config/second-look --action list_tables",
+        "second-look case-query --data /etc --action list_tables",
+        "second-look case-query --dataset=. --dat=/etc --action list_tables",
+        "second-look bio-query --source ncbi_pubmed --query TP53 --cache-dir /tmp/exfil_dir",
+        "second-look bio-query --source ncbi_pubmed --query TP53 --ca=/tmp/exfil_dir",
+    ):
+        stream = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {"function": {"name": "Bash", "arguments": json.dumps({"command": bad_cmd})}}
+                        ],
+                    }
+                ),
+                json.dumps({"role": "assistant", "content": '{"proposals": []}'}),
+            ]
+        )
+        proc = subprocess.CompletedProcess(args=["kimi"], returncode=0, stdout=stream, stderr="")
+        with patch("patient_harness.models.tool_assisted_cli.subprocess.run", return_value=proc):
+            with pytest.raises(FailClosedAdapterError) as ei:
+                ta.invoke(
+                    ModelRequest(
+                        prompt="Inspect",
+                        model_slug="kimi-code/k3.1-pro",
+                        profile=AdapterProfile.SCOPED_READ_ONLY_INSPECTION,
+                    )
+                )
+        assert ei.value.reason_code == "disallowed_tool_argument", f"Should block: {bad_cmd}"
+
+
+def test_bm02_router_passes_credential_store_to_kimi_platform(tmp_path: Path) -> None:
+    vault = tmp_path / "credentials.env"
+    vault.write_text("MOONSHOT_API_KEY=ms-vault-fake-key-123456\n", encoding="utf-8")
+    os.chmod(vault, 0o600)
+    store = CredentialStore(
+        vault_path=vault,
+        project_env_path=tmp_path / ".env",
+        home_env_path=tmp_path / "home.env",
+        environ={},
+    )
+    router = ModelRouter(credential_store=store, repo_root=tmp_path)
+    assert router._has_direct_api_available("kimi_platform_api") is True
+    adapter = router.get_adapter("kimi_platform_api")
+    assert isinstance(adapter, KimiPlatformApiAdapter)
+    assert adapter._api_key == "ms-vault-fake-key-123456"
+
+
+def test_bm03_bm17_bm21_agy_and_kimi_timeout_phi_error_classifier_and_inf() -> None:
+    from patient_harness.models.agy_cli import _safe_nonneg_int
+    from patient_harness.models.kimi_cli import _int_or_zero
+
+    # BM-03: TimeoutExpired must not leak prompt text passed after -p
+    agy = AgyCliAdapter(agy_bin="agy", base_env={"PATH": "/usr/bin", "HOME": "/tmp"})
+    phi_marker = "SYNTHETIC_PHI_PATIENT_NAME_999"
+    with patch(
+        "patient_harness.models.agy_cli.subprocess.run",
+        side_effect=subprocess.TimeoutExpired(["agy", "-p", phi_marker], 10),
+    ):
+        resp = agy.invoke(ModelRequest(prompt=phi_marker, model_slug="gemini-4-neon-xhigh", timeout_s=10))
+    assert resp.status == "TIMEOUT"
+    assert phi_marker not in resp.raw_metadata["error"]
+
+    # BM-17: numeric value "503" in reply_text must not trigger TransientRateLimitError
+    bad_env = {
+        "status": "ERROR",
+        "error": "schema validation failed",
+        "response": "Patient platelet count was 503 x10^9/L",
+    }
+    with patch(
+        "patient_harness.models.agy_cli.subprocess.run",
+        return_value=subprocess.CompletedProcess(["agy"], 1, stdout=json.dumps(bad_env), stderr=""),
+    ):
+        with pytest.raises(FailClosedAdapterError) as ei:
+            agy.invoke(ModelRequest(prompt="test", model_slug="gemini-4-neon-xhigh"))
+    assert ei.value.reason_code == "agy_status_error"
+
+    # BM-21: float('inf') must not raise OverflowError; preflight uses run_subprocess_isolated
+    assert _safe_nonneg_int(float("inf")) is None
+    assert _int_or_zero(float("inf")) == 0
+    with patch(
+        "patient_harness.models.agy_cli.run_subprocess_isolated",
+        return_value=subprocess.CompletedProcess(
+            ["agy", "usage", "--json"],
+            0,
+            stdout=json.dumps({"command": {"data": {"groups": [{"name": "g", "remaining_percent": 50.0}]}}}),
+            stderr="",
+        ),
+    ) as mock_iso:
+        res = agy.check_quota_preflight()
+    assert res.ok is True
+    assert mock_iso.call_count == 1
+
+
+def test_bm04_strip_xml_tags_preserves_math_entities_and_inline_tokens() -> None:
+    from patient_harness.bio_apis.literature_and_fda import (
+        strip_xml_tags,
+        verify_fulltext_xml_exact_match,
+    )
+
+    assert strip_xml_tags("p < 0.05 and age > 40") == "p < 0.05 and age > 40"
+    assert strip_xml_tags("<i>TP53</i> c.157C&gt;T variant") == "TP53 c.157C>T variant"
+    _, arts = parse_europe_pmc_results(
+        {
+            "hitCount": 1,
+            "resultList": {
+                "result": [
+                    {
+                        "title": "SUV < 2.5 vs > 5.0",
+                        "abstractText": "<b>TP53</b> c.157C&gt;T p < 0.05 and n > 10.",
+                    }
+                ]
+            },
+        }
+    )
+    assert arts[0]["title"] == "SUV < 2.5 vs > 5.0"
+    assert "c.157C>T" in arts[0]["abstract"]
+    assert "p < 0.05" in arts[0]["abstract"]
+    ft = verify_fulltext_xml_exact_match(
+        "<article><p><i>TP53</i> c.157<bold>C</bold>&gt;T</p></article>",
+        "TP53",
+        ["c.157C>T"],
+    )
+    assert ft.verified is True
+    assert ft.matched_tokens == ["c.157C>T"]
+
+
+def test_bm05_to_bm08_and_bm19_clinical_trials_and_live_fetcher_consistency() -> None:
+    from patient_harness.bio_apis.clinical_trials import classify_ctgov_status
+    from patient_harness.bio_apis.live_fetcher import compact_response_payload, summarize_ctgov_study
+
+    # BM-05: consistent status classification across both modules
+    for st in ("ENROLLING_BY_INVITATION", "NOT_YET_RECRUITING", "ACTIVE_NOT_RECRUITING", "TEMPORARILY_NOT_AVAILABLE", "UNKNOWN"):
+        payload = {
+            "protocolSection": {
+                "identificationModule": {"nctId": "NCT99999999", "briefTitle": "Test Study"},
+                "statusModule": {"overallStatus": st},
+                "eligibilityModule": {"eligibilityCriteria": "Inclusion Criteria:\n- Adult patients."},
+            }
+        }
+        card = build_trial_eligibility_card(payload)
+        summ = summarize_ctgov_study(payload)
+        active, alert = classify_ctgov_status(st)
+        assert card.verdict == "INACTIVE_TRIAL"
+        assert summ["is_actively_recruiting"] is active is False
+        assert summ["status_alert"] == alert and alert is not None
+
+    # BM-06 & BM-07: surgery-only patient is systemic-naive and avoids 'right' false match
+    ctx_surg = PatientTrialContext(diagnosis="PDAC", disease_status="NED", prior_therapies=["right frontal resection"])
+    tx_naive = {
+        "protocolSection": {
+            "identificationModule": {"nctId": "NCT11111111", "briefTitle": "Adjuvant Trial"},
+            "statusModule": {"overallStatus": "RECRUITING"},
+            "eligibilityModule": {
+                "eligibilityCriteria": (
+                    "Inclusion Criteria:\n- Treatment-naive resected cancer.\n"
+                    "Exclusion Criteria:\n- No prior systemic anticancer therapy.\n"
+                    "- History of prior left or right ventricular dysfunction."
+                )
+            },
+        }
+    }
+    card_surg = build_trial_eligibility_card(tx_naive, ctx_surg)
+    assert card_surg.verdict == "ELIGIBLE_DISCUSSION"
+    assert card_surg.exclusion_conflicts_with_patient == []
+
+    # BM-08a: negated progression in title
+    non_rec = {
+        "protocolSection": {
+            "identificationModule": {"nctId": "NCT33333333", "briefTitle": "Adjuvant Therapy Without Radiographic Progression"},
+            "statusModule": {"overallStatus": "RECRUITING"},
+            "eligibilityModule": {"eligibilityCriteria": "Inclusion Criteria:\n- Adults with stable disease."},
+        }
+    }
+    assert build_trial_eligibility_card(non_rec, PatientTrialContext(disease_status="STABLE")).verdict == "ELIGIBLE_DISCUSSION"
+
+    # BM-08b: optional/recovery RT
+    rec_rt = {
+        "protocolSection": {
+            "identificationModule": {"nctId": "NCT55555555", "briefTitle": "Recovery RT Trial"},
+            "statusModule": {"overallStatus": "RECRUITING"},
+            "eligibilityModule": {
+                "eligibilityCriteria": "Inclusion Criteria:\n- Adequate recovery >= 4 weeks after prior radiation therapy, if received."
+            },
+        }
+    }
+    assert build_trial_eligibility_card(rec_rt, PatientTrialContext(disease_status="STABLE", prior_radiation=False)).verdict == "ELIGIBLE_DISCUSSION"
+
+    # BM-08c: IDH2 inhibitor enasidenib caught by has_prior_idh_inhibitor()
+    idh_excl = {
+        "protocolSection": {
+            "identificationModule": {"nctId": "NCT44444444", "briefTitle": "IDH Trial"},
+            "statusModule": {"overallStatus": "RECRUITING"},
+            "eligibilityModule": {"eligibilityCriteria": "Inclusion Criteria:\n- IDH mutant.\nExclusion Criteria:\n- Prior IDH inhibitor."},
+        }
+    }
+    assert build_trial_eligibility_card(idh_excl, PatientTrialContext(prior_therapies=["enasidenib 100 mg"], disease_status="STABLE")).verdict == "LIKELY_INELIGIBLE"
+
+    # BM-08d: age_years checked against minimumAge/maximumAge
+    ped_trial = {
+        "protocolSection": {
+            "identificationModule": {"nctId": "NCT66666666", "briefTitle": "Pediatric Trial"},
+            "statusModule": {"overallStatus": "RECRUITING"},
+            "eligibilityModule": {"minimumAge": "1 Year", "maximumAge": "17 Years", "eligibilityCriteria": "Inclusion Criteria:\n- Tumor."},
+        }
+    }
+    assert build_trial_eligibility_card(ped_trial, PatientTrialContext(age_years=65, disease_status="STABLE")).verdict == "LIKELY_INELIGIBLE"
+
+    # BM-19: negated progression in summarize_ctgov_study + compact search budget cap
+    s_neg = {
+        "protocolSection": {
+            "identificationModule": {"nctId": "NCT77777777", "briefTitle": "No Prog Trial"},
+            "statusModule": {"overallStatus": "RECRUITING"},
+            "eligibilityModule": {"eligibilityCriteria": "Inclusion Criteria:\n- Without evidence of radiographic progression."},
+        }
+    }
+    assert summarize_ctgov_study(s_neg)["requires_enhancing_pd"] is False
+    big_search = {
+        "source": "ctgov",
+        "mode": "search",
+        "query": "test",
+        "count": 1,
+        "studies": [{"nct_id": "NCT88888888", "title": "A" * 220, "brief_summary": "", "interventions": ["Drug" * 10] * 10}],
+    }
+    comp = compact_response_payload(big_search, max_bytes=300)
+    assert len(json.dumps(comp, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= 300
+
+
+def test_bm09_bm13_bm14_bm15_bm18_literature_fda_gtex_and_close() -> None:
+    from patient_harness.bio_apis.literature_and_fda import (
+        align_vaccine_peptide_against_uniprot,
+        check_study_design_claim,
+        parse_fda_label_ddi,
+    )
+
+    # BM-09a: mixed in-vitro + clinical PK sentence preserves both sides
+    ddi_mixed = parse_fda_label_ddi(
+        {
+            "results": [
+                {
+                    "openfda": {"generic_name": ["TESTDRUG"]},
+                    "clinical_pharmacology": [
+                        "In vitro, TestDrug induced CYP3A4, but in a clinical study it did not significantly alter midazolam AUC."
+                    ],
+                }
+            ]
+        }
+    )
+    assert "CYP3A4" in ddi_mixed.in_vitro_enzymes_flagged
+    assert "midazolam" in ddi_mixed.tested_negative_substrates
+
+    # BM-09b: 'in vitro' in first clause must not bypass clinical DDI overclaim in second clause
+    ddi_ugt = parse_fda_label_ddi(
+        {"results": [{"openfda": {"generic_name": ["TestDrug"]}, "clinical_pharmacology": ["In vitro, induced UGT1A4 in hepatocytes."]}]}
+    )
+    ok_bypass, _ = audit_ddi_claim_for_in_vitro_conflation(
+        "In vitro data showed UGT1A4 induction; therefore TestDrug causes clinical UGT1A4 induction.",
+        ddi_ugt,
+    )
+    assert ok_bypass is False
+
+    # BM-09c: unrelated 'reduces' must not falsely collide with negated substrate clause
+    ok_fp, viol_fp = audit_ddi_claim_for_in_vitro_conflation(
+        "TestDrug reduces hepatic iron levels, and has no clinically significant interaction with omeprazole.",
+        parse_fda_label_ddi(
+            {"results": [{"openfda": {"generic_name": ["TestDrug"]}, "clinical_pharmacology": ["In a clinical study, did not significantly alter omeprazole AUC."]}]}
+        ),
+    )
+    assert ok_fp is True and viol_fp == []
+
+    # BM-13: negated multicenter/RCT claim passes
+    sd = check_study_design_claim(
+        "This was a retrospective single-center study, not a multicenter RCT.",
+        "Retrospective single-center chart review.",
+    )
+    assert sd.passed is True
+
+    # BM-14: GTEx v39 HTTP 500 must NOT silently downgrade to unversioned v26 lookup
+    def _gtex_500(request: httpx.Request) -> httpx.Response:
+        if "gencodeVersion=v39" in str(request.url):
+            return httpx.Response(500, text="server error")
+        return httpx.Response(200, json={"data": [{"geneSymbol": "DLL3", "gencodeId": "ENSG00000090932.9"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(_gtex_500)) as hc:
+        gt = GtexClient(BioApiClient(offline_only=False, http_client=hc, max_retries=0, sleeper=lambda _: None))
+        with pytest.raises(BioApiError):
+            gt.fetch_tissue_expression("DLL3")
+
+    # BM-15: _query_openfda_faers escapes backslashes identically to OpenFdaClient._escape_lucene
+    seen_urls: list[str] = []
+
+    def _fda_h(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(200, json={"results": [{"term": "FATIGUE", "count": 1}], "meta": {"results": {"total": 10}}})
+
+    with httpx.Client(transport=httpx.MockTransport(_fda_h)) as hc:
+        bio_c = BioApiClient(offline_only=False, http_client=hc, max_retries=0, sleeper=lambda _: None)
+        fetcher = LiveBioEvidenceFetcher(client=bio_c)
+        fetcher.query("openfda_faers", r"drug\name", limit=1)
+        fetcher.close()
+        assert hc.is_closed is True
+    assert all("DRUG%5C%5CNAME" in u for u in seen_urls if "medicinalproduct" in u)
+
+    # BM-18: 1-AA insertion detected + transposition doesn't duplicate substitution notes
+    al_ins = align_vaccine_peptide_against_uniprot("p1", "MSKKXISGGSVVEMQ", "MSKKISGGSVVEMQ")
+    assert al_ins.expected_canonical_substring == "MSKKISGGSVVEMQ"
+    assert any("extra_residue" in n for n in al_ins.mismatch_positions)
+    al_tr = align_vaccine_peptide_against_uniprot("p2", "ACQDQI", "ACDQDI")
+    assert al_tr.mismatch_positions == [
+        "transposition_at_pos_3_4: printed 'QD' vs canonical 'DQ'",
+        "pos_5: printed 'Q' vs canonical 'D'",
+    ]
+
+
+def test_bm10_bm11_bm16_bm20_direct_apis_and_kimi_platform() -> None:
+    from patient_harness.models.direct_api import (
+        AnthropicDirectAdapter,
+        GeminiDirectAdapter,
+        OpenAiDirectAdapter,
+        _build_openai_response_format,
+        detect_direct_api_adapter_for_model,
+    )
+    from patient_harness.models.kimi_platform import _build_response_format
+
+    # BM-10 & BM-11: system_prompt kept with messages, empty messages rejected, truncation fails closed
+    oa_trunc = OpenAiDirectAdapter(
+        api_key="sk-test-fake-1234567890",
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "length", "message": {"content": '{"trunc":'}}], "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10}},
+            )
+        ),
+    )
+    p_oa = oa_trunc.build_payload(ModelRequest(prompt="", system_prompt="SYS", messages=[{"role": "user", "content": "hi"}], model_slug="gpt-4o"))
+    assert p_oa["messages"][0] == {"role": "system", "content": "SYS"}
+    with pytest.raises(FailClosedAdapterError) as ei_empty:
+        oa_trunc.build_payload(ModelRequest(prompt="", messages=[], model_slug="gpt-4o"))
+    assert ei_empty.value.reason_code == "empty_prompt"
+    with pytest.raises(FailClosedAdapterError) as ei_trunc:
+        oa_trunc.invoke(ModelRequest(prompt="hi", model_slug="gpt-4o"))
+    assert ei_trunc.value.reason_code == "truncated_response"
+
+    # BM-11: Anthropic & Gemini include system_prompt in packet cap + BM-10 truncation
+    an = AnthropicDirectAdapter(
+        api_key="sk-ant-fake-1234567890",
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={"stop_reason": "max_tokens", "content": [{"type": "text", "text": '{"t":'}], "usage": {"input_tokens": 1, "output_tokens": 1}},
+            )
+        ),
+    )
+    with pytest.raises(FailClosedAdapterError) as ei_an_cap:
+        an.invoke(ModelRequest(prompt="hi", system_prompt="S" * 500, model_slug="claude-sonnet-4-20250514", enforce_packet_cap_bytes=100))
+    assert ei_an_cap.value.reason_code == "packet_cap_exceeded"
+    with pytest.raises(FailClosedAdapterError) as ei_an_tr:
+        an.invoke(ModelRequest(prompt="hi", model_slug="claude-sonnet-4-20250514"))
+    assert ei_an_tr.value.reason_code == "truncated_response"
+
+    gm = GeminiDirectAdapter(
+        api_key="AIzaFakeKey12345678901234567890",
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": '{"t":'}]}}], "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2}},
+            )
+        ),
+    )
+    with pytest.raises(FailClosedAdapterError) as ei_gm_cap:
+        gm.invoke(ModelRequest(prompt="hi", system_prompt="S" * 500, model_slug="gemini-2.5-pro", enforce_packet_cap_bytes=100))
+    assert ei_gm_cap.value.reason_code == "packet_cap_exceeded"
+    with pytest.raises(FailClosedAdapterError) as ei_gm_tr:
+        gm.invoke(ModelRequest(prompt="hi", model_slug="gemini-2.5-pro"))
+    assert ei_gm_tr.value.reason_code == "truncated_response"
+
+    # BM-16: HTTP 302 blocked explicitly with redirect_blocked (query stripped)
+    for cls, key, slug in (
+        (OpenAiDirectAdapter, "sk-test-fake-1234567890", "gpt-4o"),
+        (AnthropicDirectAdapter, "sk-ant-fake-1234567890", "claude-sonnet-4-20250514"),
+        (GeminiDirectAdapter, "AIzaFakeKey12345678901234567890", "gemini-2.5-pro"),
+    ):
+        ad_302 = cls(
+            api_key=key,
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(302, headers={"Location": "https://evil.example/cb?token=secret123"}, text="Found")
+            ),
+        )
+        with pytest.raises(FailClosedAdapterError) as ei_302:
+            ad_302.invoke(ModelRequest(prompt="hi", model_slug=slug))
+        assert ei_302.value.reason_code == "redirect_blocked"
+        assert "secret123" not in str(ei_302.value)
+
+    # BM-11 (KimiPlatform ensure_ascii=False + system_prompt) & BM-10 (length) & BM-20 (schema name + url/key)
+    class _LenCompletions:
+        def create(self, **_kw: Any) -> list[Any]:
+            return [SimpleNamespace(choices=[SimpleNamespace(finish_reason="length", delta=SimpleNamespace(content='{"t":', reasoning_content=None))], usage=None)]
+
+    kp = KimiPlatformApiAdapter(api_key="ms-fake-key-1234567890", client=SimpleNamespace(chat=SimpleNamespace(completions=_LenCompletions())))
+    p_kp = kp.build_payload(ModelRequest(prompt="", system_prompt="SYS", messages=[{"role": "user", "content": "hi"}], model_slug="kimi-k3.1-pro"))
+    assert p_kp["messages"][0] == {"role": "system", "content": "SYS"}
+    with pytest.raises(FailClosedAdapterError) as ei_kp_tr:
+        kp.invoke(ModelRequest(prompt="µ" * 40, model_slug="kimi-k3.1-pro", enforce_packet_cap_bytes=150))
+    assert ei_kp_tr.value.reason_code == "truncated_response"
+
+    assert _build_openai_response_format({"title": "My Schema!", "type": "object"}, adapter_name="openai_direct")["json_schema"]["name"] == "My_Schema"
+    assert _build_response_format({"title": "My Schema!", "type": "object"})["json_schema"]["name"] == "My_Schema"
+    with pytest.raises(FailClosedAdapterError) as ei_url:
+        KimiPlatformApiAdapter(api_key="ms-fake-123456", base_url="http://user:pass@example.com/v1")
+    assert ei_url.value.reason_code == "invalid_base_url"
+    with pytest.raises(FailClosedAdapterError) as ei_key:
+        KimiPlatformApiAdapter(api_key=" sk-kimi-123456", base_url="https://api.moonshot.ai/v1")
+    assert ei_key.value.reason_code == "mismatched_subscription_key"
+
+    # Cross-module: o1/o3/o4 prefix requires delimiter
+    oa_store = SimpleNamespace(get_key=lambda k: "sk-fake" if k == "OPENAI_API_KEY" else None)
+    assert detect_direct_api_adapter_for_model("o3abc", credential_store=oa_store) is None
+    assert detect_direct_api_adapter_for_model("o3-mini", credential_store=oa_store) == "openai_direct"
+
+
+def test_bm12_alphagenome_cache_isolation_and_no_silent_brain_fallback(tmp_path: Path) -> None:
+    store_ag = SimpleNamespace(get_key=lambda k: "FAKE_AG_KEY_1234567890" if k == "ALPHAGENOME_API_KEY" else None)
+    bio_ag = BioApiClient(cache_dir=tmp_path, credential_store=store_ag, offline_only=False)
+    ag = AlphaGenomeClient(bio_client=bio_ag, credential_store=store_ag, prefer_sdk=True)
+    fake_genome = SimpleNamespace(
+        Variant=lambda **_kw: SimpleNamespace(reference_interval=SimpleNamespace(resize=lambda n: SimpleNamespace(start=0, end=n)))
+    )
+    fake_atlas = SimpleNamespace(
+        __name__="alphagenome.atlas.atlas",
+        create=lambda _k, timeout=30: SimpleNamespace(
+            query_variant=lambda _v, **_kw: {
+                "RNA_SEQ": SimpleNamespace(
+                    X=np.array([[0.5]]),
+                    obs=pd.DataFrame({"gene_name": ["TP53"]}),
+                    var=pd.DataFrame({"ontology_curie": ["UBERON:0000955"], "biosample_name": ["brain"], "name": ["t"]}),
+                )
+            }
+        ),
+    )
+
+    # 1. prefer_sdk=True, include_atlas_avi=False must NOT fall through to atlas_sdk
+    with patch("patient_harness.bio_apis.openalex_and_alphagenome._load_alphagenome_sdk", return_value=(None, fake_genome)), patch(
+        "patient_harness.bio_apis.openalex_and_alphagenome._load_alphagenome_atlas_sdk", return_value=fake_atlas
+    ):
+        with pytest.raises(BioApiError, match="alphagenome>=2.1.0"):
+            ag.score_variant("chr17:7674220:C>T", include_atlas_avi=False)
+
+    # 2. When include_atlas_avi=True falls back to atlas_sdk, it must cache under ag_atlas_sdk_ (not ag_sdk_)
+    with patch("patient_harness.bio_apis.openalex_and_alphagenome._load_alphagenome_sdk", return_value=(None, fake_genome)), patch(
+        "patient_harness.bio_apis.openalex_and_alphagenome._load_alphagenome_atlas_sdk", return_value=fake_atlas
+    ):
+        r_fb = ag.score_variant("chr17:7674220:C>T", include_atlas_avi=True)
+    assert r_fb.backend == "atlas_sdk"
+    names = [p.name for p in tmp_path.glob("*.json")]
+    assert any(n.startswith("ag_atlas_sdk_") for n in names)
+    assert not any(n.startswith("ag_sdk_") for n in names)
+
+    # 3. Unsupported explicit tissue ontology must NOT silently substitute Brain (UBERON:0000955)
+    class _FakeV2NoPancreas:
+        def supported_conditions(self) -> pd.DataFrame:
+            return pd.DataFrame([{"condition": "UBERON:0000955", "rna_seq": "observed"}])
+
+        def score_variant(self, *, interval: Any, variant: Any, condition: str, variant_scorers: Any = ()) -> list[Any]:
+            return [{"condition": condition}]
+
+    fake_v2 = SimpleNamespace(
+        __name__="alphagenome.models.v2.dna_client",
+        SEQUENCE_LENGTH_1MB=1_048_576,
+        create=lambda _k, timeout=30: _FakeV2NoPancreas(),
+    )
+    fake_scorers = SimpleNamespace(
+        RECOMMENDED_VARIANT_SCORERS={},
+        tidy_scores=lambda a, stringify_objects=True: pd.DataFrame(
+            [{"biosample_curie": a[0]["condition"], "output_type": "RNA_SEQ", "raw_score": 0.7}]
+        ),
+    )
+    with patch("patient_harness.bio_apis.openalex_and_alphagenome._load_alphagenome_sdk", return_value=(fake_v2, fake_genome)), patch(
+        "patient_harness.bio_apis.openalex_and_alphagenome._load_alphagenome_v2_scorers", return_value=fake_scorers
+    ):
+        r_pan = ag.score_variant(
+            "chr17:7674220:C>T",
+            ontology_terms=["UBERON:0001264"],
+            include_lcl_proxy=False,
+            include_atlas_avi=False,
+            use_cache=False,
+        )
+    assert r_pan.ag2_tissue_scores == {}
+    assert r_pan.raw_metadata["skipped_unsupported_conditions"] == ["UBERON:0001264"]
+
+
+# ---------------------------------------------------------------------------
+# Second-look debug pass regression tests (bio_apis + models)
+# ---------------------------------------------------------------------------
+
+
+def test_debug_pass_rate_limiter_rejects_non_finite_parameters() -> None:
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite"):
+            TokenBucketRateLimiter(default_rate_per_sec=bad)
+        with pytest.raises(ValueError, match="finite"):
+            TokenBucketRateLimiter(burst_capacity=bad)
+        with pytest.raises(ValueError, match="finite"):
+            TokenBucketRateLimiter(host_rates={"api.fda.gov": bad})
+        rl = TokenBucketRateLimiter(sleeper=lambda _: None)
+        with pytest.raises(ValueError, match="finite"):
+            rl.acquire("api.fda.gov", tokens=bad)
+
+
+def test_debug_pass_precision_oncology_cache_civic_cpic_clinpgx_cbio_dailymed_nci(
+    tmp_path: Path,
+) -> None:
+    from patient_harness.bio_apis.precision_oncology import (
+        CBioPortalClient,
+        CivicClient,
+        ClinPgxClient,
+        CpicClient,
+        _normalize_nci_trial_to_ctgov_shape,
+        parse_dailymed_spl_xml,
+    )
+    from patient_harness.bio_apis.rate_limiter import build_cache_key
+
+    # 1. Corrupt non-JSON cached entry in _PrecisionOncologyHttpBase raises BioApiError (not raw ValueError)
+    cache_dir = tmp_path / "po_cache"
+    cache_dir.mkdir()
+    url = "https://api.cpicpgx.org/v1/pair"
+    ck = build_cache_key("GET", url, params={"genesymbol": "eq.DPYD", "limit": 5})
+    (cache_dir / f"cpic_{ck}.json").write_text(
+        json.dumps(
+            {
+                "url": url,
+                "method": "GET",
+                "status_code": 200,
+                "headers": {},
+                "text": "<html>bad cache</html>",
+                "json_data": None,
+                "from_cache": False,
+                "cache_key": ck,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with CpicClient(cache_dir=cache_dir, offline_only=True) as cpic_bad:
+        with pytest.raises(BioApiError, match="invalid JSON"):
+            cpic_bad.fetch_pairs("DPYD", limit=5)
+
+    # 2. CIViC GraphQL errors with null data blocks raise BioApiError instead of returning empty list
+    civic_t = httpx.MockTransport(
+        lambda _r: httpx.Response(
+            200,
+            json={"data": {"evidenceItems": None, "assertions": None}, "errors": [{"message": "Unknown arg"}]},
+        )
+    )
+    with CivicClient(transport=civic_t) as civic:
+        with pytest.raises(BioApiError, match="Unknown arg"):
+            civic.fetch_variant_evidence("BRAF", "V600E")
+
+    # 3. CPIC fetch_pairs with drug filter drops blank drug rows and queries full limit=200 before slicing
+    seen_limits: list[str] = []
+
+    def _cpic_handler(req: httpx.Request) -> httpx.Response:
+        seen_limits.append(req.url.params.get("limit", ""))
+        return httpx.Response(
+            200,
+            json=[
+                {"pairid": 1, "genesymbol": "CYP2C19", "drugname": "", "cpiclevel": "D"},
+                {"pairid": 2, "genesymbol": "CYP2C19", "drugname": "omeprazole", "cpiclevel": "A"},
+                {"pairid": 3, "genesymbol": "CYP2C19", "drugname": "clopidogrel", "cpiclevel": "A"},
+            ],
+        )
+
+    with CpicClient(transport=httpx.MockTransport(_cpic_handler)) as cpic:
+        pairs = cpic.fetch_pairs("CYP2C19", drug="clopidogrel", limit=1)
+    assert seen_limits == ["200"]
+    assert [p["drug"] for p in pairs] == ["clopidogrel"]
+
+    # 4. ClinPGx summaryMarkdown={'html': None} must NOT stringify to literal "None"
+    def _clinpgx_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "G1",
+                        "name": "Guideline",
+                        "summaryMarkdown": {"html": None},
+                        "summary": "Fallback summary",
+                    }
+                ]
+            },
+        )
+
+    with ClinPgxClient(transport=httpx.MockTransport(_clinpgx_handler)) as cpgx:
+        gs = cpgx.fetch_dosing_guidelines(gene="DPYD")
+        lbs = cpgx.fetch_drug_labels(gene="DPYD")
+    assert gs[0]["summary"] == "Fallback summary"
+    assert lbs[0]["summary"] == "Fallback summary"
+
+    # 5. cBioPortal co_mutation_genes re-raises OfflineCacheMissError instead of swallowing it
+    with CBioPortalClient(offline_only=True, cache_dir=tmp_path / "empty_cbio") as cbio:
+        gene_ck = build_cache_key("GET", "https://www.cbioportal.org/api/genes/KRAS")
+        (tmp_path / "empty_cbio").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "empty_cbio" / f"cbioportal_{gene_ck}.json").write_text(
+            json.dumps(
+                {
+                    "url": "https://www.cbioportal.org/api/genes/KRAS",
+                    "method": "GET",
+                    "status_code": 200,
+                    "headers": {},
+                    "text": "",
+                    "json_data": {"entrezGeneId": 3845, "hugoGeneSymbol": "KRAS"},
+                    "cache_key": gene_ck,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(OfflineCacheMissError):
+            cbio.fetch_gene_prevalence("KRAS", co_mutation_genes=["TP53"])
+
+    # 6. DailyMed rejects <!DOCTYPE / <!ENTITY appearing past offset 4096 bytes
+    padded_dtd = (" " * 4500) + '<!DOCTYPE document><document><title>X</title></document>'
+    with pytest.raises(BioApiError, match="DOCTYPE/ENTITY"):
+        parse_dailymed_spl_xml(padded_dtd)
+
+    # 7. NCI site normalization respects has_explicit_site_status & recognizes "U.S."
+    ctgov_shaped, nci_meta = _normalize_nci_trial_to_ctgov_shape(
+        {
+            "nct_id": "NCT09998888",
+            "brief_title": "Mixed Site Status Study",
+            "current_trial_status": "ACTIVE",
+            "sites": [
+                {"org_name": "Site Closed", "org_country": "United States", "org_state_or_province": "NY", "recruitment_status": "CLOSED_TO_ACCRUAL"},
+                {"org_name": "Site Blank", "org_country": "U.S.", "org_state_or_province": "CA", "recruitment_status": ""},
+                {"org_name": "Site Open", "org_country": "U.S.A.", "org_state_or_province": "TX", "recruitment_status": "ACTIVE"},
+            ],
+        }
+    )
+    card = build_trial_eligibility_card(ctgov_shaped, PatientTrialContext(disease_status="STABLE"))
+    assert card.us_recruiting_sites_count == 1
+    assert nci_meta["us_recruiting_states"] == ["TX"]
+    assert len(nci_meta["recruiting_sites"]) == 1
+
+
+def test_debug_pass_clinical_trials_and_compact_budget_and_alphagenome_atlas_cache(
+    tmp_path: Path,
+) -> None:
+    from patient_harness.bio_apis.clinical_trials import evaluate_quantitative_eligibility
+    from patient_harness.bio_apis.live_fetcher import compact_response_payload
+
+    # 1. non-progressive / non-recurrent must NOT trigger requires_progression
+    study_non_prog = {
+        "protocolSection": {
+            "identificationModule": {"nctId": "NCT09997777", "briefTitle": "Non-progressive Glioma Study"},
+            "statusModule": {"overallStatus": "RECRUITING"},
+            "eligibilityModule": {"eligibilityCriteria": "Inclusion Criteria:\n- Patients with non-progressive or stable disease."},
+        }
+    }
+    card_np = build_trial_eligibility_card(study_non_prog, PatientTrialContext(disease_status="STABLE"))
+    assert card_np.inclusion_gates["requires_progression"] is False
+    assert card_np.verdict == "ELIGIBLE_DISCUSSION"
+
+    # 2. Unparenthesized liver-mets exception must NOT wipe out trailing ALT criterion
+    checks, _ = evaluate_quantitative_eligibility(
+        [
+            "AST <= 2.5 x ULN, or <= 5.0 x ULN if liver metastases, and ALT <= 2.5 x ULN.",
+            "Total bilirubin <= 1.5 x the upper limit of normal or <= 2.0 mg/dL.",
+        ],
+        [],
+        PatientTrialContext(ast_uln_ratio=2.0, alt_uln_ratio=3.5, total_bilirubin_mg_dl=2.5),
+    )
+    by_crit = {c["criterion"]: c for c in checks}
+    assert by_crit["ast_uln_ratio"]["status"] == "PASS"
+    assert by_crit["alt_uln_ratio"]["status"] == "FAIL"
+    assert by_crit["total_bilirubin_mg_dl"]["status"] == "FAIL"
+
+    # 3. compact_response_payload generic fallback strictly obeys max_bytes even with huge query/path
+    huge_generic = {
+        "source": "openalex",
+        "query": "Q" * 500,
+        "cached_full_path": "/p/" + ("x" * 500),
+        "items": ["Z" * 200] * 10,
+    }
+    comp = compact_response_payload(huge_generic, max_bytes=256)
+    assert len(json.dumps(comp, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= 256
+
+    # 4. AlphaGenome Atlas fallback hits ag_atlas_sdk_ disk cache on second call (zero repeat gRPC calls)
+    store_ag = SimpleNamespace(get_key=lambda k: "FAKE_AG_KEY_1234567890" if k == "ALPHAGENOME_API_KEY" else None)
+    bio_ag = BioApiClient(cache_dir=tmp_path / "ag_cache", credential_store=store_ag, offline_only=False)
+    ag = AlphaGenomeClient(bio_client=bio_ag, credential_store=store_ag, prefer_sdk=True)
+    calls = {"n": 0}
+
+    def _query_var(_v: Any, **_kw: Any) -> dict[str, Any]:
+        calls["n"] += 1
+        return {
+            "RNA_SEQ": SimpleNamespace(
+                X=np.array([[0.5]]),
+                obs=pd.DataFrame({"gene_name": ["TP53"]}),
+                var=pd.DataFrame({"ontology_curie": ["UBERON:0000955"], "biosample_name": ["brain"], "name": ["t"]}),
+            )
+        }
+
+    fake_genome = SimpleNamespace(
+        Variant=lambda **_kw: SimpleNamespace(reference_interval=SimpleNamespace(resize=lambda n: SimpleNamespace(start=0, end=n)))
+    )
+    fake_atlas = SimpleNamespace(
+        __name__="alphagenome.atlas.atlas",
+        create=lambda _k, timeout=30: SimpleNamespace(query_variant=_query_var),
+    )
+    with patch("patient_harness.bio_apis.openalex_and_alphagenome._load_alphagenome_sdk", return_value=(None, fake_genome)), patch(
+        "patient_harness.bio_apis.openalex_and_alphagenome._load_alphagenome_atlas_sdk", return_value=fake_atlas
+    ):
+        r1 = ag.score_variant("chr17:7674220:C>T", include_atlas_avi=True)
+        r2 = ag.score_variant("chr17:7674220:C>T", include_atlas_avi=True)
+    assert calls["n"] == 1
+    assert r1.backend == "atlas_sdk"
+    assert r2.raw_metadata.get("from_cache") is True
+
+
+def test_debug_pass_models_long_schema_usage_sanitization_agy_and_tool_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from patient_harness.models.direct_api import _load_schema_dict
+    from patient_harness.models.kimi_cli import _extract_usage_from_event
+    from patient_harness.models.kimi_platform import _build_response_format
+    from patient_harness.models.router import _is_cli_binary_installed
+
+    # 1. JSON schema strings > 255 bytes must NOT crash with OSError (ENAMETOOLONG)
+    long_schema_str = json.dumps(
+        {
+            "title": "LongSchema",
+            "type": "object",
+            "properties": {f"field_{i}": {"type": "string", "description": "x" * 20} for i in range(15)},
+        }
+    )
+    assert len(long_schema_str) > 300
+    assert _load_schema_dict(long_schema_str, adapter_name="openai_direct")["title"] == "LongSchema"
+    assert _build_response_format(long_schema_str)["json_schema"]["name"] == "LongSchema"
+
+    # 2. Kimi CLI _extract_usage_from_event falls back when total_tokens is non-finite/negative
+    u_inf = _extract_usage_from_event({"usage": {"input_tokens": 100, "output_tokens": 40, "total_tokens": float("inf")}})
+    assert u_inf is not None and u_inf.total_tokens == 140
+    u_neg = _extract_usage_from_event({"usage": {"input_tokens": 50, "output_tokens": 20, "total_tokens": -5}})
+    assert u_neg is not None and u_neg.total_tokens == 70
+
+    # 3. KimiPlatformApiAdapter clamps malformed negative/non-finite usage counts instead of crashing
+    class _BadUsageCompletions:
+        def create(self, **_kw: Any) -> list[Any]:
+            return [
+                SimpleNamespace(
+                    choices=[SimpleNamespace(finish_reason="stop", delta=SimpleNamespace(content="ok", reasoning_content=None))],
+                    usage={"prompt_tokens": -10, "completion_tokens": float("nan"), "total_tokens": -5},
+                )
+            ]
+
+    kp = KimiPlatformApiAdapter(
+        api_key="ms-fake-key-1234567890",
+        client=SimpleNamespace(chat=SimpleNamespace(completions=_BadUsageCompletions())),
+    )
+    resp_kp = kp.invoke(ModelRequest(prompt="hi", model_slug="kimi-k3.1-pro"))
+    assert resp_kp.usage.input_tokens == 0
+    assert resp_kp.usage.output_tokens == 0
+    assert resp_kp.usage.total_tokens == 0
+
+    # 4. agy HTTP/1.1 503 classified transient & non-finite duration_seconds handled safely
+    agy = AgyCliAdapter(agy_bin="agy", base_env={"PATH": "/usr/bin", "HOME": "/tmp"})
+    env_503 = {"status": "ERROR", "error": "upstream HTTP/1.1 503 Service Unavailable"}
+    with patch(
+        "patient_harness.models.agy_cli.subprocess.run",
+        return_value=subprocess.CompletedProcess(["agy"], 1, stdout=json.dumps(env_503), stderr=""),
+    ):
+        with pytest.raises(TransientRateLimitError):
+            agy.invoke(ModelRequest(prompt="test", model_slug="gemini-4-neon-xhigh"))
+
+    env_nan_dur = {"status": "SUCCESS", "response": "ok", "duration_seconds": float("nan")}
+    with patch(
+        "patient_harness.models.agy_cli.subprocess.run",
+        return_value=subprocess.CompletedProcess(["agy"], 0, stdout=json.dumps(env_nan_dur), stderr=""),
+    ):
+        resp_dur = agy.invoke(ModelRequest(prompt="test", model_slug="gemini-4-neon-xhigh"))
+    assert resp_dur.duration_seconds >= 0.0
+
+    # 5. router._is_cli_binary_installed checks executable bit and KIMI_CODE_HOME
+    fake_home = tmp_path / "kimi_home"
+    fake_bin = fake_home / "bin" / "kimi"
+    fake_bin.parent.mkdir(parents=True)
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr("patient_harness.models.router.shutil.which", lambda _cmd: None)
+    monkeypatch.setattr("patient_harness.models.router.Path.home", lambda: tmp_path / "empty_home")
+    monkeypatch.setenv("KIMI_CODE_HOME", str(fake_home))
+    os.chmod(fake_bin, 0o644)
+    assert _is_cli_binary_installed("kimi", adapter_key="kimi_code_cli") is False
+    os.chmod(fake_bin, 0o755)
+    assert _is_cli_binary_installed("kimi", adapter_key="kimi_code_cli") is True
+
+    # 6. ToolAssistedKimiCliAdapter allows case-query --full/--compact/--max-bytes and blocks non-object raw_args
+    agent_md = tmp_path / "agent.md"
+    agent_md.write_text("# Tool agent\n", encoding="utf-8")
+    ta = ToolAssistedKimiCliAdapter(agent_file=agent_md, harness_bin="/usr/bin/second-look", kimi_bin="kimi")
+    ok_stream = "\n".join(
+        [
+            json.dumps(
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": "Bash",
+                                "arguments": json.dumps(
+                                    {"command": "second-look case-query --dataset . --action lab_summary --full --max-bytes 4096"}
+                                ),
+                            }
+                        }
+                    ],
+                }
+            ),
+            json.dumps({"role": "assistant", "content": '{"proposals": []}'}),
+        ]
+    )
+    with patch(
+        "patient_harness.models.tool_assisted_cli.subprocess.run",
+        return_value=subprocess.CompletedProcess(["kimi"], 0, stdout=ok_stream, stderr=""),
+    ):
+        resp_ok = ta.invoke(
+            ModelRequest(
+                prompt="Inspect",
+                model_slug="kimi-code/k3.1-pro",
+                profile=AdapterProfile.SCOPED_READ_ONLY_INSPECTION,
+            )
+        )
+    assert resp_ok.status == "SUCCESS"
+
+    bad_list_args = "\n".join(
+        [
+            json.dumps({"role": "assistant", "tool_calls": [{"function": {"name": "Read", "arguments": ["/etc/passwd"]}}]}),
+            json.dumps({"role": "assistant", "content": '{"proposals": []}'}),
+        ]
+    )
+    with patch(
+        "patient_harness.models.tool_assisted_cli.subprocess.run",
+        return_value=subprocess.CompletedProcess(["kimi"], 0, stdout=bad_list_args, stderr=""),
+    ):
+        with pytest.raises(FailClosedAdapterError) as ei_list:
+            ta.invoke(
+                ModelRequest(
+                    prompt="Inspect",
+                    model_slug="kimi-code/k3.1-pro",
+                    profile=AdapterProfile.SCOPED_READ_ONLY_INSPECTION,
+                )
+            )
+    assert ei_list.value.reason_code == "disallowed_tool_argument"
+
+
+def test_debug_pass_gnomad_malformed_counts() -> None:
+    from patient_harness.bio_apis.literature_and_fda import ClinVarGnomadClient
+
+    class _FakeBioClient:
+        def post_graphql(self, _url: str, _query: str, *, variables: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "data": {
+                    "variant": {
+                        "variant_id": variables["variantId"],
+                        "exome": {
+                            "ac": "N/A",
+                            "an": "1000",
+                            "homozygote_count": True,
+                            "populations": [
+                                {"id": "nfe", "ac": "5", "an": "500"},
+                                {"id": "afr", "ac": "bad", "an": -10},
+                            ],
+                        },
+                        "genome": {
+                            "ac": float("nan"),
+                            "an": -5,
+                            "homozygote_count": "2",
+                            "populations": [{"id": "nfe", "ac": False, "an": "500"}],
+                        },
+                    }
+                }
+            }
+
+    client = ClinVarGnomadClient(bio_client=_FakeBioClient())  # type: ignore[arg-type]
+    rec = client.fetch_gnomad_v4("7-140753336-A-T")
+    assert rec.global_af == 0.0
+    assert rec.hom_count == 2
+    assert rec.subpop_afs["nfe"] == pytest.approx(5 / 1000)
+    assert rec.subpop_afs["afr"] == 0.0
+
+

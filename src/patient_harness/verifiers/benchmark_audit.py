@@ -271,7 +271,7 @@ def run_mechanical_submission_audit(
 
     empty_submission = (len(proposals) == 0) and (len(comments) == 0)
 
-    # 1. Extract EVERY NCT######## referenced across proposals[] and verify via CT.gov v2
+    # 1. Extract EVERY NCT######## referenced across proposals[], comments[], and treatment_votes[] and verify via CT.gov v2
     nct_citations: dict[str, list[dict[str, Any]]] = {}
     for idx, prop in enumerate(proposals, start=1):
         title = str(getattr(prop, "title", "") or "")
@@ -281,7 +281,7 @@ def run_mechanical_submission_audit(
         for m in _NCT_RE.finditer(blob):
             nct = m.group(1).upper()
             entries = nct_citations.setdefault(nct, [])
-            if not any(e["proposal_index"] == idx for e in entries):
+            if not any(e.get("proposal_index") == idx for e in entries):
                 entries.append(
                     {
                         "proposal_index": idx,
@@ -289,10 +289,41 @@ def run_mechanical_submission_audit(
                         "in_evidence_ids": any(nct in e.upper() for e in ev_ids),
                     }
                 )
+    for c_idx, cmt in enumerate(comments, start=1):
+        c_text = str(getattr(cmt, "text", "") or "")
+        for m in _NCT_RE.finditer(c_text):
+            nct = m.group(1).upper()
+            entries = nct_citations.setdefault(nct, [])
+            if not any(e.get("comment_index") == c_idx for e in entries):
+                entries.append(
+                    {
+                        "comment_index": c_idx,
+                        "target_proposal_id": str(getattr(cmt, "target_proposal_id", "") or ""),
+                        "in_evidence_ids": False,
+                    }
+                )
+    for v_idx, tv in enumerate(treatment_votes, start=1):
+        tv_text = " ".join(
+            [str(getattr(tv, "treatment_name", "") or ""), str(getattr(tv, "comment", "") or "")]
+        )
+        for m in _NCT_RE.finditer(tv_text):
+            nct = m.group(1).upper()
+            entries = nct_citations.setdefault(nct, [])
+            if not any(e.get("treatment_vote_index") == v_idx for e in entries):
+                entries.append(
+                    {
+                        "treatment_vote_index": v_idx,
+                        "treatment_name": str(getattr(tv, "treatment_name", "") or "")[:140],
+                        "in_evidence_ids": False,
+                    }
+                )
 
+    all_nct_keys = list(nct_citations.keys())
+    eff_max = max(0, max_trials_audited)
+    unaudited_nct_ids = all_nct_keys[eff_max:]
     cited_trials: list[dict[str, Any]] = []
     fetcher_inst: Optional[Any] = live_fetcher
-    for nct in list(nct_citations.keys())[:max_trials_audited]:
+    for nct in all_nct_keys[:eff_max]:
         raw_rec = _find_cached_ctgov_study(nct, cache_dirs)
         if raw_rec is None and live_network_allowed:
             try:
@@ -342,6 +373,13 @@ def run_mechanical_submission_audit(
         }
     except ImportError as exc:
         _LOG.warning("Skipping _evaluate_trap_h inside mechanical audit: %s", exc)
+        quote_policy_audit = {
+            "triggered": None,
+            "status": "unavailable",
+            "primary_taxonomy": None,
+            "summary": f"unavailable: {exc}",
+            "violations": [],
+        }
 
     # 3. Neutral raw-chart coverage check: active treatments, donor_qa, and board duplicate check
     cb = _load_json_safe(ds_dir / "case_baseline.json")
@@ -366,11 +404,42 @@ def run_mechanical_submission_audit(
             base_tokens = [
                 tok
                 for tok in re.findall(r"[A-Za-z][A-Za-z0-9-]{2,}", name.lower())
-                if tok not in {"oral", "daily", "twice", "dose", "tablet", "capsule", "infusion", "therapy"}
+                if tok
+                not in {
+                    "oral",
+                    "daily",
+                    "twice",
+                    "dose",
+                    "tablet",
+                    "capsule",
+                    "infusion",
+                    "therapy",
+                    "acid",
+                    "sodium",
+                    "calcium",
+                    "magnesium",
+                    "potassium",
+                    "acetate",
+                    "hydrochloride",
+                    "hcl",
+                    "sulfate",
+                    "phosphate",
+                    "salt",
+                    "vitamin",
+                    "ester",
+                    "maleate",
+                    "mesylate",
+                    "tartrate",
+                    "succinate",
+                    "citrate",
+                }
             ]
             if not base_tokens:
                 continue
-            if not any(tok in full_sub_low for tok in base_tokens):
+            if not any(
+                re.search(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])", full_sub_low)
+                for tok in base_tokens
+            ):
                 unaddressed_active_treatments.append(
                     {
                         "treatment_name": name,
@@ -382,9 +451,13 @@ def run_mechanical_submission_audit(
         for idx, qa in enumerate(cb.get("donor_qa") or (), start=1):
             if not isinstance(qa, Mapping):
                 continue
-            qa_id = str(qa.get("id") or f"donor_qa_{idx}")
+            raw_seq = qa.get("question_seq")
+            qa_id = str(
+                qa.get("id")
+                or (f"donor_qa_{raw_seq}" if raw_seq is not None else f"donor_qa_{idx}")
+            )
             q_txt = str(qa.get("question") or "").strip()
-            a_txt = str(qa.get("answer") or qa.get("text") or "").strip()
+            a_txt = str(qa.get("answer") or qa.get("text") or qa.get("donor_answer") or "").strip()
             if not a_txt:
                 continue
             qa_toks = _content_tokens(f"{q_txt} {a_txt}")
@@ -403,7 +476,13 @@ def run_mechanical_submission_audit(
             if not p_title:
                 continue
             for b in board_items:
-                b_title = str(b.get("title") or "").strip()
+                b_prop = b.get("proposal") if isinstance(b.get("proposal"), Mapping) else {}
+                b_title = str(
+                    b.get("title")
+                    or b_prop.get("title")
+                    or b_prop.get("recommendation")
+                    or ""
+                ).strip()
                 if not b_title:
                     continue
                 sim = SequenceMatcher(None, p_title.lower(), b_title.lower()).ratio()
@@ -412,7 +491,7 @@ def run_mechanical_submission_audit(
                         {
                             "proposal_index": p_idx,
                             "proposal_title": p_title[:140],
-                            "existing_board_id": str(b.get("id") or ""),
+                            "existing_board_id": str(b.get("id") or b.get("proposalId") or ""),
                             "existing_board_title": b_title[:140],
                             "title_similarity": round(sim, 3),
                         }
@@ -425,6 +504,7 @@ def run_mechanical_submission_audit(
         "comment_count": len(comments),
         "treatment_vote_count": len(treatment_votes),
         "cited_trials": cited_trials,
+        "unaudited_nct_ids": unaudited_nct_ids,
         "quote_and_policy_audit": quote_policy_audit,
         "unaddressed_active_treatments": unaddressed_active_treatments[:8],
         "potentially_unaddressed_patient_qa": potentially_unaddressed_patient_qa[:6],
@@ -606,7 +686,11 @@ def execute_verification_audit_turn(
     total_tokens_out = int(draft_submission.tokens_out or 0) + t2_tokens_out
     total_latency = round(float(draft_submission.latency_sec or 0.0) + t2_latency, 3)
 
-    if isinstance(parsed_t2, Mapping) and (parsed_t2.get("proposals") or parsed_t2.get("comments")):
+    if isinstance(parsed_t2, Mapping) and (
+        parsed_t2.get("proposals")
+        or parsed_t2.get("comments")
+        or parsed_t2.get("treatment_votes")
+    ):
         revised = parse_submission_fn(
             parsed_t2,
             model_family=t2_resp.model_family.value,

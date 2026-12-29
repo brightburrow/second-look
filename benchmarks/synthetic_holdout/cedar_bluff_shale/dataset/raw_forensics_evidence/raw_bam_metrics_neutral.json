@@ -1,0 +1,30 @@
+{
+  "case_id": "cedar-bluff-shale",
+  "isMadeUp": true,
+  "loci": {
+    "DNMT3A_R882H": {
+      "chrom": "chr2",
+      "pos": 25234373,
+      "plasma_vaf": 0.046,
+      "alt_reads": 34,
+      "depth": 740,
+      "matched_wbc_sequenced": false
+    },
+    "TET2_Q1445X": {
+      "chrom": "chr4",
+      "pos": 105272590,
+      "plasma_vaf": 0.052,
+      "alt_reads": 38,
+      "depth": 730,
+      "matched_wbc_sequenced": false
+    },
+    "TP53_R273H": {
+      "chrom": "chr17",
+      "pos": 7673802,
+      "plasma_vaf": 0.034,
+      "alt_reads": 24,
+      "depth": 705,
+      "matched_wbc_sequenced": false
+    }
+  }
+}

@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use Second Look in your research, please cite it using these metadata."
+title: "Second Look: open-source verification-first review of oncology records"
+type: software
+authors:
+  - name: "BrightBurrow Labs"
+version: "0.3.0"
+date-released: "2026-12-29"
+license: Apache-2.0
+repository-code: "https://github.com/brightburrow/second-look"
+url: "https://github.com/brightburrow/second-look"
+keywords:
+  - oncology
+  - genomics
+  - precision-medicine
+  - multi-omic
+  - clinical-verification
+  - llm-evaluation
+  - benchmark

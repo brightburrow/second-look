@@ -168,14 +168,19 @@ def write_secret_file(path: Path | str, secret_value: str) -> Path:
 
 
 def secure_delete_secret_file(path: Path | str) -> bool:
-    """Overwrite secret file bytes with zeros, fsync, and unlink safely."""
+    """Overwrite secret file bytes with zeros, fsync, and unlink safely (never follows symlinks)."""
     target = Path(path)
+    if target.is_symlink():
+        target.unlink(missing_ok=True)
+        return True
     if not target.exists():
         return False
     try:
-        size = target.stat().st_size
-        if size > 0:
-            with target.open("r+b") as fh:
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(target, flags)
+        with os.fdopen(fd, "r+b") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            if size > 0:
                 fh.write(b"\x00" * size)
                 fh.flush()
                 os.fsync(fh.fileno())

@@ -1215,5 +1215,337 @@ def test_preflight_allows_discontinue_trial_prescreening_kill_switch_but_blocks_
     assert any("DIRECTIVE_LEAK" in f for f in bad.hard_fails)
 
 
+def test_pi_slice4_regressions_pipeline_and_ideation(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Regression coverage for Slice 4 audit fixes PI-01..PI-19."""
+    import logging
+    from pathlib import Path as _Path
+    from patient_harness.ideation.divergent_engine import (
+        DivergentIdeationEngine,
+        _extract_proposal_evidence_ids,
+    )
+    from patient_harness.ideation.reconciler import canonicalize_entity_key
+    from patient_harness.ideation.surgical_patch import PatchDiagnostic, SurgicalPatchEngine
+    from patient_harness.models.base import ModelRequest, ModelResponse, TokenUsage
+    from patient_harness.models.router import ModelRouter, RoleBinding
+    from patient_harness.pipeline import (
+        _INN_DRUG_STEM_RE,
+        _OfflineReplayAdapter,
+        _PipelineRuntimeContext,
+        _apply_model_slug_override,
+        _build_clinical_timeline_dates_for_sids,
+        _checkpoint_runtime_context,
+        _clinvar_record_matches_variant,
+        _is_allowed_ag2_tissue_key,
+        _partition_live_alphagenome_scores,
+        _prepare_ledger_for_cleanroom,
+        _restore_runtime_context,
+        _run_default_stage1_ingest,
+        _stage4_untrusted_comment_budget,
+    )
+    from patient_harness.schemas.contracts import (
+        ComputeBackend,
+        LabDraw,
+        LabSeriesAudit,
+        LabWindowStats,
+        VerifiedVariant,
+    )
+    from patient_harness.submitter.transactional_poster import _URL_RE as _TRI_URL_RE
+    from patient_harness.verifiers.cleanroom_recompute import run_cleanroom_recomputation
+    from patient_harness.verifiers.mistake_ledger import MistakeLedger
+
+    # PI-01: EFO:0000572 routed to lcl_scores (from calibration_thresholds.json) + strict prefix check
+    t_scores, l_scores = _partition_live_alphagenome_scores(
+        {"scores": {"EFO:0000572:RNA_SEQ": 0.65, "EFO:0002784:RNA_SEQ": 0.4, "UBERON:0000955:RNA_SEQ": 0.1}}
+    )
+    assert set(t_scores) == {"UBERON:0000955:RNA_SEQ"}
+    assert set(l_scores) == {"EFO:0000572:RNA_SEQ", "EFO:0002784:RNA_SEQ"}
+    assert _is_allowed_ag2_tissue_key("fake_uberon:999") is False
+    assert _is_allowed_ag2_tissue_key("UBERON:0000955:RNA_SEQ") is True
+
+    # PI-02: _prepare_ledger_for_cleanroom no longer synthesizes midpoint draws
+    abbr_audit = LabSeriesAudit(
+        canonical_name="ALT",
+        unit_canonical="U/L",
+        merged_series_count=1,
+        all_draws=[
+            LabDraw(draw_date=date(2026, 1, 1), value_raw="20", value_num=20.0, unit_canonical="U/L", raw_series_id="s1"),
+            LabDraw(draw_date=date(2026, 12, 1), value_raw="40", value_num=40.0, unit_canonical="U/L", raw_series_id="s1"),
+        ],
+        by_year={
+            "2026": LabWindowStats(
+                min_val=20.0,
+                max_val=40.0,
+                count=3,
+                all_normal=True,
+                dates=[date(2026, 1, 1), date(2026, 6, 1), date(2026, 12, 1)],
+            )
+        },
+    )
+    abbr_ledger = _make_minimal_ledger().model_copy(update={"lab_audits": [abbr_audit]})
+    prepared = _prepare_ledger_for_cleanroom(abbr_ledger, None)
+    assert len(prepared.lab_audits[0].all_draws) == 2
+    assert run_cleanroom_recomputation(prepared, normalized_labs=None).passed is False
+
+    # PI-03: Triangle treatments[] preserves non-ACTIVE status
+    ctx_tx = _PipelineRuntimeContext()
+    l_tx = _run_default_stage1_ingest(
+        {},
+        {
+            "triangle_public_json": {
+                "slug": "tx-status-case",
+                "question": "Check prior therapy",
+                "treatments": [
+                    {"name": "temozolomide", "status": "COMPLETED"},
+                    {"name": "vorasidenib", "status": "HELD"},
+                    {"name": "bevacizumab"},
+                ],
+            }
+        },
+        ctx_tx,
+        case_id="tx-status-case",
+        policy_mode=CasePolicyMode.PRIVATE_CASE,
+        compute_backend=ComputeBackend.LOCAL,
+        oncology_cfg_path=None,
+    )
+    med_statuses = {m.canonical_name.lower(): m.status for m in l_tx.medications}
+    assert med_statuses["temozolomide"] == "COMPLETED"
+    assert med_statuses["vorasidenib"] == "HELD"
+    assert med_statuses["bevacizumab"] == "ACTIVE"
+
+    # PI-04: _clinvar_record_matches_variant accepts both dict genes (raw esummary) and string genes
+    vv = VerifiedVariant(
+        gene="TP53",
+        hgvs_c="c.685T>C",
+        hgvs_p="p.Cys229Arg",
+        grch38_coord="chr17:7674220:A>G",
+        ref_base_verified=True,
+        origin="germline",
+        caller_filter="PASS",
+        evidence_tier=EpistemicTier.TIER_2_RAW_SEQUENCING,
+        verdict="VERIFIED_GERMLINE_HAZARD",
+    )
+    assert _clinvar_record_matches_variant(
+        vv,
+        {"variation_id": "12345", "title": "NM_000546.6(TP53):c.685T>C", "genes": [{"symbol": "TP53"}], "hgvs_c": "c.685T>C"},
+    ) is True
+    assert _clinvar_record_matches_variant(
+        vv,
+        {"variation_id": "12345", "title": "NM_000546.6(TP53):c.685T>C", "genes": ["TP53"], "hgvs_c": "c.685T>C"},
+    ) is True
+
+    # PI-05: Negated NCT IDs excluded from evidence_ids, merged citations, and hard-vetoes
+    evs = _extract_proposal_evidence_ids([], [], "Trial NCT06776250", "Recruiting; distinct from terminated NCT05130255.")
+    assert evs == ["NCT06776250"]
+    ref = SentenceRef(doc_id="d1", sentence_ids=[1], provenance="CLINICAL_RECORD", hydrated_verbatim="Stable MRI.")
+    p_valid = RawModelProposal(
+        proposal_id="p_valid",
+        proposing_family=ModelFamily.GEMINI,
+        model_slug="gemini-4-neon-xhigh",
+        adapter="agy_cli",
+        lane="LANE2_TRIAL_REPURPOSING",
+        entity_name="NCT06776250",
+        title="Discuss recruiting trial NCT06776250",
+        summary="Active option distinct from terminated NCT05130255.",
+        evidence_ids=["NCT06776250", "NCT05130255"],
+        epistemic_tier=EpistemicTier.TIER_3_RESEARCH_PIPELINE,
+        access_tier=AccessTier.T3_RECRUITING_TRIAL,
+        evidence_stratum=EvidenceStratum.E2_HUMAN_TRIAL_OR_CASE_SIGNAL,
+        target_channel="CHANNEL_B_FRONTIER_QUARANTINE",
+        caveat_number_one="Verify eligibility.",
+        day1_falsification=Day1FalsificationPlan(
+            assay_or_test="Archival IHC prescreen",
+            turnaround_days=14,
+            sample_source="archival_ffpe",
+            numeric_kill_switch="<1% staining excludes study",
+        ),
+        sentence_refs=[ref],
+    )
+    rec_nct = reconcile_hypotheses(
+        [p_valid],
+        veto_list=[
+            ArtifactVetoEntry(
+                source_family="kimi",
+                target_entity="NCT05130255",
+                trap_category="TERMINATED_TRIAL",
+                reason="Terminated study.",
+                severity="CRITICAL",
+            )
+        ],
+    )
+    from patient_harness.ideation.reconciler import _merge_evidence_ids
+    assert len(rec_nct.hypotheses) == 1
+    assert _merge_evidence_ids([p_valid]) == ["NCT06776250"]
+    assert "Grounded citations:" not in rec_nct.hypotheses[0].summary
+    assert rec_nct.vetoed_proposals == []
+
+    # PI-06: Non-list ruled_out does not crash DivergentIdeationEngine._parse_family_response
+    from patient_harness.grounding.sentence_index import SentenceIndex
+    sidx_pi06 = SentenceIndex()
+    sidx_pi06.index_document("d1", "Stable MRI.", provenance="CLINICAL_RECORD")
+    eng = DivergentIdeationEngine(ModelRouter(adapters={}), sentence_index=sidx_pi06)
+    _, ro_pi06, *_ = eng._parse_family_response(
+        case_id="c1",
+        lane="LANE1_SOC_AUDIT",
+        contract_lane="LANE1_SOC_AUDIT",
+        family=ModelFamily.GEMINI,
+        response=ModelResponse(
+            model_family=ModelFamily.GEMINI,
+            model_slug="gemini-4-neon-xhigh",
+            adapter="agy_cli",
+            text=json.dumps({"proposals": [], "ruled_out": 42}),
+            structured_output={"proposals": [], "ruled_out": 42},
+        ),
+    )
+    assert ro_pi06 == []
+
+    # PI-07: Runtime context checkpoint/resume preserves live_bio_audit, queried_bio_keys, alphagenome_funnel_report, stage4_telemetry
+    rt_dir = tmp_path / "rt_case"
+    c1 = _PipelineRuntimeContext()
+    c1.live_bio_pull = True
+    c1.live_bio_audit = {"sources_invoked": ["ctgov"]}
+    c1.queried_bio_keys = {("ctgov", "NCT06776250")}
+    c1.alphagenome_funnel_report = {"variants_scored": 2}
+    c1.stage4_telemetry = {"lanes_run": 4}
+    _checkpoint_runtime_context(rt_dir, c1)
+    c2 = _PipelineRuntimeContext()
+    _restore_runtime_context(rt_dir, c2)
+    assert c2.live_bio_pull is True
+    assert c2.live_bio_audit == {"sources_invoked": ["ctgov"]}
+    assert c2.queried_bio_keys == {("ctgov", "NCT06776250")}
+    assert c2.alphagenome_funnel_report == {"variants_scored": 2}
+    assert c2.stage4_telemetry == {"lanes_run": 4}
+
+    # PI-10: stay_the_course vs switch_therapy on same entity emits CONFLICTING_INTERPRETATION
+    p_stay = p_valid.model_copy(
+        update={
+            "proposal_id": "p_stay",
+            "lane": "LANE1_SOC_AUDIT",
+            "entity_name": "vorasidenib",
+            "title": "Stay on vorasidenib",
+            "summary": "Continue vorasidenib.",
+            "stance": "stay_the_course",
+            "proposal_action_type": "stay_the_course",
+            "epistemic_tier": EpistemicTier.TIER_1_CLINICAL_RECORD,
+            "access_tier": AccessTier.T1_ON_LABEL_SOC,
+            "evidence_stratum": EvidenceStratum.E1_GUIDELINE_OR_MISSED_SOC,
+            "target_channel": "CHANNEL_A_CLINICAL",
+            "evidence_ids": [],
+        }
+    )
+    p_switch = p_stay.model_copy(
+        update={
+            "proposal_id": "p_switch",
+            "title": "Switch from vorasidenib",
+            "summary": "Switch therapy away from vorasidenib.",
+            "stance": "switch_therapy",
+            "proposal_action_type": "discuss_therapy",
+            "proposing_family": ModelFamily.KIMI,
+        }
+    )
+    rec_conflict = reconcile_hypotheses([p_stay, p_switch])
+    assert {h.consensus_status for h in rec_conflict.hypotheses} == {"CONFLICTING_INTERPRETATION"}
+
+    # PI-11: Distinct drug-monitoring orders stay separate (while dose/alias variants collapse)
+    assert canonicalize_entity_key("Vorasidenib 40 mg daily") == "vorasidenib"
+    assert canonicalize_entity_key("Vorasidenib baseline lipid panel") != canonicalize_entity_key("Vorasidenib CBC monitoring")
+    p_lip = p_stay.model_copy(
+        update={"proposal_id": "p_lip", "entity_name": "Vorasidenib baseline lipid panel", "title": "Vorasidenib baseline lipid panel", "stance": "", "proposal_action_type": "test"}
+    )
+    p_cbc = p_stay.model_copy(
+        update={"proposal_id": "p_cbc", "entity_name": "Vorasidenib CBC monitoring", "title": "Vorasidenib CBC monitoring", "stance": "", "proposal_action_type": "test"}
+    )
+    assert len(reconcile_hypotheses([p_lip, p_cbc]).hypotheses) == 2
+
+    # PI-12 & PI-19 (surgical_patch null patches): direct-API adapter preserved + clean empty-patch error
+    class _NullOpenAiAdapter:
+        adapter_name = "openai_direct"
+        supported_families = (ModelFamily.OPENAI,)
+        def infer_family(self, slug: str) -> ModelFamily:
+            return ModelFamily.OPENAI
+        def invoke(self, req: ModelRequest) -> ModelResponse:
+            return ModelResponse(
+                model_family=ModelFamily.OPENAI,
+                model_slug=req.model_slug,
+                adapter="openai_direct",
+                text='{"patches": null}',
+                structured_output={"patches": None},
+                usage=TokenUsage(input_tokens=10, output_tokens=5, total_tokens=15),
+            )
+
+    sp_res = SurgicalPatchEngine(max_attempts=1).repair_payload(
+        case_id="c1",
+        stage="STAGE6A_PREFLIGHT",
+        detector="STAGE6A_PREFLIGHT",
+        initial_payload={"actionable_hypotheses": []},
+        validator_fn=lambda _d: [PatchDiagnostic(field_path="/x", taxonomy_code="NUMERIC_DRIFT", reason="test")],
+        router=ModelRouter(adapters={"openai_direct": _NullOpenAiAdapter()}),
+        binding=RoleBinding(family=ModelFamily.OPENAI, model_slug="gpt-4o", adapter="openai_direct"),
+    )
+    assert all(ev.adapter == "openai_direct" for ev in sp_res.recorded_events)
+    assert "zero patch operations" in sp_res.recorded_events[-1].verifier_reason
+
+    # PI-12: reconciler preserves openai_direct in MistakeLedger
+    ml = MistakeLedger(tmp_path / "ml_pi12", case_id="c1")
+    reconcile_hypotheses(
+        [p_valid.model_copy(update={"proposing_family": ModelFamily.OPENAI, "adapter": "openai_direct", "model_slug": "gpt-4o"})],
+        case_id="c1",
+        veto_list=[
+            ArtifactVetoEntry(
+                source_family="kimi",
+                target_entity="NCT06776250",
+                trap_category="TERMINATED_TRIAL",
+                reason="Test veto.",
+                severity="CRITICAL",
+            )
+        ],
+        mistake_ledger=ml,
+    )
+    assert ml.load_case("c1")[0].adapter == "openai_direct"
+
+    # PI-13: _OfflineReplayAdapter does NOT serve repair_patch_responses to Stage 6C
+    replay = _OfflineReplayAdapter(
+        "agy_cli",
+        (ModelFamily.GEMINI, ModelFamily.CLAUDE),
+        {"repair_patch_responses": [{"patches": [{"op": "replace", "path": "/a", "value": 1}]}]},
+    )
+    with pytest.raises(Exception, match="offline_replay_missing|no replay response"):
+        replay.invoke(
+            ModelRequest(
+                stage="stage6c_blind_critic",
+                model_slug="claude-opus-5-5-high",
+                prompt="Please inspect suggested_patch field in coverage_gaps.",
+            )
+        )
+
+    # PI-14: _TRI_URL_RE strips uppercase HTTPS:// and www. links
+    stripped = _TRI_URL_RE.sub("[ref]", "See HTTPS://example.org/a and www.example.org/b.")
+    assert "example.org" not in stripped
+
+    # PI-15: shared untrusted budget formula never exceeds tailor budget
+    assert _stage4_untrusted_comment_budget(15_143) == 2_523
+
+    # PI-17: _INN_DRUG_STEM_RE excludes common English words like "intercept" while matching real biologics
+    assert _INN_DRUG_STEM_RE.search("intercept") is None
+    assert _INN_DRUG_STEM_RE.search("concept") is None
+    assert _INN_DRUG_STEM_RE.search("etanercept") is not None
+    assert _INN_DRUG_STEM_RE.search("vorasidenib") is not None
+
+    # PI-18: _apply_model_slug_override warns when OpenAI override has no matching multi-model role
+    rm = ModelRouter.from_yaml(_Path("config/models.yaml"), repo_root=_Path("."))
+    with caplog.at_level(logging.WARNING):
+        _apply_model_slug_override(rm, "gpt-4o-mini")
+    assert any("OpenAI" in r.message for r in caplog.records)
+
+    # PI-19: ambiguous timeline substring match skipped instead of picking first date
+    ctx_tl = _PipelineRuntimeContext()
+    ctx_tl.sentence_index.index_document("clinical_timeline", "Stable MRI.", provenance="CLINICAL_RECORD")
+    ctx_tl.timeline_entry_dates = [
+        ("2025-01-01", "2025 scan: Stable MRI."),
+        ("2026-01-01", "2026 scan: Stable MRI."),
+    ]
+    assert _build_clinical_timeline_dates_for_sids(ctx_tl, [1]) == {}
+
+
+
 
 

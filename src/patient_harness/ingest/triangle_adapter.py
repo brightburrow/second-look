@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import time
 from typing import Any, Literal, Mapping, Optional, Sequence
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from pydantic import BaseModel, Field
@@ -128,6 +129,18 @@ class TriangleCaseBundle(BaseModel):
     coverage_manifest: CoverageManifest
 
 
+def _parse_next_offset(next_off: Any) -> Optional[int]:
+    if isinstance(next_off, bool) or next_off is None:
+        return None
+    if isinstance(next_off, int):
+        return next_off
+    if isinstance(next_off, str):
+        cleaned = next_off.strip()
+        if cleaned.isdigit():
+            return int(cleaned)
+    return None
+
+
 def parse_agent_door_table_payload(
     obj: Mapping[str, Any],
 ) -> tuple[str, Optional[int], bool]:
@@ -150,14 +163,14 @@ def parse_agent_door_table_payload(
             next_off = table_obj.get("next_offset")
         if next_off is None:
             next_off = obj.get("nextOffset", obj.get("next_offset"))
-        parsed_next = int(next_off) if isinstance(next_off, int) and not isinstance(next_off, bool) else None
+        parsed_next = _parse_next_offset(next_off)
         return text, parsed_next, False
 
     if "text" in obj:
         raw_text = obj.get("text")
         text = "" if raw_text is None else str(raw_text)
         next_off = obj.get("nextOffset", obj.get("next_offset"))
-        parsed_next = int(next_off) if isinstance(next_off, int) and not isinstance(next_off, bool) else None
+        parsed_next = _parse_next_offset(next_off)
         return text, parsed_next, False
 
     raise ValueError(
@@ -227,11 +240,15 @@ def classify_board_updates(
         )
         created_at = str(created_at_val) if created_at_val is not None else None
 
+        donor_id_match = (
+            (author_id in donor_ids_lower)
+            if author_id
+            else (author.strip().lower() in donor_ids_lower)
+        )
         is_donor = (
             explicit_donor_flag
             or role in DONOR_ROLE_VALUES
-            or (author_id and author_id in donor_ids_lower)
-            or author.strip().lower() in donor_ids_lower
+            or donor_id_match
             or str(entry.get("provenance") or "").upper() == "DONOR_VERIFIED_UPDATE"
         )
 
@@ -295,15 +312,18 @@ class TriangleReadOnlyClient:
             "Accept": "application/json",
             "User-Agent": "second-look/0.1 (GET-only)",
         }
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+        self._api_key: Optional[str] = api_key if api_key else None
+        if self._api_key and urlparse(self.base_url).scheme.lower() != "https":
+            raise ValueError(
+                "TriangleReadOnlyClient refuses to attach api_key over non-HTTPS base_url"
+            )
 
         self._client = httpx.Client(
             base_url=self.base_url,
             headers=headers,
             timeout=timeout,
             transport=transport,
-            follow_redirects=True,
+            follow_redirects=False,
         )
 
     def __enter__(self) -> "TriangleReadOnlyClient":
@@ -339,19 +359,48 @@ class TriangleReadOnlyClient:
         *,
         params: Optional[Mapping[str, Any]] = None,
         headers: Optional[Mapping[str, str]] = None,
+        max_redirects: int = 5,
     ) -> httpx.Response:
         """Dispatch an HTTP request ONLY if `method == 'GET'`; otherwise raise PermissionError."""
+        from patient_harness.ingest.universal_loader import validate_public_http_url
+
         self._enforce_get_only(method)
-        if not self._has_custom_transport and os.environ.get("NO_NETWORK", "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-        }:
+        no_network = os.environ.get("NO_NETWORK", "").strip().lower() in {"1", "true", "yes"}
+        if not self._has_custom_transport and no_network:
             raise RuntimeError(
                 f"NO_NETWORK=1 active: refusing live Triangle HTTP GET to {url!r}"
             )
-        self._pace()
-        return self._client.request("GET", url, params=params, headers=headers)
+        resolve_dns = not self._has_custom_transport and not no_network
+        current_url = urljoin(f"{self.base_url}/", url) if "://" not in url else url
+        current_params = params
+        base_parsed = urlparse(self.base_url)
+        base_origin = (base_parsed.scheme.lower(), (base_parsed.hostname or "").lower(), base_parsed.port)
+        for _hop in range(max_redirects + 1):
+            cur_parsed = urlparse(current_url)
+            cur_origin = (cur_parsed.scheme.lower(), (cur_parsed.hostname or "").lower(), cur_parsed.port)
+            req_headers = dict(headers or {})
+            if (
+                self._api_key
+                and cur_origin == base_origin
+                and cur_parsed.scheme.lower() == "https"
+                and not any(k.lower() == "authorization" for k in req_headers)
+            ):
+                req_headers["Authorization"] = f"Bearer {self._api_key}"
+            elif cur_origin != base_origin or cur_parsed.scheme.lower() != "https":
+                # Never forward Authorization off-origin or over plaintext HTTP
+                req_headers = {k: v for k, v in req_headers.items() if k.lower() != "authorization"}
+            self._pace()
+            resp = self._client.request("GET", current_url, params=current_params, headers=req_headers)
+            if resp.status_code in {301, 302, 303, 307, 308}:
+                location = resp.headers.get("location")
+                if not location:
+                    return resp
+                next_url = urljoin(str(resp.request.url), location.strip())
+                current_url = validate_public_http_url(next_url, resolve_dns=resolve_dns)
+                current_params = None
+                continue
+            return resp
+        raise ValueError(f"Exceeded maximum redirects ({max_redirects}) fetching {url!r}")
 
     def get(
         self,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -179,7 +180,7 @@ class KimiStreamResult(BaseModel):
 def _int_or_zero(val: Any) -> int:
     if isinstance(val, bool):
         return 0
-    if isinstance(val, (int, float)) and val >= 0:
+    if isinstance(val, (int, float)) and math.isfinite(val) and val >= 0:
         return int(val)
     return 0
 
@@ -226,7 +227,14 @@ def _extract_usage_from_event(event: Mapping[str, Any]) -> Optional[TokenUsage]:
     if inp == 0 and cache > 0:
         inp = cache
     raw_total = raw_usage.get("total_tokens", raw_usage.get("total"))
-    total = _int_or_zero(raw_total) if raw_total is not None else (inp + (out if out > 0 else think))
+    has_valid_total = (
+        raw_total is not None
+        and not isinstance(raw_total, bool)
+        and isinstance(raw_total, (int, float))
+        and math.isfinite(raw_total)
+        and raw_total >= 0
+    )
+    total = int(raw_total) if has_valid_total else (inp + (out if out > 0 else think))
     if inp == 0 and out == 0 and think == 0 and total == 0:
         return None
     return TokenUsage(

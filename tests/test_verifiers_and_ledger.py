@@ -1074,3 +1074,247 @@ def test_preflight_gate_ag2_lcl_conflation_and_empty_telemetry() -> None:
     assert clean_summary["native_clean_rate"] == 1.0
     assert clean_summary["mean_turns"] == 1.0
 
+
+def test_verifier_builder_regressions_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+    from patient_harness.builders.figure_builder import _extract_faers_rows
+    from patient_harness.builders.render_deliverables import (
+        build_default_bibtex,
+        verify_sha256sums,
+    )
+    from patient_harness.schemas.contracts import (
+        ProvenanceAttribution,
+        TrialEligibilityCard,
+    )
+    import importlib
+    apn = importlib.import_module("patient_harness.verifiers.audit_prose_numbers")
+    from patient_harness.verifiers import benchmark_audit as ba
+    from patient_harness.verifiers import blind_critic as bc
+    from patient_harness.verifiers import cleanroom_recompute as cr
+    from patient_harness.verifiers import mistake_ledger as ml_mod
+    from patient_harness.verifiers import preflight_gate as pg_mod
+
+    # VC-02: gerund stop & imperative take caught
+    ledger = _build_clinical_ledger()
+    ch = _clean_channels()
+    ch["A"] += "\nI recommend stopping your therapy.\nTake temozolomide 150 mg daily.\n"
+    rep02 = run_preflight_gate(ledger, ch)
+    assert any("recommend_stop_or_start" in hf for hf in rep02.hard_fails)
+    assert any("imperative_take_drug" in hf for hf in rep02.hard_fails)
+
+    # VC-03 & VC-16: missing core checks 1..6 fails closed; Check #7 gap not suppressed by bare domain_id substring
+    from patient_harness.models.base import ModelRequest, ModelResponse, TokenUsage
+    from patient_harness.models.router import ModelRouter
+    repo_root = Path(__file__).resolve().parents[1]
+    draft_bc = tmp_path / "draft_bc"
+    draft_bc.mkdir()
+    (draft_bc / "channel_a_clinical_brief.md").write_text("# A\n", encoding="utf-8")
+    empty_payload = {"verdict": "PASS", "checklist_scores": {}, "defects": [], "coverage_gaps": [], "summary": "ok"}
+
+    class _StubCriticAdapter:
+        adapter_name = "agy_cli"
+        supported_families = (ModelFamily.CLAUDE,)
+
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def infer_family(self, model_slug: str) -> ModelFamily:
+            return ModelFamily.CLAUDE
+
+        def invoke(self, request: ModelRequest) -> ModelResponse:
+            return ModelResponse(
+                text=json.dumps(self._payload),
+                structured_output=self._payload,
+                model_family=ModelFamily.CLAUDE,
+                model_slug=request.model_slug,
+                adapter="agy_cli",
+                status="SUCCESS",
+                usage=TokenUsage(input_tokens=10, output_tokens=10, total_tokens=20, num_turns=1),
+            )
+
+    router_empty = ModelRouter.from_yaml(
+        repo_root / "config" / "models.yaml",
+        adapters={"agy_cli": _StubCriticAdapter(empty_payload)},
+        repo_root=repo_root,
+    )
+    res_empty = bc.run_blind_critic(ledger, draft_bc, router_empty, requested_critic_family=ModelFamily.CLAUDE)
+    assert res_empty.verdict != "PASS"
+
+    gap_payload = {
+        "verdict": "PASS",
+        "checklist_scores": {chk: "PASS" for chk in bc.REQUIRED_CRITIC_CHECKS},
+        "defects": [
+            {
+                "check_point": bc.CHECK_7_COVERAGE_GAP_AUDIT,
+                "taxonomy_code": "SCHEMA_VIOLATION",
+                "severity": "MINOR",
+                "target_channel": "ALL",
+                "description": "Unrelated imaging note about header spacing.",
+                "bad_output_excerpt": "imaging",
+            }
+        ],
+        "coverage_gaps": [
+            {
+                "domain_id": "imaging",
+                "severity": "MAJOR",
+                "chart_ambiguity": "Missing brain MRI slice thickness specification",
+                "missing_from": ["proposals"],
+            }
+        ],
+        "summary": "ok",
+    }
+    router_gap = ModelRouter.from_yaml(
+        repo_root / "config" / "models.yaml",
+        adapters={"agy_cli": _StubCriticAdapter(gap_payload)},
+        repo_root=repo_root,
+    )
+    res_gap = bc.run_blind_critic(ledger, draft_bc, router_gap, requested_critic_family=ModelFamily.CLAUDE)
+    assert res_gap.verdict != "PASS"
+    assert len([d for d in res_gap.defects if d.check_point == bc.CHECK_7_COVERAGE_GAP_AUDIT]) == 2
+
+    # VC-06: unquoted inactive NCT on a - **Source:** line still caught
+    ch06 = _clean_channels()
+    inactive_card = TrialEligibilityCard(
+        nct_id="NCT99999999",
+        title="Closed Trial",
+        overall_status="TERMINATED",
+        interventions=["DrugX"],
+        inclusion_gates={},
+        all_exclusion_bullets=[],
+        exclusion_conflicts_with_patient=[],
+        sentence_refs=[SentenceRef(doc_id="ctgov_nct99999999", sentence_ids=[1], provenance="BIO_API_GROUNDED")],
+        countries=["US"],
+        us_sites_count=1,
+        verdict="INACTIVE_TRIAL",
+        verified_date=date(2026, 1, 1),
+    )
+    ledger06 = ledger.model_copy(update={"trial_cards": [inactive_card]})
+    ch06["A"] += "\n- **Source:** We recommend enrolling in NCT99999999.\n"
+    ch06["B"] += "\n- **Source:** Consider enrolling in NCT99999999.\n"
+    rep06 = run_preflight_gate(ledger06, ch06)
+    assert any("CHANNEL_A_INACTIVE_TRIAL_LEAK" in hf for hf in rep06.hard_fails)
+    assert any("INACTIVE_TRIAL_RECOMMENDED" in hf for hf in rep06.hard_fails)
+
+    # VC-08: AG2 terms URL required on every surface mentioning AG2
+    ledger08 = _build_clinical_ledger(include_ag2=True, include_ag2_provenance=True)
+    ch08 = _clean_channels(include_ag2_prose=False)
+    ch08["B"] += f"\nAlphaGenome 2 note with terms {ALPHAGENOME_TERMS_URL}.\n"
+    ch08["C"] += "\nAlphaGenome 2 note missing link.\n"
+    rep08 = run_preflight_gate(ledger08, ch08)
+    assert any("ALPHAGENOME_TERMS_URL_MISSING_IN_PROSE" in hf for hf in rep08.hard_fails)
+
+    # VC-09 & VC-32: case_id traversal rejected, /etc/passwd blocked, /tmp redacted
+    with pytest.raises(ValueError):
+        MistakeLedger(tmp_path).case_ledger_path("../escape")
+    assert ml_mod._resolve_existing_packet_path("/etc/passwd", (tmp_path,)) is None
+    assert "/tmp/phi.txt" not in ml_mod.redact_secrets_and_paths("Leak at /tmp/phi.txt")
+    assert "/var/folders/x/y" not in ml_mod.redact_secrets_and_paths("Path /private/var/folders/x/y")
+
+    # VC-11, VC-14: comma ranges, pct isolation
+    idx = apn.CanonicalTruthIndex()
+    idx.add_number(42.0, allow_as_pct=False)
+    assert "42" not in idx.allowed_percentages
+    idx.add_number(47.845, allow_as_pct=True)
+    assert "47.845" in idx.allowed_percentages
+    spans = apn._RANGE_RE.findall("Range 1,000–2,000 U/L and 1950-2050 U/L")
+    assert len(spans) == 2
+
+    # VC-17: a_drug_event=0 preserved (does not fall through to alias key a=9)
+    faers_zero = cr._extract_faers_row({"preferred_term": "Nausea", "a_drug_event": 0, "a": 9, "b": 1, "c": 2, "d": 3}, 0)
+    assert faers_zero["a"] == 0
+
+    # VC-20: multi-model telemetry caps per-model zero_survivor_runs
+    t_res = compute_attribution_metrics(
+        [],
+        total_runs=4,
+        zero_survivor_runs=3,
+        runs_by_model={"m1": 2, "m2": 2},
+    )
+    assert t_res["per_model"]["m1"]["metrics"]["true_zero_survivor_specificity"] >= 0.0
+
+    # VC-22: explicit empty faers_rows=[] returns []; raw-only p_value skipped; out-of-bounds q skipped
+    assert _extract_faers_rows(ledger, faers_rows=[]) == []
+    assert _extract_faers_rows(ledger, faers_rows=[{"preferred_term": "A", "ror": 2.0, "p_value": 0.01}]) == []
+    assert _extract_faers_rows(ledger, faers_rows=[{"preferred_term": "B", "ror": 2.0, "bh_fdr": -0.2}]) == []
+    assert _extract_faers_rows(ledger, faers_rows=[{"preferred_term": "C", "ror": 2.0, "bh_fdr": 1.5}]) == []
+
+    # VC-24: verify_sha256sums flags duplicate & unlisted extra file
+    fdir = tmp_path / "seal_test"
+    fdir.mkdir()
+    (fdir / "a.md").write_text("hello", encoding="utf-8")
+    import hashlib
+    h = hashlib.sha256(b"hello").hexdigest()
+    (fdir / "SHA256SUMS.txt").write_text(f"{h}  a.md\n{h}  a.md\n", encoding="utf-8")
+    (fdir / "extra.md").write_text("unlisted", encoding="utf-8")
+    ok_sum, sum_errs = verify_sha256sums(fdir)
+    assert ok_sum is False
+    assert any("duplicate" in e for e in sum_errs)
+    assert any("Unlisted extra file" in e for e in sum_errs)
+
+    # VC-33: build_default_bibtex escapes structural characters
+    ledger33 = ledger.model_copy(
+        update={
+            "provenance_attributions": [
+                ProvenanceAttribution(
+                    database_name="DB & % {Test}",
+                    version_or_snapshot_date="2026-01-01",
+                    license_or_terms_url="https://example.org/terms?a=1&b=2",
+                    disclaimer_text="Note with {braces} and 100% \\ slash",
+                )
+            ]
+        }
+    )
+    bib = build_default_bibtex(ledger33)
+    assert r"\&" in bib
+    assert r"\%" in bib
+    assert r"\{" in bib and r"\}" in bib
+    assert r"\textbackslash{}" in bib
+
+    # BC-01 & VC-21: donor_qa / board normalization & chemical-modifier exclusion
+    ds_dir = tmp_path / "ds_ba"
+    ds_dir.mkdir()
+    (ds_dir / "case_baseline.json").write_text(
+        json.dumps(
+            {
+                "treatments": [{"name": "folic acid", "status": "active"}],
+                "donor_qa": [{"question_seq": 3, "question": "Any flares?", "donor_answer": "Stable hepatic labs"}],
+                "board": [{"proposalId": "p1", "proposal": {"title": "Repeat liver panel next month"}}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    from benchmarks.kind_fern_shore.schemas import (
+        CandidateComment,
+        CandidateProposal,
+        CandidateSubmission,
+    )
+    sub_obj = CandidateSubmission(
+        model_family="gemini",
+        model_slug="gemini-4-neon-xhigh",
+        arm_name="test-arm",
+        harness_mode="bare_model",
+        proposals=[
+            CandidateProposal(
+                title="Repeat liver panel next month",
+                category="test",
+                rationale="Check NCT12345678; unrelated acid buffer noted",
+                evidence_ids=[],
+                quotes=[],
+            )
+        ],
+        comments=[
+            CandidateComment(
+                target_proposal_id="p1",
+                stance="support",
+                text="Also see NCT99999999 in follow-up",
+            )
+        ],
+        treatment_votes=[],
+        raw_text="",
+    )
+    audit_res = ba.run_mechanical_submission_audit(sub_obj, dataset_dir=ds_dir)
+    assert any(u["treatment_name"] == "folic acid" for u in audit_res["unaddressed_active_treatments"])
+    assert any(q["source_id"] == "donor_qa_3" for q in audit_res["potentially_unaddressed_patient_qa"])
+    assert any(d["existing_board_id"] == "p1" for d in audit_res["possible_board_duplicates"])
+    assert any(t["nct_id"] == "NCT99999999" for t in audit_res["cited_trials"])
+

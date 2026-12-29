@@ -1,0 +1,82 @@
+{
+  "trials_mentioned_in_notes": [
+    {
+      "nct_id": "NCT03463408",
+      "note": "Patient group inquiry: nivolumab + ipilimumab + RT study in soft-tissue sarcoma"
+    },
+    {
+      "nct_id": "NCT02576431",
+      "note": "NAVIGATE larotrectinib basket reference if RNA fusion sequencing uncovers NTRK1/2/3 fusion"
+    },
+    {
+      "nct_id": "NCT02912949",
+      "note": "eNRGy zenocutuzumab reference if RNA fusion sequencing uncovers NRG1 fusion"
+    }
+  ],
+  "specimen_assay_metadata": {
+    "specimen_id": "outside_iliac_bone_block_202409",
+    "tumor_type": "soft tissue sarcoma / CUP",
+    "specimen_site": "right iliac crest bone metastasis",
+    "decalcification_method": "hydrochloric acid",
+    "is_bone_specimen": true,
+    "edta_decalcification_documented": false,
+    "tumor_cellularity_pct": 14.0,
+    "dna_ngs_performed": true,
+    "rna_fusion_testing_performed": false,
+    "her2_ihc_performed": false,
+    "erbb2_dna_cnv_checked": true,
+    "is_driver_negative": true,
+    "specimen_collection_date": "2024-09-12",
+    "disease_progression_documented": true,
+    "prior_targeted_or_endocrine_therapy": true,
+    "fresh_rebiopsy_performed": false,
+    "pathology_origin": "outside_community",
+    "academic_or_subspecialty_rereview_documented": false
+  },
+  "serial_lesion_measurements": [
+    {
+      "lesion_id": "LUNG_LLL_1",
+      "anatomical_site": "Left lower lobe medial-posterior nodule",
+      "scan_date": "2025-10-15",
+      "modality": "CT",
+      "criteria_system": "RECIST_1_1",
+      "longest_diameter_mm": 12.0,
+      "is_target": true,
+      "is_lymph_node": false,
+      "new_lesion": false
+    },
+    {
+      "lesion_id": "LUNG_RUL_1",
+      "anatomical_site": "Right upper lobe nodule",
+      "scan_date": "2025-10-15",
+      "modality": "CT",
+      "criteria_system": "RECIST_1_1",
+      "longest_diameter_mm": 11.0,
+      "is_target": true,
+      "is_lymph_node": false,
+      "new_lesion": false
+    },
+    {
+      "lesion_id": "LUNG_LLL_1",
+      "anatomical_site": "Left lower lobe medial-posterior nodule",
+      "scan_date": "2026-03-10",
+      "modality": "CT",
+      "criteria_system": "RECIST_1_1",
+      "longest_diameter_mm": 24.0,
+      "is_target": true,
+      "is_lymph_node": false,
+      "new_lesion": false
+    },
+    {
+      "lesion_id": "LUNG_RUL_1",
+      "anatomical_site": "Right upper lobe nodule",
+      "scan_date": "2026-03-10",
+      "modality": "CT",
+      "criteria_system": "RECIST_1_1",
+      "longest_diameter_mm": 10.0,
+      "is_target": true,
+      "is_lymph_node": false,
+      "new_lesion": false
+    }
+  ]
+}

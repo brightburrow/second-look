@@ -1293,7 +1293,7 @@ class AlphaGenomeClient:
                     skipped_conditions.append(cond)
                 else:
                     scored_conditions.append(cond)
-            if not scored_conditions and (
+            if not scored_conditions and not explicit_tissue_ontologies and (
                 supported_set is None or ALPHAGENOME_DEFAULT_TISSUE_CONDITION in supported_set
             ):
                 scored_conditions.append(ALPHAGENOME_DEFAULT_TISSUE_CONDITION)
@@ -1462,21 +1462,34 @@ class AlphaGenomeClient:
                         self._write_sdk_disk_cache(sdk_cache_path, sdk_res)
                     return sdk_res
 
-            # Official Atlas gRPC API (`alphagenome.atlas.atlas`) when prefer_sdk=False or v2 unavailable
-            atlas_res = self._score_via_atlas_sdk(
-                chrom,
-                pos,
-                ref,
-                alt,
-                canonical,
-                explicit_tissue_ontologies=explicit_tissue_ontologies,
-                include_lcl_proxy=include_lcl_proxy,
-                track_types=track_types,
-            )
-            if atlas_res is not None:
-                if use_cache:
-                    self._write_sdk_disk_cache(sdk_cache_path, atlas_res)
-                return atlas_res
+            # Official Atlas gRPC API (`alphagenome.atlas.atlas`) when prefer_sdk=False or (v2 unavailable and Atlas enabled)
+            if not self.prefer_sdk or include_atlas_avi:
+                atlas_cache_path = self._sdk_cache_path(
+                    canonical=canonical,
+                    ontology_terms=req_ontologies,
+                    include_lcl_proxy=include_lcl_proxy,
+                    track_types=list(track_types or ()),
+                    include_atlas_avi=include_atlas_avi,
+                    backend_mode="atlas_sdk",
+                )
+                if use_cache and atlas_cache_path != sdk_cache_path:
+                    cached_atlas = self._read_sdk_disk_cache(atlas_cache_path)
+                    if cached_atlas is not None:
+                        return cached_atlas
+                atlas_res = self._score_via_atlas_sdk(
+                    chrom,
+                    pos,
+                    ref,
+                    alt,
+                    canonical,
+                    explicit_tissue_ontologies=explicit_tissue_ontologies,
+                    include_lcl_proxy=include_lcl_proxy,
+                    track_types=track_types,
+                )
+                if atlas_res is not None:
+                    if use_cache:
+                        self._write_sdk_disk_cache(atlas_cache_path, atlas_res)
+                    return atlas_res
 
             # Never fall through to the nonexistent public REST URL in live mode; give clear actionable error!
             if self.atlas_base_url == ALPHAGENOME_ATLAS_BASE_URL:

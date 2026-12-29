@@ -1227,7 +1227,20 @@ def test_live_bio_evidence_fetcher_and_cli_commands(
     assert parsed_live.live_bio_pull is True
     assert parsed_live.tool_assisted is True
 
-    # Verify all 11 advertised bio-query sources are supported
+    # Verify all 19 advertised bio-query sources are supported (11 core in original order + 8 Wave 2)
+    assert LIVE_BIO_SOURCES[:11] == (
+        "ncbi_pubmed",
+        "ncbi_clinvar",
+        "openfda_label",
+        "openfda_faers",
+        "openalex",
+        "ctgov",
+        "alphagenome",
+        "gnomad",
+        "uniprot",
+        "gtex",
+        "europepmc",
+    )
     assert set(LIVE_BIO_SOURCES) == {
         "ncbi_pubmed",
         "ncbi_clinvar",
@@ -1240,6 +1253,14 @@ def test_live_bio_evidence_fetcher_and_cli_commands(
         "uniprot",
         "gtex",
         "europepmc",
+        "civic",
+        "cpic",
+        "clinpgx",
+        "ensembl_vep",
+        "cbioportal",
+        "dailymed",
+        "nci_trials",
+        "oncokb",
     }
 
 
@@ -1566,7 +1587,7 @@ def test_new_bio_query_sources_gnomad_uniprot_gtex_europepmc_and_no_network_guar
     for fp in cache_dir.rglob("*.json"):
         assert secret_probe not in fp.read_text(encoding="utf-8")
 
-    # NO_NETWORK=1 guard across EVERY ONE of the 11 sources (uncached queries fail closed with zero sockets!)
+    # NO_NETWORK=1 guard across EVERY ONE of the 19 sources (uncached queries make zero sockets!)
     monkeypatch.setenv("NO_NETWORK", "1")
     offline_fetcher = LiveBioEvidenceFetcher(cache_dir=tmp_path / "empty_offline", credential_store=store)
     sample_queries = {
@@ -1581,10 +1602,30 @@ def test_new_bio_query_sources_gnomad_uniprot_gtex_europepmc_and_no_network_guar
         "uniprot": "O75874",
         "gtex": "DLL3",
         "europepmc": "vorasidenib",
+        "civic": "BRAF V600E",
+        "cpic": "DPYD fluorouracil",
+        "clinpgx": "UGT1A1 irinotecan",
+        "ensembl_vep": "NM_004333.6:c.1799T>A",
+        "cbioportal": "KRAS G12C",
+        "dailymed": "dasatinib",
+        "nci_trials": "NCT05564377",
+        "oncokb": "BRAF V600E",
     }
     assert set(sample_queries.keys()) == set(LIVE_BIO_SOURCES)
     for src, q in sample_queries.items():
-        with pytest.raises((OfflineCacheMissError, BioApiError)):
-            offline_fetcher.query(src, q, limit=1)
+        if src in {"cpic", "clinpgx"}:
+            fb_res = offline_fetcher.query(src, q, limit=1)
+            assert fb_res["status"] == "OFFLINE_FALLBACK"
+            assert fb_res["fallback_used"] is True
+            with pytest.raises((OfflineCacheMissError, BioApiError)):
+                offline_fetcher.query(src, q, limit=1, fallback_on_error=False)
+        elif src == "oncokb":
+            skipped = offline_fetcher.query(src, q, limit=1)
+            assert skipped["status"] == "SKIPPED_NO_KEY"
+            assert skipped["enabled"] is False
+        else:
+            with pytest.raises((OfflineCacheMissError, BioApiError)):
+                offline_fetcher.query(src, q, limit=1)
     assert offline_fetcher.client.network_calls_made == 0
+    assert all(c.network_calls_made == 0 for c in offline_fetcher._precision_clients)
 

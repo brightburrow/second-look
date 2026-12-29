@@ -1,0 +1,35 @@
+{
+  "trials_mentioned_in_notes": [
+    {
+      "nct_id": "NCT03301220",
+      "note": "Neighbor inquiry: AQUILA Phase 3 daratumumab study in myeloma"
+    },
+    {
+      "nct_id": "NCT04557098",
+      "note": "MajesTEC-1 landmark teclistamab reference in triple-class-exposed R/R MM"
+    }
+  ],
+  "imwg_serial_markers": [
+    {
+      "date": "2025-07-10",
+      "serum_m_protein_g_dl": 0.4,
+      "kappa_flc_mg_l": 34.0,
+      "lambda_flc_mg_l": 8.5,
+      "bm_plasma_cells_pct": 8.0
+    },
+    {
+      "date": "2026-01-15",
+      "serum_m_protein_g_dl": 1.2,
+      "kappa_flc_mg_l": 182.0,
+      "lambda_flc_mg_l": 7.4,
+      "bm_plasma_cells_pct": null
+    },
+    {
+      "date": "2026-03-14",
+      "serum_m_protein_g_dl": 2.3,
+      "kappa_flc_mg_l": 485.0,
+      "lambda_flc_mg_l": 6.2,
+      "bm_plasma_cells_pct": 42.0
+    }
+  ]
+}

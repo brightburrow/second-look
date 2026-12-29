@@ -946,3 +946,226 @@ def test_generated_remote_stage2c_script_executes_end_to_end(tmp_path: Path) -> 
     flags = scan_bam_locus_forensic_flags("REMOTE_LOCUS", payload["loci"]["REMOTE_LOCUS"])
     assert any(f.flag_code == "PARALOG_MAPQ_CROSSMAPPING" for f in flags)
 
+
+def test_fc_slice3_bam_and_compute_regressions(tmp_path: Path) -> None:
+    """Regression coverage for FC-05..FC-08, FC-12, FC-13, FC-21, FC-24, FC-25, FC-29."""
+    import os
+    import sys
+
+    # FC-05: GCS bucket names starting with 'g' or 's' must preserve leading char
+    gb = GcpBatchComputeBackend(gcp_project="demo-proj", gcs_bucket="gs://genomics-bucket/patient1")
+    spec = gb.build_spot_job_spec(job_name="job-1")
+    assert spec["taskGroups"][0]["taskSpec"]["volumes"][1]["gcs"]["remotePath"] == "genomics-bucket/patient1"
+    gb2 = GcpBatchComputeBackend(gcp_project="demo-proj", gcs_bucket="gs://second-look-data")
+    spec2 = gb2.build_spot_job_spec(job_name="job-2")
+    assert spec2["taskGroups"][0]["taskSpec"]["volumes"][1]["gcs"]["remotePath"] == "second-look-data"
+    # FC-08: When gcs_bucket is set, mount paths default to /mnt/disks/gcs
+    cmd_str = " ".join(spec["taskGroups"][0]["taskSpec"]["runnables"][0]["container"]["commands"])
+    assert "/mnt/disks/gcs/stage2c_gcp_worker.py" in cmd_str
+
+    # FC-06: describe HTTP 500 error MUST fail closed (teardown_verified=False), 404 may pass
+    gdir = tmp_path / "gcp_g"
+    gdir.mkdir()
+    (gdir / "a.bam").write_bytes(b"BAM")
+
+    def fail_desc_500(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1:4] == ["batch", "jobs", "submit"]:
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+        if cmd[1:4] == ["batch", "jobs", "describe"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 500 internal error")
+        return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+    r_500 = gb.execute(genomics_dir=gdir, work_dir=tmp_path / "w_500", runner=fail_desc_500, job_name="valid-job")
+    assert r_500.teardown_verified is False
+    assert r_500.metrics_json_path is None  # FC-08: un-staged output JSON is never claimed present
+
+    def fail_desc_404(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1:4] == ["batch", "jobs", "submit"]:
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+        if cmd[1:4] == ["batch", "jobs", "describe"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "ERROR: NOT_FOUND: job does not exist")
+        return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+    r_404 = gb.execute(genomics_dir=gdir, work_dir=tmp_path / "w_404", runner=fail_desc_404, job_name="valid-job")
+    assert r_404.teardown_verified is True
+
+    # FC-07: Invalid job_name rejected before interpolating into gcloud --filter
+    with pytest.raises(ValueError, match="Invalid GCP Batch job_name"):
+        gb.execute(
+            genomics_dir=gdir,
+            work_dir=tmp_path / "w_badname",
+            runner=fail_desc_404,
+            job_name="bad name OR status=TERMINATED",
+        )
+    # Valid dotted job_name escapes '.' in name~ filter regex
+    r_dot = gb.execute(genomics_dir=gdir, work_dir=tmp_path / "w_dot", runner=fail_desc_404, job_name="job.v1")
+    assert r"name~job\.v1" in r_dot.command_preview[2]
+
+    # FC-13: all-non-diploid high-GC bin falls back to global_median (preserving CN=0.2 deletion)
+    rows = compute_gc_normalized_exon_depth(
+        normal_depths=[100.0, 100.0, 100.0, 100.0],
+        tumor_depths=[100.0, 100.0, 10.0, 10.0],
+        exon_gc_pcts=[50.0, 50.0, 70.0, 70.0],
+        diploid_mask=[True, True, False, False],
+    )
+    assert rows[2]["estimated_copy_number"] == pytest.approx(0.2)
+    assert rows[3]["estimated_copy_number"] == pytest.approx(0.2)
+
+    # FC-21: .pub-only omits `-i *.pub`, real private key passes `-i <priv>`, subdirs don't collide,
+    # and >50 MB index triggers SSH key check
+    ssh_pub_only = tmp_path / "ssh_pub"
+    ssh_pub_only.mkdir()
+    (ssh_pub_only / "id_ed25519.pub").write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test\n", encoding="utf-8")
+    ok_pub, ktype_pub, kpath_pub, pub_warns = check_ssh_key_compatibility(ssh_pub_only)
+    assert ok_pub is True and ktype_pub == "ed25519" and kpath_pub is None and pub_warns
+
+    sub_g = tmp_path / "sub_g"
+    (sub_g / "normal").mkdir(parents=True)
+    (sub_g / "tumor").mkdir(parents=True)
+    for sub in ("normal", "tumor"):
+        p = sub_g / sub / "sample.bam"
+        with p.open("wb") as fh:
+            fh.truncate(55_000_000)
+    res_pub = ColabComputeBackend(ssh_dir=ssh_pub_only).execute(
+        genomics_dir=sub_g, work_dir=tmp_path / "w_pub", dry_run=True
+    )
+    rsync_lines = [c for c in res_pub.command_preview if c.startswith("rsync")]
+    assert len(rsync_lines) == 2
+    assert all("id_ed25519.pub" not in line for line in rsync_lines)
+    assert any("data/normal/sample.bam" in line for line in rsync_lines)
+    assert any("data/tumor/sample.bam" in line for line in rsync_lines)
+
+    ssh_priv = tmp_path / "ssh_priv"
+    ssh_priv.mkdir()
+    (ssh_priv / "id_ed25519.pub").write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test\n", encoding="utf-8")
+    (ssh_priv / "id_ed25519").write_text("DUMMY_KEY_NOT_REAL\n", encoding="utf-8")
+    res_priv = ColabComputeBackend(ssh_dir=ssh_priv).execute(
+        genomics_dir=sub_g, work_dir=tmp_path / "w_priv", dry_run=True
+    )
+    assert any("-i " in c and "id_ed25519" in c and ".pub" not in c for c in res_priv.command_preview)
+
+    idx_big_dir = tmp_path / "idx_big"
+    idx_big_dir.mkdir()
+    (idx_big_dir / "small.bam").write_bytes(b"BAM")
+    with (idx_big_dir / "small.bam.bai").open("wb") as fh:
+        fh.truncate(55_000_000)
+    res_idx_big = ColabComputeBackend(ssh_dir=tmp_path / "no_ssh").execute(
+        genomics_dir=idx_big_dir, work_dir=tmp_path / "w_idx_big", dry_run=True
+    )
+    assert res_idx_big.job_spec is not None and res_idx_big.job_spec["needs_ssh_transfer"] is True
+
+    # FC-24: FASTQ-only returns SKIPPED_NO_RAW_FILES; docker runtime fails closed when runner is None
+    fq_dir = tmp_path / "fq"
+    fq_dir.mkdir()
+    (fq_dir / "reads.fastq.gz").write_bytes(b"gz")
+    res_fq = LocalComputeBackend().execute(
+        genomics_dir=fq_dir,
+        work_dir=tmp_path / "w_fq",
+        disk_preflight_fn=lambda *a, **k: (True, 100 * 1024**3, 20 * 1024**3),
+    )
+    assert res_fq.status == "SKIPPED_NO_RAW_FILES"
+    res_docker = LocalComputeBackend(runtime="docker").execute(
+        genomics_dir=gdir,
+        work_dir=tmp_path / "w_docker",
+        disk_preflight_fn=lambda *a, **k: (True, 100 * 1024**3, 20 * 1024**3),
+    )
+    assert res_docker.status == "FAILED"
+    assert any("docker" in w.lower() for w in res_docker.warnings)
+
+    # FC-12 & FC-29: Remote worker track labels, indel by_mapq, CRAM -T/--reference, timeout, query_kind guard
+    bin_d = tmp_path / "bin_fc12"
+    bin_d.mkdir()
+    shim = bin_d / "samtools"
+    shim.write_text(
+        "#!/usr/bin/env python3\nimport sys\na=sys.argv[1:]\n"
+        "if a[0]=='mpileup':\n"
+        "  mq=int(a[a.index('-q')+1])\n"
+        "  print('chr12\\t100\\tG\\t15\\t.+1A.+1A,+1a,+1a.+1A.....,,,,,\\t'+'I'*15 if mq==0 else 'chr12\\t100\\tG\\t10\\t.....,,,,,\\t'+'I'*10)\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    rem_g = tmp_path / "rem_g"
+    rem_g.mkdir()
+    for fn in ("external_tumor.bam", "patient_germline.bam", "sample_rna_normal.bam"):
+        (rem_g / fn).write_bytes(b"BAM")
+        (rem_g / (fn + ".bai")).write_bytes(b"BAI")
+    script = generate_remote_stage2c_script(
+        [BamLocusQuery(gene="INDEL1", chrom="chr12", pos_1b=100, ref="G", alt="GA")],
+        min_mapq_clean=60,
+    )
+    assert '"-T"' in script and '"--reference"' in script and "timeout=" in script
+    assert 'spec.get("query_kind") in ("tandem_repeat", "multi")' in script
+    sf = tmp_path / "w_fc12.py"
+    sf.write_text(script, encoding="utf-8")
+    out_fc12 = tmp_path / "out_fc12.json"
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_d}:{env.get('PATH', '')}"
+    proc = subprocess.run(
+        [sys.executable, str(sf), "--genomics-dir", str(rem_g), "--output-json", str(out_fc12)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(out_fc12.read_text(encoding="utf-8"))
+    tracks = {k: v["track"] for k, v in data["alignment_qc"]["bams"].items()}
+    assert tracks == {
+        "external_tumor.bam": "dna_T",
+        "patient_germline.bam": "dna_N",
+        "sample_rna_normal.bam": "rna_N",
+    }
+    assert data["loci"]["INDEL1"]["sites"]["chr12_100"]["by_mapq"]["dna_N"]["MQ<60"].get("+A") == 5
+
+    # FC-25: Multiple queries for same gene merge rather than overwrite; rna_T preferred over rna_N; local depth --reference
+    multi_g = tmp_path / "multi_g"
+    multi_g.mkdir()
+    for fn in ("a_rna_normal.cram", "z_rna_tumor.cram"):
+        (multi_g / fn).write_bytes(b"CRAM")
+        (multi_g / (fn + ".crai")).write_bytes(b"CRAI")
+    depth_cmds: list[list[str]] = []
+
+    def multi_runner(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1] == "view":
+            pos = 100 if "100-200" in cmd[-1] else 500
+            cigar = "10M90N10M" if pos == 100 else "10M80N10M"
+            return subprocess.CompletedProcess(cmd, 0, _sam_line("r1", 0, "chr1", pos - 9, 50, cigar) + "\n", "")
+        if cmd[1] == "depth":
+            depth_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "chr1\t10\t12\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    rep_multi = run_local_bam_forensics(
+        multi_g,
+        [
+            BamLocusQuery(
+                gene="SAME_GENE",
+                chrom="chr1",
+                start_1b=100,
+                end_1b=200,
+                query_kind="splice_junctions",
+                exon_pairs=[(101, 190, "j1")],
+            ),
+            BamLocusQuery(
+                gene="SAME_GENE",
+                chrom="chr1",
+                start_1b=500,
+                end_1b=600,
+                query_kind="splice_junctions",
+                exon_pairs=[(501, 580, "j2")],
+            ),
+            BamLocusQuery(
+                gene="SAME_GENE",
+                chrom="chr1",
+                query_kind="exon_depth",
+                exon_regions=[{"exon": "e1", "transcript": "T1", "start": 10, "end": 10}],
+            ),
+        ],
+        reference_fasta=tmp_path / "ref.fa",
+        runner=multi_runner,
+    )
+    jc = rep_multi.neutral_metrics["loci"]["SAME_GENE"]["rna_splice_junctions"]["junction_counts"]
+    assert "j1" in jc and "j2" in jc
+    assert depth_cmds and "--reference" in depth_cmds[0] and depth_cmds[0][-1].endswith("z_rna_tumor.cram")
+
+

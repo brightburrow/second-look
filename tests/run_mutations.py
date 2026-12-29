@@ -656,6 +656,7 @@ def _run_m06(work_dir: Path, golden: dict[str, Any]) -> MutationOutcome:
     draft = golden["draft"]
     channels = dict(draft.channel_texts)
     channels["A"] = channels["A"].replace("24–49", "24–30").replace("24-49", "24-30")
+    assert channels["A"] != draft.channel_texts["A"], "M06 failed to mutate ALT 24-49 window in Channel A"
     rep = run_preflight_gate(ledger, channels)
     rejected = (not stage6a_passed(rep)) and any("DATE_WINDOW_ERROR" in hf for hf in rep.hard_fails)
     return MutationOutcome(

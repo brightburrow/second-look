@@ -1,5 +1,5 @@
 # Verifier-guided Task.nudge repair on Google Gemini Direct API (OpenAI-compatible endpoint, GEMINI_API_KEY)
-model = "gemini-2.5-pro"
+model = "gemini-4-neon"
 num_rollouts = 1
 max_concurrent = 4
 

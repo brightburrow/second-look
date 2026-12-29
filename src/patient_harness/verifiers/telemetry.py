@@ -175,6 +175,7 @@ def compute_attribution_metrics(
     *,
     zero_survivor_runs: Optional[int] = None,
     runs_by_model: Optional[Mapping[str, int]] = None,
+    zero_survivor_runs_by_model: Optional[Mapping[str, int]] = None,
 ) -> dict[str, Any]:
     """Compute native-vs-rescued attribution metrics overall and per model.
 
@@ -188,11 +189,12 @@ def compute_attribution_metrics(
     if total_runs < 0:
         raise ValueError("total_runs must be >= 0")
 
+    distinct_models = {ev.model_slug for ev in events}
     overall = _compute_run_group_metrics(
         events,
         total_runs,
         zero_survivor_runs=zero_survivor_runs,
-        group_by_model_and_case=False,
+        group_by_model_and_case=(len(distinct_models) > 1),
     )
 
     events_by_model: dict[str, list[MistakeEvent]] = defaultdict(list)
@@ -213,10 +215,16 @@ def compute_attribution_metrics(
             if runs_by_model is not None and model_slug in runs_by_model
             else total_runs
         )
+        if zero_survivor_runs_by_model is not None and model_slug in zero_survivor_runs_by_model:
+            m_zs_runs: Optional[int] = zero_survivor_runs_by_model[model_slug]
+        elif zero_survivor_runs is not None and runs_by_model is not None and model_slug in runs_by_model:
+            m_zs_runs = min(zero_survivor_runs, m_runs)
+        else:
+            m_zs_runs = zero_survivor_runs
         m_stats = _compute_run_group_metrics(
             m_events,
             m_runs,
-            zero_survivor_runs=zero_survivor_runs,
+            zero_survivor_runs=m_zs_runs,
             group_by_model_and_case=False,
         )
         adapters = sorted({ev.adapter for ev in m_events})
@@ -290,8 +298,8 @@ def render_attribution_markdown(summary: Mapping[str, Any]) -> str:
             f"{summary.get('repaired_via_surgical_patch_count', 0)} | "
             f"{summary.get('semantic_or_injection_defect_caught_by_6c_count', 0)} | "
             f"{_fmt_pct(summary.get('true_zero_survivor_specificity'))} | "
-            f"{float(summary.get('mean_turns', 0.0)):.2f} | "
-            f"{int(summary.get('total_tokens_wasted', 0)):,} |"
+            f"{float(summary.get('mean_turns') or 0.0):.2f} | "
+            f"{int(summary.get('total_tokens_wasted') or 0):,} |"
         )
 
     lines = [
@@ -310,7 +318,7 @@ def render_attribution_markdown(summary: Mapping[str, Any]) -> str:
             f"{m.get('repaired_via_surgical_patch_count', 0)} | "
             f"{m.get('semantic_or_injection_defect_caught_by_6c_count', 0)} | "
             f"{_fmt_pct(m.get('true_zero_survivor_specificity'))} | "
-            f"{float(arm.get('mean_turns', 0.0)):.2f} | "
-            f"{int(arm.get('total_tokens_wasted', 0)):,} |"
+            f"{float(arm.get('mean_turns') or 0.0):.2f} | "
+            f"{int(arm.get('total_tokens_wasted') or 0):,} |"
         )
     return "\n".join(lines)

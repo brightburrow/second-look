@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -52,12 +53,11 @@ _QUOTA_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _TRANSIENT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b429\b", re.IGNORECASE),
+    re.compile(r"\b(?:http(?:/[12](?:\.\d)?)?|status|code|error)\s*[:=]?\s*(?:429|50[234])\b", re.IGNORECASE),
     re.compile(r"too\s+many\s+requests", re.IGNORECASE),
     re.compile(r"rate\s+limit", re.IGNORECASE),
     re.compile(r"overloaded", re.IGNORECASE),
     re.compile(r"temporarily\s+unavailable", re.IGNORECASE),
-    re.compile(r"\b50[234]\b", re.IGNORECASE),
 )
 
 _RESET_TIME_RE = re.compile(
@@ -199,7 +199,7 @@ def parse_last_json_dict(stdout: str) -> Optional[dict[str, Any]]:
 def _safe_nonneg_int(value: Any) -> Optional[int]:
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)) and value >= 0:
+    if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
         return int(value)
     return None
 
@@ -652,11 +652,11 @@ class AgyCliAdapter:
                         stdin_devnull=True,
                         subprocess_module=subprocess,
                     )
-                except subprocess.TimeoutExpired as exc:
+                except subprocess.TimeoutExpired:
                     timeout_meta: dict[str, Any] = {
                         "timeout_expired": True,
                         "timeout_s": subprocess_timeout,
-                        "error": str(exc),
+                        "error": f"agy subprocess timed out after {subprocess_timeout:.1f}s",
                     }
                     if recovery_attempts > 0:
                         timeout_meta["denied_recovery_attempts"] = recovery_attempts
@@ -706,7 +706,10 @@ class AgyCliAdapter:
                 duration = envelope.get("duration_seconds")
                 duration_s = (
                     float(duration)
-                    if isinstance(duration, (int, float)) and not isinstance(duration, bool)
+                    if isinstance(duration, (int, float))
+                    and not isinstance(duration, bool)
+                    and math.isfinite(duration)
+                    and duration >= 0.0
                     else elapsed
                 )
                 cumulative_duration_s += max(0.0, duration_s)
@@ -821,7 +824,7 @@ class AgyCliAdapter:
                     )
 
                 if raw_status != "SUCCESS" or proc.returncode != 0:
-                    combined = "\n".join(part for part in (error_msg, stderr_text.strip(), reply_text) if part)
+                    combined = "\n".join(part for part in (error_msg, stderr_text.strip()) if part)
                     classified = self._classify_error_text(combined, request.model_slug)
                     if classified is not None:
                         raise classified
@@ -887,21 +890,26 @@ class AgyCliAdapter:
         cmd = [self.agy_bin, "usage", "--json"]
         env = scrub_subprocess_env(self.base_env, include_kimi_home=False)
         try:
-            proc = subprocess.run(
+            proc = run_subprocess_isolated(
                 cmd,
+                cwd=os.getcwd(),
                 env=env,
-                capture_output=True,
-                text=True,
                 timeout=timeout_s,
-                stdin=subprocess.DEVNULL,
+                stdin_devnull=True,
+                subprocess_module=subprocess,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
+            err_detail = (
+                f"agy usage --json timed out after {timeout_s:.1f}s"
+                if isinstance(exc, subprocess.TimeoutExpired)
+                else str(exc)
+            )
             raise FailClosedAdapterError(
-                f"agy usage --json preflight failed: {exc}",
+                f"agy usage --json preflight failed: {err_detail}",
                 reason_code="quota_preflight_failed",
                 adapter=self.adapter_name,
                 model_slug=model_slug or "",
-                raw_error=str(exc),
+                raw_error=err_detail,
             ) from exc
 
         payload = parse_last_json_dict(proc.stdout or "")

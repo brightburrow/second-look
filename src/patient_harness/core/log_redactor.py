@@ -34,7 +34,7 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "query_string_api_key",
         re.compile(
-            r"(?i)(?<![(\w])(?:api_key|apikey)="
+            r"(?i)(?:(?<![(\w])(?:api_key|apikey)=|(?<=[?&])(?:access_token|token)=)"
             r"(?!self\.|None\b|True\b|False\b|\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\])"
             r"[^&\s\"',)]+"
         ),
@@ -42,21 +42,26 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "secret_env_assignment",
         re.compile(
-            r"\b(?:FDA|ALPHAGENOME|ALPHA_GENOME|NCBI|OPENALEX|MOONSHOT|TRIANGLE|KIMI|ANTHROPIC|OPENAI)_API_KEY"
-            r"\s*[:=]\s*(?!None\b|True\b|False\b|\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\])['\"]?[A-Za-z0-9._~+/=-]{4,}['\"]?"
+            r"\b(?:(?:FDA|ALPHAGENOME|ALPHA_GENOME|NCBI|OPENALEX|MOONSHOT|TRIANGLE|KIMI|ANTHROPIC|OPENAI|GEMINI|GOOGLE|ONCOKB|NCI_TRIALS)_API_KEY|HF_TOKEN|HARNESS_HUMAN_APPROVAL_TOKEN)"
+            r"\s*[:=]\s*"
+            r"(?:"
+            r"\"(?!None\"|True\"|False\"|\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\]\")[^\"\r\n]{4,}\""
+            r"|'(?!None'|True'|False'|\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\]')[^'\r\n]{4,}'"
+            r"|(?!None\b|True\b|False\b|\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\])[A-Za-z0-9._~+/=-]{4,}"
+            r")"
         ),
     ),
     (
         "json_secret_env_assignment",
         re.compile(
-            r"(?P<kq>['\"])(?P<key>(?:FDA|ALPHAGENOME|ALPHA_GENOME|NCBI|OPENALEX|MOONSHOT|TRIANGLE|KIMI|ANTHROPIC|OPENAI)_API_KEY)(?P=kq)"
-            r"\s*:\s*(?P<vq>['\"])(?!None\b|True\b|False\b|\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\])[A-Za-z0-9._~+/=-]{4,}(?P=vq)"
+            r"(?P<kq>['\"])(?P<key>(?:FDA|ALPHAGENOME|ALPHA_GENOME|NCBI|OPENALEX|MOONSHOT|TRIANGLE|KIMI|ANTHROPIC|OPENAI|GEMINI|GOOGLE|ONCOKB|NCI_TRIALS)_API_KEY|HF_TOKEN|HARNESS_HUMAN_APPROVAL_TOKEN)(?P=kq)"
+            r"\s*:\s*(?P<vq>['\"])(?!None\b|True\b|False\b|\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\])[^'\"\r\n]{4,}(?P=vq)"
         ),
     ),
     (
         "api_key_header",
         re.compile(
-            r"(?i)(?P<kq>['\"]?)\b(?P<hdr>x-goog-api-key|x-api-key)\b(?P=kq)"
+            r"(?i)(?P<kq>['\"]?)(?<![\w-])(?P<hdr>x-goog-api-key|x-api-key|api-key|x-page-code)\b(?P=kq)"
             r"\s*(?P<sep>[:=])\s*"
             r"(?P<vq>['\"]?)(?!None\b|True\b|False\b|\[REDACTED(?::[A-Za-z0-9_]+|_[A-Za-z0-9_]+)?\])"
             r"[A-Za-z0-9._~+/=-]{4,}(?P=vq)"
@@ -457,7 +462,15 @@ def scan_git_history_for_leaks(
     if pathspecs:
         cmd.append("--")
         cmd.extend(pathspecs)
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=120)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=120,
+    )
     if proc.returncode != 0:
         return []
     return scan_text_for_leaks(proc.stdout, source="git-log-p", check_paths=check_paths)

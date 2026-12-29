@@ -97,44 +97,85 @@ _ALT_NUMERIC_RE = re.compile(
     r"\balt\b[^0-9<>]{0,12}(?:[>=]+\s*)?(\d+(?:\.\d+)?)\b(?!\s*x\b)",
     re.IGNORECASE,
 )
+_ALT_DATE_PREFIX_RE = re.compile(
+    r"\balt\b[^0-9<>]{0,12}(?:19|20)\d{2}(?:[-/]\d{1,2}(?:[-/]\d{1,2})?)?\s*(?::|was|is|were)?\s*(?:[>=]+\s*)?(\d+(?:\.\d+)?)\b(?!\s*x\b)",
+    re.IGNORECASE,
+)
 
 _ALLERGY_TOKEN_STOPWORDS: frozenset[str] = frozenset(
     {
+        "acetate",
         "acid",
         "agent",
         "allergy",
+        "anaphylaxis",
+        "angioedema",
         "antibody",
+        "calcium",
         "cancer",
         "capsule",
         "capsules",
+        "chloride",
+        "citrate",
         "cleared",
         "daily",
+        "delayed",
         "dose",
         "drug",
+        "erythema",
+        "extended",
+        "fever",
+        "flushing",
+        "fumarate",
+        "grade",
         "hepatic",
         "hepatically",
+        "history",
         "hives",
+        "human",
+        "hydrochloride",
         "hypersensitivity",
         "infusion",
         "inhibitor",
         "injection",
+        "intolerance",
         "itching",
+        "known",
+        "maleate",
+        "mesylate",
+        "mild",
+        "moderate",
         "monoclonal",
+        "nausea",
         "neoantigen",
         "oral",
         "peptide",
         "personalized",
+        "phosphate",
+        "potassium",
         "prior",
+        "pruritus",
+        "rash",
         "reaction",
+        "recombinant",
         "redness",
+        "release",
         "renal",
+        "severe",
         "sodium",
+        "solution",
+        "succinate",
+        "sulfate",
+        "suspension",
+        "swelling",
         "tablet",
         "tablets",
+        "tartrate",
         "therapy",
         "treatment",
         "tumor",
         "tumour",
+        "urticaria",
         "vaccine",
     }
 )
@@ -199,7 +240,7 @@ def _has_unnegated_match(text: str, pattern: str | re.Pattern[str]) -> bool:
         neg_before = bool(_SAFETY_NEGATION_RE.search(clause))
         neg_after = bool(
             re.match(
-                r"^\s*(?::\s*)?(?:none|absent|negative|denied|ruled\s+out|resolved|no)\b",
+                r"^\s*(?::\s*)?(?:(?:none|no)\s*$|(?<!\w)(?:absent|negative(?!\s+for\b)|denied|ruled\s+out|resolved)\b)",
                 post_clause,
                 re.IGNORECASE,
             )
@@ -210,13 +251,35 @@ def _has_unnegated_match(text: str, pattern: str | re.Pattern[str]) -> bool:
 
 
 def _has_documented_elevated_alt(hepatic_text: str, *, threshold_u_l: float = 120.0) -> bool:
-    """Return True when hepatic history documents an ALT >= threshold_u_l (default 120 U/L, ~3x ULN)."""
-    for match in _ALT_NUMERIC_RE.finditer(hepatic_text or ""):
+    """Return True when hepatic history documents an unnegated ALT >= threshold_u_l (default 120 U/L, ~3x ULN)."""
+    text = hepatic_text or ""
+    for match in _ALT_DATE_PREFIX_RE.finditer(text):
         try:
-            if float(match.group(1)) >= threshold_u_l:
-                return True
+            val = float(match.group(1))
         except ValueError:
             continue
+        if val >= threshold_u_l and _has_unnegated_match(text, re.escape(match.group(0))):
+            return True
+    for match in _ALT_NUMERIC_RE.finditer(text):
+        raw_num = match.group(1)
+        try:
+            val = float(raw_num)
+        except ValueError:
+            continue
+        if val < threshold_u_l:
+            continue
+        # Skip 4-digit calendar years (e.g. "ALT in 2026 was 28 U/L" or "ALT 2025-04-28: 35 U/L")
+        if re.fullmatch(r"(?:19|20)\d{2}", raw_num):
+            after = text[match.end() : match.end() + 16]
+            before_num = text[max(0, match.start(1) - 10) : match.start(1)]
+            has_unit = bool(re.match(r"^\s*(?:u/l|iu/l|units/l)\b", after, re.IGNORECASE))
+            if not has_unit and (
+                re.match(r"^(?:[-/]\d{1,2}|\s*[:(]|\s+(?:was|is|were|normal|wnl|range|draw|labs?)\b)", after, re.IGNORECASE)
+                or re.search(r"\b(?:in|year|during|since|from|on)\s+$", before_num, re.IGNORECASE)
+            ):
+                continue
+        if _has_unnegated_match(text, re.escape(match.group(0))):
+            return True
     return False
 
 
@@ -486,12 +549,16 @@ def check_patient_safety_collisions(
 
     cand_low = f"{candidate_name} {candidate_class}".lower()
     active_low = " ".join(active_medications).lower()
-    germline_blob = " ".join(patient_safety.germline_predisposition_hazards).lower()
-    allergy_blob = " ".join(patient_safety.documented_allergies_hypersensitivities).lower()
+    # Join list entries with "; " so clause-local negation in one entry never bleeds into the next
+    germline_blob = "; ".join(patient_safety.germline_predisposition_hazards).lower()
+    allergy_entries = [
+        e.strip().lower() for e in patient_safety.documented_allergies_hypersensitivities if e and e.strip()
+    ]
+    allergy_blob = "; ".join(allergy_entries)
     hepatic_low = (patient_safety.hepatic_status_summary or "").lower()
 
     # 1. Germline TP53 / Li-Fraumeni Syndrome (LFS) radiation / alkylator hazard
-    has_lfs = any(tok in germline_blob for tok in ("tp53", "li-fraumeni", "li fraumeni", "lfs"))
+    has_lfs = _has_unnegated_match(germline_blob, r"\b(?:tp53|li[- ]fraumeni|lfs)\b")
     candidate_is_lfs_hazard = is_radiation_or_alkylator or any(
         re.search(rf"\b{re.escape(agent)}\b", cand_low) for agent in _DNA_DAMAGING_LFS_HAZARD_AGENTS
     )
@@ -520,15 +587,13 @@ def check_patient_safety_collisions(
     has_child_pugh_b = _has_unnegated_match(hepatic_low, r"child[- ]pugh\s*(?:class\s*)?b\b")
     has_active_alt_flare = _has_unnegated_match(
         hepatic_low,
-        r"(?:active\s+transaminitis|ongoing\s+transaminitis|alt\s*>\s*3\s*x|"
-        r"alt\s*[>=]\s*(?:1[2-9]\d|[2-9]\d\d|\d{4,})|hy'?s\s+law|\bdili\b)",
+        r"(?:active\s+transaminitis|ongoing\s+transaminitis|alt\s*(?:>=?|≥)\s*3\s*x|"
+        r"alt\s*(?:>=?|≥)\s*(?:1[2-9]\d|[2-9]\d\d|\d{4,})|hy'?s\s+law|\bdili\b)",
     )
-    has_prior_alt_flare = bool(
-        re.search(
-            r"(?:prior\s+alt|elevated\s+alt|alt\s*>\s*3\s*x|transaminitis|hepatotox|"
-            r"drug[- ]induced\s+liver|grade\s*[2-4]\s+(?:alt|ast|transamin|hepato))",
-            hepatic_low,
-        )
+    has_prior_alt_flare = _has_unnegated_match(
+        hepatic_low,
+        r"(?:prior\s+alt|elevated\s+alt|alt\s*(?:>=?|≥)\s*3\s*x|transaminitis|hepatotox|"
+        r"drug[- ]induced\s+liver|grade\s*[2-4]\s+(?:alt|ast|transamin|hepato))",
     ) or _has_documented_elevated_alt(hepatic_low, threshold_u_l=120.0)
 
     active_hepatotoxic_agents: list[str] = []
@@ -575,18 +640,20 @@ def check_patient_safety_collisions(
         else:
             caveats.append(msg)
 
-    # 3. Documented hypersensitivity / allergy cross-reactivity (generic class & agent-token matching)
-    if allergy_blob:
+    # 3. Documented hypersensitivity / allergy cross-reactivity (negation-isolated per list item)
+    if allergy_entries:
+        vaccine_terms = (
+            "peptide vaccine",
+            "personalized vaccine",
+            "neoantigen vaccine",
+            "cancer vaccine",
+            "vaccine hypersensitivity",
+            "vaccine allergy",
+        )
         has_vaccine_allergy = any(
-            tok in allergy_blob
-            for tok in (
-                "peptide vaccine",
-                "personalized vaccine",
-                "neoantigen vaccine",
-                "cancer vaccine",
-                "vaccine hypersensitivity",
-                "vaccine allergy",
-            )
+            _has_unnegated_match(entry, re.escape(tok))
+            for entry in allergy_entries
+            for tok in vaccine_terms
         )
         cand_is_vaccine = (
             is_peptide_vaccine_related
@@ -596,17 +663,23 @@ def check_patient_safety_collisions(
             )
         )
         cand_name_low = candidate_name.strip().lower()
-        direct_name_hit = (
+        cand_name_eligible = (
             len(cand_name_low) >= 2
             and cand_name_low not in _SHORT_GENERIC_WORDS
             and cand_name_low not in _ALLERGY_TOKEN_STOPWORDS
             and not cand_name_low.isdigit()
-            and re.search(rf"\b{re.escape(cand_name_low)}\b", allergy_blob) is not None
         )
-        shared_agent_tokens = _extract_distinctive_name_tokens(candidate_name) & _extract_distinctive_name_tokens(
-            allergy_blob
+        direct_name_hit = cand_name_eligible and any(
+            _has_unnegated_match(entry, rf"\b{re.escape(cand_name_low)}\b")
+            for entry in allergy_entries
         )
-        if (has_vaccine_allergy and cand_is_vaccine) or direct_name_hit or bool(shared_agent_tokens):
+        cand_tokens = _extract_distinctive_name_tokens(candidate_name)
+        shared_agent_hit = any(
+            _has_unnegated_match(entry, rf"\b{re.escape(tok)}\b")
+            for entry in allergy_entries
+            for tok in (cand_tokens & _extract_distinctive_name_tokens(entry))
+        )
+        if (has_vaccine_allergy and cand_is_vaccine) or direct_name_hit or shared_agent_hit:
             msg = (
                 f"ALLERGY_HYPERSENSITIVITY_COLLISION: Candidate '{candidate_name}' cross-reacts with documented "
                 f"hypersensitivity ({'; '.join(patient_safety.documented_allergies_hypersensitivities)})."
@@ -752,6 +825,16 @@ def evaluate_small_molecule_gate(
             or not math.isfinite(float(opt_val))
         ):
             raise ValueError(f"{opt_name} must be finite when provided, got {opt_val!r}")
+    if efflux_ratio is not None and float(efflux_ratio) < 0.0:
+        raise ValueError(f"efflux_ratio must be >= 0 when provided, got {efflux_ratio!r}")
+    for nn_name, nn_val in (
+        ("cavg_u_nm", cavg_u_nm),
+        ("active_metabolite_ratio", active_metabolite_ratio),
+        ("cns_kpuu_brain", cns_kpuu_brain),
+        ("csf_unbound_nm", csf_unbound_nm),
+    ):
+        if nn_val is not None and float(nn_val) < 0.0:
+            raise ValueError(f"{nn_name} must be >= 0 when provided, got {nn_val!r}")
 
     if cmax_total_ng_ml is not None and mw_g_mol is not None:
         _, cmax_u_nm = compute_unbound_concentration_nm(cmax_total_ng_ml, mw_g_mol, fu_val)
@@ -1035,15 +1118,18 @@ def evaluate_aso_gate(
     splice_or_aso_invariants_verified: bool,
     delivery_or_cns_route_verified: bool,
     patient_safety: Optional[PatientSafetyProfile] = None,
+    active_medications: Sequence[str] = (),
     safety_kwargs: Optional[Mapping[str, Any]] = None,
     public_screen_artifact_flags: Sequence[str] = (),
     zero_inference_ae_compliant: bool = True,
 ) -> PharmacologyGateResult:
     """Stage 5A gate for steric-blocking / splice-switching antisense oligonucleotides (`aso`)."""
+    merged_safety_kwargs = dict(safety_kwargs or {})
+    merged_safety_kwargs.setdefault("active_medications", active_medications)
     safety_report = check_patient_safety_collisions(
         candidate_name,
         patient_safety,
-        **dict(safety_kwargs or {}),
+        **merged_safety_kwargs,
     )
     artifact_flags = list(public_screen_artifact_flags)
     if artifact_flags or not zero_inference_ae_compliant:
@@ -1128,8 +1214,11 @@ def evaluate_combination_gate(
     """Stage 5A gate for multi-agent combination regimens (requires >= 2 passing component gates)."""
     comps = list(component_gates)
     artifact_flags = list(public_screen_artifact_flags)
+    effective_zero_ae = bool(zero_inference_ae_compliant)
     for comp in comps:
         artifact_flags.extend(comp.public_screen_artifact_flags)
+        if not comp.zero_inference_ae_compliant:
+            effective_zero_ae = False
 
     all_collisions = [
         *hard_combination_contraindications,
@@ -1138,7 +1227,7 @@ def evaluate_combination_gate(
     any_rejected = any(c.verdict.startswith("REJECT_") for c in comps)
     any_caveats = any(c.verdict != "PASS" or bool(c.organ_ddi_germline_collisions) for c in comps)
 
-    if artifact_flags or not zero_inference_ae_compliant:
+    if artifact_flags or not effective_zero_ae:
         verdict = "REJECT_ARTIFACT"
     elif len(comps) < 2:
         verdict = "REJECT_SAFETY_COLLISION"
@@ -1159,6 +1248,6 @@ def evaluate_combination_gate(
         component_gates=comps,
         organ_ddi_germline_collisions=all_collisions,
         public_screen_artifact_flags=list(dict.fromkeys(artifact_flags)),
-        zero_inference_ae_compliant=zero_inference_ae_compliant,
+        zero_inference_ae_compliant=effective_zero_ae,
         verdict=verdict,  # type: ignore[arg-type]
     )

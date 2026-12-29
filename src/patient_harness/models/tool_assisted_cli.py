@@ -930,11 +930,15 @@ class ToolAssistedKimiCliAdapter(KimiCodeCliAdapter):
                 val = raw_p.strip()
                 if not val:
                     return
-                p_obj = Path(val)
+                if val.startswith("~"):
+                    disallowed_args.append(f"{label}: home expansion path forbidden ({val!r})")
+                    return
+                expanded = os.path.expanduser(val)
+                p_obj = Path(expanded)
                 if ".." in p_obj.parts or _path_tokens_forbidden(p_obj):
                     disallowed_args.append(f"{label}: forbidden path {val!r}")
                     return
-                low = val.lower()
+                low = expanded.lower()
                 if any(tok in low for tok in ("grader.py", "tasks.json", "bio_cache")):
                     disallowed_args.append(f"{label}: restricted benchmark artifact {val!r}")
                     return
@@ -957,6 +961,9 @@ class ToolAssistedKimiCliAdapter(KimiCodeCliAdapter):
                     except ValueError:
                         disallowed_args.append(f"{fn_name}: unparseable JSON arguments")
                         return
+                elif raw_args is not None and not isinstance(raw_args, str):
+                    disallowed_args.append(f"{fn_name}: non-object tool arguments")
+                    return
 
                 if fn_name in {"Read", "Grep", "Glob"}:
                     for key in ("path", "file_path", "directory", "dir", "glob_path", "root", "file"):
@@ -1001,11 +1008,48 @@ class ToolAssistedKimiCliAdapter(KimiCodeCliAdapter):
                         )
                         return
                     if subcmd == "case-query":
+                        allowed_case_flags = {
+                            "--dataset",
+                            "--action",
+                            "--query",
+                            "--limit",
+                            "--compact",
+                            "--full",
+                            "--max-bytes",
+                        }
                         for idx_t, tok in enumerate(tokens[2:], start=2):
-                            if tok == "--dataset" and idx_t + 1 < len(tokens):
+                            if tok.startswith("~"):
+                                disallowed_args.append(f"Bash: home expansion forbidden ({tok!r})")
+                            elif tok == "--dataset" and idx_t + 1 < len(tokens):
                                 _audit_path_arg(tokens[idx_t + 1], "Bash.--dataset")
                             elif tok.startswith("--dataset="):
                                 _audit_path_arg(tok.split("=", 1)[1], "Bash.--dataset")
+                            elif tok.startswith("--"):
+                                flag = tok.split("=", 1)[0]
+                                if flag not in allowed_case_flags:
+                                    disallowed_args.append(
+                                        f"Bash: disallowed or abbreviated case-query flag {flag!r}"
+                                    )
+                    elif subcmd == "bio-query":
+                        allowed_bio_flags = {
+                            "--source",
+                            "--query",
+                            "--limit",
+                            "--reactions",
+                            "--assembly",
+                            "--compact",
+                            "--full",
+                            "--max-bytes",
+                        }
+                        for tok in tokens[2:]:
+                            if tok.startswith("~"):
+                                disallowed_args.append(f"Bash: home expansion forbidden ({tok!r})")
+                            elif tok.startswith("--"):
+                                flag = tok.split("=", 1)[0]
+                                if flag not in allowed_bio_flags:
+                                    disallowed_args.append(
+                                        f"Bash: disallowed bio-query flag {flag!r} (writes/cache-dir forbidden)"
+                                    )
 
             for ev in parsed.raw_events:
                 role = ev.get("role")

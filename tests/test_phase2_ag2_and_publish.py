@@ -854,3 +854,165 @@ def test_triangle_write_client_rejects_plural_votes_and_urls_before_network(
                 {"comment": "See https://example.org/ref for details."},
             )
     assert calls == []
+
+
+def test_submitter_regression_vc02_vc05_vc26_vc27_vc34_vc35(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from patient_harness.schemas.contracts import SentenceRef, TriageDecision
+    from patient_harness.submitter.transactional_poster import (
+        _build_envelope_for_triage,
+        _extract_receipt_info,
+        _has_forbidden_board_directive,
+        validate_triangle_endpoint,
+    )
+
+    # VC-35: trailing newline rejected by \Z anchor on compiled endpoint patterns
+    from patient_harness.submitter.transactional_poster import _VERIFIED_ENDPOINT_PATTERNS
+    assert not any(p.match("POST /proposals/p1/vote\n") for p in _VERIFIED_ENDPOINT_PATTERNS)
+    assert not any(p.match("POST /cases/c1/proposals\n") for p in _VERIFIED_ENDPOINT_PATTERNS)
+
+    # VC-27: bare ok without receipt_id is NOT verified
+    rcpt_id, verified = _extract_receipt_info({"ok": True}, 200)
+    assert rcpt_id is None
+    assert verified is False
+    rcpt_id2, verified2 = _extract_receipt_info({"id": "rcpt_42", "ok": True}, 200)
+    assert rcpt_id2 == "rcpt_42"
+    assert verified2 is True
+    rcpt_id3, verified3 = _extract_receipt_info({"id": "rcpt_42", "ok": False}, 200)
+    assert rcpt_id3 == "rcpt_42"
+    assert verified3 is False
+
+    # VC-02: board directive detector catches gerund stop & imperative take
+    assert _has_forbidden_board_directive({"comment": "I recommend stopping your therapy."}) is True
+    assert _has_forbidden_board_directive({"comment": "Take temozolomide 150 mg daily."}) is True
+
+    # VC-26: truncated verbatim quote emits validation error
+    from datetime import datetime, timezone
+    from patient_harness.schemas.contracts import (
+        AccessTier,
+        CaseLedger,
+        CoverageManifest,
+        EpistemicTier,
+        EvidenceStratum,
+        FrontierHypothesis,
+        ModelFamily,
+        PatientSafetyProfile,
+    )
+    long_quote = ("The biopsy demonstrated stable genomic architecture across serial sampling " * 15).strip() + "."
+    hyp = FrontierHypothesis(
+        hypothesis_id="h_vc26",
+        title="Longitudinal biopsy review",
+        summary="Discuss serial biopsy findings with the care team.",
+        caveat_number_one="Requires hepatic panel monitoring before discussion.",
+        lane="LANE1_SOC_AUDIT",
+        epistemic_tier=EpistemicTier.TIER_1_CLINICAL_RECORD,
+        access_tier=AccessTier.T1_ON_LABEL_SOC,
+        evidence_stratum=EvidenceStratum.E1_GUIDELINE_OR_MISSED_SOC,
+        target_channel="CHANNEL_A_CLINICAL",
+        proposing_model_families=[ModelFamily.GEMINI],
+        consensus_status="SINGLE_FAMILY_DIVERGENT",
+        sentence_refs=[
+            SentenceRef(
+                doc_id="doc1",
+                sentence_ids=[1],
+                provenance="CLINICAL_RECORD",
+                hydrated_verbatim=long_quote,
+            )
+        ],
+    )
+    ledger = CaseLedger(
+        case_id="case-vc26",
+        policy_mode=CasePolicyMode.OPEN_BOARD_CASE,
+        patient_question="Review longitudinal biopsy.",
+        coverage_manifest=CoverageManifest(
+            case_id="case-vc26",
+            captured_at_utc=datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc),
+            docs_total=1,
+            docs_extracted=1,
+        ),
+        patient_safety_profile=PatientSafetyProfile(age_years_or_bracket="40 to 49"),
+        actionable_hypotheses=[hyp],
+    )
+    td_new = TriageDecision(
+        finding_id=hyp.hypothesis_id,
+        disposition="NEW_PROPOSAL",
+        evidence_tier=EpistemicTier.TIER_1_CLINICAL_RECORD,
+        rationale="Novel longitudinal finding.",
+    )
+    env_new = _build_envelope_for_triage(ledger, td_new)
+    assert "TRIANGLE_QUOTE_INVALID:QUOTE_TRUNCATED_BY_LENGTH_CAP" in env_new.validation_errors
+
+    # VC-34: caveat appended when not contained in rationale (even if rationale is substring of caveat)
+    hyp.sentence_refs = []
+    hyp.caveat_number_one = "Requires hepatic panel monitoring before discussion."
+    td_comment = TriageDecision(
+        finding_id=hyp.hypothesis_id,
+        disposition="ADDITIVE_COMMENT",
+        evidence_tier=EpistemicTier.TIER_1_CLINICAL_RECORD,
+        overlaps_proposal_id="prop_1",
+        rationale="Requires hepatic panel",
+    )
+    env_comment = _build_envelope_for_triage(ledger, td_comment)
+    assert hyp.caveat_number_one in env_comment.payload["comment"]
+
+    # VC-05: ReadTimeout sets UNKNOWN_OUTCOME and refuses blind re-POST; ConnectError sets FAILED
+    monkeypatch.setenv("NO_NETWORK", "1")
+    tok = _make_approval_token()
+    call_count = {"n": 0}
+
+    def timeout_handler(req: httpx.Request) -> httpx.Response:
+        call_count["n"] += 1
+        raise httpx.ReadTimeout("timed out after send", request=req)
+
+    state_timeout = tmp_path / "state_timeout.json"
+    with TriangleWriteClient(
+        policy_mode=CasePolicyMode.OPEN_BOARD_CASE,
+        publish_triangle=True,
+        human_approved_token=tok,
+        expected_token=tok,
+        preflight_passed=True,
+        critic_verdict="PASS",
+        state_path=state_timeout,
+        transport=httpx.MockTransport(timeout_handler),
+    ) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            client.post("POST /proposals/p1/comments", {"comment": "Third-person note for review."})
+    saved = json.loads(state_timeout.read_text(encoding="utf-8"))
+    entry = next(iter(saved["entries"].values()))
+    assert entry["status"] == "UNKNOWN_OUTCOME"
+
+    with TriangleWriteClient(
+        policy_mode=CasePolicyMode.OPEN_BOARD_CASE,
+        publish_triangle=True,
+        human_approved_token=tok,
+        expected_token=tok,
+        preflight_passed=True,
+        critic_verdict="PASS",
+        state_path=state_timeout,
+        transport=httpx.MockTransport(timeout_handler),
+    ) as client_retry:
+        with pytest.raises(RuntimeError, match="UNKNOWN_OUTCOME"):
+            client_retry.post("POST /proposals/p1/comments", {"comment": "Third-person note for review."})
+    assert call_count["n"] == 1
+
+    def connect_handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=req)
+
+    state_conn = tmp_path / "state_conn.json"
+    with TriangleWriteClient(
+        policy_mode=CasePolicyMode.OPEN_BOARD_CASE,
+        publish_triangle=True,
+        human_approved_token=tok,
+        expected_token=tok,
+        preflight_passed=True,
+        critic_verdict="PASS",
+        state_path=state_conn,
+        transport=httpx.MockTransport(connect_handler),
+    ) as client_conn:
+        with pytest.raises(httpx.ConnectError):
+            client_conn.post("POST /proposals/p1/comments", {"comment": "Third-person note for review."})
+    saved_conn = json.loads(state_conn.read_text(encoding="utf-8"))
+    assert next(iter(saved_conn["entries"].values()))["status"] == "FAILED"

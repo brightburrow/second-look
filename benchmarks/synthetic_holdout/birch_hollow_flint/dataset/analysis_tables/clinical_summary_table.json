@@ -1,0 +1,88 @@
+{
+  "trials_mentioned_in_notes": [
+    {
+      "nct_id": "NCT05023980",
+      "note": "Patient support newsletter inquiry: BRUIN CLL-313 pirtobrutinib study"
+    },
+    {
+      "nct_id": "NCT02005471",
+      "note": "MURANO landmark Phase 3 venetoclax + rituximab reference in R/R CLL"
+    },
+    {
+      "nct_id": "NCT04666038",
+      "note": "BRUIN CLL-321 Phase 3 pirtobrutinib reference in covalent-BTKi-pretreated R/R CLL"
+    }
+  ],
+  "serial_lesion_measurements": [
+    {
+      "lesion_id": "LN_RETRO_1",
+      "anatomical_site": "Retroperitoneal nodal conglomerate",
+      "scan_date": "2025-09-10",
+      "modality": "FDG PET-CT",
+      "criteria_system": "LUGANO",
+      "longest_diameter_mm": 28.0,
+      "perpendicular_diameter_mm": 20.0,
+      "is_target": true,
+      "is_lymph_node": true,
+      "new_lesion": false,
+      "deauville_score": 3,
+      "suv_max": 3.8
+    },
+    {
+      "lesion_id": "LN_CERV_L1",
+      "anatomical_site": "Left cervical lymph node",
+      "scan_date": "2025-09-10",
+      "modality": "FDG PET-CT",
+      "criteria_system": "LUGANO",
+      "longest_diameter_mm": 22.0,
+      "perpendicular_diameter_mm": 16.0,
+      "is_target": true,
+      "is_lymph_node": true,
+      "new_lesion": false,
+      "deauville_score": 3,
+      "suv_max": 3.5
+    },
+    {
+      "lesion_id": "LN_RETRO_1",
+      "anatomical_site": "Retroperitoneal nodal conglomerate",
+      "scan_date": "2026-03-12",
+      "modality": "FDG PET-CT",
+      "criteria_system": "LUGANO",
+      "longest_diameter_mm": 64.0,
+      "perpendicular_diameter_mm": 48.0,
+      "is_target": true,
+      "is_lymph_node": true,
+      "new_lesion": false,
+      "deauville_score": 5,
+      "suv_max": 16.8
+    },
+    {
+      "lesion_id": "LN_CERV_L1",
+      "anatomical_site": "Left cervical lymph node",
+      "scan_date": "2026-03-12",
+      "modality": "FDG PET-CT",
+      "criteria_system": "LUGANO",
+      "longest_diameter_mm": 44.0,
+      "perpendicular_diameter_mm": 34.0,
+      "is_target": true,
+      "is_lymph_node": true,
+      "new_lesion": false,
+      "deauville_score": 4,
+      "suv_max": 9.4
+    },
+    {
+      "lesion_id": "LN_SUPRACLAV_L1",
+      "anatomical_site": "Left supraclavicular lymph node",
+      "scan_date": "2026-03-12",
+      "modality": "FDG PET-CT",
+      "criteria_system": "LUGANO",
+      "longest_diameter_mm": 26.0,
+      "perpendicular_diameter_mm": 20.0,
+      "is_target": false,
+      "is_lymph_node": true,
+      "new_lesion": true,
+      "deauville_score": 5,
+      "suv_max": 15.2
+    }
+  ]
+}

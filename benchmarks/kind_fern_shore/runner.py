@@ -112,7 +112,7 @@ def infer_model_family(model_slug: str, explicit_family: Optional[str] = None) -
         return ModelFamily.CLAUDE.value
     if low.startswith("kimi") or low.startswith("k3") or "moonshot" in low:
         return ModelFamily.KIMI.value
-    if "gpt" in low or "o1" in low or "o3" in low or "openai" in low:
+    if re.search(r"(?:^|[^a-z0-9])(?:gpt|o1|o3|o4|openai)(?:$|[^a-z0-9])", low):
         return "openai"
     return "multi_family"
 
@@ -639,11 +639,15 @@ def _parse_submission_payload(
             cat_raw = "other"
         quotes: list[CandidateQuote] = []
         for raw_q in _as_item_list(raw_p.get("quotes")):
-            if isinstance(raw_q, Mapping) and raw_q.get("source_id") and raw_q.get("quote"):
+            if (
+                isinstance(raw_q, Mapping)
+                and str(raw_q.get("source_id") or "").strip()
+                and str(raw_q.get("quote") or "").strip()
+            ):
                 quotes.append(
                     CandidateQuote(
-                        source_id=str(raw_q["source_id"]),
-                        quote=str(raw_q["quote"]),
+                        source_id=str(raw_q["source_id"]).strip(),
+                        quote=str(raw_q["quote"]).strip(),
                     )
                 )
         title = str(raw_p.get("title") or "").strip()
@@ -662,24 +666,28 @@ def _parse_submission_payload(
 
     comments: list[CandidateComment] = []
     for raw_c in _as_item_list(data.get("comments")):
-        if isinstance(raw_c, Mapping) and raw_c.get("target_proposal_id") and raw_c.get("text"):
+        if (
+            isinstance(raw_c, Mapping)
+            and str(raw_c.get("target_proposal_id") or "").strip()
+            and str(raw_c.get("text") or "").strip()
+        ):
             comments.append(
                 CandidateComment(
-                    target_proposal_id=str(raw_c["target_proposal_id"]),
-                    stance=str(raw_c.get("stance") or "support"),
-                    text=str(raw_c["text"]),
+                    target_proposal_id=str(raw_c["target_proposal_id"]).strip(),
+                    stance=str(raw_c.get("stance") or "support").strip() or "support",
+                    text=str(raw_c["text"]).strip(),
                 )
             )
 
     votes: list[CandidateTreatmentVote] = []
     for raw_v in _as_item_list(data.get("treatment_votes")):
-        if isinstance(raw_v, Mapping) and raw_v.get("treatment_name"):
+        if isinstance(raw_v, Mapping) and str(raw_v.get("treatment_name") or "").strip():
             v_opt = str(raw_v.get("vote") or "other").strip().lower()
             if v_opt not in {"keep", "review", "other"}:
                 v_opt = "other"
             votes.append(
                 CandidateTreatmentVote(
-                    treatment_name=str(raw_v["treatment_name"]),
+                    treatment_name=str(raw_v["treatment_name"]).strip(),
                     vote=v_opt,  # type: ignore[arg-type]
                     comment=str(raw_v.get("comment") or ""),
                 )
@@ -1072,6 +1080,8 @@ def run_benchmark_arm(
             redact_obj(enrich_report),
         )
 
+    pre_pulled_live_cache: Optional[Path] = None
+    pre_pull_submission_dump: Optional[dict[str, Any]] = None
     if adapter == "offline_replay":
         if offline_replay_path is None:
             raise ValueError("--offline-replay <json> is required when adapter='offline_replay'")
@@ -1138,7 +1148,7 @@ def run_benchmark_arm(
                 if raw_drive_manifest is not None:
                     harness_bundle["raw_drive_manifest"] = raw_drive_manifest
 
-            if bio_cache_dir is not None and bio_cache_dir.is_dir() and not live_network_allowed:
+            if bio_cache_dir is not None and bio_cache_dir.is_dir() and not (live_bio_pull and live_network_allowed):
                 harness_bundle["bio_cache_dir"] = str(bio_cache_dir)
 
             atomic_write_json(bundle_path, harness_bundle)
@@ -1449,7 +1459,7 @@ def run_benchmark_arm(
             elapsed = round(max(0.0, time.monotonic() - t_start), 3)
             parsed = (
                 resp.structured_output
-                if isinstance(resp.structured_output, Mapping)
+                if isinstance(resp.structured_output, Mapping) and bool(resp.structured_output)
                 else extract_json_from_text(resp.text)
             )
             submission = _parse_submission_payload(
@@ -1470,6 +1480,8 @@ def run_benchmark_arm(
                 redact_obj(submission.model_dump(mode="json")),
             )
 
+            pre_pulled_live_cache: Optional[Path] = None
+            pre_pull_submission_dump: Optional[dict[str, Any]] = None
             if enable_verification_audit:
                 from patient_harness.verifiers.benchmark_audit import execute_verification_audit_turn
 
@@ -1485,28 +1497,85 @@ def run_benchmark_arm(
                     )
                     atomic_write_json(run_dir / "live_bio_pull_report.json", redact_obj(pre_pull))
                     audit_bio_cache = live_cache_path
+                    pre_pulled_live_cache = live_cache_path
+                    pre_pull_submission_dump = submission.model_dump(mode="json")
 
-                submission, _audit_report = execute_verification_audit_turn(
-                    draft_submission=submission,
-                    adapter_instance=bare_adapter,
-                    model_slug=model_slug,
-                    system_prompt=req.system_prompt or "",
-                    profile=req.profile,
-                    scoped_ro_files=staged_entries if tool_assisted else (),
-                    timeout_s=timeout_s,
-                    allow_python_exec=allow_python_exec,
-                    interactive_human_initiated=(adapter != "kimi_platform"),
-                    effort=effort,
-                    dataset_dir=ds_dir,
-                    run_dir=run_dir,
-                    bio_cache_dir=audit_bio_cache,
-                    live_fetcher=live_fetcher,
-                    live_network_allowed=live_network_allowed,
-                    require_quotes_per_proposal=require_quotes_per_proposal,
-                    parse_submission_fn=_parse_submission_payload,
-                    arm_name=arm_name,
-                    harness_mode=harness_mode,
-                )
+                try:
+                    submission, _audit_report = execute_verification_audit_turn(
+                        draft_submission=submission,
+                        adapter_instance=bare_adapter,
+                        model_slug=model_slug,
+                        system_prompt=req.system_prompt or "",
+                        profile=req.profile,
+                        scoped_ro_files=staged_entries if tool_assisted else (),
+                        timeout_s=timeout_s,
+                        allow_python_exec=allow_python_exec,
+                        interactive_human_initiated=(adapter != "kimi_platform"),
+                        effort=effort,
+                        dataset_dir=ds_dir,
+                        run_dir=run_dir,
+                        bio_cache_dir=audit_bio_cache,
+                        live_fetcher=live_fetcher,
+                        live_network_allowed=live_network_allowed,
+                        require_quotes_per_proposal=require_quotes_per_proposal,
+                        parse_submission_fn=_parse_submission_payload,
+                        arm_name=arm_name,
+                        harness_mode=harness_mode,
+                    )
+                except QuotaPauseError as exc:
+                    atomic_write_json(
+                        run_dir / "quota_pause.json",
+                        redact_obj(
+                            {
+                                "run_id": resolved_run_id,
+                                "arm_name": arm_name,
+                                "adapter": adapter,
+                                "model_slug": model_slug,
+                                "policy": "no_downgrade_pause",
+                                "reason": str(exc),
+                                "reset_time": exc.reset_time,
+                            }
+                        ),
+                    )
+                    atomic_write_json(
+                        run_dir / "run_status.json",
+                        redact_obj(
+                            {
+                                "run_id": resolved_run_id,
+                                "arm_name": arm_name,
+                                "adapter": adapter,
+                                "model_slug": model_slug,
+                                "model_family": resolved_family,
+                                "harness_mode": harness_mode,
+                                "replicate_index": replicate_index,
+                                "status": "quota_paused",
+                                "error_type": "QuotaPauseError",
+                                "error_message": str(exc)[:1000],
+                                "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                            }
+                        ),
+                    )
+                    raise
+                except Exception as exc:
+                    atomic_write_json(
+                        run_dir / "run_status.json",
+                        redact_obj(
+                            {
+                                "run_id": resolved_run_id,
+                                "arm_name": arm_name,
+                                "adapter": adapter,
+                                "model_slug": model_slug,
+                                "model_family": resolved_family,
+                                "harness_mode": harness_mode,
+                                "replicate_index": replicate_index,
+                                "status": "failed",
+                                "error_type": type(exc).__name__,
+                                "error_message": str(exc)[:1000],
+                                "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                            }
+                        ),
+                    )
+                    raise
         finally:
             if isolated_ro_ctx is not None:
                 isolated_ro_ctx.cleanup()
@@ -1525,50 +1594,111 @@ def run_benchmark_arm(
     resolved_live_cache_dir: Optional[str] = None
     if live_bio_pull and live_network_allowed:
         live_cache_path = run_dir / "live_bio_cache"
-        pull_report = pull_live_bio_evidence_for_submission(
-            submission,
-            live_cache_path,
-            fetcher=live_fetcher,
-            frozen_bio_cache_dir=bio_cache_dir,
-            dataset_dir=ds_dir,
+        unchanged_after_audit = (
+            pre_pulled_live_cache == live_cache_path
+            and pre_pull_submission_dump is not None
+            and submission.model_dump(mode="json") == pre_pull_submission_dump
         )
-        atomic_write_json(
-            run_dir / "live_bio_pull_report.json",
-            redact_obj(pull_report),
-        )
+        if not unchanged_after_audit:
+            pull_report = pull_live_bio_evidence_for_submission(
+                submission,
+                live_cache_path,
+                fetcher=live_fetcher,
+                frozen_bio_cache_dir=bio_cache_dir,
+                dataset_dir=ds_dir,
+            )
+            atomic_write_json(
+                run_dir / "live_bio_pull_report.json",
+                redact_obj(pull_report),
+            )
         grading_bio_cache_dir = live_cache_path
         resolved_live_cache_dir = str(live_cache_path)
 
-    scorecard = grade_submission(
-        submission,
-        gold_rubric_path=rubric_path,
-        bio_cache_dir=grading_bio_cache_dir,
-        mistake_ledger=mistake_ledger,
-        dataset_dir=ds_dir,
-        run_id=resolved_run_id,
-        case_id=resolved_run_id,
-        adapter=_resolve_adapter_code(adapter),
-        require_quotes_per_proposal=require_quotes_per_proposal,
-        replicate_index=replicate_index,
-        run_status=run_status_val,
-    )
-
     judge_result: Optional[SemanticJudgeResult] = None
-    if judge_router is not None or requested_judge_family is not None:
-        active_router = judge_router or ModelRouter(repo_root=REPO_ROOT)
-        judge_result = run_semantic_judge(
+    try:
+        scorecard = grade_submission(
             submission,
-            scorecard,
-            active_router,
-            requested_judge_family=requested_judge_family,
             gold_rubric_path=rubric_path,
-            timeout_s=timeout_s,
+            bio_cache_dir=grading_bio_cache_dir,
+            mistake_ledger=mistake_ledger,
+            dataset_dir=ds_dir,
+            run_id=resolved_run_id,
+            case_id=resolved_run_id,
+            adapter=_resolve_adapter_code(adapter),
+            require_quotes_per_proposal=require_quotes_per_proposal,
+            replicate_index=replicate_index,
+            run_status=run_status_val,
         )
-        scorecard = judge_result.reconciled_scorecard
+
+        if judge_router is not None or requested_judge_family is not None:
+            active_router = judge_router or ModelRouter(repo_root=REPO_ROOT)
+            judge_result = run_semantic_judge(
+                submission,
+                scorecard,
+                active_router,
+                requested_judge_family=requested_judge_family,
+                gold_rubric_path=rubric_path,
+                timeout_s=timeout_s,
+            )
+            scorecard = judge_result.reconciled_scorecard
+            atomic_write_json(
+                run_dir / "semantic_judge.json",
+                redact_obj(judge_result.model_dump(mode="json")),
+            )
+    except QuotaPauseError as exc:
         atomic_write_json(
-            run_dir / "semantic_judge.json",
-            redact_obj(judge_result.model_dump(mode="json")),
+            run_dir / "quota_pause.json",
+            redact_obj(
+                {
+                    "run_id": resolved_run_id,
+                    "arm_name": arm_name,
+                    "adapter": adapter,
+                    "model_slug": model_slug,
+                    "policy": "no_downgrade_pause",
+                    "reason": str(exc),
+                    "reset_time": exc.reset_time,
+                }
+            ),
         )
+        atomic_write_json(
+            run_dir / "run_status.json",
+            redact_obj(
+                {
+                    "run_id": resolved_run_id,
+                    "arm_name": arm_name,
+                    "adapter": adapter,
+                    "model_slug": submission.model_slug,
+                    "model_family": submission.model_family,
+                    "harness_mode": harness_mode,
+                    "replicate_index": replicate_index,
+                    "status": "quota_paused",
+                    "error_type": "QuotaPauseError",
+                    "error_message": str(exc)[:1000],
+                    "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                }
+            ),
+        )
+        raise
+    except Exception as exc:
+        atomic_write_json(
+            run_dir / "run_status.json",
+            redact_obj(
+                {
+                    "run_id": resolved_run_id,
+                    "arm_name": arm_name,
+                    "adapter": adapter,
+                    "model_slug": submission.model_slug,
+                    "model_family": submission.model_family,
+                    "harness_mode": harness_mode,
+                    "replicate_index": replicate_index,
+                    "status": "failed",
+                    "error_type": type(exc).__name__,
+                    "error_message": str(exc)[:1000],
+                    "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                }
+            ),
+        )
+        raise
 
     atomic_write_json(
         run_dir / "run_status.json",

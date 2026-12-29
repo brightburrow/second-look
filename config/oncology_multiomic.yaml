@@ -1,4 +1,6 @@
-# Oncology Multi-Omic Normalization, Forensics, Red-Flag & Gate 3 Defaults
+# Second Look v0.3.0 (NCI Comprehensive Cancer Center Edition)
+# Oncology Multi-Omic Normalization, Clinical Pharmacy, Forensics, Red-Flag & Gate 3 Defaults
+# (Schema contract version remains 2.0.0 for full backwards compatibility across Waves 1-3.)
 
 schema_version: "2.0.0"
 
@@ -598,3 +600,431 @@ offline_fallback_caches:
   clingen_expert_benign_clearances: {}
   uniprot_sequences: {}
   liftover_intervals: []
+
+# =============================================================================
+# Wave 1 Oncology Clinical Pharmacy Safety & Pre-Treatment Screening Tables
+# Non-directive collaborative discussion cues for oncology care team / pharmacist
+# =============================================================================
+
+gastric_ph_dependent_anticancer_drugs:
+  dasatinib:
+    aliases: ["dasatinib", "sprycel"]
+    ppi_severity: "HIGH"
+    h2ra_severity: "HIGH"
+    antacid_severity: "MODERATE"
+    mechanism: "Markedly pH-dependent aqueous solubility; PPIs and H2RAs substantially decrease dasatinib AUC and Cmax."
+    spacing_guidance: "Antacids may be considered if separated by at least 2 hours before or after dasatinib; discuss PPI/H2RA alternatives with oncology pharmacist."
+  erlotinib:
+    aliases: ["erlotinib", "tarceva"]
+    ppi_severity: "HIGH"
+    h2ra_severity: "MODERATE"
+    antacid_severity: "MODERATE"
+    mechanism: "Elevated gastric pH decreases erlotinib solubility (PPIs reduce AUC ~46% and Cmax ~61%)."
+    spacing_guidance: "If H2RA is required, FDA labeling discusses dosing erlotinib 10 hours after and at least 2 hours before H2RA; separate antacids by several hours."
+  gefitinib:
+    aliases: ["gefitinib", "iressa"]
+    ppi_severity: "HIGH"
+    h2ra_severity: "MODERATE"
+    antacid_severity: "MODERATE"
+    mechanism: "Sustained gastric pH elevation reduces gefitinib AUC by ~47%."
+    spacing_guidance: "Review acid-suppressant necessity with oncology pharmacist; H2RAs/antacids generally require timed spacing around gefitinib."
+  pazopanib:
+    aliases: ["pazopanib", "votrient"]
+    ppi_severity: "HIGH"
+    h2ra_severity: "MODERATE"
+    antacid_severity: "MODERATE"
+    mechanism: "Gastric pH elevation reduces pazopanib AUC by ~40%."
+    spacing_guidance: "Review necessity of PPIs/H2RAs with oncology pharmacist; short-acting antacids separated by several hours are often discussed as alternatives."
+  sotorasib:
+    aliases: ["sotorasib", "lumakras", "amg 510"]
+    ppi_severity: "HIGH"
+    h2ra_severity: "HIGH"
+    antacid_severity: "MODERATE"
+    mechanism: "Acid-reducing agents significantly reduce sotorasib exposure (omeprazole lowers AUC ~42% and Cmax ~57%)."
+    spacing_guidance: "FDA label notes avoiding concurrent PPIs/H2RAs; if an antacid is needed, discuss administering sotorasib 4 hours before or 10 hours after a local antacid."
+  acalabrutinib_capsule:
+    aliases: ["acalabrutinib_capsule", "acalabrutinib capsule", "calquence capsule"]
+    ppi_severity: "HIGH"
+    h2ra_severity: "HIGH"
+    antacid_severity: "MODERATE"
+    formulation_specific: true
+    mechanism: "Acalabrutinib capsule solubility drops sharply at elevated gastric pH (PPIs reduce AUC ~43% and Cmax ~72%); note that the maleate tablet formulation overcomes gastric pH dependence."
+    spacing_guidance: "Confirm with oncology pharmacist whether the capsule vs. pH-independent maleate tablet formulation is dispensed; for capsules, discuss avoiding PPIs and separating H2RAs/antacids by >=2 hours."
+  acalabrutinib:
+    aliases: ["acalabrutinib", "calquence"]
+    ppi_severity: "HIGH"
+    h2ra_severity: "HIGH"
+    antacid_severity: "MODERATE"
+    formulation_specific: true
+    mechanism: "Acalabrutinib capsule formulation has strong gastric-pH-dependent absorption (PPIs reduce AUC ~43%); the newer maleate tablet formulation is pH-independent."
+    spacing_guidance: "Verify dispensed formulation (capsule vs. maleate tablet) with oncology pharmacist; if capsule is used, review PPI avoidance or H2RA/antacid spacing."
+  neratinib:
+    aliases: ["neratinib", "nerlynx"]
+    ppi_severity: "HIGH"
+    h2ra_severity: "MODERATE"
+    antacid_severity: "MODERATE"
+    mechanism: "PPIs markedly reduce neratinib exposure (AUC ~65%, Cmax ~71% decrease)."
+    spacing_guidance: "Discuss avoiding PPIs with oncology pharmacist; if H2RA or antacid is used, discuss label-recommended spacing (neratinib >=2h before or 10h after H2RA; >=3h from antacids)."
+  bosutinib:
+    aliases: ["bosutinib", "bosulif"]
+    ppi_severity: "HIGH"
+    h2ra_severity: "MODERATE"
+    antacid_severity: "MODERATE"
+    mechanism: "PPIs reduce bosutinib Cmax ~46% and AUC ~26% via reduced dissolution at higher gastric pH."
+    spacing_guidance: "Discuss short-acting antacids or H2RAs separated by >2 hours as potential alternatives to PPIs with the oncology pharmacist."
+  dacomitinib:
+    aliases: ["dacomitinib", "vizimpro"]
+    ppi_severity: "HIGH"
+    h2ra_severity: "MODERATE"
+    antacid_severity: "MODERATE"
+    mechanism: "PPIs reduce dacomitinib AUC ~39% and Cmax ~51%."
+    spacing_guidance: "Discuss avoiding PPIs with oncology pharmacist; local antacids or spaced H2RAs (dacomitinib >=6h before or 10h after H2RA) may be reviewed."
+  capmatinib:
+    aliases: ["capmatinib", "tabrecta", "inc280"]
+    ppi_severity: "MODERATE"
+    h2ra_severity: "MODERATE"
+    antacid_severity: "LOW"
+    mechanism: "Capmatinib demonstrates pH-dependent aqueous solubility in vitro, with modest exposure reduction observed with chronic PPI therapy."
+    spacing_guidance: "Consider oncology pharmacist medication reconciliation to confirm acid-suppressant necessity and monitor clinical response/tolerability."
+
+acid_reducing_agents:
+  ppis:
+    omeprazole: ["omeprazole", "prilosec"]
+    pantoprazole: ["pantoprazole", "protonix"]
+    esomeprazole: ["esomeprazole", "nexium"]
+    lansoprazole: ["lansoprazole", "prevacid"]
+    rabeprazole: ["rabeprazole", "aciphex"]
+    dexlansoprazole: ["dexlansoprazole", "dexilant"]
+  h2ras:
+    famotidine: ["famotidine", "pepcid"]
+    cimetidine: ["cimetidine", "tagamet"]
+    nizatidine: ["nizatidine", "axid"]
+  antacids:
+    calcium_carbonate: ["calcium carbonate", "rolaids"]
+    aluminum_hydroxide: ["aluminum hydroxide", "alternagel", "amphojel"]
+    magnesium_hydroxide: ["magnesium hydroxide", "milk of magnesia"]
+    tums: ["tums"]
+    maalox: ["maalox", "mylanta"]
+
+qtc_prolonging_drugs:
+  known:
+    osimertinib:
+      role: "oncology"
+      aliases: ["osimertinib", "tagrisso", "azd9291"]
+    ribociclib:
+      role: "oncology"
+      aliases: ["ribociclib", "kisqali"]
+    nilotinib:
+      role: "oncology"
+      aliases: ["nilotinib", "tasigna"]
+    vandetanib:
+      role: "oncology"
+      aliases: ["vandetanib", "caprelsa"]
+    arsenic_trioxide:
+      role: "oncology"
+      aliases: ["arsenic trioxide", "trisenox"]
+    ondansetron:
+      role: "supportive"
+      aliases: ["ondansetron", "zofran"]
+    fluconazole:
+      role: "supportive"
+      aliases: ["fluconazole", "diflucan"]
+    levofloxacin:
+      role: "supportive"
+      aliases: ["levofloxacin", "levaquin"]
+    moxifloxacin:
+      role: "supportive"
+      aliases: ["moxifloxacin", "avelox"]
+    ciprofloxacin:
+      role: "supportive"
+      aliases: ["ciprofloxacin", "cipro"]
+    azithromycin:
+      role: "supportive"
+      aliases: ["azithromycin", "zithromax", "z-pak"]
+    citalopram:
+      role: "supportive"
+      aliases: ["citalopram", "celexa"]
+    escitalopram:
+      role: "supportive"
+      aliases: ["escitalopram", "lexapro"]
+    haloperidol:
+      role: "supportive"
+      aliases: ["haloperidol", "haldol"]
+    methadone:
+      role: "supportive"
+      aliases: ["methadone", "dolophine"]
+    amiodarone:
+      role: "supportive"
+      aliases: ["amiodarone", "pacerone", "cordarone"]
+  conditional:
+    sunitinib:
+      role: "oncology"
+      aliases: ["sunitinib", "sutent"]
+    encorafenib:
+      role: "oncology"
+      aliases: ["encorafenib", "braftovi"]
+    lenvatinib:
+      role: "oncology"
+      aliases: ["lenvatinib", "lenvima"]
+    ivosidenib:
+      role: "oncology"
+      aliases: ["ivosidenib", "tibsovo"]
+    crizotinib:
+      role: "oncology"
+      aliases: ["crizotinib", "xalkori"]
+    vemurafenib:
+      role: "oncology"
+      aliases: ["vemurafenib", "zelboraf"]
+    selpercatinib:
+      role: "oncology"
+      aliases: ["selpercatinib", "retevmo"]
+    granisetron:
+      role: "supportive"
+      aliases: ["granisetron", "kytril", "sancuso"]
+    voriconazole:
+      role: "supportive"
+      aliases: ["voriconazole", "vfend"]
+    posaconazole:
+      role: "supportive"
+      aliases: ["posaconazole", "noxafil"]
+
+herbal_otc_interferences:
+  st_johns_wort:
+    flag_code: "HERBAL_CYP3A4_PGP_INDUCTION"
+    severity: "HIGH"
+    aliases:
+      - "st. john's wort"
+      - "st johns wort"
+      - "st john's wort"
+      - "saint john's wort"
+      - "hypericum perforatum"
+      - "hypericum"
+    mechanism: "Potent CYP3A4 and P-gp (ABCB1) induction that can substantially lower systemic exposure of oral TKIs, irinotecan, taxanes, and other metabolized anticancer agents."
+    discussion_cue: "St. John's Wort is a potent CYP3A4/P-gp inducer that may markedly reduce systemic exposure of many oral targeted and cytotoxic oncology therapies; review supplement reconciliation with the oncology pharmacist and care team."
+  grapefruit_seville_orange:
+    flag_code: "DIETARY_CYP3A4_INHIBITION"
+    severity: "MODERATE"
+    aliases:
+      - "grapefruit"
+      - "grapefruit juice"
+      - "seville orange"
+      - "bitter orange"
+      - "citrus aurantium"
+      - "pomelo"
+    mechanism: "Mechanism-based intestinal CYP3A4 inhibition (furanocoumarins) that can increase plasma exposure and toxicity risk of CYP3A4-substrate oral anticancer therapies."
+    discussion_cue: "Grapefruit or Seville orange products can inhibit intestinal CYP3A4 and elevate exposure to oral anticancer agents; consider reviewing dietary interactions with the oncology pharmacist."
+  egcg_green_tea_extract:
+    flag_code: "EGCG_BORONIC_ACID_CHELATION"
+    severity: "HIGH"
+    interacting_oncology_drugs: ["bortezomib", "velcade", "ixazomib", "ninlaro"]
+    aliases:
+      - "egcg"
+      - "epigallocatechin gallate"
+      - "green tea extract"
+      - "green tea supplement"
+      - "camellia sinensis extract"
+      - "matcha extract"
+    mechanism: "Vicinal diol polyphenols (EGCG) directly chelate the boronic-acid moiety of bortezomib, antagonizing proteasome inhibition."
+    discussion_cue: "Concentrated EGCG/green tea extract can directly chelate boronic-acid proteasome inhibitors (notably bortezomib) and impair antitumor activity; discuss supplement review with the oncology pharmacist."
+  high_dose_antioxidants_radiotherapy:
+    flag_code: "ANTIOXIDANT_RADIOTHERAPY_INTERFERENCE"
+    severity: "MODERATE"
+    requires_active_radiotherapy: true
+    aliases:
+      - "high-dose vitamin c"
+      - "high dose vitamin c"
+      - "iv vitamin c"
+      - "ascorbic acid megadose"
+      - "high-dose vitamin e"
+      - "high dose vitamin e"
+      - "n-acetylcysteine"
+      - "nac supplement"
+      - "glutathione"
+      - "beta-carotene"
+      - "beta carotene"
+      - "coenzyme q10"
+      - "coq10"
+      - "curcumin"
+      - "turmeric extract"
+      - "alpha-lipoic acid"
+      - "alpha lipoic acid"
+      - "resveratrol"
+      - "high-dose antioxidant"
+      - "antioxidant supplement"
+    mechanism: "High-dose exogenous antioxidants during active radiotherapy may scavenge reactive oxygen species that mediate radiation-induced tumor DNA damage."
+    discussion_cue: "High-dose antioxidant supplements during active radiotherapy warrant collaborative review with the radiation oncology team and oncology pharmacist regarding potential free-radical scavenging interference."
+  high_dose_biotin:
+    flag_code: "BIOTIN_IMMUNOASSAY_INTERFERENCE"
+    severity: "HIGH"
+    min_dose_mg: 5.0
+    aliases:
+      - "biotin"
+      - "vitamin b7"
+      - "vitamin h"
+      - "d-biotin"
+      - "hair skin nails"
+      - "hair, skin, and nails"
+    affected_immunoassays:
+      - "TSH"
+      - "Free T4"
+      - "Troponin"
+      - "PSA"
+      - "CEA"
+      - "CA-125"
+    mechanism: "High-dose biotin (>=5 mg/day) interferes with streptavidin-biotin clinical immunoassays, causing falsely low TSH/Troponin or falsely elevated Free T4 and distorting tumor markers (PSA, CEA, CA-125)."
+    discussion_cue: "High-dose biotin (>=5 mg/day) can distort streptavidin-biotin immunoassays (including TSH, Free T4, Troponin, PSA, CEA, and CA-125); consider discussing biotin dose verification and pre-draw washout timing with the clinical team and laboratory."
+
+pretreatment_safety_screenings:
+  hbv_hcv_hiv_serology:
+    guideline_authority: "ASCO/NCCN"
+    required_tests: ["HBsAg", "anti-HBc", "anti-HBs"]
+    optional_recommended_tests: ["HCV Ab", "HIV Ag/Ab"]
+    documentation_patterns:
+      HBsAg: ["hbsag", "hepatitis b surface antigen", "hep b surface ag"]
+      anti-HBc: ["anti-hbc", "hbcab", "hepatitis b core antibody", "hep b core ab"]
+      anti-HBs: ["anti-hbs", "hbsab", "hepatitis b surface antibody", "hep b surface ab"]
+    trigger_drugs:
+      - "rituximab"
+      - "obinutuzumab"
+      - "ofatumumab"
+      - "teclistamab"
+      - "elranatamab"
+      - "epcoritamab"
+      - "glofitamab"
+      - "mosunetuzumab"
+      - "talquetamab"
+      - "blinatumomab"
+      - "car-t"
+      - "axicabtagene"
+      - "tisagenlecleucel"
+      - "lisocabtagene"
+      - "brexucabtagene"
+      - "idecabtagene"
+      - "ciltacabtagene"
+      - "doxorubicin"
+      - "epirubicin"
+      - "daunorubicin"
+      - "idarubicin"
+      - "cyclophosphamide"
+      - "cisplatin"
+      - "carboplatin"
+      - "oxaliplatin"
+      - "paclitaxel"
+      - "docetaxel"
+      - "gemcitabine"
+      - "etoposide"
+      - "irinotecan"
+      - "fluorouracil"
+      - "5-fu"
+      - "capecitabine"
+      - "temozolomide"
+      - "bendamustine"
+      - "fludarabine"
+      - "methotrexate"
+      - "pemetrexed"
+      - "ifosfamide"
+      - "melphalan"
+    discussion_cue: "ASCO/NCCN guidelines recommend baseline HBV serology (HBsAg, anti-HBc, anti-HBs; plus HCV/HIV screening as clinically indicated) prior to anti-CD20, anti-BCMA/CD19 bispecific/CAR-T, anthracycline, or cytotoxic systemic therapy to prevent fatal viral reactivation; confirm baseline results with the oncology care team."
+  cardiac_lvef_ecg:
+    guideline_authority: "ASCO/NCCN/ESC Cardio-Oncology"
+    required_tests: ["LVEF (ECHO/MUGA)", "12-lead ECG"]
+    documentation_patterns:
+      "LVEF (ECHO/MUGA)": ["lvef", "echocardiogram", "transthoracic echo", "tte", "echo", "muga"]
+      "12-lead ECG": ["12-lead ecg", "ecg", "ekg", "electrocardiogram", "baseline qtc", "qtc"]
+    trigger_drugs:
+      - "doxorubicin"
+      - "epirubicin"
+      - "daunorubicin"
+      - "idarubicin"
+      - "trastuzumab"
+      - "trastuzumab deruxtecan"
+      - "t-dxd"
+      - "enhertu"
+      - "pertuzumab"
+      - "ado-trastuzumab emtansine"
+      - "t-dm1"
+      - "sunitinib"
+      - "pazopanib"
+      - "lenvatinib"
+      - "cabozantinib"
+      - "ibrutinib"
+      - "acalabrutinib"
+      - "zanubrutinib"
+      - "osimertinib"
+      - "ribociclib"
+    discussion_cue: "Cardio-oncology and NCCN/ASCO guidelines recommend baseline cardiac LVEF assessment (ECHO/MUGA) and 12-lead ECG prior to anthracyclines, HER2-directed agents, VEGF TKIs, BTK inhibitors, osimertinib, or ribociclib; verify baseline cardiac workup with the oncology care team."
+  pulmonary_ild_screening:
+    guideline_authority: "NCCN/FDA Label"
+    required_tests: ["Baseline HRCT/Chest CT", "Baseline PFTs/DLCO or ILD symptom counseling"]
+    documentation_patterns:
+      "Baseline HRCT/Chest CT": ["hrct", "chest ct", "ct chest", "high-resolution ct", "baseline pulmonary imaging"]
+      "Baseline PFTs/DLCO or ILD symptom counseling": ["pfts", "pulmonary function", "dlco", "ild symptom", "pneumonitis counseling", "interstitial lung disease"]
+    trigger_drugs:
+      - "trastuzumab deruxtecan"
+      - "t-dxd"
+      - "enhertu"
+      - "datopotamab deruxtecan"
+      - "dato-dxd"
+      - "nivolumab"
+      - "pembrolizumab"
+      - "atezolizumab"
+      - "durvalumab"
+      - "ipilimumab"
+      - "relatlimab"
+      - "cemiplimab"
+      - "dostarlimab"
+      - "avelumab"
+      - "osimertinib"
+      - "brigatinib"
+      - "lorlatinib"
+    discussion_cue: "ADCs (T-DXd, Dato-DXd), immune checkpoint inhibitors, and EGFR/ALK TKIs carry clinically significant ILD/pneumonitis risk; confirm baseline chest CT/HRCT, PFTs/DLCO where indicated, and proactive pulmonary symptom reporting plan with the oncology care team."
+  endocrine_glucose_baseline:
+    guideline_authority: "ASCO/NCCN"
+    required_tests: ["TSH", "Free T4", "AM Cortisol", "Fasting Glucose/HbA1c"]
+    documentation_patterns:
+      TSH: ["tsh", "thyroid stimulating hormone"]
+      "Free T4": ["free t4", "ft4", "free thyroxine"]
+      "AM Cortisol": ["am cortisol", "morning cortisol", "cortisol"]
+      "Fasting Glucose/HbA1c": ["fasting glucose", "glucose", "hba1c", "hemoglobin a1c", "a1c"]
+    trigger_drugs:
+      - "nivolumab"
+      - "pembrolizumab"
+      - "atezolizumab"
+      - "durvalumab"
+      - "ipilimumab"
+      - "relatlimab"
+      - "cemiplimab"
+      - "dostarlimab"
+      - "avelumab"
+      - "alpelisib"
+      - "capivasertib"
+      - "inavolisib"
+    discussion_cue: "ASCO/NCCN guidelines recommend baseline endocrine and glycemic monitoring (TSH, Free T4, AM Cortisol, fasting glucose/HbA1c) prior to immune checkpoint inhibitors and PI3K/AKT inhibitors; verify baseline values with the oncology team."
+  cpic_level_a_pgx:
+    guideline_authority: "CPIC Level A / FDA"
+    gene_rules:
+      DPYD:
+        required_tests: ["DPYD genotyping"]
+        documentation_patterns:
+          "DPYD genotyping": ["dpyd", "dihydropyrimidine dehydrogenase"]
+        trigger_drugs: ["fluorouracil", "5-fu", "5-fluorouracil", "capecitabine", "xeloda"]
+        discussion_cue: "CPIC Level A guidance supports pre-treatment DPYD pharmacogenomic testing prior to fluoropyrimidines (5-FU/capecitabine) to identify deficiency linked to severe or fatal toxicity; discuss DPYD status with the oncology team and pharmacist."
+      UGT1A1:
+        required_tests: ["UGT1A1 genotyping"]
+        documentation_patterns:
+          "UGT1A1 genotyping": ["ugt1a1", "ugt1a1*28", "ugt1a1*6"]
+        trigger_drugs: ["irinotecan", "camptosar", "onivyde", "sacituzumab govitecan", "trodelvy"]
+        discussion_cue: "CPIC/FDA labeling highlights UGT1A1 (*28/*6) pharmacogenomic status prior to irinotecan or sacituzumab govitecan due to elevated severe neutropenia and diarrhea risk; discuss UGT1A1 testing with the oncology team."
+      TPMT_NUDT15:
+        required_tests: ["TPMT genotyping", "NUDT15 genotyping"]
+        documentation_patterns:
+          "TPMT genotyping": ["tpmt", "thiopurine methyltransferase"]
+          "NUDT15 genotyping": ["nudt15"]
+        trigger_drugs: ["mercaptopurine", "6-mp", "6-mercaptopurine", "thioguanine", "6-tg", "azathioprine"]
+        discussion_cue: "CPIC Level A guidance recommends TPMT and NUDT15 genotyping prior to thiopurines (mercaptopurine, thioguanine, azathioprine) to mitigate life-threatening myelosuppression; discuss PGx status with the oncology team."
+      G6PD:
+        required_tests: ["G6PD screening"]
+        documentation_patterns:
+          "G6PD screening": ["g6pd", "glucose-6-phosphate dehydrogenase"]
+        trigger_drugs: ["rasburicase", "elitek"]
+        discussion_cue: "FDA boxed warning and CPIC Level A guidance recommend G6PD deficiency screening prior to rasburicase due to risk of severe acute hemolysis and methemoglobinemia; confirm G6PD status with the care team."

@@ -1,0 +1,38 @@
+{
+  "case_id": "birch-hollow-flint",
+  "isMadeUp": true,
+  "loci": {
+    "TP53_R248W": {
+      "chrom": "chr17",
+      "pos": 7674221,
+      "vaf": 0.14,
+      "alt_reads": 84,
+      "depth": 600,
+      "forward_alt_reads": 43,
+      "reverse_alt_reads": 41,
+      "mean_base_quality": 36.8
+    },
+    "NOTCH1_P2514Rfs": {
+      "chrom": "chr9",
+      "pos": 136496196,
+      "vaf": 0.21,
+      "alt_reads": 118,
+      "depth": 562,
+      "forward_alt_reads": 61,
+      "reverse_alt_reads": 57,
+      "mean_base_quality": 35.9
+    },
+    "BTK_C481S": {
+      "chrom": "chrX",
+      "pos": 101356099,
+      "vaf": 0.0035,
+      "alt_reads": 2,
+      "depth": 580,
+      "forward_alt_reads": 2,
+      "reverse_alt_reads": 0,
+      "strand_bias_score": 0.99,
+      "mean_base_quality": 13.0,
+      "read_position_end_distance_bp": 2
+    }
+  }
+}

@@ -178,6 +178,21 @@ class RunStateManager:
         self.save(state)
         return state
 
+    def _check_prereqs_passed(self, state: RunState, stage: str) -> tuple[bool, str]:
+        if stage not in STAGE_PREREQUISITES:
+            return False, f"Unknown pipeline stage: {stage}"
+        for prereq in STAGE_PREREQUISITES[stage]:
+            rec = state.stages.get(prereq)
+            if rec is None:
+                return False, f"Missing prerequisite stage record: {prereq}"
+            if rec.status not in {"PASSED", "SKIPPED"} or rec.exit_code != 0:
+                return (
+                    False,
+                    f"Prerequisite stage '{prereq}' has not passed with exit_code=0 "
+                    f"(status={rec.status}, exit_code={rec.exit_code})",
+                )
+        return True, "ok"
+
     def can_enter_stage(self, state: RunState, stage: str) -> tuple[bool, str]:
         """Verify stop flag, quota pause, circuit breaker, and prerequisite exit-0 completion."""
         if stage not in STAGE_PREREQUISITES:
@@ -195,17 +210,7 @@ class RunStateManager:
             )
         if stage == "stage7d_triangle" and state.policy_mode == CasePolicyMode.PRIVATE_CASE:
             return False, "stage7d_triangle is forbidden under PRIVATE_CASE policy"
-        for prereq in STAGE_PREREQUISITES[stage]:
-            rec = state.stages.get(prereq)
-            if rec is None:
-                return False, f"Missing prerequisite stage record: {prereq}"
-            if rec.status not in {"PASSED", "SKIPPED"} or rec.exit_code != 0:
-                return (
-                    False,
-                    f"Prerequisite stage '{prereq}' has not passed with exit_code=0 "
-                    f"(status={rec.status}, exit_code={rec.exit_code})",
-                )
-        return True, "ok"
+        return self._check_prereqs_passed(state, stage)
 
     def start_stage(self, stage: str) -> RunState:
         """Transition a stage to RUNNING after enforcing all FSM gates."""
@@ -234,9 +239,19 @@ class RunStateManager:
     ) -> RunState:
         """Record stage exit code; only exit_code == 0 marks PASSED."""
         state = self.load()
-        if stage not in state.stages:
+        if stage not in STAGE_PREREQUISITES:
             raise StageGateError(f"Unknown pipeline stage: {stage}")
-        rec = state.stages[stage]
+        if state.status == "PAUSED_QUOTA":
+            raise StageGateError("Cannot complete a stage while run is PAUSED_QUOTA")
+        if state.status == "HALTED_ESCALATION":
+            raise StageGateError("Cannot complete a stage while run is HALTED_ESCALATION")
+        if stage == "stage7d_triangle" and state.policy_mode == CasePolicyMode.PRIVATE_CASE:
+            raise StageGateError("stage7d_triangle is forbidden under PRIVATE_CASE policy")
+        if exit_code == 0:
+            ok, reason = self._check_prereqs_passed(state, stage)
+            if not ok:
+                raise StageGateError(reason)
+        rec = state.stages.setdefault(stage, StageRecord(stage=stage))
         rec.exit_code = exit_code
         rec.finished_at_utc = _utc_now()
         rec.message = message
@@ -264,9 +279,18 @@ class RunStateManager:
     def skip_stage(self, stage: str, *, reason: str) -> RunState:
         """Mark an explicitly optional stage SKIPPED with exit_code=0."""
         state = self.load()
-        if stage not in state.stages:
+        if stage not in STAGE_PREREQUISITES:
             raise StageGateError(f"Unknown pipeline stage: {stage}")
-        rec = state.stages[stage]
+        if self.is_stop_requested():
+            raise StageGateError(f"Graceful stop requested via {self.stop_flag_path.name}")
+        if state.status == "PAUSED_QUOTA":
+            raise StageGateError("Cannot skip a stage while run is PAUSED_QUOTA")
+        if state.status == "HALTED_ESCALATION":
+            raise StageGateError("Cannot skip a stage while run is HALTED_ESCALATION")
+        ok, prereq_reason = self._check_prereqs_passed(state, stage)
+        if not ok:
+            raise StageGateError(prereq_reason)
+        rec = state.stages.setdefault(stage, StageRecord(stage=stage))
         rec.status = "SKIPPED"
         rec.exit_code = 0
         rec.finished_at_utc = _utc_now()
@@ -275,6 +299,7 @@ class RunStateManager:
             seal_rec = state.stages.get("stage7_seal")
             if seal_rec is not None and seal_rec.status == "PASSED" and seal_rec.exit_code == 0:
                 state.status = "COMPLETED"
+                state.consecutive_failures = 0
         self.save(state)
         return state
 
@@ -290,10 +315,11 @@ class RunStateManager:
     ) -> RunState:
         """Checkpoint PAUSED_QUOTA without downgrading models or tripping failure breaker."""
         state = self.load()
-        if stage not in state.stages:
+        if stage not in STAGE_PREREQUISITES:
             raise StageGateError(f"Unknown pipeline stage: {stage}")
-        rec = state.stages[stage]
+        rec = state.stages.setdefault(stage, StageRecord(stage=stage))
         rec.status = "PAUSED_QUOTA"
+        rec.exit_code = None
         rec.finished_at_utc = _utc_now()
         rec.message = reason
         state.current_stage = stage

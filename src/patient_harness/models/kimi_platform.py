@@ -11,7 +11,9 @@ import ssl
 import time
 from pathlib import Path
 from typing import Any, Mapping, Optional
+from urllib.parse import urlparse
 
+from patient_harness.core.credentials import CredentialStore
 from patient_harness.core.log_redactor import redact_text, register_runtime_secret
 from patient_harness.models.base import (
     AdapterError,
@@ -195,11 +197,16 @@ def classify_platform_error(exc: Exception, *, model_slug: str = "") -> AdapterE
     )
 
 
+def _sanitize_schema_name(raw_name: Any) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", str(raw_name or "")).strip("_-")
+    return cleaned[:64] if cleaned else "structured_response"
+
+
 def _build_response_format(json_schema: Any) -> dict[str, Any]:
     if isinstance(json_schema, Mapping):
         if json_schema.get("type") in {"json_schema", "json_object"}:
             return dict(json_schema)
-        name = str(json_schema.get("title") or "structured_response")
+        name = _sanitize_schema_name(json_schema.get("title"))
         return {
             "type": "json_schema",
             "json_schema": {
@@ -212,9 +219,15 @@ def _build_response_format(json_schema: Any) -> dict[str, Any]:
         loaded = json.loads(json_schema.read_text(encoding="utf-8"))
         return _build_response_format(loaded)
     if isinstance(json_schema, str):
-        p = Path(json_schema)
-        if p.is_file():
-            loaded = json.loads(p.read_text(encoding="utf-8"))
+        stripped = json_schema.strip()
+        is_file = False
+        if stripped and not stripped.startswith(("{", "[")):
+            try:
+                is_file = Path(json_schema).is_file()
+            except OSError:
+                is_file = False
+        if is_file:
+            loaded = json.loads(Path(json_schema).read_text(encoding="utf-8"))
             return _build_response_format(loaded)
         loaded = json.loads(json_schema)
         return _build_response_format(loaded)
@@ -243,16 +256,37 @@ class KimiPlatformApiAdapter:
         api_key: Optional[str] = None,
         base_url: str = KIMI_PLATFORM_BASE_URL,
         default_reasoning_effort: str = "max",
+        credential_store: Optional[CredentialStore] = None,
         client: Optional[Any] = None,
     ) -> None:
-        if _FORBIDDEN_CODING_HOST_RE.search(base_url):
+        cleaned_base = (base_url or "").strip().rstrip("/")
+        parsed_base = urlparse(cleaned_base)
+        if parsed_base.scheme.lower() not in {"http", "https"} or not parsed_base.netloc:
             raise FailClosedAdapterError(
-                f"Refusing to point KimiPlatformApiAdapter at subscription coding endpoint '{base_url}'; "
+                f"Invalid base_url for KimiPlatformApiAdapter: expected http(s)://host URL",
+                reason_code="invalid_base_url",
+                adapter=self.adapter_name,
+            )
+        if parsed_base.username is not None or parsed_base.password is not None:
+            raise FailClosedAdapterError(
+                "Refusing base_url with embedded credentials for KimiPlatformApiAdapter",
+                reason_code="invalid_base_url",
+                adapter=self.adapter_name,
+            )
+        if _FORBIDDEN_CODING_HOST_RE.search(cleaned_base):
+            raise FailClosedAdapterError(
+                f"Refusing to point KimiPlatformApiAdapter at subscription coding endpoint '{cleaned_base}'; "
                 "use KimiCodeCliAdapter for Kimi Code subscriptions or https://api.moonshot.ai/v1 for Open Platform.",
                 reason_code="forbidden_subscription_endpoint",
                 adapter=self.adapter_name,
             )
-        resolved_key = api_key if api_key is not None else os.environ.get("MOONSHOT_API_KEY")
+        self._credential_store = credential_store
+        if api_key is not None:
+            resolved_key: Optional[str] = api_key.strip() or None
+        else:
+            store = credential_store if credential_store is not None else CredentialStore()
+            raw_store_key = store.get_key("MOONSHOT_API_KEY")
+            resolved_key = raw_store_key.strip() if isinstance(raw_store_key, str) and raw_store_key.strip() else None
         if resolved_key and resolved_key.startswith("sk-kimi-"):
             raise FailClosedAdapterError(
                 "Detected Kimi Code subscription key ('sk-kimi-...') passed to KimiPlatformApiAdapter; "
@@ -260,7 +294,7 @@ class KimiPlatformApiAdapter:
                 reason_code="mismatched_subscription_key",
                 adapter=self.adapter_name,
             )
-        self.base_url = base_url
+        self.base_url = cleaned_base
         self._api_key = resolved_key
         if resolved_key:
             register_runtime_secret(resolved_key)
@@ -341,6 +375,21 @@ class KimiPlatformApiAdapter:
 
         if request.messages is not None:
             messages = [dict(m) for m in request.messages]
+            if request.system_prompt and request.system_prompt.strip():
+                has_same_system = (
+                    bool(messages)
+                    and str(messages[0].get("role") or "").strip().lower() == "system"
+                    and str(messages[0].get("content") or "").strip() == request.system_prompt.strip()
+                )
+                if not has_same_system:
+                    messages.insert(0, {"role": "system", "content": request.system_prompt})
+            if not messages:
+                raise FailClosedAdapterError(
+                    "Empty messages list passed to KimiPlatformApiAdapter",
+                    reason_code="empty_prompt",
+                    adapter=self.adapter_name,
+                    model_slug=model_slug,
+                )
         else:
             if not (request.prompt or "").strip():
                 raise FailClosedAdapterError(
@@ -381,7 +430,7 @@ class KimiPlatformApiAdapter:
         model_slug = payload["model"]
 
         if request.enforce_packet_cap_bytes is not None:
-            size_bytes = len(json.dumps(payload["messages"]).encode("utf-8"))
+            size_bytes = len(json.dumps(payload["messages"], ensure_ascii=False).encode("utf-8"))
             if size_bytes > request.enforce_packet_cap_bytes:
                 raise FailClosedAdapterError(
                     f"Messages payload ({size_bytes} bytes) exceeds packet cap {request.enforce_packet_cap_bytes} bytes",
@@ -395,6 +444,7 @@ class KimiPlatformApiAdapter:
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         usage = TokenUsage(num_turns=1)
+        finish_reason: Optional[str] = None
         stream: Any = None
         try:
             stream = client.chat.completions.create(**payload, timeout=request.timeout_s)
@@ -402,6 +452,9 @@ class KimiPlatformApiAdapter:
             for chunk in stream:
                 choices = _attr_or_key(chunk, "choices") or []
                 for choice in choices:
+                    fr = _attr_or_key(choice, "finish_reason")
+                    if isinstance(fr, str) and fr.strip():
+                        finish_reason = fr.strip().lower()
                     delta = _attr_or_key(choice, "delta")
                     if delta is None:
                         continue
@@ -414,13 +467,24 @@ class KimiPlatformApiAdapter:
 
                 chunk_usage = _attr_or_key(chunk, "usage")
                 if chunk_usage is not None:
-                    inp = int(_attr_or_key(chunk_usage, "prompt_tokens", 0) or 0)
-                    out = int(_attr_or_key(chunk_usage, "completion_tokens", 0) or 0)
-                    total = int(_attr_or_key(chunk_usage, "total_tokens", 0) or (inp + out))
+                    def _usage_int(obj: Any, key: str) -> int:
+                        val = _attr_or_key(obj, key, 0)
+                        if val is None or isinstance(val, bool):
+                            return 0
+                        try:
+                            fval = float(val)
+                            return max(0, int(fval)) if math.isfinite(fval) else 0
+                        except (TypeError, ValueError):
+                            return 0
+
+                    inp = _usage_int(chunk_usage, "prompt_tokens")
+                    out = _usage_int(chunk_usage, "completion_tokens")
+                    raw_total = _usage_int(chunk_usage, "total_tokens")
+                    total = raw_total if raw_total > 0 else (inp + out)
                     comp_details = _attr_or_key(chunk_usage, "completion_tokens_details")
                     prompt_details = _attr_or_key(chunk_usage, "prompt_tokens_details")
-                    think = int(_attr_or_key(comp_details, "reasoning_tokens", 0) or 0) if comp_details else 0
-                    cache = int(_attr_or_key(prompt_details, "cached_tokens", 0) or 0) if prompt_details else 0
+                    think = _usage_int(comp_details, "reasoning_tokens") if comp_details else 0
+                    cache = _usage_int(prompt_details, "cached_tokens") if prompt_details else 0
                     usage = TokenUsage(
                         input_tokens=inp,
                         output_tokens=out,
@@ -464,6 +528,14 @@ class KimiPlatformApiAdapter:
         reasoning_text = "".join(reasoning_parts).strip() or None
         structured = extract_json_from_text(text) if request.json_schema is not None else None
 
+        if finish_reason == "length":
+            raise FailClosedAdapterError(
+                "Kimi Open Platform response was truncated (finish_reason='length')",
+                reason_code="truncated_response",
+                adapter=self.adapter_name,
+                model_slug=model_slug,
+            )
+
         if not text and structured is None:
             raise FailClosedAdapterError(
                 "Kimi Open Platform returned empty response content and no structured_output",
@@ -472,6 +544,9 @@ class KimiPlatformApiAdapter:
                 model_slug=model_slug,
             )
 
+        raw_meta: dict[str, Any] = {"base_url": self.base_url, "stream": True}
+        if finish_reason:
+            raw_meta["finish_reason"] = finish_reason
         return ModelResponse(
             text=text,
             structured_output=structured,
@@ -482,5 +557,5 @@ class KimiPlatformApiAdapter:
             status="SUCCESS",
             usage=usage,
             duration_seconds=elapsed,
-            raw_metadata={"base_url": self.base_url, "stream": True},
+            raw_metadata=raw_meta,
         )

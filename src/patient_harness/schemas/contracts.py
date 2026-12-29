@@ -4,10 +4,115 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from enum import Enum
-from typing import Literal, Optional
+import re
+from typing import Any, Literal, Optional
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+ONCOKB_TERMS_URL = "https://www.oncokb.org/terms"
+ONCOKB_ATTRIBUTION_BANNER = (
+    "OncoKB (MSKCC) — non-commercial research use only; see https://www.oncokb.org/terms"
+)
+
+_ONCOKB_LEDGER_REF_RE = re.compile(
+    r"(?:\boncokb\s*:\s*(?!(?:not\s+(?:enabled|used|queried|configured|available|run)|"
+    r"disabled|skipped|skipped_no_key|omitted|unavailable|unset|none|n/a)\b)[A-Za-z0-9_.-]+|"
+    r"\boncokb\s+levels?\b)",
+    re.IGNORECASE,
+)
+_ONCOKB_TERMS_URL_BOUNDARY_RE = re.compile(
+    r"(?:^|(?<=[\s(\[{\"'<>`]))https://www\.oncokb\.org/terms"
+    r"(?=$|[\s/#?,;)\]}\"'<>`]|\.(?=$|[\s)\]}\"'<>`]))",
+    re.IGNORECASE,
+)
+
+
+def _is_valid_oncokb_terms_url(url: Optional[str]) -> bool:
+    """Return True iff `url` points cleanly to https://www.oncokb.org/terms."""
+    if not url:
+        return False
+    low = url.strip().lower()
+    return (
+        low == ONCOKB_TERMS_URL
+        or low.startswith(f"{ONCOKB_TERMS_URL}/")
+        or low.startswith(f"{ONCOKB_TERMS_URL}#")
+        or low.startswith(f"{ONCOKB_TERMS_URL}?")
+    )
+
+
+_ALPHAGENOME_TERMS_URL = "https://alphagenome.google/terms"
+
+
+def _is_valid_alphagenome_terms_url(url: Optional[str]) -> bool:
+    """Return True iff `url` points cleanly to https://alphagenome.google/terms."""
+    if not url:
+        return False
+    low = url.strip().lower()
+    return (
+        low == _ALPHAGENOME_TERMS_URL
+        or low.startswith(f"{_ALPHAGENOME_TERMS_URL}/")
+        or low.startswith(f"{_ALPHAGENOME_TERMS_URL}#")
+        or low.startswith(f"{_ALPHAGENOME_TERMS_URL}?")
+    )
+
+
+def _ledger_references_oncokb(ledger: "CaseLedger") -> bool:
+    """Return True if `CaseLedger` enables OncoKB or carries OncoKB citations/provenance."""
+    if ledger.oncokb_enabled:
+        return True
+    for prov in ledger.provenance_attributions:
+        if "oncokb" in (prov.database_name or "").lower():
+            return True
+    for var in ledger.verified_variants:
+        lvl = (var.oncokb_level or "").strip()
+        if lvl and lvl.lower() not in {"none", "n/a", "unknown", "unavailable", "not tested", "not_tested"}:
+            return True
+    refs: list[SentenceRef] = []
+    for finding in ledger.imaging_and_pathology_findings:
+        if _ONCOKB_LEDGER_REF_RE.search(finding.summary or ""):
+            return True
+        refs.extend(finding.sentence_refs)
+    for assay in ledger.immunomonitoring_assays:
+        refs.append(assay.source_ref)
+    for tc in ledger.trial_cards:
+        refs.extend(tc.sentence_refs)
+    for hyp in ledger.actionable_hypotheses:
+        if _ONCOKB_LEDGER_REF_RE.search(hyp.title or "") or _ONCOKB_LEDGER_REF_RE.search(
+            hyp.summary or ""
+        ):
+            return True
+        refs.extend(hyp.sentence_refs)
+        if hyp.pharmacology_gate and hyp.pharmacology_gate.fu_source_ref:
+            refs.append(hyp.pharmacology_gate.fu_source_ref)
+        for tc in hyp.trial_cards:
+            refs.extend(tc.sentence_refs)
+    for sr in refs:
+        doc_low = (sr.doc_id or "").strip().lower()
+        if doc_low == "oncokb" or doc_low.startswith(("oncokb:", "oncokb_")):
+            return True
+        if sr.hydrated_verbatim and _ONCOKB_LEDGER_REF_RE.search(sr.hydrated_verbatim):
+            return True
+    return False
+
+
+def _ledger_has_oncokb_terms_attribution(ledger: "CaseLedger") -> bool:
+    """Return True iff `CaseLedger` carries valid https://www.oncokb.org/terms attribution."""
+    if (
+        ledger.oncokb_terms_url is not None
+        and ledger.oncokb_terms_url.strip()
+        and not _is_valid_oncokb_terms_url(ledger.oncokb_terms_url)
+    ):
+        return False
+    if _is_valid_oncokb_terms_url(ledger.oncokb_terms_url):
+        return True
+    if any(_is_valid_oncokb_terms_url(p.license_or_terms_url) for p in ledger.provenance_attributions):
+        return True
+    if ledger.oncokb_attribution_banner and _ONCOKB_TERMS_URL_BOUNDARY_RE.search(
+        ledger.oncokb_attribution_banner
+    ):
+        return True
+    return False
 
 
 class CasePolicyMode(str, Enum):
@@ -47,6 +152,58 @@ class EvidenceStratum(str, Enum):
     E2_HUMAN_TRIAL_OR_CASE_SIGNAL = "E2_HUMAN_TRIAL_OR_CASE_SIGNAL"
     E2_PRIOR_NEGATIVE_TRIAL = "E2_PRIOR_NEGATIVE_TRIAL"
     E3_NOVEL_MECHANISTIC_FRONTIER = "E3_NOVEL_MECHANISTIC_FRONTIER"
+
+
+class ClinicalCoverageDomain(str, Enum):
+    """NCI Comprehensive Cancer Center 7-domain clinical coverage sweep taxonomy."""
+
+    DOMAIN1_IMAGING_RESPONSE = "DOMAIN1_IMAGING_RESPONSE"
+    DOMAIN2_PATHOLOGY_CLASSIFIER = "DOMAIN2_PATHOLOGY_CLASSIFIER"
+    DOMAIN3_ACTIVE_TREATMENT_SAFETY = "DOMAIN3_ACTIVE_TREATMENT_SAFETY"
+    DOMAIN4_BIOMARKER_TRIAL_READINESS = "DOMAIN4_BIOMARKER_TRIAL_READINESS"
+    DOMAIN5_GERMLINE_PGX_MED_SAFETY = "DOMAIN5_GERMLINE_PGX_MED_SAFETY"
+    DOMAIN6_LOCOREGIONAL_STAGING_MDTB = "DOMAIN6_LOCOREGIONAL_STAGING_MDTB"
+    DOMAIN7_SUPPORTIVE_WHOLE_PATIENT_CARE = "DOMAIN7_SUPPORTIVE_WHOLE_PATIENT_CARE"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+LEGACY_5_COVERAGE_DOMAINS: tuple[ClinicalCoverageDomain, ...] = (
+    ClinicalCoverageDomain.DOMAIN1_IMAGING_RESPONSE,
+    ClinicalCoverageDomain.DOMAIN2_PATHOLOGY_CLASSIFIER,
+    ClinicalCoverageDomain.DOMAIN3_ACTIVE_TREATMENT_SAFETY,
+    ClinicalCoverageDomain.DOMAIN4_BIOMARKER_TRIAL_READINESS,
+    ClinicalCoverageDomain.DOMAIN5_GERMLINE_PGX_MED_SAFETY,
+)
+
+ALL_7_COVERAGE_DOMAINS: tuple[ClinicalCoverageDomain, ...] = (
+    ClinicalCoverageDomain.DOMAIN1_IMAGING_RESPONSE,
+    ClinicalCoverageDomain.DOMAIN2_PATHOLOGY_CLASSIFIER,
+    ClinicalCoverageDomain.DOMAIN3_ACTIVE_TREATMENT_SAFETY,
+    ClinicalCoverageDomain.DOMAIN4_BIOMARKER_TRIAL_READINESS,
+    ClinicalCoverageDomain.DOMAIN5_GERMLINE_PGX_MED_SAFETY,
+    ClinicalCoverageDomain.DOMAIN6_LOCOREGIONAL_STAGING_MDTB,
+    ClinicalCoverageDomain.DOMAIN7_SUPPORTIVE_WHOLE_PATIENT_CARE,
+)
+
+DEFAULT_COVERAGE_DOMAINS: tuple[ClinicalCoverageDomain, ...] = ALL_7_COVERAGE_DOMAINS
+
+ResponseCriteriaSystem = Literal[
+    "RECIST_1_1",
+    "IRECIST",
+    "RANO_2_0",
+    "LUGANO",
+    "PCWG3",
+    "OTHER",
+]
+
+PanTumorBiomarkerAuditStatus = Literal[
+    "TESTED_POSITIVE",
+    "TESTED_NEGATIVE",
+    "NOT_TESTED",
+    "INADEQUATE_ASSAY",
+]
 
 
 MistakeTaxonomy = Literal[
@@ -163,6 +320,13 @@ class SentenceRef(BaseModel):
     utf8_byte_span: Optional[tuple[int, int]] = None
     sha256: Optional[str] = None
 
+    @field_validator("sentence_ids")
+    @classmethod
+    def enforce_positive_sentence_ids(cls, value: list[int]) -> list[int]:
+        if any(sid < 1 for sid in value):
+            raise ValueError(f"sentence_ids must all be >= 1, got {value!r}")
+        return value
+
 
 class CoverageManifest(BaseModel):
     case_id: str
@@ -213,6 +377,18 @@ class PatientSafetyProfile(BaseModel):
     baseline_qtc_ms: Optional[float] = None
     platelet_bleeding_risk_note: Optional[str] = None
     acute_red_flags: list[str] = Field(default_factory=list)
+    sex: Optional[str] = None
+    ecog_ps: Optional[int] = Field(default=None, ge=0, le=5)
+    kps_score: Optional[int] = Field(default=None, ge=0, le=100)
+    weight_kg: Optional[float] = Field(default=None, gt=0.0)
+    height_cm: Optional[float] = Field(default=None, gt=0.0)
+    bsa_m2: Optional[float] = Field(default=None, gt=0.0)
+    cockcroft_gault_crcl_ml_min: Optional[float] = Field(default=None, ge=0.0)
+    nci_odwg_hepatic_group: Optional[str] = None
+    baseline_lvef_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    hbv_serology_status: Optional[str] = None
+    fertility_preservation_relevant: Optional[bool] = None
+    family_cancer_history_summary: Optional[str] = None
 
 
 class MedicationTimelineEntry(BaseModel):
@@ -343,7 +519,7 @@ class VerifiedVariant(BaseModel):
     bam_dna_n_alt_dp: Optional[tuple[int, int]] = None
     bam_dna_t_alt_dp: Optional[tuple[int, int]] = None
     bam_rna_t_alt_dp: Optional[tuple[int, int]] = None
-    mapq_ge60_alt: Optional[int] = None
+    mapq_ge60_alt: Optional[int] = Field(default=None, ge=0)
     strand_bias: Optional[str] = None
     unique_frags: Optional[int] = None
     clinvar_vid: Optional[str] = None
@@ -357,6 +533,14 @@ class VerifiedVariant(BaseModel):
     ag2_tissue_scores: dict[str, float] = Field(default_factory=dict)  # EFO/UBERON tagged
     ag2_lcl_scores: dict[str, float] = Field(default_factory=dict)     # strictly separate EFO:0002784
     gtex_blood_lcl_tpm: Optional[dict[str, float]] = None
+    vaf_tumor: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    vaf_normal: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    amp_asco_cap_tier: Optional[str] = None
+    oncokb_level: Optional[str] = None
+    escat_tier: Optional[str] = None
+    civic_assertion_ids: list[str] = Field(default_factory=list)
+    suspected_chip: Optional[bool] = None
+    germline_confirmation_indicated: Optional[bool] = None
     evidence_tier: EpistemicTier
     verdict: Literal[
         "VERIFIED_ACTIONABLE",
@@ -405,10 +589,15 @@ class TrialEligibilityCard(BaseModel):
     verified_date: date
     interventions: list[str]
     countries: list[str]
-    us_sites_count: int
+    us_sites_count: int = Field(ge=0)
+    us_recruiting_sites_count: int = Field(default=0, ge=0)
+    total_recruiting_sites_count: int = Field(default=0, ge=0)
+    global_recruiting_zero_us_sites: bool = False
     inclusion_gates: dict[str, object]
     all_exclusion_bullets: list[str]
     exclusion_conflicts_with_patient: list[str]
+    quantitative_eligibility_checks: list[dict[str, Any]] = Field(default_factory=list)
+    non_trial_access_cues: list[str] = Field(default_factory=list)
     sentence_refs: list[SentenceRef] = Field(min_length=1)
     verdict: Literal[
         "ELIGIBLE_DISCUSSION",
@@ -649,6 +838,163 @@ class FrontierHypothesis(BaseModel):
         return self
 
 
+class PathologySpecimenRecord(BaseModel):
+    """Structured archival or fresh pathology specimen metadata for pre-analytical & MDTB audit."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    specimen_id: str = Field(min_length=1)
+    collection_date: Optional[date] = None
+    anatomical_site: Optional[str] = None
+    procedure_type: Optional[str] = None
+    histology: Optional[str] = None
+    grade: Optional[str] = None
+    tumor_purity_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    decalcification_method: Optional[str] = None
+    assay_type: Optional[str] = None
+    outside_pathology_reviewed: Optional[bool] = None
+    notes: Optional[str] = None
+
+
+class RadiationCourseRecord(BaseModel):
+    """Prior or planned radiation therapy course metadata for re-irradiation & OAR safety audit."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    course_id: str = Field(min_length=1)
+    target_site: str = Field(min_length=1)
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+    modality: Optional[str] = None
+    total_dose_gy: Optional[float] = Field(default=None, ge=0.0)
+    fractions: Optional[int] = Field(default=None, ge=1)
+    dose_per_fraction_gy: Optional[float] = Field(default=None, ge=0.0)
+    prior_oar_constraints_notes: Optional[str] = None
+    concurrent_systemic_agent: Optional[str] = None
+    intent: Optional[str] = None
+
+    @model_validator(mode="after")
+    def enforce_date_order(self) -> "RadiationCourseRecord":
+        if self.start_date is not None and self.end_date is not None and self.end_date < self.start_date:
+            raise ValueError(
+                f"RadiationCourseRecord end_date ({self.end_date}) cannot precede start_date ({self.start_date})"
+            )
+        return self
+
+
+class SerialLesionRecord(BaseModel):
+    """Single longitudinal lesion measurement for RECIST 1.1 / iRECIST / RANO 2.0 / Lugano / PCWG3."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    scan_date: date
+    modality: Optional[str] = None
+    criteria_system: ResponseCriteriaSystem = "RECIST_1_1"
+    lesion_id: str = Field(min_length=1)
+    anatomical_site: Optional[str] = None
+    longest_diameter_mm: Optional[float] = Field(default=None, ge=0.0)
+    perpendicular_diameter_mm: Optional[float] = Field(default=None, ge=0.0)
+    is_target: bool = True
+    is_lymph_node: bool = False
+    new_lesion: bool = False
+    deauville_score: Optional[int] = Field(default=None, ge=1, le=5)
+    suv_max: Optional[float] = Field(default=None, ge=0.0)
+    notes: Optional[str] = None
+
+
+class ResponseAssessmentRecord(BaseModel):
+    """Deterministic per-scan response summary verified by Stage 6B clean-room recomputation."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    scan_date: date
+    criteria_system: ResponseCriteriaSystem = "RECIST_1_1"
+    modality: Optional[str] = None
+    target_lesion_count: int = Field(default=0, ge=0)
+    sld_mm: Optional[float] = Field(default=None, ge=0.0)
+    spd_mm2: Optional[float] = Field(default=None, ge=0.0)
+    baseline_metric: Optional[float] = Field(default=None, ge=0.0)
+    nadir_metric: Optional[float] = Field(default=None, ge=0.0)
+    nadir_date: Optional[date] = None
+    pct_change_from_baseline: Optional[float] = None
+    pct_change_from_nadir: Optional[float] = None
+    abs_change_from_nadir_mm: Optional[float] = None
+    new_lesion_present: bool = False
+    deauville_score: Optional[int] = Field(default=None, ge=1, le=5)
+    max_suv: Optional[float] = Field(default=None, ge=0.0)
+    response_call: str = Field(min_length=1)
+    irecist_confirmation_status: Optional[
+        Literal["NONE", "UNCONFIRMED_IUPD", "CONFIRMED_ICPD", "RESET_AFTER_IUPD"]
+    ] = None
+    notes: Optional[str] = None
+
+
+class WorkupGapRecord(BaseModel):
+    """Structured clinical staging, pathology, molecular, or supportive workup completeness gap."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    gap_id: str = Field(min_length=1)
+    category: str = Field(min_length=1)
+    domain: Optional[ClinicalCoverageDomain] = None
+    title: str = Field(min_length=1)
+    severity: Literal["CRITICAL", "MAJOR", "MINOR", "INFO"] = "MAJOR"
+    status: Literal["OPEN", "ADDRESSED", "DEFERRED", "NOT_APPLICABLE"] = "OPEN"
+    rationale: str = ""
+    suggested_discussion_prompt: Optional[str] = None
+
+
+class PanTumorBiomarkerEntry(BaseModel):
+    """Pan-tumor / tissue-agnostic biomarker audit row compatible with Wave 1 local_omics_forensics."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    biomarker: str = Field(min_length=1)
+    biomarker_id: Optional[str] = None
+    status: PanTumorBiomarkerAuditStatus
+    assay_used: Optional[str] = None
+    observed_value: Optional[str] = None
+    result_summary: str = ""
+    clinical_caveat: Optional[str] = None
+    histology_and_assay_caveats: list[str] = Field(default_factory=list)
+    therapeutic_context: Optional[str] = None
+    discussion_cue: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_wave1_omics_entry(cls, data: Any) -> Any:
+        """Accept both canonical contracts fields and Wave 1 local_omics_forensics.PanTumorBiomarkerEntry."""
+        if isinstance(data, BaseModel) and not isinstance(data, cls):
+            data = data.model_dump(mode="python")
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        if "biomarker_name" in normalized:
+            bname = normalized.pop("biomarker_name")
+            if not normalized.get("biomarker") and bname:
+                normalized["biomarker"] = bname
+        if not normalized.get("biomarker") and normalized.get("biomarker_id"):
+            normalized["biomarker"] = normalized["biomarker_id"]
+        if "evidence_summary" in normalized:
+            ev = normalized.pop("evidence_summary")
+            if not normalized.get("result_summary") and ev is not None:
+                normalized["result_summary"] = ev
+        if not normalized.get("clinical_caveat") and normalized.get("histology_and_assay_caveats"):
+            caveats = [
+                str(c).strip()
+                for c in normalized["histology_and_assay_caveats"]
+                if str(c).strip()
+            ]
+            if caveats:
+                normalized["clinical_caveat"] = "; ".join(caveats)
+        return normalized
+
+    @classmethod
+    def from_omics_entry(cls, entry: Any) -> "PanTumorBiomarkerEntry":
+        """Convert a Wave 1 ``local_omics_forensics.PanTumorBiomarkerEntry`` cleanly."""
+        return cls.model_validate(entry)
+
+
 class TriageDecision(BaseModel):
     """Used strictly by Stage 7D Triangle Agent Door adapter (OPEN_BOARD_CASE; anti-clutter default = ARCHIVE_ONLY)."""
 
@@ -673,6 +1019,8 @@ class PreflightReport(BaseModel):
     live_nct_checks_passed: bool
     zero_leak_secret_passed: bool
     alphagenome_terms_compliant: bool = True
+    oncokb_terms_compliant: bool = True
+    oncokb_terms_attributed: Optional[bool] = None
     triangle_dry_run_passed: Optional[bool] = None
     cleanroom_max_rel_diff: Optional[float] = Field(default=None, ge=0.0)
     blind_critic_family: Optional[ModelFamily] = None
@@ -691,10 +1039,15 @@ class PreflightReport(BaseModel):
                 self.live_nct_checks_passed,
                 self.zero_leak_secret_passed,
                 self.alphagenome_terms_compliant,
+                self.oncokb_terms_compliant,
             )
             if self.hard_fails or not all(required_bools):
                 raise ValueError(
                     "PreflightReport.passed=True forbidden when hard_fails non-empty or any Stage 6A check failed"
+                )
+            if self.oncokb_terms_attributed is False:
+                raise ValueError(
+                    "PreflightReport.passed=True forbidden when Stage 6A oncokb_terms_attributed is False"
                 )
             if self.triangle_dry_run_passed is False:
                 raise ValueError(
@@ -731,12 +1084,21 @@ class CaseLedger(BaseModel):
     verified_variants: list[VerifiedVariant] = Field(default_factory=list)
     transcriptome_targets: list[TranscriptomeTargetRecord] = Field(default_factory=list)
     immunomonitoring_assays: list[ImmunomonitoringAssayRecord] = Field(default_factory=list)
+    pathology_specimens: list[PathologySpecimenRecord] = Field(default_factory=list)
+    prior_radiation_courses: list[RadiationCourseRecord] = Field(default_factory=list)
+    lesion_measurements: list[SerialLesionRecord] = Field(default_factory=list)
+    response_assessments: list[ResponseAssessmentRecord] = Field(default_factory=list)
+    workup_completeness_gaps: list[WorkupGapRecord] = Field(default_factory=list)
+    pan_tumor_biomarker_audit: list[PanTumorBiomarkerEntry] = Field(default_factory=list)
     trial_cards: list[TrialEligibilityCard] = Field(default_factory=list)
     actionable_hypotheses: list[FrontierHypothesis] = Field(default_factory=list)
     ruled_out: list[dict[str, str]] = Field(default_factory=list)  # Mandatory negative-result ledger
     attrition_funnel: list[AttritionStep] = Field(default_factory=list)
     disagreement_map: list[dict[str, object]] = Field(default_factory=list)
     provenance_attributions: list[ProvenanceAttribution] = Field(default_factory=list)
+    oncokb_enabled: bool = False
+    oncokb_terms_url: Optional[str] = None
+    oncokb_attribution_banner: Optional[str] = None
     triage_decisions: list[TriageDecision] = Field(default_factory=list)
     mistakes: list[MistakeEvent] = Field(default_factory=list)
     preflight_report: Optional[PreflightReport] = None
@@ -762,12 +1124,31 @@ class CaseLedger(BaseModel):
             )
             if has_ag2:
                 has_ag2_terms = any(
-                    "alphagenome.google/terms" in p.license_or_terms_url
+                    _is_valid_alphagenome_terms_url(p.license_or_terms_url)
                     for p in self.provenance_attributions
                 )
                 if not (self.preflight_report.alphagenome_terms_compliant and has_ag2_terms):
                     raise ValueError(
                         "AlphaGenome 2 scores require alphagenome_terms_compliant=True and https://alphagenome.google/terms attribution"
+                    )
+            if (
+                self.oncokb_terms_url is not None
+                and self.oncokb_terms_url.strip()
+                and not _is_valid_oncokb_terms_url(self.oncokb_terms_url)
+            ):
+                raise ValueError(
+                    f"Invalid oncokb_terms_url {self.oncokb_terms_url!r}: expected {ONCOKB_TERMS_URL}"
+                )
+            if _ledger_references_oncokb(self):
+                has_oncokb_terms = _ledger_has_oncokb_terms_attribution(self)
+                report_oncokb_ok = (
+                    self.preflight_report.oncokb_terms_compliant
+                    and self.preflight_report.oncokb_terms_attributed is not False
+                )
+                if not (report_oncokb_ok and has_oncokb_terms):
+                    raise ValueError(
+                        "OncoKB annotations require oncokb_terms_compliant=True and "
+                        "https://www.oncokb.org/terms non-commercial attribution"
                     )
             for hyp in self.actionable_hypotheses:
                 critic_fam = self.preflight_report.critic_assignment.get(

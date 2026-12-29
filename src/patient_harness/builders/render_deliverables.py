@@ -29,7 +29,7 @@ from reportlab.platypus import (
     TableStyle,
 )
 
-from patient_harness.builders.figure_builder import build_all_figures
+from patient_harness.builders.figure_builder import _resolve_faers_drug_label, build_all_figures
 from patient_harness.core.io_utils import (
     atomic_write_json,
     atomic_write_text,
@@ -37,6 +37,7 @@ from patient_harness.core.io_utils import (
     format_half_up,
     round_half_up,
 )
+from patient_harness.forensics.lab_forensics import grade_ctcae_all_series
 from patient_harness.grounding.bibtex_builder import (
     parse_bibtex_raw_entries,
     split_bibtex_authors,
@@ -45,7 +46,10 @@ from patient_harness.schemas.contracts import (
     CaseLedger,
     EpistemicTier,
     FrontierHypothesis,
+    PanTumorBiomarkerEntry,
+    ResponseAssessmentRecord,
     VerifiedVariant,
+    WorkupGapRecord,
 )
 
 DEFAULT_TEMPLATES_DIR = Path(__file__).resolve().parents[3] / "templates"
@@ -141,6 +145,8 @@ def _clean_num(value: Any, decimals: int = 3) -> str:
     rendered = format(rounded, "f")
     if "." in rendered:
         rendered = rendered.rstrip("0").rstrip(".") or "0"
+    if rendered == "-0":
+        return "0"
     return rendered
 
 
@@ -178,10 +184,10 @@ _HARD_VETO_PREFIX_RE = re.compile(
 )
 _PATIENT_ALERT_TAG_RE = re.compile(r"^\s*\[URGENT_CLINICAL_TRIAGE_ALERT\]\s*", re.IGNORECASE)
 _INTERNAL_CITATION_TAG_RE = re.compile(
-    r"\s*\((?:clinical_timeline|doc-[a-z0-9_-]+|donor_qa_\d+|openfda_[a-z0-9_-]+|L\d+-P\d+|P\d{1,2})(?:[^()]{0,60}?)\)|"
+    r"\s*\((?:clinical_timeline|doc-[a-z0-9_-]+|donor_qa_\d+|openfda_[a-z0-9_-]+|(?-i:L\d+-P\d+|P\d{1,2}))(?:[^()]{0,60}?)\)|"
     r"\s*\[S\d+(?:\s*,\s*S\d+)*\]|"
-    r"\s*\bin\s+P\d{1,2}\b|"
-    r"\s*\bL\d+-P\d+\b",
+    r"\s*(?-i:\bin\s+P\d{1,2}\b)|"
+    r"\s*(?-i:\bL\d+-P\d+\b)",
     re.IGNORECASE,
 )
 _OPENFDA_TOKEN_RE = re.compile(r"\bopenfda_([a-z0-9_-]+)\b", re.IGNORECASE)
@@ -194,7 +200,7 @@ _BOARD_COMMENTS_TAIL_RE = re.compile(
     re.IGNORECASE,
 )
 _IN_PROPOSAL_PAREN_RE = re.compile(
-    r"\s*\([^()]{0,90}\bin\s+P\d{1,2}\b[^()]{0,40}\)",
+    r"\s*\([^()]{0,90}(?-i:\bin\s+P\d{1,2}\b)[^()]{0,40}\)",
     re.IGNORECASE,
 )
 _NCT_ID_RE = re.compile(r"\b(NCT\d{8})\b", re.IGNORECASE)
@@ -493,6 +499,7 @@ def render_markdown_to_pdf(
     *,
     title: str = "Second Look Report",
     figure_paths: Sequence[Path | str] = (),
+    base_dir: Optional[Path | str] = None,
 ) -> Path:
     """Compile Markdown + optional 300-DPI PNG figures into a deterministic ReportLab PDF (invariant=1)."""
     target = Path(pdf_path)
@@ -549,6 +556,16 @@ def render_markdown_to_pdf(
         borderPadding=5,
         fontName="Helvetica-Oblique",
     )
+    caption_style = ParagraphStyle(
+        "PFH_Caption",
+        parent=body_style,
+        fontName="Helvetica-Oblique",
+        fontSize=8.0,
+        leading=10.5,
+        textColor=colors.HexColor("#486581"),
+        spaceBefore=2,
+        spaceAfter=6,
+    )
     cell_style = ParagraphStyle(
         "PFH_Cell",
         parent=body_style,
@@ -567,11 +584,58 @@ def render_markdown_to_pdf(
     lines = markdown_text.splitlines()
     idx = 0
     usable_width = letter[0] - 1.2 * inch
+    embedded_inline_paths: set[Path] = set()
+    base_dir_resolved = Path(base_dir).resolve() if base_dir is not None else None
+    inline_img_re = re.compile(r"^!\[([^\]]*)\]\(([^)]+)\)$")
 
     while idx < len(lines):
         raw = lines[idx]
         stripped = raw.strip()
         if not stripped or stripped == "---":
+            idx += 1
+            continue
+
+        # Markdown inline image: ![Caption](relative/path.png)
+        img_m = inline_img_re.match(stripped)
+        if img_m:
+            alt_text = img_m.group(1).strip()
+            rel_target = img_m.group(2).strip()
+            resolved_img: Optional[Path] = None
+            if (
+                base_dir_resolved is not None
+                and rel_target
+                and not rel_target.startswith(("http://", "https://", "/", "\\"))
+                and ".." not in Path(rel_target).parts
+            ):
+                try:
+                    cand = (base_dir_resolved / rel_target).resolve()
+                    if cand.is_relative_to(base_dir_resolved) and cand.is_file():
+                        resolved_img = cand
+                except OSError:
+                    resolved_img = None
+            if resolved_img is None and rel_target:
+                target_name = Path(rel_target).name
+                for fig_raw in figure_paths:
+                    fp = Path(fig_raw)
+                    if fp.is_file() and (fp.name == target_name or fp.as_posix().endswith(rel_target)):
+                        resolved_img = fp.resolve()
+                        break
+            if resolved_img is not None and resolved_img not in embedded_inline_paths:
+                story.append(Spacer(1, 6))
+                img = RLImage(str(resolved_img))
+                if img.imageWidth and img.imageHeight:
+                    scale = min(
+                        usable_width / float(img.imageWidth),
+                        (5.4 * inch) / float(img.imageHeight),
+                        1.0,
+                    )
+                    img.drawWidth = float(img.imageWidth) * scale
+                    img.drawHeight = float(img.imageHeight) * scale
+                story.append(img)
+                if alt_text:
+                    story.append(Paragraph(_md_inline_to_rl_xml(alt_text), caption_style))
+                story.append(Spacer(1, 4))
+                embedded_inline_paths.add(resolved_img)
             idx += 1
             continue
 
@@ -655,11 +719,16 @@ def render_markdown_to_pdf(
             story.append(Paragraph(_md_inline_to_rl_xml(stripped), body_style))
         idx += 1
 
-    # Embed optional 300-DPI PNG figures cleanly scaled to page width
+    # Embed optional 300-DPI PNG figures cleanly scaled to page width (skipping any already embedded inline)
     for fig_raw in figure_paths:
         fig_path = Path(fig_raw)
         if not fig_path.is_file():
             continue
+        try:
+            if fig_path.resolve() in embedded_inline_paths:
+                continue
+        except OSError:
+            pass
         story.append(Spacer(1, 8))
         img = RLImage(str(fig_path))
         if img.imageWidth and img.imageHeight:
@@ -718,8 +787,1008 @@ _PRIMARY_ONC_MED_CUES: tuple[str, ...] = (
     "niraparib", "talazoparib", "atezolizumab", "durvalumab", "cetuximab", "panitumumab",
     "irinotecan", "oxaliplatin", "fluorouracil", "capecitabine", "gemcitabine", "paclitaxel",
     "carboplatin", "cisplatin", "lenvatinib", "sorafenib", "cabozantinib", "regorafenib",
-    "peptide vaccine", "vaccine",
+    "folfirinox", "mfolfirinox", "folfox", "folfiri", "capox", "pemetrexed", "docetaxel",
+    "doxorubicin", "cyclophosphamide", "etoposide", "rituximab", "pertuzumab", "sacituzumab",
+    "enfortumab", "alectinib", "lorlatinib", "entrectinib", "larotrectinib", "selpercatinib",
+    "tamoxifen", "letrozole", "anastrozole", "fulvestrant", "enzalutamide", "abiraterone",
+    "leuprolide", "peptide vaccine", "vaccine",
 )
+
+_NON_ONC_SUPPORTIVE_CUES: tuple[str, ...] = (
+    "vitamin", "folic", "folate", "pancrelipase", "creon", "multivitamin",
+    "omeprazole", "pantoprazole", "famotidine", "hydroxyzine", "diltiazem",
+    "ondansetron", "prochlorperazine", "lorazepam", "acetaminophen", "ibuprofen",
+    "metformin", "lisinopril", "amlodipine", "losartan", "atorvastatin", "rosuvastatin",
+    "levothyroxine", "docusate", "senna", "polyethylene glycol", "gabapentin",
+    "magnesium", "potassium chloride", "calcium carbonate", "aspirin", "melatonin",
+    "dexamethasone", "prednisone", "filgrastim", "pegfilgrastim", "zoledronic",
+)
+
+_ONC_REGIMEN_STEM_RE = re.compile(
+    r"(?:\b(?:folfirinox|mfolfirinox|folfox|folfiri|capox|r-?chop|abvd|beacopp|car-?t|"
+    r"chemotherapy|immunotherapy|chemoradiation|t-?dxd|t-?dm1|5-?fu)\b|"
+    r"(?:mab|nib|ciclib|parib|platin|rubicin|taxel|tecan|zomib|mustine|citabine|uracil|"
+    r"rafenib|metinib|lisib|sertib|clax|lutamide|sterone|trelin|roline|trexate)\b)",
+    re.IGNORECASE,
+)
+
+_CRITERIA_DISPLAY_MAP: dict[str, str] = {
+    "RECIST_1_1": "RECIST 1.1",
+    "IRECIST": "iRECIST",
+    "RANO_2_0": "RANO 2.0",
+    "LUGANO": "Lugano 2014",
+    "PCWG3": "PCWG3",
+    "OTHER": "Response Criteria",
+}
+
+_RESPONSE_CALL_RANK: dict[str, int] = {
+    "CR": 0,
+    "ICR": 0,
+    "CMR": 0,
+    "NED": 0,
+    "PR": 1,
+    "IPR": 1,
+    "PMR": 1,
+    "MR": 2,
+    "SD": 3,
+    "ISD": 3,
+    "NMR": 3,
+    "IUPD": 4,
+    "PD": 5,
+    "ICPD": 5,
+    "PMD": 5,
+    "BASELINE": 6,
+    "NE": 7,
+}
+
+_DIRECTIVE_SANITIZE_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\b(?:stop|discontinue|cease|quit)\s+(?:taking|using|your)\b", re.IGNORECASE),
+        "discuss with the care team whether to adjust",
+    ),
+    (
+        re.compile(
+            r"\bdiscontinue\s+(?!(?:trial\s+pre-?screening|pre-?screening|screening|pursuit|workup|testing|evaluation|hypothesis|investigation|assay)\b)([A-Za-z][A-Za-z0-9_-]{2,})\b",
+            re.IGNORECASE,
+        ),
+        r"reassess \1 with the care team",
+    ),
+    (
+        re.compile(r"\b(?:start|begin)\s+(?:taking|using)\b", re.IGNORECASE),
+        "discuss with the care team whether to initiate",
+    ),
+    (
+        re.compile(
+            r"\byou\s+(?:should|must|need\s+to)\s+(?:stop|discontinue|start|begin|change|increase|decrease|double|halve|skip)\b",
+            re.IGNORECASE,
+        ),
+        "consider asking your care team whether to adjust",
+    ),
+    (
+        re.compile(
+            r"\b(?:change|adjust|increase|decrease|modify|skip)\s+your\s+"
+            r"(?:dose|dosage|medication|regimen|therapy|treatment|prescription)\b",
+            re.IGNORECASE,
+        ),
+        "discuss any potential regimen adjustments with your care team",
+    ),
+    (
+        re.compile(
+            r"\b(?:we|i)\s+(?:recommend|advise)\s+(?:that\s+you\s+)?"
+            r"(?:stop(?:ping)?|discontinu(?:e|ing)|start(?:ing)?|hold(?:ing)?|adjust(?:ing)?)"
+            r"(?:\s+(?:taking|using))?\b",
+            re.IGNORECASE,
+        ),
+        "consider discussing with the care team",
+    ),
+    (
+        re.compile(r"\bdo\s+not\s+take\s+your\b", re.IGNORECASE),
+        "confirm with your care team regarding your",
+    ),
+    (
+        re.compile(r"\breplace\s+your\s+(?:current\s+)?(?:medication|therapy|treatment)\s+with\b", re.IGNORECASE),
+        "discuss with your care team comparing your current therapy with",
+    ),
+    (
+        re.compile(r"(?:^|(?<=[.!?;:\n]\s))take\s+(?!(?:a|an|the|care|note|notes|time|part|place|into|advantage|action|steps)\b)([A-Za-z][A-Za-z0-9_-]{2,})\b", re.IGNORECASE),
+        r"review \1",
+    ),
+    (
+        re.compile(r"(?:^|(?<=[.!?;:\n]\s))(?:stop|halt|pause)\s+(?!(?:by|in|at|for|to|and|or|if|when|the|a|an|it|this|that|rule|rules|criterion|criteria|condition|signal|progression|growth|tumor|disease|cancer|bleeding|smoking|alcohol)\b)([A-Za-z][A-Za-z0-9_-]{2,})\b", re.IGNORECASE),
+        r"reassess \1 with the care team",
+    ),
+)
+
+
+def _is_channel_a_quarantine_safe(
+    text: str,
+    *,
+    rejected_drug_names: set[str],
+    inactive_nct_ids: set[str],
+) -> bool:
+    """Return False if `text` contains any TIER_3/TIER_4, REJECT_*, rejected drug, or inactive NCT token."""
+    if not text:
+        return True
+    if _CHANNEL_A_TIER_LEAK_RE.search(text):
+        return False
+    if _REJECT_REASON_RE.search(text):
+        return False
+    up = text.upper()
+    if any(nct in up for nct in inactive_nct_ids):
+        return False
+    if any(
+        re.search(rf"(?<![A-Za-z0-9_]){re.escape(drug)}(?![A-Za-z0-9_])", text, re.IGNORECASE)
+        for drug in rejected_drug_names
+    ):
+        return False
+    return True
+
+
+def _sanitize_non_directive(
+    value: Any,
+    *,
+    patient_facing: bool = False,
+    allow_oncokb: bool = True,
+) -> str:
+    """Sanitize non-quote summary/gap/checklist prose to guarantee non-directive Stage 6A compliance."""
+    text = _clean_clinician_text(value)
+    if not text:
+        return ""
+    if patient_facing:
+        text = _INTERNAL_CITATION_TAG_RE.sub("", text)
+        text = _plain_language_patient_gloss(text)
+    if not allow_oncokb:
+        text = re.sub(r"\b(?:MSKCC\s+)?OncoKB\b", "clinical actionability reference", text, flags=re.IGNORECASE)
+    # Avoid double-quoted spans in non-quote synthesized prose so verbatim-quote auditor only inspects SentenceRefs
+    text = text.replace('"', "'")
+    for pat, repl in _DIRECTIVE_SANITIZE_SUBS:
+        text = pat.sub(repl, text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    return text
+
+
+def _is_oncology_medication(med: Any) -> bool:
+    name_low = str(getattr(med, "canonical_name", "") or "").strip().lower()
+    if not name_low:
+        return False
+    if any(cue in name_low for cue in _NON_ONC_SUPPORTIVE_CUES):
+        return False
+    if any(cue in name_low for cue in _PRIMARY_ONC_MED_CUES):
+        return True
+    if _ONC_REGIMEN_STEM_RE.search(name_low):
+        return True
+    note_low = str(getattr(med, "source_note", "") or "").lower()
+    if any(k in note_low for k in ("chemo", "line", "maintenance", "adjuvant", "neoadjuvant", "oncolog", "immunotherap", "targeted", "trial", "cycle")):
+        return True
+    return False
+
+
+def _format_response_brief(ra: ResponseAssessmentRecord) -> str:
+    """Format a compact, exact-value response label from a canonical ResponseAssessmentRecord."""
+    crit = _CRITERIA_DISPLAY_MAP.get(ra.criteria_system, ra.criteria_system)
+    parts: list[str] = [ra.response_call]
+    details: list[str] = []
+    if ra.pct_change_from_baseline is not None and ra.response_call.upper() != "BASELINE":
+        sign = "+" if ra.pct_change_from_baseline > 0 else ""
+        details.append(f"{sign}{_clean_num(ra.pct_change_from_baseline, 1)}% vs baseline")
+    elif ra.deauville_score is not None:
+        details.append(f"Deauville {ra.deauville_score}")
+    if crit:
+        details.append(crit)
+    if details:
+        return f"{parts[0]} ({', '.join(details)})"
+    return parts[0]
+
+
+def _build_ctcae_and_organ_function_summary(
+    ledger: CaseLedger,
+    *,
+    draw_ref_bounds: Optional[Mapping[Any, Any]] = None,
+) -> tuple[list[dict[str, str]], list[str], dict[str, Any]]:
+    """Build deterministic Page-1 CTCAE / Organ-Function rows and compact one-liner organ snapshot."""
+    psp = ledger.patient_safety_profile
+    rows: list[dict[str, str]] = []
+    snapshot_parts: list[str] = []
+
+    # Performance status
+    perf_bits: list[str] = []
+    if psp.ecog_ps is not None:
+        perf_bits.append(f"ECOG {psp.ecog_ps}")
+    if psp.kps_score is not None:
+        perf_bits.append(f"KPS {psp.kps_score}")
+    if perf_bits:
+        val_str = " / ".join(perf_bits)
+        rows.append(
+            {
+                "parameter": "Performance Status",
+                "value": val_str,
+                "context": "Baseline/latest documented functional status",
+            }
+        )
+        snapshot_parts.append(val_str)
+
+    # Anthropometrics & BSA
+    anthro_bits: list[str] = []
+    if psp.bsa_m2 is not None:
+        anthro_bits.append(f"BSA {_clean_num(psp.bsa_m2, 2)} m2")
+    if psp.weight_kg is not None:
+        anthro_bits.append(f"Weight {_clean_num(psp.weight_kg, 1)} kg")
+    if psp.height_cm is not None:
+        anthro_bits.append(f"Height {_clean_num(psp.height_cm, 1)} cm")
+    if anthro_bits:
+        rows.append(
+            {
+                "parameter": "Anthropometrics / BSA",
+                "value": "; ".join(anthro_bits),
+                "context": "Mosteller BSA / dosing reference",
+            }
+        )
+        if psp.bsa_m2 is not None:
+            snapshot_parts.append(f"BSA {_clean_num(psp.bsa_m2, 2)} m2")
+
+    # Renal function (Cockcroft-Gault CrCl & eGFR)
+    renal_bits: list[str] = []
+    if psp.cockcroft_gault_crcl_ml_min is not None:
+        renal_bits.append(f"Cockcroft-Gault CrCl {_clean_num(psp.cockcroft_gault_crcl_ml_min, 1)} mL/min")
+    if psp.egfr_ml_min is not None:
+        renal_bits.append(f"eGFR {_clean_num(psp.egfr_ml_min, 1)} mL/min")
+    if renal_bits:
+        rows.append(
+            {
+                "parameter": "Renal Function",
+                "value": "; ".join(renal_bits),
+                "context": "Renal dosing and platinum/targeted eligibility reference",
+            }
+        )
+        if psp.cockcroft_gault_crcl_ml_min is not None:
+            snapshot_parts.append(f"CrCl {_clean_num(psp.cockcroft_gault_crcl_ml_min, 1)} mL/min")
+        elif psp.egfr_ml_min is not None:
+            snapshot_parts.append(f"eGFR {_clean_num(psp.egfr_ml_min, 1)} mL/min")
+
+    # Hepatic function (NCI-ODWG + hepatic summary)
+    hep_bits: list[str] = []
+    if psp.nci_odwg_hepatic_group:
+        hep_bits.append(f"NCI-ODWG {psp.nci_odwg_hepatic_group}")
+    if psp.hepatic_status_summary:
+        hep_bits.append(_sanitize_non_directive(psp.hepatic_status_summary))
+    if hep_bits:
+        rows.append(
+            {
+                "parameter": "Hepatic Function",
+                "value": "; ".join(hep_bits),
+                "context": "NCI-ODWG hepatic dysfunction classification / liver panel status",
+            }
+        )
+        if psp.nci_odwg_hepatic_group:
+            snapshot_parts.append(f"NCI-ODWG {psp.nci_odwg_hepatic_group}")
+
+    # Cardiac baseline (LVEF & QTc)
+    cardiac_bits: list[str] = []
+    if psp.baseline_lvef_pct is not None:
+        cardiac_bits.append(f"LVEF {_clean_num(psp.baseline_lvef_pct, 1)}%")
+    if psp.baseline_qtc_ms is not None:
+        cardiac_bits.append(f"Baseline QTc {_clean_num(psp.baseline_qtc_ms, 1)} ms")
+    if cardiac_bits:
+        rows.append(
+            {
+                "parameter": "Cardiac Baseline",
+                "value": "; ".join(cardiac_bits),
+                "context": "Cardiotoxicity and QTc monitoring baseline",
+            }
+        )
+        if psp.baseline_lvef_pct is not None:
+            snapshot_parts.append(f"LVEF {_clean_num(psp.baseline_lvef_pct, 1)}%")
+
+    # HBV Serology
+    if psp.hbv_serology_status:
+        hbv_clean = _sanitize_non_directive(psp.hbv_serology_status)
+        rows.append(
+            {
+                "parameter": "HBV Serology",
+                "value": hbv_clean,
+                "context": "Pre-immunosuppression / anti-CD20 / cytotoxic reactivation screen",
+            }
+        )
+        snapshot_parts.append(f"HBV: {hbv_clean}")
+
+    # Platelet / bleeding note
+    if psp.platelet_bleeding_risk_note:
+        rows.append(
+            {
+                "parameter": "Platelet / Bleeding Risk",
+                "value": _sanitize_non_directive(psp.platelet_bleeding_risk_note),
+                "context": "Hemostasis and procedural safety context",
+            }
+        )
+
+    # Fertility preservation relevance
+    if psp.fertility_preservation_relevant is True:
+        rows.append(
+            {
+                "parameter": "Fertility Preservation",
+                "value": "Flagged relevant",
+                "context": "Consider discussing oncology fertility counseling prior to gonadotoxic therapy",
+            }
+        )
+
+    # Family cancer history
+    if psp.family_cancer_history_summary:
+        rows.append(
+            {
+                "parameter": "Family Cancer History",
+                "value": _sanitize_non_directive(psp.family_cancer_history_summary),
+                "context": "Hereditary cancer syndrome and cascade testing context",
+            }
+        )
+
+    # Deterministic CTCAE lab grades computed directly from canonical ledger.lab_audits
+    ctcae_details: dict[str, Any] = {"summaries": {}, "elevated": []}
+    if ledger.lab_audits:
+        try:
+            ctcae_map = grade_ctcae_all_series(
+                ledger.lab_audits,
+                draw_ref_bounds=draw_ref_bounds,
+            )
+        except Exception:
+            ctcae_map = {}
+
+        # Map canonical lab draws by (upper_name, draw_date) so rendered numbers match ledger.lab_audits verbatim
+        raw_draws_by_key: dict[str, Any] = {}
+        for audit in ledger.lab_audits:
+            raw_draws_by_key[audit.canonical_name.strip().upper()] = audit
+            raw_draws_by_key[audit.canonical_name.strip().upper().replace("_", " ")] = audit
+
+        def _find_canonical_draw_str(
+            analyte_name: str,
+            target_dt: Optional[date],
+            *,
+            direction: str = "HIGH",
+            draw_grades: Sequence[Any] = (),
+            target_grade: Optional[int] = None,
+        ) -> str:
+            audit_obj = raw_draws_by_key.get(analyte_name.strip().upper())
+            if audit_obj is None:
+                audit_obj = raw_draws_by_key.get(analyte_name.strip().upper().replace(" ", "_"))
+            if audit_obj is None:
+                return ""
+            if target_dt is not None:
+                same_day = [d for d in audit_obj.all_draws if d.draw_date == target_dt and d.value_num is not None]
+                if same_day:
+                    matched_val: Optional[float] = None
+                    if target_grade is not None:
+                        for dg in draw_grades:
+                            if getattr(dg, "draw_date", None) == target_dt and getattr(dg, "grade", None) == target_grade:
+                                mv = getattr(dg, "measured_value", None)
+                                if mv is not None:
+                                    matched_val = float(mv)
+                                    break
+                    if matched_val is not None:
+                        chosen = min(same_day, key=lambda d: abs(float(d.value_num or 0.0) - matched_val))
+                    elif direction == "LOW":
+                        chosen = min(same_day, key=lambda d: float(d.value_num or 0.0))
+                    else:
+                        chosen = max(same_day, key=lambda d: abs(float(d.value_num or 0.0)))
+                    return f"{_clean_num(chosen.value_num)} {audit_obj.unit_canonical}"
+            return ""
+
+        elevated: list[dict[str, Any]] = []
+        for analyte_key, summary in ctcae_map.items():
+            if summary.max_grade >= 1:
+                peak_val_str = _find_canonical_draw_str(
+                    analyte_key,
+                    summary.max_grade_date,
+                    direction=getattr(summary, "max_grade_direction", "HIGH"),
+                    draw_grades=summary.draw_grades,
+                    target_grade=summary.max_grade,
+                )
+                latest_lbl = f"Grade {summary.latest_grade}" if (summary.latest_grade or 0) >= 1 else "WNL"
+                elevated.append(
+                    {
+                        "analyte": _pretty_display_label(analyte_key),
+                        "raw_analyte": analyte_key,
+                        "max_grade": summary.max_grade,
+                        "max_grade_date": summary.max_grade_date,
+                        "max_grade_term": summary.max_grade_term,
+                        "peak_val_str": peak_val_str,
+                        "latest_label": latest_lbl,
+                        "latest_date": summary.latest_date,
+                        "draw_grades": summary.draw_grades,
+                    }
+                )
+        elevated.sort(key=lambda item: (-int(item["max_grade"]), str(item["analyte"])))
+        ctcae_details = {"summaries": ctcae_map, "elevated": elevated, "raw_draws_by_key": raw_draws_by_key}
+
+        if elevated:
+            top_items = elevated[:6]
+            parts_str: list[str] = []
+            for item in top_items:
+                val_part = f" ({item['peak_val_str']})" if item["peak_val_str"] else ""
+                dt_part = f" on {item['max_grade_date'].isoformat()}" if item["max_grade_date"] else ""
+                parts_str.append(
+                    f"{item['analyte']} Grade {item['max_grade']}{val_part}{dt_part}; latest {item['latest_label']}"
+                )
+            rows.append(
+                {
+                    "parameter": "Highest CTCAE Lab Grades",
+                    "value": "; ".join(parts_str),
+                    "context": "CTCAE v5.0/v6.0 deterministic lab toxicity audit across longitudinal draws",
+                }
+            )
+            high_g3 = [e for e in elevated if e["max_grade"] >= 3]
+            if high_g3:
+                snapshot_parts.append(
+                    "Peak CTCAE: " + ", ".join(f"{e['analyte']} Grade {e['max_grade']}" for e in high_g3[:2])
+                )
+        elif ctcae_map:
+            rows.append(
+                {
+                    "parameter": "CTCAE Lab Toxicity Screen",
+                    "value": "All audited labs WNL",
+                    "context": "No elevated CTCAE lab abnormalities detected in audited draws",
+                }
+            )
+
+    return rows, snapshot_parts, ctcae_details
+
+
+def _build_lines_of_therapy_rows(
+    ledger: CaseLedger,
+    ctcae_details: Mapping[str, Any],
+    *,
+    rejected_drug_names: set[str],
+    inactive_nct_ids: set[str],
+    allow_oncokb: bool,
+) -> list[dict[str, str]]:
+    """Build chronological Lines-of-Therapy table rows from medications, radiation courses, and response assessments."""
+    onc_meds = [m for m in ledger.medications if _is_oncology_medication(m)]
+    if not onc_meds:
+        # Graceful fallback for legacy fixtures with non-classified systemic Rx meds (still excluding OTC supplements)
+        onc_meds = [
+            m
+            for m in ledger.medications
+            if not any(cue in m.canonical_name.lower() for cue in _NON_ONC_SUPPORTIVE_CUES)
+        ]
+
+    # Collect sortable timeline items: (has_no_date, sort_date, kind_order, payload)
+    raw_items: list[tuple[int, date, int, str, Any]] = []
+    for med in onc_meds:
+        check_blob = f"{med.canonical_name} {med.dose_and_schedule} {med.source_note or ''}"
+        if not _is_channel_a_quarantine_safe(
+            check_blob, rejected_drug_names=rejected_drug_names, inactive_nct_ids=inactive_nct_ids
+        ):
+            continue
+        sort_dt = med.start_date or med.end_date or date.max
+        raw_items.append((0 if (med.start_date or med.end_date) else 1, sort_dt, 0, "med", med))
+
+    for rt in ledger.prior_radiation_courses:
+        check_blob = f"{rt.target_site} {rt.modality or ''} {rt.prior_oar_constraints_notes or ''} {rt.concurrent_systemic_agent or ''}"
+        if not _is_channel_a_quarantine_safe(
+            check_blob, rejected_drug_names=rejected_drug_names, inactive_nct_ids=inactive_nct_ids
+        ):
+            continue
+        sort_dt = rt.start_date or rt.end_date or date.max
+        raw_items.append((0 if (rt.start_date or rt.end_date) else 1, sort_dt, 1, "rt", rt))
+
+    if not raw_items:
+        return []
+
+    raw_items.sort(key=lambda t: (t[0], t[1], t[2]))
+    sorted_responses = sorted(ledger.response_assessments, key=lambda r: r.scan_date)
+    elevated_ctcae = list(ctcae_details.get("elevated") or [])
+
+    # Precompute next systemic start dates so completed undated-end lines don't absorb later lines' scans
+    systemic_starts = sorted(
+        m.start_date for _, _, _, k, m in raw_items if k == "med" and m.start_date is not None
+    )
+
+    def _window_end_for_med(med: Any) -> Optional[date]:
+        if med.end_date is not None:
+            return med.end_date
+        if med.status in {"ACTIVE", "OFF_EHR_ACTIVE"}:
+            return None
+        if med.start_date is not None:
+            later = [d for d in systemic_starts if d > med.start_date]
+            if later:
+                return later[0]
+        return None
+
+    def _match_best_response(start_dt: Optional[date], end_dt: Optional[date], *, is_only_line: bool) -> str:
+        if not sorted_responses:
+            return "Not recorded"
+        matched: list[ResponseAssessmentRecord] = []
+        for ra in sorted_responses:
+            if start_dt is not None and ra.scan_date < start_dt:
+                continue
+            if end_dt is not None and ra.scan_date > end_dt:
+                continue
+            matched.append(ra)
+        if not matched and is_only_line:
+            matched = list(sorted_responses)
+        if not matched:
+            return "Not recorded"
+        non_base = [r for r in matched if r.response_call.upper() != "BASELINE"]
+        pool = non_base if non_base else matched
+        best = min(pool, key=lambda r: (_RESPONSE_CALL_RANK.get(r.response_call.upper(), 8), r.scan_date))
+        return _format_response_brief(best)
+
+    def _match_key_toxicities(start_dt: Optional[date], end_dt: Optional[date], note: str, hold_dates: Sequence[date]) -> str:
+        tox_bits: list[str] = []
+        if hold_dates:
+            hd_str = ", ".join(d.isoformat() for d in hold_dates)
+            tox_bits.append(f"Dose hold ({hd_str})")
+        for item in elevated_ctcae:
+            if int(item["max_grade"]) < 2:
+                continue
+            dt_g = item.get("max_grade_date")
+            if dt_g is not None:
+                if start_dt is not None and dt_g < start_dt:
+                    continue
+                if end_dt is not None and dt_g > end_dt:
+                    continue
+            val_part = f" ({item['peak_val_str']})" if item.get("peak_val_str") else ""
+            tox_bits.append(f"{item['analyte']} Grade {item['max_grade']}{val_part}")
+            if len(tox_bits) >= 3:
+                break
+        note_clean = _sanitize_non_directive(note, allow_oncokb=allow_oncokb)
+        if note_clean and re.search(
+            r"\b(?:toxicit|rash|neuropath|hepatotox|transaminit|neutropen|thrombocytopen|anemia|pneumonit|colit|diarrhea|fatigue|pruritus|mucositis|nausea|infusion reaction|irae)\w*\b",
+            note_clean,
+            re.IGNORECASE,
+        ):
+            if not any(note_clean.lower() in t.lower() for t in tox_bits):
+                tox_bits.append(note_clean[:120])
+        return "; ".join(tox_bits) if tox_bits else "None documented"
+
+    rows: list[dict[str, str]] = []
+    med_line_num = 0
+    rt_num = 0
+    total_med_lines = sum(1 for item in raw_items if item[3] == "med")
+
+    for _, _, _, kind, obj in raw_items:
+        if kind == "med":
+            med_line_num += 1
+            dose_txt = (
+                f" ({obj.dose_and_schedule})"
+                if obj.dose_and_schedule and obj.dose_and_schedule.strip().lower() != "unspecified"
+                else ""
+            )
+            regimen = _sanitize_non_directive(f"{obj.canonical_name}{dose_txt}", allow_oncokb=allow_oncokb)
+            if obj.start_date and obj.end_date:
+                dates_str = f"{obj.start_date.isoformat()} to {obj.end_date.isoformat()}"
+            elif obj.start_date and obj.status in {"ACTIVE", "OFF_EHR_ACTIVE"}:
+                dates_str = f"{obj.start_date.isoformat()} to Ongoing"
+            elif obj.start_date:
+                dates_str = f"{obj.start_date.isoformat()} ({obj.status.lower().replace('_', ' ')})"
+            elif obj.end_date:
+                dates_str = f"Ended {obj.end_date.isoformat()}"
+            else:
+                dates_str = "Not recorded"
+
+            win_end = _window_end_for_med(obj)
+            best_resp = _match_best_response(obj.start_date, win_end, is_only_line=(total_med_lines == 1))
+
+            note_clean = _sanitize_non_directive(obj.source_note or "", allow_oncokb=allow_oncokb)
+            if obj.status in {"ACTIVE", "OFF_EHR_ACTIVE"}:
+                disc_reason = "Ongoing (prior hold)" if obj.hold_dates else "Ongoing"
+            elif obj.status == "HELD":
+                disc_reason = f"Held ({note_clean[:80]})" if note_clean else "Treatment held"
+            else:
+                if note_clean and re.search(
+                    r"\b(?:progress|toxicit|intoleran|complet|finish|adjuvant|neoadjuvant|maintenance|switch)\w*\b",
+                    note_clean,
+                    re.IGNORECASE,
+                ):
+                    disc_reason = note_clean[:100]
+                else:
+                    disc_reason = "Completed / prior line"
+
+            tox_str = _match_key_toxicities(obj.start_date, win_end, obj.source_note or "", obj.hold_dates)
+            rows.append(
+                {
+                    "line_label": f"Line {med_line_num}",
+                    "regimen": regimen,
+                    "dates": dates_str,
+                    "best_response": best_resp,
+                    "discontinuation_reason": disc_reason,
+                    "key_toxicities": tox_str,
+                }
+            )
+        else:
+            rt_num += 1
+            mod_lbl = obj.modality or "Radiation therapy"
+            dose_bits: list[str] = []
+            if obj.total_dose_gy is not None:
+                dose_bits.append(f"{_clean_num(obj.total_dose_gy)} Gy")
+            if obj.fractions is not None:
+                dose_bits.append(f"{obj.fractions} fx")
+            dose_suffix = f" ({' / '.join(dose_bits)})" if dose_bits else ""
+            conc_suffix = f" + {obj.concurrent_systemic_agent}" if obj.concurrent_systemic_agent else ""
+            regimen = _sanitize_non_directive(
+                f"{mod_lbl} to {obj.target_site}{dose_suffix}{conc_suffix}",
+                allow_oncokb=allow_oncokb,
+            )
+            if obj.start_date and obj.end_date:
+                dates_str = f"{obj.start_date.isoformat()} to {obj.end_date.isoformat()}"
+            elif obj.start_date:
+                dates_str = obj.start_date.isoformat()
+            elif obj.end_date:
+                dates_str = f"Ended {obj.end_date.isoformat()}"
+            else:
+                dates_str = "Not recorded"
+
+            best_resp = (
+                _sanitize_non_directive(f"Intent: {obj.intent}", allow_oncokb=allow_oncokb)
+                if obj.intent
+                else "Local therapy"
+            )
+            disc_reason = "Completed course" if obj.end_date else "Documented RT course"
+            tox_str = (
+                _sanitize_non_directive(obj.prior_oar_constraints_notes, allow_oncokb=allow_oncokb)
+                if obj.prior_oar_constraints_notes
+                else "OAR dose records requested"
+            )
+            rows.append(
+                {
+                    "line_label": f"RT-{rt_num}",
+                    "regimen": regimen,
+                    "dates": dates_str,
+                    "best_response": best_resp,
+                    "discontinuation_reason": disc_reason,
+                    "key_toxicities": tox_str,
+                }
+            )
+
+    return rows
+
+
+def _build_channel_a_biomarker_and_gap_scorecards(
+    ledger: CaseLedger,
+    *,
+    rejected_drug_names: set[str],
+    inactive_nct_ids: set[str],
+    allow_oncokb: bool,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Build strictly quarantined Channel A Pan-Tumor Biomarker & Workup Completeness Scorecard rows."""
+    biomarker_rows: list[dict[str, str]] = []
+    for entry in ledger.pan_tumor_biomarker_audit:
+        blob = " ".join(
+            str(x or "")
+            for x in (
+                entry.biomarker,
+                entry.assay_used,
+                entry.observed_value,
+                entry.result_summary,
+                entry.clinical_caveat,
+                entry.discussion_cue,
+                " ".join(entry.histology_and_assay_caveats),
+            )
+        )
+        if not _is_channel_a_quarantine_safe(
+            blob, rejected_drug_names=rejected_drug_names, inactive_nct_ids=inactive_nct_ids
+        ):
+            continue
+        assay_result_parts: list[str] = []
+        if entry.assay_used:
+            assay_result_parts.append(_sanitize_non_directive(entry.assay_used, allow_oncokb=allow_oncokb))
+        if entry.observed_value:
+            assay_result_parts.append(_sanitize_non_directive(entry.observed_value, allow_oncokb=allow_oncokb))
+        elif entry.result_summary:
+            assay_result_parts.append(_sanitize_non_directive(entry.result_summary, allow_oncokb=allow_oncokb))
+        caveat_parts: list[str] = []
+        if entry.clinical_caveat:
+            caveat_parts.append(_sanitize_non_directive(entry.clinical_caveat, allow_oncokb=allow_oncokb))
+        elif entry.histology_and_assay_caveats:
+            caveat_parts.append(
+                _sanitize_non_directive("; ".join(entry.histology_and_assay_caveats), allow_oncokb=allow_oncokb)
+            )
+        if entry.discussion_cue:
+            cue_clean = _sanitize_non_directive(entry.discussion_cue, allow_oncokb=allow_oncokb)
+            if cue_clean and cue_clean not in " ".join(caveat_parts):
+                caveat_parts.append(cue_clean)
+        biomarker_rows.append(
+            {
+                "biomarker": _sanitize_non_directive(entry.biomarker, allow_oncokb=allow_oncokb),
+                "status": entry.status,
+                "assay_and_result": " — ".join(p for p in assay_result_parts if p) or "Not documented",
+                "caveat_and_cue": " ".join(p for p in caveat_parts if p) or "Review testing status with oncology team.",
+            }
+        )
+
+    sev_rank = {"CRITICAL": 0, "MAJOR": 1, "MINOR": 2, "INFO": 3}
+    status_rank = {"OPEN": 0, "DEFERRED": 1, "ADDRESSED": 2, "NOT_APPLICABLE": 3}
+    ordered_gaps = sorted(
+        ledger.workup_completeness_gaps,
+        key=lambda g: (status_rank.get(g.status, 4), sev_rank.get(g.severity, 4), g.gap_id),
+    )
+    gap_rows: list[dict[str, str]] = []
+    for gap in ordered_gaps:
+        blob = f"{gap.category} {gap.title} {gap.rationale} {gap.suggested_discussion_prompt or ''}"
+        if not _is_channel_a_quarantine_safe(
+            blob, rejected_drug_names=rejected_drug_names, inactive_nct_ids=inactive_nct_ids
+        ):
+            continue
+        title_clean = _sanitize_non_directive(gap.title, allow_oncokb=allow_oncokb)
+        rat_clean = _sanitize_non_directive(gap.rationale, allow_oncokb=allow_oncokb)
+        finding_text = f"{title_clean} — {rat_clean}" if (rat_clean and rat_clean.lower() not in title_clean.lower()) else title_clean
+        cue_clean = _sanitize_non_directive(
+            gap.suggested_discussion_prompt or "Discuss with multidisciplinary care team whether additional workup is indicated.",
+            allow_oncokb=allow_oncokb,
+        )
+        sev_display = f"{gap.severity} ({gap.status})" if gap.status != "OPEN" else gap.severity
+        gap_rows.append(
+            {
+                "gap_id": gap.gap_id,
+                "severity": sev_display,
+                "category": _pretty_display_label(gap.category),
+                "finding": finding_text,
+                "discussion_cue": cue_clean,
+            }
+        )
+
+    return biomarker_rows, gap_rows
+
+
+def _build_tumor_board_one_liner(
+    ledger: CaseLedger,
+    *,
+    clinical_variants: Sequence[VerifiedVariant],
+    active_medications: Sequence[Any],
+    channel_a_biomarker_audit: Sequence[Mapping[str, str]],
+    organ_snapshot_parts: Sequence[str],
+    rejected_drug_names: set[str],
+    inactive_nct_ids: set[str],
+    allow_oncokb: bool,
+) -> dict[str, str]:
+    """Assemble a concise, 100%-ledger-grounded Page-1 Tumor Board Executive One-Liner."""
+    psp = ledger.patient_safety_profile
+    demo_bits = [f"Age {psp.age_years_or_bracket}"]
+    if psp.sex:
+        demo_bits.append(psp.sex)
+
+    # Diagnosis / pathology summary
+    diag_bits: list[str] = []
+    for f in ledger.imaging_and_pathology_findings:
+        if f.category in {"DIAGNOSIS", "PATHOLOGY"} and f.summary:
+            cand = _sanitize_non_directive(f.summary, allow_oncokb=allow_oncokb)
+            if cand and _is_channel_a_quarantine_safe(
+                cand, rejected_drug_names=rejected_drug_names, inactive_nct_ids=inactive_nct_ids
+            ):
+                diag_bits.append(cand.split(". ", 1)[0].rstrip("."))
+                break
+    if not diag_bits and ledger.pathology_specimens:
+        spec = ledger.pathology_specimens[0]
+        spec_parts = [p for p in (spec.histology, spec.grade, spec.anatomical_site) if p]
+        if spec_parts:
+            diag_bits.append(_sanitize_non_directive(" / ".join(spec_parts), allow_oncokb=allow_oncokb))
+
+    # Key positive biomarkers & verified actionable/germline variants
+    bm_bits: list[str] = []
+    for var in clinical_variants[:4]:
+        prot = f" {var.hgvs_p}" if var.hgvs_p else f" {var.hgvs_c}"
+        bm_bits.append(f"{var.gene}{prot} ({var.origin})")
+    for row in channel_a_biomarker_audit:
+        if row["status"] == "TESTED_POSITIVE":
+            bm_bits.append(f"{row['biomarker']} positive")
+    diag_bm_str = "; ".join([*diag_bits, *bm_bits[:5]])
+
+    # Active therapy & latest response
+    onc_active = [m for m in active_medications if _is_oncology_medication(m)]
+    chosen_active = onc_active[:3] if onc_active else list(active_medications[:2])
+    therapy_bits: list[str] = []
+    if chosen_active:
+        med_str = ", ".join(
+            f"{m.canonical_name} ({m.dose_and_schedule})"
+            if m.dose_and_schedule and m.dose_and_schedule.strip().lower() != "unspecified"
+            else m.canonical_name
+            for m in chosen_active
+        )
+        therapy_bits.append(f"Active: {_sanitize_non_directive(med_str, allow_oncokb=allow_oncokb)}")
+    elif ledger.medications:
+        therapy_bits.append("Prior systemic therapy recorded; no active systemic agent listed")
+    if ledger.response_assessments:
+        latest_ra = max(ledger.response_assessments, key=lambda r: r.scan_date)
+        therapy_bits.append(f"Latest scan ({latest_ra.scan_date.isoformat()}): {_format_response_brief(latest_ra)}")
+    therapy_str = "; ".join(therapy_bits)
+
+    organ_str = "; ".join(organ_snapshot_parts[:6])
+
+    headline_parts = [", ".join(demo_bits)]
+    if diag_bm_str:
+        headline_parts.append(diag_bm_str)
+    if therapy_str:
+        headline_parts.append(therapy_str)
+    if organ_str:
+        headline_parts.append(organ_str)
+    headline = " | ".join(headline_parts)
+
+    return {
+        "headline": headline,
+        "diagnosis_biomarkers": diag_bm_str,
+        "therapy_status": therapy_str,
+        "organ_snapshot": organ_str,
+    }
+
+
+def _build_patient_records_checklist(
+    ledger: CaseLedger,
+    *,
+    imaging_comparability_hints: Optional[Sequence[Any]] = None,
+    allow_oncokb: bool = False,
+) -> list[dict[str, str]]:
+    """Build a warm, plain-language, strictly non-directive Channel C 'Records & Tests to Request' checklist."""
+    items: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+
+    def _add_item(key: str, category: str, request_text: str, why_text: str) -> None:
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        items.append(
+            {
+                "category": category,
+                "request": _sanitize_non_directive(request_text, patient_facing=True, allow_oncokb=allow_oncokb),
+                "why": _sanitize_non_directive(why_text, patient_facing=True, allow_oncokb=allow_oncokb),
+            }
+        )
+
+    # 1. Outside pathology slides/blocks for subspecialty re-review
+    unreviewed_specs = [
+        s for s in ledger.pathology_specimens if s.outside_pathology_reviewed is not True
+    ]
+    if unreviewed_specs:
+        spec_labels: list[str] = []
+        for s in unreviewed_specs[:3]:
+            bits = [b for b in (s.anatomical_site, s.collection_date.isoformat() if s.collection_date else None) if b]
+            spec_labels.append(" ".join(bits) if bits else s.specimen_id)
+        spec_desc = ", ".join(spec_labels)
+        _add_item(
+            "pathology_slides",
+            "Outside Pathology Slides & Blocks",
+            f"Ask the pathology department for unstained tissue slides or archived tissue blocks and the full written pathology report ({spec_desc}).",
+            "Second-opinion cancer centers often ask a subspecialty pathologist to review the original biopsy tissue directly.",
+        )
+    else:
+        _add_item(
+            "pathology_slides",
+            "Pathology Reports & Archived Tissue Slides",
+            "Ask your hospital's pathology department for the full written pathology report and whether archived biopsy slides or tissue blocks can be sent for subspecialty review.",
+            "Confirming the exact tissue diagnosis and checking tissue availability helps guide biomarker and treatment discussions.",
+        )
+
+    # Pre-analytical specimen quality note (acid decalcification or low cellularity)
+    quality_specs = [
+        s
+        for s in ledger.pathology_specimens
+        if (s.decalcification_method and "acid" in s.decalcification_method.lower())
+        or (s.tumor_purity_pct is not None and s.tumor_purity_pct < 20.0)
+    ]
+    if quality_specs:
+        _add_item(
+            "pathology_quality",
+            "Alternative Tissue Block for Molecular Testing",
+            "Ask your pathology and oncology team whether another non-decalcified or higher-cellularity tissue block is archived if repeat molecular profiling is ever needed.",
+            "Acid-treated bone samples or specimens with low tumor cellularity can limit DNA and RNA sequencing accuracy.",
+        )
+
+    # 2. Scan DICOM CDs & full radiology reports (tailored with imaging comparability hints when present)
+    hint_texts: list[str] = []
+    for raw_hint in imaging_comparability_hints or ():
+        if isinstance(raw_hint, Mapping):
+            txt = str(raw_hint.get("message") or raw_hint.get("hint") or raw_hint.get("detail") or "").strip()
+            if txt:
+                hint_texts.append(txt)
+        elif str(raw_hint or "").strip():
+            hint_texts.append(str(raw_hint).strip())
+    gap_img_hints = [
+        g for g in ledger.workup_completeness_gaps
+        if g.status == "OPEN"
+        and re.search(r"\b(?:dicom|slice\s+thickness|contrast\s+protocol|comparabilit|imaging)\b", f"{g.category} {g.title} {g.rationale}", re.IGNORECASE)
+    ]
+    if hint_texts or gap_img_hints:
+        _add_item(
+            "imaging_dicom",
+            "Scan Images (DICOM CD / Electronic Share) & Full Radiology Reports",
+            "Ask each imaging center for the actual scan files on a DICOM CD or electronic image transfer, together with the full written radiology reports for your baseline and recent scans.",
+            "Some scans appear to differ in imaging protocol, slice thickness, or contrast timing, so having the original DICOM images allows the second-opinion radiologist to compare scans side by side.",
+        )
+    else:
+        _add_item(
+            "imaging_dicom",
+            "Scan Images (DICOM CD / Electronic Share) & Full Radiology Reports",
+            "Ask your imaging facility for full written radiology reports along with the original scan images (DICOM CD or electronic transfer) for your baseline and most recent scans.",
+            "Reviewing the actual scan images alongside the written reports helps the care team track response accurately over time.",
+        )
+
+    # 3. Prior radiation treatment summary & dose map
+    if ledger.prior_radiation_courses:
+        rt_sites = ", ".join(dict.fromkeys(rt.target_site for rt in ledger.prior_radiation_courses[:3]))
+        _add_item(
+            "radiation_records",
+            "Prior Radiation Treatment Summary & Dose Map",
+            f"Ask your radiation oncology clinic for the complete Radiation Treatment Summary, beam/dose-distribution map (DICOM-RT plan), and nearby organ-dose records for your prior treatment ({rt_sites}).",
+            "Knowing exact prior radiation fields and doses helps radiation and medical oncologists evaluate safe local options if needed in the future.",
+        )
+
+    # 4. Missing or inadequate pan-tumor biomarkers
+    missing_bms = [
+        b
+        for b in ledger.pan_tumor_biomarker_audit
+        if b.status in {"NOT_TESTED", "INADEQUATE_ASSAY"}
+    ]
+    if missing_bms:
+        bm_names = ", ".join(dict.fromkeys(b.biomarker for b in missing_bms[:5]))
+        has_inadequate = any(b.status == "INADEQUATE_ASSAY" for b in missing_bms)
+        inadeq_clause = (
+            " (including whether RNA-based fusion or tissue protein testing would add helpful information beyond DNA-only panels)"
+            if has_inadequate
+            else ""
+        )
+        _add_item(
+            "biomarker_testing",
+            "Tumor Biomarker & Genomic Profiling Reports",
+            f"Ask your oncology team for copies of all commercial genomic/molecular reports and whether additional biomarker testing for {bm_names} is appropriate{inadeq_clause}.",
+            "Completing relevant biomarker tests helps confirm whether targeted therapies, immunotherapies, or clinical trials apply to your diagnosis.",
+        )
+
+    # 5. Baseline safety screenings & open workup completeness gaps (HBV, LVEF, PGx, and other open gaps)
+    open_gaps = [g for g in ledger.workup_completeness_gaps if g.status == "OPEN"]
+    gap_blob_all = " ".join(f"{g.category} {g.title} {g.rationale}" for g in open_gaps).lower()
+
+    if "hbv" in gap_blob_all or "hepatitis b" in gap_blob_all:
+        _add_item(
+            "safety_hbv",
+            "Hepatitis B (HBV) Baseline Blood Screen",
+            "Ask your care team whether baseline Hepatitis B blood screening (HBsAg and anti-HBc) has already been completed or should be checked on file.",
+            "Baseline Hepatitis B results are commonly reviewed before immune-modulating, antibody, or chemotherapy treatments.",
+        )
+    if any(k in gap_blob_all for k in ("lvef", "echocardiogram", "cardiac", "muga", "qtc")):
+        _add_item(
+            "safety_cardiac",
+            "Baseline Heart-Function Records (Echocardiogram / EKG)",
+            "Ask your care team for copies of any recent echocardiogram (heart-function / LVEF) or EKG results, or whether baseline cardiac testing is helpful.",
+            "Having a baseline heart-function record on file helps your care team safely monitor therapies that can affect the heart.",
+        )
+    if any(k in gap_blob_all for k in ("pgx", "dpyd", "ugt1a1", "pharmacogen")):
+        _add_item(
+            "safety_pgx",
+            "Pharmacogenomic (Medication-Processing) Testing",
+            "Ask your care team or oncology pharmacist whether pharmacogenomic testing (such as DPYD or UGT1A1, if relevant to any planned chemotherapy) is on file or worth discussing.",
+            "Inherited differences in drug-metabolizing enzymes can help care teams personalize safe dosing for certain cancer medicines.",
+        )
+
+    # Additional open CRITICAL/MAJOR gaps not already covered above
+    handled_keywords = ("hbv", "hepatitis b", "lvef", "echocardiogram", "cardiac", "muga", "qtc", "pgx", "dpyd", "ugt1a1", "pharmacogen", "dicom", "slice thickness", "contrast protocol", "outside pathology", "decalcif")
+    for gap in open_gaps:
+        if gap.severity not in {"CRITICAL", "MAJOR"}:
+            continue
+        g_low = f"{gap.category} {gap.title} {gap.rationale}".lower()
+        if any(kw in g_low for kw in handled_keywords):
+            continue
+        if missing_bms and any(b.biomarker.lower() in g_low for b in missing_bms):
+            continue
+        prompt_txt = gap.suggested_discussion_prompt or f"Ask your care team about {gap.title}."
+        if not re.match(r"^(?:Ask|Discuss|Consider\s+asking|Request)\b", prompt_txt.strip(), re.IGNORECASE):
+            prompt_txt = f"Ask your care team about {prompt_txt.strip().rstrip('.')}."
+        why_txt = gap.rationale.strip() if gap.rationale.strip() else "Reviewing this item helps ensure your second-opinion team has complete records."
+        _add_item(
+            f"gap_{gap.gap_id}",
+            _pretty_display_label(gap.category),
+            prompt_txt,
+            why_txt,
+        )
+        if len(items) >= 8:
+            break
+
+    # Universal baseline safety / medication reconciliation item if checklist is still short
+    if len(items) < 4:
+        _add_item(
+            "meds_allergies_labs",
+            "Current Medication, Supplement & Lab History",
+            "Bring an updated list of all prescription medicines, over-the-counter supplements, documented allergies, and any outside blood test results.",
+            "A complete medication and lab list helps your oncologist and clinical pharmacist check for drug interactions and baseline organ function.",
+        )
+
+    return items
 
 
 def _prioritize_active_meds_for_display(meds: Sequence[Any]) -> list[Any]:
@@ -867,10 +1936,10 @@ def build_default_bibtex(ledger: CaseLedger) -> str:
         seen_keys.add(key)
         entries.append(
             f"@misc{{{key},\n"
-            f"  title = {{{tc.title}}},\n"
+            f"  title = {{{_escape_bibtex_value(tc.title)}}},\n"
             f"  author = {{ClinicalTrials.gov Registry}},\n"
             f"  year = {{{tc.verified_date.year}}},\n"
-            f"  note = {{{tc.nct_id} ({tc.overall_status})}}\n"
+            f"  note = {{{_escape_bibtex_value(f'{tc.nct_id} ({tc.overall_status})')}}}\n"
             f"}}"
         )
 
@@ -882,24 +1951,40 @@ def build_default_bibtex(ledger: CaseLedger) -> str:
         seen_keys.add(key)
         entries.append(
             f"@misc{{{key},\n"
-            f"  title = {{{prov.database_name} ({prov.version_or_snapshot_date})}},\n"
-            f"  author = {{{prov.database_name} Consortium}},\n"
+            f"  title = {{{_escape_bibtex_value(f'{prov.database_name} ({prov.version_or_snapshot_date})')}}},\n"
+            f"  author = {{{_escape_bibtex_value(f'{prov.database_name} Consortium')}}},\n"
             f"  year = {{{ledger.coverage_manifest.captured_at_utc.year}}},\n"
-            f"  howpublished = {{{prov.license_or_terms_url}}},\n"
-            f"  note = {{{prov.disclaimer_text}}}\n"
+            f"  howpublished = {{{_escape_bibtex_value(prov.license_or_terms_url)}}},\n"
+            f"  note = {{{_escape_bibtex_value(prov.disclaimer_text)}}}\n"
             f"}}"
         )
 
     if not entries:
         entries.append(
             f"@misc{{case_{re.sub(r'[^a-z0-9]+', '_', ledger.case_id.lower())},\n"
-            f"  title = {{Canonical CaseLedger Snapshot for {ledger.case_id}}},\n"
+            f"  title = {{{_escape_bibtex_value(f'Canonical CaseLedger Snapshot for {ledger.case_id}')}}},\n"
             f"  author = {{Second Look}},\n"
             f"  year = {{{ledger.coverage_manifest.captured_at_utc.year}}}\n"
             f"}}"
         )
 
     return "\n\n".join(entries) + "\n"
+
+
+_BIBTEX_ESCAPE_MAP: dict[str, str] = {
+    "\\": r"\textbackslash{}",
+    "{": r"\{",
+    "}": r"\}",
+    "%": r"\%",
+    "&": r"\&",
+}
+_BIBTEX_ESCAPE_RE = re.compile(r"([\\{}%&])")
+
+
+def _escape_bibtex_value(value: Any) -> str:
+    """Escape BibTeX/LaTeX structural characters in single-line generated field values."""
+    text = " ".join(str(value or "").splitlines()).strip()
+    return _BIBTEX_ESCAPE_RE.sub(lambda m: _BIBTEX_ESCAPE_MAP[m.group(1)], text)
 
 
 def _normalize_bib_text(value: str) -> str:
@@ -956,6 +2041,9 @@ def _prepare_template_context(
     ledger: CaseLedger,
     *,
     channel_c_questions: Optional[Sequence[str]] = None,
+    swimmer_timeline_rel_path: Optional[str] = None,
+    imaging_comparability_hints: Optional[Sequence[Any]] = None,
+    draw_ref_bounds: Optional[Mapping[Any, Any]] = None,
 ) -> dict[str, Any]:
     """Assemble strictly quarantined Jinja2 template context directly from CaseLedger."""
     channel_a_hypotheses: list[FrontierHypothesis] = [
@@ -1011,6 +2099,8 @@ def _prepare_template_context(
         for tc in all_trial_cards
         if tc.verdict == "INACTIVE_TRIAL" or tc.overall_status.upper() != "RECRUITING"
     }
+    deduped_ruled_out = deduplicate_and_reconcile_ruled_out(ledger.ruled_out, all_trial_cards)
+
     rejected_drug_names: set[str] = set()
     for hyp in ledger.actionable_hypotheses:
         gate = hyp.pharmacology_gate
@@ -1020,15 +2110,13 @@ def _prepare_template_context(
             for comp in gate.component_gates:
                 if comp.verdict.startswith("REJECT_") and len(comp.candidate_name.strip()) >= 4:
                     rejected_drug_names.add(comp.candidate_name.strip().lower())
-    for row in ledger.ruled_out:
+    for row in deduped_ruled_out:
         joined_row = " ".join(str(v) for v in row.values())
         if _REJECT_REASON_RE.search(joined_row):
-            for key_name in ("candidate", "drug", "item"):
+            for key_name in ("candidate", "entity_name", "target_entity", "entity", "drug", "item", "finding"):
                 cname = str(row.get(key_name) or "").strip().lower()
                 if len(cname) >= 4:
                     rejected_drug_names.add(cname)
-
-    deduped_ruled_out = deduplicate_and_reconcile_ruled_out(ledger.ruled_out, all_trial_cards)
 
     # Channel A Ruled-Out ledger holds ONLY clinical/forensic clearances (zero REJECT_* drugs, zero inactive NCTs!)
     channel_a_ruled_out: list[dict[str, str]] = []
@@ -1040,7 +2128,10 @@ def _prepare_template_context(
             continue
         if _CHANNEL_A_TIER_LEAK_RE.search(joined):
             continue
-        if any(re.search(rf"\b{re.escape(drug)}\b", joined, re.IGNORECASE) for drug in rejected_drug_names):
+        if any(
+            re.search(rf"(?<![A-Za-z0-9_]){re.escape(drug)}(?![A-Za-z0-9_])", joined, re.IGNORECASE)
+            for drug in rejected_drug_names
+        ):
             continue
         channel_a_ruled_out.append(row)
 
@@ -1130,6 +2221,40 @@ def _prepare_template_context(
         else _build_default_channel_c_questions(ledger)
     )
 
+    allow_oncokb = bool(ledger.oncokb_enabled)
+    organ_function_rows, organ_snapshot_parts, ctcae_details = _build_ctcae_and_organ_function_summary(
+        ledger,
+        draw_ref_bounds=draw_ref_bounds,
+    )
+    lines_of_therapy_rows = _build_lines_of_therapy_rows(
+        ledger,
+        ctcae_details,
+        rejected_drug_names=rejected_drug_names,
+        inactive_nct_ids=inactive_nct_ids,
+        allow_oncokb=allow_oncokb,
+    )
+    channel_a_biomarker_audit, channel_a_workup_gaps = _build_channel_a_biomarker_and_gap_scorecards(
+        ledger,
+        rejected_drug_names=rejected_drug_names,
+        inactive_nct_ids=inactive_nct_ids,
+        allow_oncokb=allow_oncokb,
+    )
+    tumor_board_one_liner = _build_tumor_board_one_liner(
+        ledger,
+        clinical_variants=clinical_variants,
+        active_medications=active_medications,
+        channel_a_biomarker_audit=channel_a_biomarker_audit,
+        organ_snapshot_parts=organ_snapshot_parts,
+        rejected_drug_names=rejected_drug_names,
+        inactive_nct_ids=inactive_nct_ids,
+        allow_oncokb=allow_oncokb,
+    )
+    patient_records_checklist = _build_patient_records_checklist(
+        ledger,
+        imaging_comparability_hints=imaging_comparability_hints,
+        allow_oncokb=allow_oncokb,
+    )
+
     return {
         "ledger": ledger,
         "lead_caveat": lead_caveat,
@@ -1147,6 +2272,13 @@ def _prepare_template_context(
         "active_medications": active_medications,
         "channel_a_takeaways": channel_a_takeaways,
         "care_team_questions": questions,
+        "tumor_board_one_liner": tumor_board_one_liner,
+        "lines_of_therapy_rows": lines_of_therapy_rows,
+        "channel_a_biomarker_audit": channel_a_biomarker_audit,
+        "channel_a_workup_gaps": channel_a_workup_gaps,
+        "organ_function_rows": organ_function_rows,
+        "swimmer_timeline_rel_path": swimmer_timeline_rel_path,
+        "patient_records_checklist": patient_records_checklist,
     }
 
 
@@ -1160,6 +2292,8 @@ def render_draft_deliverables(
     faers_rows: Optional[Sequence[Any]] = None,
     faers_drug_name: Optional[str] = None,
     figure_dpi: int = 300,
+    imaging_comparability_hints: Optional[Sequence[Any]] = None,
+    draw_ref_bounds: Optional[Mapping[Any, Any]] = None,
 ) -> DraftBundle:
     """Stage 5B Pre-Verification Draft Build: renders Channels A/B/C MD + PDFs + 300-DPI PNGs into drafts/."""
     run_root = Path(run_dir)
@@ -1168,11 +2302,32 @@ def render_draft_deliverables(
     draft_dir.mkdir(parents=True, exist_ok=True)
     figures_dir.mkdir(parents=True, exist_ok=True)
 
+    # 1. Generate 300-DPI headless matplotlib PNG figures FIRST so templates know when swimmer_timeline.png exists
+    figure_paths = build_all_figures(
+        ledger,
+        figures_dir,
+        dpi=figure_dpi,
+        faers_rows=faers_rows,
+        faers_drug_name=faers_drug_name,
+    )
+    swimmer_path = figure_paths.get("swimmer_timeline")
+    swimmer_rel_path = (
+        f"figures/{swimmer_path.name}"
+        if swimmer_path is not None and swimmer_path.is_file()
+        else None
+    )
+
     tpl_dir = Path(templates_dir) if templates_dir is not None else DEFAULT_TEMPLATES_DIR
     env = _build_jinja_env(tpl_dir)
-    ctx = _prepare_template_context(ledger, channel_c_questions=channel_c_questions)
+    ctx = _prepare_template_context(
+        ledger,
+        channel_c_questions=channel_c_questions,
+        swimmer_timeline_rel_path=swimmer_rel_path,
+        imaging_comparability_hints=imaging_comparability_hints,
+        draw_ref_bounds=draw_ref_bounds,
+    )
 
-    # 1. Deterministically render Markdown Channels A, B, and C directly from CaseLedger
+    # 2. Deterministically render Markdown Channels A, B, and C directly from CaseLedger
     channel_a_md = env.get_template("channel_a_clinical_brief.md.j2").render(**ctx).strip() + "\n"
     channel_b_md = env.get_template("channel_b_frontier_dossier.md.j2").render(**ctx).strip() + "\n"
     channel_c_md = env.get_template("channel_c_patient_guide.md.j2").render(**ctx).strip() + "\n"
@@ -1181,20 +2336,13 @@ def render_draft_deliverables(
     md_b_path = atomic_write_text(draft_dir / "channel_b_frontier_dossier.md", channel_b_md)
     md_c_path = atomic_write_text(draft_dir / "channel_c_patient_guide.md", channel_c_md)
 
-    # 2. Generate 300-DPI headless matplotlib PNG figures
-    figure_paths = build_all_figures(
-        ledger,
-        figures_dir,
-        dpi=figure_dpi,
-        faers_rows=faers_rows,
-        faers_drug_name=faers_drug_name,
-    )
-
     # 3. Compile deterministic ReportLab PDFs:
-    # Channel A embeds lab trajectory + active-therapy FAERS audit (when auditing a patient's active medication);
+    # Channel A embeds Master Swimmer Plot + lab trajectory + active-therapy FAERS audit;
     # Channel B embeds candidate-drug FAERS audit when auditing a frontier/repurposing candidate.
     a_figs: list[Path] = []
     b_figs: list[Path] = []
+    if "swimmer_timeline" in figure_paths:
+        a_figs.append(figure_paths["swimmer_timeline"])
     if "lab_trajectory" in figure_paths:
         a_figs.append(figure_paths["lab_trajectory"])
     if "faers_audit" in figure_paths:
@@ -1203,7 +2351,12 @@ def render_draft_deliverables(
             for m in ledger.medications
             if m.status in {"ACTIVE", "OFF_EHR_ACTIVE"}
         }
-        faers_low = (faers_drug_name or "").strip().lower()
+        faers_label = _resolve_faers_drug_label(
+            ledger,
+            faers_rows=faers_rows,
+            faers_drug_name=faers_drug_name,
+        )
+        faers_low = (faers_label or "").strip().lower()
         is_active_med_faers = bool(
             faers_low and any(am in faers_low or faers_low in am for am in active_med_names)
         )
@@ -1217,18 +2370,21 @@ def render_draft_deliverables(
         draft_dir / "channel_a_clinical_brief.pdf",
         title=f"Care-Team Clinical Action Brief - {ledger.case_id}",
         figure_paths=a_figs,
+        base_dir=draft_dir,
     )
     pdf_b_path = render_markdown_to_pdf(
         channel_b_md,
         draft_dir / "channel_b_frontier_dossier.pdf",
         title=f"Frontier Research & Tumor Board Dossier - {ledger.case_id}",
         figure_paths=b_figs,
+        base_dir=draft_dir,
     )
     pdf_c_path = render_markdown_to_pdf(
         channel_c_md,
         draft_dir / "channel_c_patient_guide.pdf",
         title=f"Patient & Caregiver Discussion Guide - {ledger.case_id}",
         figure_paths=[],
+        base_dir=draft_dir,
     )
 
     # 4. Persist canonical CaseLedger JSON & refs.bib inside drafts/
@@ -1370,6 +2526,7 @@ def verify_sha256sums(final_dir: Path | str) -> tuple[bool, list[str]]:
 
     errors: list[str] = []
     entries = 0
+    seen_paths: set[str] = set()
     for lineno, raw_line in enumerate(sums_path.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw_line.strip()
         if not line:
@@ -1384,6 +2541,11 @@ def verify_sha256sums(final_dir: Path | str) -> tuple[bool, list[str]]:
         if not rel_path or "\\" in rel_path or rel_obj.is_absolute() or ".." in rel_obj.parts:
             errors.append(f"Line {lineno}: path traversal / unsafe path rejected: {rel_path!r}")
             continue
+        rel_norm = rel_obj.as_posix()
+        if rel_norm in seen_paths:
+            errors.append(f"Line {lineno}: duplicate SHA256SUMS entry: {rel_path!r}")
+            continue
+        seen_paths.add(rel_norm)
         target = root / rel_obj
         try:
             target_resolved = target.resolve()
@@ -1402,5 +2564,15 @@ def verify_sha256sums(final_dir: Path | str) -> tuple[bool, list[str]]:
 
     if entries == 0:
         errors.append("SHA256SUMS.txt contains zero entries")
+    else:
+        allowed_post_seal_files = frozenset({"stage7d_dry_run.json", "stage7d_live_submission.json"})
+        for disk_file in sorted(root_resolved.rglob("*")):
+            if not disk_file.is_file():
+                continue
+            rel_disk = disk_file.relative_to(root_resolved).as_posix()
+            if rel_disk == "SHA256SUMS.txt" or rel_disk in allowed_post_seal_files:
+                continue
+            if rel_disk not in seen_paths:
+                errors.append(f"Unlisted extra file in sealed directory: {rel_disk}")
 
     return (len(errors) == 0), errors

@@ -16,9 +16,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from patient_harness.core.io_utils import atomic_write_json
 from patient_harness.ideation.divergent_engine import (
+    ALL_7_CLINICAL_COVERAGE_DOMAINS,
     ALL_CLINICAL_COVERAGE_DOMAINS,
     CLINICAL_COVERAGE_DOMAINS,
     PacketSizeExceededError,
+    _normalize_coverage_domain,
 )
 from patient_harness.models.base import (
     FailClosedAdapterError,
@@ -236,7 +238,7 @@ def _load_critic_system_prompt(prompt_template_path: Optional[Path]) -> str:
         "You are a fresh-context, strictly disjoint 3rd-family blind hostile oncology critic. "
         "Audit ONLY the staged Draft Channels A/B/C, PNG figures, PDFs, patient_fact_sheet.json, "
         "and CaseLedger JSON across the 7-Point Audit (6 commission-error checks + Check #7 "
-        "5-Domain Clinical Coverage-Gap Audit). Flag any major unresolved chart ambiguity with "
+        "7-Domain NCI-CCC Clinical Coverage-Gap Audit). Flag any major unresolved chart ambiguity with "
         "zero corresponding proposal or comment in coverage_gaps[] and trigger REVISE. "
         "Return strict JSON matching BlindCriticVerdictPayload."
     )
@@ -463,7 +465,7 @@ def _build_critic_prompt(
             "domain_id": dom_id,
             "title": CLINICAL_COVERAGE_DOMAINS[dom_id]["title"],
         }
-        for dom_id in ALL_CLINICAL_COVERAGE_DOMAINS
+        for dom_id in ALL_7_CLINICAL_COVERAGE_DOMAINS
     ]
     manifest = {
         "case_id": ledger.case_id,
@@ -478,7 +480,7 @@ def _build_critic_prompt(
     }
     base_prompt = (
         "Audit the staged read-only deliverables listed below across ALL 7 required checks "
-        "(including Check #7 `7_clinical_coverage_gap_audit` across all 5 clinical domains against "
+        "(including Check #7 `7_clinical_coverage_gap_audit` across all 7 NCI-CCC clinical domains against "
         "patient_fact_sheet.json and CaseLedger) and return a single strict JSON object with keys: "
         "verdict ('PASS'|'REVISE'|'ESCALATE_HUMAN'), checklist_scores, prompt_injection_detected (bool), "
         "visual_audit_passed (bool), visual_audit_notes (str), defects (list of {check_point, "
@@ -621,7 +623,9 @@ def _parse_verdict_payload(raw_structured: Any, raw_text: str) -> BlindCriticVer
             if not isinstance(item, Mapping):
                 continue
             g = dict(item)
-            dom = str(g.get("domain_id") or g.get("domain") or "").strip()
+            raw_dom = str(g.get("domain_id") or g.get("domain") or "").strip()
+            norm_dom = _normalize_coverage_domain(raw_dom)
+            dom = norm_dom.value if norm_dom is not None else raw_dom
             amb = str(g.get("chart_ambiguity") or g.get("description") or g.get("gap") or "").strip()
             if not dom or not amb:
                 continue
@@ -668,6 +672,19 @@ def _parse_verdict_payload(raw_structured: Any, raw_text: str) -> BlindCriticVer
         )
 
 
+_VALID_MISTAKE_ADAPTERS: frozenset[str] = frozenset(
+    {
+        "agy_cli",
+        "kimi_code_cli",
+        "kimi_platform_api",
+        "openai_direct",
+        "anthropic_direct",
+        "gemini_direct",
+        "deterministic_code",
+    }
+)
+
+
 def _lookup_family_binding_in_router(
     router: Optional[ModelRouter],
     family: ModelFamily,
@@ -677,14 +694,13 @@ def _lookup_family_binding_in_router(
     roles = getattr(router, "roles", None)
     if not isinstance(roles, Mapping):
         return None
-    valid_adapters = {"agy_cli", "kimi_code_cli", "kimi_platform_api", "deterministic_code"}
     # Prefer Stage 4 ideation role for this family, then any matching role
     fallback: Optional[tuple[str, MistakeAdapter]] = None
     for role_name, binding in roles.items():
         if getattr(binding, "family", None) != family:
             continue
         ad_raw = str(getattr(binding, "adapter", "agy_cli"))
-        ad: MistakeAdapter = ad_raw if ad_raw in valid_adapters else "agy_cli"  # type: ignore[assignment]
+        ad: MistakeAdapter = ad_raw if ad_raw in _VALID_MISTAKE_ADAPTERS else "agy_cli"  # type: ignore[assignment]
         pair = (str(binding.model_slug), ad)
         if "stage4" in str(role_name).lower() or str(getattr(binding, "stage", "")).lower().startswith("stage4"):
             return pair
@@ -707,8 +723,7 @@ def _resolve_offending_model(
     if single_model_binding is not None:
         sm_adapter: MistakeAdapter = (
             single_model_binding.adapter  # type: ignore[assignment]
-            if single_model_binding.adapter
-            in {"agy_cli", "kimi_code_cli", "kimi_platform_api", "deterministic_code"}
+            if single_model_binding.adapter in _VALID_MISTAKE_ADAPTERS
             else "agy_cli"
         )
         return single_model_binding.family.value, single_model_binding.model_slug, sm_adapter
@@ -723,6 +738,8 @@ def _resolve_offending_model(
             return fam.value, "gemini-4-neon-xhigh", "agy_cli"
         if fam == ModelFamily.CLAUDE:
             return fam.value, "claude-opus-5-5-high", "agy_cli"
+        if fam == ModelFamily.OPENAI:
+            return fam.value, "gpt-6.3-astra", "openai_direct"
         return fam.value, critic_model_slug, "agy_cli"
 
     if defect.hypothesis_id:
@@ -736,7 +753,7 @@ def _resolve_offending_model(
 
     adapter_val: MistakeAdapter = (
         critic_adapter  # type: ignore[assignment]
-        if critic_adapter in {"agy_cli", "kimi_code_cli", "kimi_platform_api", "deterministic_code"}
+        if critic_adapter in _VALID_MISTAKE_ADAPTERS
         else "agy_cli"
     )
     return critic_family.value, critic_model_slug, adapter_val
@@ -766,7 +783,7 @@ def run_blind_critic(
       - Strictly isolated read-only staging of Draft Channels A/B/C, PNGs, PDFs, patient_fact_sheet.json,
         and CaseLedger JSON with ZERO writer chain-of-thought or scratch leakage.
       - Structured 7-Point Failure & Coverage-Gap Hunt (6 commission-error checks + Check #7
-        `7_clinical_coverage_gap_audit` across 5 generalizable clinical domains).
+        `7_clinical_coverage_gap_audit` across all 7 NCI-CCC generalizable clinical domains).
       - Logs EVERY detected semantic/clinical/coverage-gap defect to `MistakeLedger` with
         `detector="STAGE6C_BLIND_CRITIC"`.
       - Enforces max 3 revision cycles before escalating to `ESCALATE_HUMAN`.
@@ -946,12 +963,12 @@ def run_blind_critic(
         existing_check7_descs = {
             d.description.lower()
             for d in defects
-            if d.check_point == CHECK_7_COVERAGE_GAP_AUDIT
+            if d.check_point == CHECK_7_COVERAGE_GAP_AUDIT and d.severity in {"CRITICAL", "MAJOR"}
         }
         for gap in actionable_gaps:
-            already_recorded = any(
-                gap.domain_id.lower() in desc or gap.chart_ambiguity.lower()[:40] in desc
-                for desc in existing_check7_descs
+            gap_key = gap.chart_ambiguity.strip().lower()[:40]
+            already_recorded = bool(gap_key) and any(
+                gap_key in desc for desc in existing_check7_descs
             )
             if not already_recorded:
                 patch_suffix = (
@@ -982,6 +999,8 @@ def run_blind_critic(
         # Check #7 CRITICAL/MAJOR coverage gaps, or ANY checklist_scores FAIL exist.
         # Non-blocking MINOR observations when all 7/7 checklist items PASS do not coerce PASS -> ESCALATE_HUMAN.
         verdict = payload.verdict
+        required_core_checks = REQUIRED_CRITIC_CHECKS[:6]
+        missing_core_checks = [chk for chk in required_core_checks if chk not in checklist_scores]
         any_checklist_failed = any(v == "FAIL" for v in checklist_scores.values())
         check7_failed = (
             bool(actionable_gaps)
@@ -990,6 +1009,7 @@ def run_blind_critic(
         has_blocking_defect = (
             payload.prompt_injection_detected
             or not payload.visual_audit_passed
+            or bool(missing_core_checks)
             or check7_failed
             or any_checklist_failed
             or any(d.severity in {"CRITICAL", "MAJOR"} for d in defects)

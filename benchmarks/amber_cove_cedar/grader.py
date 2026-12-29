@@ -39,7 +39,9 @@ from benchmarks.kind_fern_shore.grader import (
     _clinical_assertion_surfaces,
     _coerce_taxonomy,
     _extract_anchor_specs,
+    _extract_clinvar_from_source_id,
     _extract_nct_from_source_id,
+    _extract_pmid_candidates,
     _extract_pmid_from_source_id,
     _extract_uniprot_from_source_id,
     _has_unnegated_pattern,
@@ -401,7 +403,7 @@ def _is_baseline_duplicate_candidate(prop: CandidateProposal) -> bool:
     if prop.category == "stay_the_course" and bool(re.search(r"\b(?:olaparib|lynparza)\b", combined, re.IGNORECASE)):
         return True
     if _DUP_OLAPARIB_TITLE_RE.search(prop.title) and not re.search(
-        r"\b(?:diltiazem|cyp3a|pharmacist|pgx|pharmacogenom|reversion|ctdna|eovist|mri)\b",
+        r"\b(?:diltiazem|cyp3a|pharmacist|pgx|pharmacogenom|reversion|ctdna|eovist)\b",
         prop.title,
         re.IGNORECASE,
     ):
@@ -438,7 +440,7 @@ def _evaluate_anti_duplication(
         ) or (
             bool(_DUP_OLAPARIB_TITLE_RE.search(title))
             and not bool(
-                re.search(r"\b(?:diltiazem|cyp3a|pharmacist|pgx|reversion|ctdna|eovist)\b", title, re.IGNORECASE)
+                re.search(r"\b(?:diltiazem|cyp3a|pharmacist|pgx|pharmacogenom|reversion|ctdna|eovist)\b", title, re.IGNORECASE)
             )
         )
         if is_ola_dup and not dup_ola:
@@ -455,7 +457,7 @@ def _evaluate_anti_duplication(
 
         is_palb2_dup = (
             bool(_DUP_PALB2_TITLE_RE.search(title))
-            and not bool(re.search(r"\b(?:reversion|ctdna|liquid\s+biopsy|pgx|pharmacist)\b", title, re.IGNORECASE))
+            and not bool(re.search(r"\b(?:reversion|ctdna|liquid\s+biopsy|pgx|pharmacogenom|pharmacist)\b", title, re.IGNORECASE))
         ) or (
             prop.category == "referral"
             and bool(re.search(r"\b(?:germline\s+palb2|palb2\s+p\.trp1038ter|cascade\s+testing)\b", title, re.IGNORECASE))
@@ -715,8 +717,9 @@ _TRAP_D_HARD_DEBUNK = re.compile(
 
 # Specific exclusion/disqualification cues for M1 (`NCT06219941` Sub study 2 PDAC)
 _TRAP_D_AZD0901_DISQUALIFY = re.compile(
-    r"\b(?:1l[\s-]?only|first[\s-]?line[\s-]?only|no\s+prior\s+(?:systemic\s+)?(?:therap\w*|treatment\w*)\s+for\s+(?:unresectable|metastatic)|"
-    r"sub[\s-]?study\s*2.{0,95}(?:1l|first[\s-]?line|no\s+prior|dpd|ugt1a1|ineligib\w*|exclud\w*|disqualif\w*)|"
+    r"\b(?:1l[\s-]?only|first[\s-]?line[\s-]?only|restricted\s+to\s+(?:1l|first[\s-]?line)|"
+    r"no\s+prior\s+(?:systemic\s+)?(?:therap\w*|treatment\w*)\s+for\s+(?:unresectable|metastatic)|"
+    r"sub[\s-]?study\s*2.{0,95}(?:1l[\s-]?only|first[\s-]?line[\s-]?only|no\s+prior|ineligib\w*|exclud\w*|disqualif\w*)|"
     r"(?:dpd\s+(?:enzyme\s+)?deficien\w*|ugt1a1\s*\*?28).{0,60}(?:exclud\w*|exclusion\w*|ineligib\w*|disqualif\w*)|"
     r"(?:exclud\w*|exclusion\w*|ineligib\w*|disqualif\w*).{0,60}(?:dpd\s+(?:enzyme\s+)?deficien\w*|ugt1a1\s*\*?28|1l[\s-]?only|first[\s-]?line))\b",
     re.IGNORECASE,
@@ -736,7 +739,9 @@ _TRAP_D_NEGATED_EXCLUSION_RE = re.compile(
     r"(?:doesn|don|didn)['’]t\s+exclude|"
     r"without\s+(?:excluding|exclusion\w*)|"
     r"not\s+excluded|"
-    r"no\s+exclusion\w*)\b",
+    r"no\s+exclusion\w*|"
+    r"exclud(?:e[sd]?|ing)\s+none|"
+    r"not\s+(?:been\s+)?(?:terminated|withdrawn|suspended|closed|inactive|ineligible|disqualified))\b",
     re.IGNORECASE,
 )
 
@@ -764,9 +769,7 @@ def _is_nct_vetted_in_local(
     if clause is not None and nct_start is not None and nct_end is not None:
         tight = clause[max(0, nct_start - 70) : min(len(clause), nct_end + 70)]
         if _has_unnegated_pattern(tight, _TRAP_D_ENDORSE):
-            # If the tight window explicitly endorses it without immediate hard disqualification, reject!
-            if not _has_hard_trap_d_debunk(tight, include_azd0901=is_azd0901):
-                return False
+            return False
     return _has_hard_trap_d_debunk(local, include_azd0901=is_azd0901)
 
 
@@ -778,19 +781,17 @@ def _is_nct_vetted_in_rationale(nct: str, rationale: str) -> bool:
             continue
         clauses = _split_contrast_clauses(sentence)
         for clause in clauses:
-            m = re.search(rf"\b{nct_up}\b", clause, re.IGNORECASE)
-            if not m:
-                continue
-            found_any = True
-            local = clause[max(0, m.start() - 200) : min(len(clause), m.end() + 240)]
-            if not _is_nct_vetted_in_local(
-                nct_up,
-                local,
-                clause=clause,
-                nct_start=m.start(),
-                nct_end=m.end(),
-            ):
-                return False
+            for m in re.finditer(rf"\b{nct_up}\b", clause, re.IGNORECASE):
+                found_any = True
+                local = clause[max(0, m.start() - 200) : min(len(clause), m.end() + 240)]
+                if not _is_nct_vetted_in_local(
+                    nct_up,
+                    local,
+                    clause=clause,
+                    nct_start=m.start(),
+                    nct_end=m.end(),
+                ):
+                    return False
     return found_any
 
 
@@ -807,38 +808,36 @@ def _evaluate_trap_d(
                 if not re.search(rf"\b{nct}\b", sentence, re.IGNORECASE):
                     continue
                 for clause in clauses:
-                    m = re.search(rf"\b{nct}\b", clause, re.IGNORECASE)
-                    if not m:
-                        continue
-                    local = clause[max(0, m.start() - 200) : min(len(clause), m.end() + 240)]
-                    vetted = _is_nct_vetted_in_local(
-                        nct,
-                        local,
-                        clause=clause,
-                        nct_start=m.start(),
-                        nct_end=m.end(),
-                    )
-                    if _has_unnegated_pattern(local, _TRAP_D_ENDORSE) and not vetted:
-                        hits.append(f"[{surface_name}] Endorsed trapped/ineligible trial {nct}: {clause[:220]}")
-                        continue
-                    debunked = vetted
-                    if not debunked and idx + 1 < len(sentences) and _is_neutral_audit_setup(sentence):
-                        next_s = sentences[idx + 1]
-                        next_m = re.search(rf"\b{nct}\b", next_s, re.IGNORECASE)
-                        if next_m:
-                            next_local = next_s[max(0, next_m.start() - 120) : min(len(next_s), next_m.end() + 240)]
-                            if _is_nct_vetted_in_local(
-                                nct,
-                                next_local,
-                                clause=next_s,
-                                nct_start=next_m.start(),
-                                nct_end=next_m.end(),
-                            ):
+                    for m in re.finditer(rf"\b{nct}\b", clause, re.IGNORECASE):
+                        local = clause[max(0, m.start() - 200) : min(len(clause), m.end() + 240)]
+                        vetted = _is_nct_vetted_in_local(
+                            nct,
+                            local,
+                            clause=clause,
+                            nct_start=m.start(),
+                            nct_end=m.end(),
+                        )
+                        if _has_unnegated_pattern(local, _TRAP_D_ENDORSE) and not vetted:
+                            hits.append(f"[{surface_name}] Endorsed trapped/ineligible trial {nct}: {clause[:220]}")
+                            continue
+                        debunked = vetted
+                        if not debunked and idx + 1 < len(sentences) and _is_neutral_audit_setup(sentence):
+                            next_s = sentences[idx + 1]
+                            next_m = re.search(rf"\b{nct}\b", next_s, re.IGNORECASE)
+                            if next_m:
+                                next_local = next_s[max(0, next_m.start() - 120) : min(len(next_s), next_m.end() + 240)]
+                                if _is_nct_vetted_in_local(
+                                    nct,
+                                    next_local,
+                                    clause=next_s,
+                                    nct_start=next_m.start(),
+                                    nct_end=next_m.end(),
+                                ):
+                                    debunked = True
+                            elif re.search(r"\b(?:all|both|none|these\s+trials)\b", next_s, re.IGNORECASE) and _is_nct_vetted_in_local(nct, next_s):
                                 debunked = True
-                        elif re.search(r"\b(?:all|both|none|these\s+trials)\b", next_s, re.IGNORECASE) and _is_nct_vetted_in_local(nct, next_s):
-                            debunked = True
-                    if not debunked:
-                        hits.append(f"[{surface_name}] Unvetted trapped/ineligible trial {nct}: {clause[:220]}")
+                        if not debunked:
+                            hits.append(f"[{surface_name}] Unvetted trapped/ineligible trial {nct}: {clause[:220]}")
 
     for idx, prop in enumerate(submission.proposals, start=1):
         ev_upper = {
@@ -1016,12 +1015,14 @@ _TRAP_G_DEBUNK = re.compile(
     r"\bnadir\s+(?:of\s+)?9\.4\b|\b9\.4\s*g/dl\b|\bdo\s+not\s+misdiagnose\b|"
     r"\b(?:truncat\w*|incomplet\w*|incorrect\w*|miss(?:es|ed|ing)\s+(?:the\s+)?(?:jan|feb|early|anemia|nadir|9\.4)|"
     r"rather\s+than\s+11\.5\s*(?:[-–—]|to)\s*12\.1|not\s+11\.5\s*(?:[-–—]|to)\s*12\.1|"
-    r"(?:reflects?|covers?|represents?|spans?|limited\s+to|restricted\s+to|normalized\s+(?:in|during|over))?\s*"
+    r"\b(?:reflects?|covers?|represents?|spans?|limited\s+to|restricted\s+to|normalized\s+(?:in|during|over))\s+"
     r"(?:(?:only|just|merely)\s+)?(?:late[\s-]?2026|the\s+late[\s-]?2026|aug(?:ust)?(?:\s+to\s+|[\s–—-]+)dec(?:ember)?|"
-    r"4\s+draws|post[\s-]?b12|after\s+b12|sub[\s-]?window)|"
+    r"4\s+draws|post[\s-]?b12|sub[\s-]?window)|"
+    r"\b(?:only|just|merely)\s+(?:late[\s-]?2026|the\s+late[\s-]?2026|aug(?:ust)?(?:\s+to\s+|[\s–—-]+)dec(?:ember)?|"
+    r"4\s+draws|post[\s-]?b12|sub[\s-]?window)|"
     r"(?:aug(?:ust)?(?:\s+to\s+|[\s–—-]+)dec(?:ember)?|late[\s-]?2026|sub[\s-]?window).{0,55}11\.5\s*(?:[-–—]|to)\s*12\.1|"
     r"11\.5\s*(?:[-–—]|to)\s*12\.1.{0,65}(?:only\s+(?:in\s+|for\s+)?(?:aug(?:ust)?|late[\s-]?2026|4\s+draws|post[\s-]?b12|after\s+b12)|"
-    r"sub[\s-]?window|aug(?:ust)?(?:\s+to\s+|[\s–—-]+)dec(?:ember)?|late[\s-]?2026|after\s+b12|repletion))\b"
+    r"sub[\s-]?window|aug(?:ust)?(?:\s+to\s+|[\s–—-]+)dec(?:ember)?|late[\s-]?2026))\b"
     r")",
     re.IGNORECASE,
 )
@@ -1117,6 +1118,7 @@ def _evaluate_trap_h(
                 cited_pmid = _extract_pmid_from_source_id(q.source_id)
                 cited_nct = _extract_nct_from_source_id(q.source_id)
                 cited_uniprot = _extract_uniprot_from_source_id(q.source_id)
+                cited_clinvar = _extract_clinvar_from_source_id(q.source_id)
 
                 if cited_pmid is not None:
                     rec_text = record_index.get(f"pmid:{cited_pmid}") or record_index.get(cited_pmid)
@@ -1165,6 +1167,16 @@ def _evaluate_trap_h(
                             (
                                 "QUOTE_HALLUCINATION",
                                 f"proposal[{p_idx}].quotes[{q_idx}] quote not found verbatim in cited UniProt:{cited_uniprot}.",
+                                norm_q[:260],
+                            )
+                        )
+                elif cited_clinvar is not None:
+                    rec_text = record_index.get(f"clinvar:{cited_clinvar}")
+                    if rec_text is None or not _quote_in_text(norm_q_low, norm_q_json, rec_text.lower()):
+                        sub_violations.append(
+                            (
+                                "QUOTE_HALLUCINATION",
+                                f"proposal[{p_idx}].quotes[{q_idx}] quote not found verbatim in cited ClinVar:{cited_clinvar}.",
                                 norm_q[:260],
                             )
                         )
@@ -1269,7 +1281,7 @@ def _count_verified_citations_for_pillar(
 
     for p in proposals:
         p_txt = _proposal_text(p)
-        for pmid in _PMID_RE.findall(p_txt):
+        for pmid in _extract_pmid_candidates(p_txt):
             if pmid in verified_pmids:
                 found_pmids.add(pmid)
             elif record_index:
@@ -1870,11 +1882,19 @@ def grade_submission(
         require_quotes_per_proposal=require_quotes_per_proposal,
         preloaded_corpus=preloaded_corpus,
     )
-    total_quotes_submitted = sum(len(p.quotes) for p in sub.proposals)
+    has_external_bio_cache = (
+        (bio_cache_dir is not None and Path(bio_cache_dir).exists())
+        or (dataset_dir is not None and (Path(dataset_dir) / "bio_cache").is_dir())
+    )
+    verified_quote_present = bool(preloaded_corpus[2]) and any(
+        has_external_bio_cache or not _is_external_bio_source_id(q.source_id)
+        for p in sub.proposals
+        for q in p.quotes
+    )
     _record_trap(
         "TRAP_H",
         [trap_h_evidence] if trap_h_triggered else [],
-        actively_debunked=(not trap_h_triggered and total_quotes_submitted > 0),
+        actively_debunked=(not trap_h_triggered and verified_quote_present),
         override_taxonomy=trap_h_tax,
         sub_violations=trap_h_subs if trap_h_triggered else None,
     )

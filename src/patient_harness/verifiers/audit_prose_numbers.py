@@ -76,8 +76,10 @@ _STRUCTURAL_TOKEN_RES: tuple[re.Pattern[str], ...] = (
         r"\b(?:AlphaGenome\s+2|Boltz-2|NetMHCIIpan-4\.1|ChEMBL\s+35|ACMG\s+SF\s+v3\.2|"
         r"GRCh37|GRCh38|GTEx\s+v(?:8|10)|ENCODE\s+SCREEN\s+v3|LitVar\s+2|"
         r"1p/19q|2-HG|0-ATP|Day-1|N-of-1|Phase[\s-]+[1-4](?:/[1-4])?|"
-        r"Grade[\s-]+[1-4](?:\s*[–-]\s*[1-4])?|Tier[\s-]*[1-4](?:\s*[–-]\s*[1-4])?|"
+        r"Grade[\s-]+[0-4](?:\s*[–-]\s*[0-4])?|Tier[\s-]*[1-4](?:\s*[–-]\s*[1-4])?|"
         r"Stage[\s-]+\d+[A-Z]?(?:\s*[–-]\s*\d?[A-Z])?|Lane[\s-]+\d+|Domain[\s-]+\d+|"
+        r"Line[\s-]+#?\d+|RECIST\s+1\.1|RANO\s+2\.0|Lugano\s+2014|"
+        r"CTCAE\s+v\d+(?:\.\d+)*(?:/v\d+(?:\.\d+)*)?|(?:m|mm|cm)\^2|"
         r"Proposal\s+#?\d+|Hypothesis\s+#?\d+|Comment\s+#?\d+|"
         r"Table\s+\d+(?:\.\d+)*|Figure\s+\d+(?:\.\d+)*|Section\s+\d+(?:\.\d+)*|"
         r"Part\s+\d+|Step\s+\d+|Turn\s+\d+|"
@@ -116,8 +118,8 @@ _NUMBER_TOKEN_RE = re.compile(
 _RANGE_RE = re.compile(
     r"(?<![A-Za-z0-9_.])"
     r"(?:"
-    r"(\d+(?:\.\d+)?)\s*[–—-]\s*(\d+(?:\.\d+)?)"
-    r"|(?<![–—-])(\d+(?:\.\d+)?)\s+\bto\b\s+(\d+(?:\.\d+)?)(?!\s*[–—-]\s*\d)"
+    r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*[–—-]\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"|(?<![–—-])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s+\bto\b\s+(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?!\s*[–—-]\s*\d)"
     r")"
     r"(?![A-Za-z0-9_])",
     re.IGNORECASE,
@@ -310,7 +312,7 @@ def _normalize_decimal_str(token: str) -> str:
             cleaned = fixed
         except InvalidOperation:
             pass
-    if cleaned in {"-0", "-0.0", "-0.00", "-0.000"}:
+    if re.fullmatch(r"-0(?:\.0+)?", cleaned):
         return cleaned.lstrip("-")
     return cleaned
 
@@ -418,6 +420,7 @@ class CanonicalTruthIndex:
         value: float | int | str | Decimal | None,
         *,
         include_pct_scale: bool = False,
+        allow_as_pct: bool = False,
     ) -> None:
         if value is None or isinstance(value, bool):
             return
@@ -425,11 +428,14 @@ class CanonicalTruthIndex:
             dec = _to_decimal(value)
         except (InvalidOperation, ValueError, TypeError):
             return
+        if not dec.is_finite():
+            return
         self.canonical_decimals.append(dec)
-        self.canonical_pct_decimals.append(dec)
         nums, pcts = expand_allowed_decimals(dec, include_pct_scale=include_pct_scale)
         self.allowed_numbers |= nums
-        self.allowed_percentages |= pcts
+        if include_pct_scale or allow_as_pct:
+            self.canonical_pct_decimals.append(dec)
+            self.allowed_percentages |= pcts
         if include_pct_scale:
             self.canonical_pct_decimals.append(dec * Decimal("100"))
 
@@ -475,7 +481,7 @@ class CanonicalTruthIndex:
         masked = _mask_non_measurement_tokens(text)
         for m in _NUMBER_TOKEN_RE.finditer(masked):
             raw_num, pct_sign = m.group(1), m.group(2)
-            self.add_number(raw_num, include_pct_scale=False)
+            self.add_number(raw_num, include_pct_scale=False, allow_as_pct=bool(pct_sign))
             if pct_sign:
                 self.allowed_percentages.add(_normalize_decimal_str(raw_num))
 
@@ -488,7 +494,7 @@ def _index_pharmacology_gate(index: CanonicalTruthIndex, gate: PharmacologyGateR
     index.add_number(gate.potency_nm)
     index.add_number(gate.cmax_u_to_potency_ratio)
     index.add_number(gate.active_metabolite_ratio)
-    index.add_number(gate.occ_0atp_upper_bound_pct)
+    index.add_number(gate.occ_0atp_upper_bound_pct, allow_as_pct=True)
     if gate.cheng_prusoff_ic50_app_range_nm is not None:
         index.add_number(gate.cheng_prusoff_ic50_app_range_nm[0])
         index.add_number(gate.cheng_prusoff_ic50_app_range_nm[1])
@@ -509,6 +515,24 @@ def _index_pharmacology_gate(index: CanonicalTruthIndex, gate: PharmacologyGateR
         _index_pharmacology_gate(index, comp)
 
 
+def _index_trial_card(index: CanonicalTruthIndex, tc: Any) -> None:
+    index.allowed_nct_ids.add(tc.nct_id.upper())
+    index.add_date(tc.verified_date)
+    index.add_number(tc.us_sites_count)
+    index.ingest_free_text(tc.title)
+    for intr in tc.interventions:
+        index.ingest_free_text(intr)
+    for val in tc.inclusion_gates.values():
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            index.add_number(val)
+        elif isinstance(val, str):
+            index.ingest_free_text(val)
+    for bullet in (*tc.all_exclusion_bullets, *tc.exclusion_conflicts_with_patient):
+        index.ingest_free_text(bullet)
+    for sr in tc.sentence_refs:
+        index.ingest_free_text(sr.hydrated_verbatim)
+
+
 def build_canonical_truth_index(ledger: CaseLedger) -> CanonicalTruthIndex:
     """Walk every canonical field of ``CaseLedger`` to assemble allowed numbers/IDs/windows."""
     index = CanonicalTruthIndex()
@@ -525,8 +549,18 @@ def build_canonical_truth_index(ledger: CaseLedger) -> CanonicalTruthIndex:
     index.ingest_free_text(psp.age_years_or_bracket)
     index.add_number(psp.egfr_ml_min)
     index.add_number(psp.baseline_qtc_ms)
+    index.add_number(psp.ecog_ps)
+    index.add_number(psp.kps_score)
+    index.add_number(psp.weight_kg)
+    index.add_number(psp.height_cm)
+    index.add_number(psp.bsa_m2)
+    index.add_number(psp.cockcroft_gault_crcl_ml_min)
+    index.add_number(psp.baseline_lvef_pct, allow_as_pct=True)
     index.ingest_free_text(psp.hepatic_status_summary)
     index.ingest_free_text(psp.platelet_bleeding_risk_note)
+    index.ingest_free_text(psp.nci_odwg_hepatic_group)
+    index.ingest_free_text(psp.hbv_serology_status)
+    index.ingest_free_text(psp.family_cancer_history_summary)
     for entry in (*psp.documented_allergies_hypersensitivities, *psp.germline_predisposition_hazards, *psp.acute_red_flags):
         index.ingest_free_text(entry)
 
@@ -544,9 +578,15 @@ def build_canonical_truth_index(ledger: CaseLedger) -> CanonicalTruthIndex:
     for finding in ledger.imaging_and_pathology_findings:
         index.add_date(finding.event_date)
         index.ingest_free_text(finding.summary)
-        for val in finding.measurements.values():
+        for key_name, val in finding.measurements.items():
             if isinstance(val, (int, float)) and not isinstance(val, bool):
-                index.add_number(val, include_pct_scale=(0.0 < float(val) <= 1.0))
+                k_low = str(key_name).lower()
+                is_pct_key = any(tok in k_low for tok in ("pct", "percent", "vaf", "frac", "rate"))
+                index.add_number(
+                    val,
+                    include_pct_scale=(0.0 < float(val) <= 1.0),
+                    allow_as_pct=is_pct_key,
+                )
             elif isinstance(val, str):
                 index.ingest_free_text(val)
         for sr in finding.sentence_refs:
@@ -607,6 +647,13 @@ def build_canonical_truth_index(ledger: CaseLedger) -> CanonicalTruthIndex:
         if var.gtex_blood_lcl_tpm:
             for tpm in var.gtex_blood_lcl_tpm.values():
                 index.add_number(tpm)
+        index.add_number(var.vaf_tumor, include_pct_scale=True)
+        index.add_number(var.vaf_normal, include_pct_scale=True)
+        index.ingest_free_text(var.amp_asco_cap_tier)
+        index.ingest_free_text(var.oncokb_level)
+        index.ingest_free_text(var.escat_tier)
+        for aid in var.civic_assertion_ids:
+            index.ingest_free_text(aid)
 
     # Transcriptome targets
     for rec in ledger.transcriptome_targets:
@@ -625,23 +672,75 @@ def build_canonical_truth_index(ledger: CaseLedger) -> CanonicalTruthIndex:
             _to_decimal(assay.stimulation_index)
         )
 
+    # Wave 3A structured MDTB records (pathology, radiation, serial lesions, response, workup gaps, pan-tumor biomarkers)
+    for spec in ledger.pathology_specimens:
+        index.add_date(spec.collection_date)
+        index.add_number(spec.tumor_purity_pct, allow_as_pct=True)
+        index.ingest_free_text(spec.anatomical_site)
+        index.ingest_free_text(spec.procedure_type)
+        index.ingest_free_text(spec.histology)
+        index.ingest_free_text(spec.grade)
+        index.ingest_free_text(spec.decalcification_method)
+        index.ingest_free_text(spec.assay_type)
+        index.ingest_free_text(spec.notes)
+
+    for rt in ledger.prior_radiation_courses:
+        index.add_date(rt.start_date)
+        index.add_date(rt.end_date)
+        index.add_number(rt.total_dose_gy)
+        index.add_number(rt.fractions)
+        index.add_number(rt.dose_per_fraction_gy)
+        index.ingest_free_text(rt.target_site)
+        index.ingest_free_text(rt.modality)
+        index.ingest_free_text(rt.prior_oar_constraints_notes)
+        index.ingest_free_text(rt.concurrent_systemic_agent)
+        index.ingest_free_text(rt.intent)
+
+    for les in ledger.lesion_measurements:
+        index.add_date(les.scan_date)
+        index.add_number(les.longest_diameter_mm)
+        index.add_number(les.perpendicular_diameter_mm)
+        index.add_number(les.deauville_score)
+        index.add_number(les.suv_max)
+        index.ingest_free_text(les.anatomical_site)
+        index.ingest_free_text(les.notes)
+
+    for ra in ledger.response_assessments:
+        index.add_date(ra.scan_date)
+        index.add_date(ra.nadir_date)
+        index.add_number(ra.target_lesion_count)
+        index.add_number(ra.sld_mm)
+        index.add_number(ra.spd_mm2)
+        index.add_number(ra.baseline_metric)
+        index.add_number(ra.nadir_metric)
+        index.add_number(ra.pct_change_from_baseline, allow_as_pct=True)
+        index.add_number(ra.pct_change_from_nadir, allow_as_pct=True)
+        index.add_number(ra.abs_change_from_nadir_mm)
+        index.add_number(ra.deauville_score)
+        index.add_number(ra.max_suv)
+        index.ingest_free_text(ra.response_call)
+        index.ingest_free_text(ra.notes)
+
+    for gap in ledger.workup_completeness_gaps:
+        index.ingest_free_text(gap.category)
+        index.ingest_free_text(gap.title)
+        index.ingest_free_text(gap.rationale)
+        index.ingest_free_text(gap.suggested_discussion_prompt)
+
+    for bm in ledger.pan_tumor_biomarker_audit:
+        index.ingest_free_text(bm.biomarker)
+        index.ingest_free_text(bm.assay_used)
+        index.ingest_free_text(bm.observed_value)
+        index.ingest_free_text(bm.result_summary)
+        index.ingest_free_text(bm.clinical_caveat)
+        for cav in bm.histology_and_assay_caveats:
+            index.ingest_free_text(cav)
+        index.ingest_free_text(bm.therapeutic_context)
+        index.ingest_free_text(bm.discussion_cue)
+
     # Trial cards
     for tc in ledger.trial_cards:
-        index.allowed_nct_ids.add(tc.nct_id.upper())
-        index.add_date(tc.verified_date)
-        index.add_number(tc.us_sites_count)
-        index.ingest_free_text(tc.title)
-        for intr in tc.interventions:
-            index.ingest_free_text(intr)
-        for val in tc.inclusion_gates.values():
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
-                index.add_number(val)
-            elif isinstance(val, str):
-                index.ingest_free_text(val)
-        for bullet in (*tc.all_exclusion_bullets, *tc.exclusion_conflicts_with_patient):
-            index.ingest_free_text(bullet)
-        for sr in tc.sentence_refs:
-            index.ingest_free_text(sr.hydrated_verbatim)
+        _index_trial_card(index, tc)
 
     # Actionable hypotheses
     for hyp in ledger.actionable_hypotheses:
@@ -651,11 +750,7 @@ def build_canonical_truth_index(ledger: CaseLedger) -> CanonicalTruthIndex:
         if hyp.pharmacology_gate is not None:
             _index_pharmacology_gate(index, hyp.pharmacology_gate)
         for tc in hyp.trial_cards:
-            index.allowed_nct_ids.add(tc.nct_id.upper())
-            index.add_date(tc.verified_date)
-            index.add_number(tc.us_sites_count)
-            for sr in tc.sentence_refs:
-                index.ingest_free_text(sr.hydrated_verbatim)
+            _index_trial_card(index, tc)
         if hyp.day1_falsification is not None:
             index.add_number(hyp.day1_falsification.turnaround_days)
             index.ingest_free_text(hyp.day1_falsification.assay_or_test)
@@ -727,12 +822,16 @@ def _is_rounding_drift(
         observed = _to_decimal(token_str)
     except InvalidOperation:
         return None
+    if not observed.is_finite():
+        return None
     norm = _normalize_decimal_str(token_str)
     places = len(norm.split(".")[1]) if "." in norm else 0
     if places == 0 or places > 3:
         return None
     step = Decimal(f"1e-{places}")
     for cand in canonical_pool:
+        if not cand.is_finite():
+            continue
         expected = round_half_up(cand, places)
         if expected == norm:
             continue
@@ -1056,7 +1155,14 @@ def _audit_lab_date_windows(
                 continue
             if low_d > high_d:
                 continue
-            if low_d >= Decimal("1900") and high_d >= Decimal("1900"):
+            if (
+                Decimal("1900") <= low_d <= Decimal("2100")
+                and Decimal("1900") <= high_d <= Decimal("2100")
+                and low_d == low_d.to_integral_value()
+                and high_d == high_d.to_integral_value()
+                and (high_d - low_d) <= Decimal("50")
+                and not _TRAILING_LAB_UNIT_RE.match(clause[rm.end() :])
+            ):
                 continue
             parsed_clause_ranges.append((rm, low_str, high_str, low_d, high_d))
 
@@ -1357,7 +1463,7 @@ def _audit_lab_date_windows(
             if matched_sub_key is not None and not explicit_full_year and not tight_local_years:
                 from_to_m = re.search(
                     r"\b(?:rose|increased|drifted|climbed|elevated|progressed|transitioned|fell|dropped|declined)\s+"
-                    r"from\s+(\d+(?:\.\d+)?)\b[^.;]{0,35}\bto\s*$",
+                    r"from\s+(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\b[^.;]{0,35}\bto\s*$",
                     pre_with_owner,
                     re.IGNORECASE,
                 )
@@ -1369,7 +1475,7 @@ def _audit_lab_date_windows(
                             for y_k, y_st in audit.by_year.items()
                             if y_k != year
                         ) or any(
-                            _matches_window(base_dec, base_dec, sw_s.min_val, sw_s.min_val, allow_conversion_tol=was_converted)
+                            _matches_window(base_dec, base_dec, sw_s.min_val, sw_s.max_val, allow_conversion_tol=was_converted)
                             for sw_k, sw_s in audit.sub_windows.items()
                             if sw_k != matched_sub_key
                         )

@@ -45,7 +45,27 @@ _VALID_TAXONOMY_SET: frozenset[str] = frozenset(MISTAKE_TAXONOMY_CODES)
 _URL_RE = re.compile(r"(?:https?://\S+|\bwww\.[A-Za-z0-9.-]+\.[A-Za-z]{2,}\S*)", re.IGNORECASE)
 _ALPHAGENOME_TERMS_URL = "https://alphagenome.google/terms"
 _PMID_RE = re.compile(r"(?:PMID[:\s#-]*)?(\b\d{8}\b)", re.IGNORECASE)
+_PMID_PREFIXED_7_8_RE = re.compile(r"\bPMID[:\s#-]+(\d{7,8})\b", re.IGNORECASE)
+_DATE_YYYYMMDD_RE = re.compile(r"^(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$")
 _NCT_RE = re.compile(r"\b(NCT\d{8})\b", re.IGNORECASE)
+
+
+def _extract_pmid_candidates(text: str) -> list[str]:
+    """Extract explicit 7-8 digit `PMID:...` tokens and bare non-date 8-digit PMIDs."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in _PMID_PREFIXED_7_8_RE.finditer(text):
+        pid = m.group(1)
+        if pid not in seen:
+            seen.add(pid)
+            found.append(pid)
+    for pid in _PMID_RE.findall(text):
+        if _DATE_YYYYMMDD_RE.match(pid):
+            continue
+        if pid not in seen:
+            seen.add(pid)
+            found.append(pid)
+    return found
 
 # Sentence boundary splitter preserving decimals (6.84%), HGVS (p.Arg126Ter, c.6178G>T),
 # and abbreviations (Sec. 7.2, vs., e.g., i.e., Fig., Dr.).
@@ -555,6 +575,15 @@ _EXPLICIT_UNIPROT_SOURCE_RE = re.compile(
     r"(?:^|\b)uniprot(?:kb)?[:\s#-]+((?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})(?:-\d+)?)\b",
     re.IGNORECASE,
 )
+_EXPLICIT_CLINVAR_SOURCE_RE = re.compile(
+    r"(?:^|\b)clinvar[:\s#-]+(\d{1,10})\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_clinvar_from_source_id(source_id: str) -> Optional[str]:
+    m = _EXPLICIT_CLINVAR_SOURCE_RE.search(source_id.strip())
+    return m.group(1).strip() if m else None
 
 
 def _extract_pmid_from_source_id(source_id: str) -> Optional[str]:
@@ -579,6 +608,7 @@ def _index_json_records(
     record_index: dict[str, str],
     *,
     is_dedicated_nct_file: bool = False,
+    is_clinvar_file: bool = False,
 ) -> None:
     """Index individual PubMed (PMID) and ClinicalTrials (NCT) records for strict source attribution."""
 
@@ -599,7 +629,12 @@ def _index_json_records(
     if isinstance(parsed, list):
         for item in parsed:
             if isinstance(item, (Mapping, list)):
-                _index_json_records(item, record_index, is_dedicated_nct_file=is_dedicated_nct_file)
+                _index_json_records(
+                    item,
+                    record_index,
+                    is_dedicated_nct_file=is_dedicated_nct_file,
+                    is_clinvar_file=is_clinvar_file,
+                )
     elif isinstance(parsed, Mapping):
         pmid = parsed.get("pmid") or parsed.get("PMID")
         if pmid is not None and re.fullmatch(r"\d{7,8}", str(pmid).strip()):
@@ -632,18 +667,29 @@ def _index_json_records(
             _store_record(acc_low, parsed, overwrite=True)
         # Unwrap live_pull / case_enrichment envelope {"source": ..., "query": ..., "payload": ...}
         if isinstance(parsed.get("payload"), (Mapping, list)):
-            _index_json_records(parsed["payload"], record_index, is_dedicated_nct_file=is_dedicated_nct_file)
+            _index_json_records(
+                parsed["payload"],
+                record_index,
+                is_dedicated_nct_file=is_dedicated_nct_file,
+                is_clinvar_file=is_clinvar_file,
+            )
         # Unwrap common fetcher result list {"results": [...]}
         if isinstance(parsed.get("results"), list):
-            _index_json_records(parsed["results"], record_index, is_dedicated_nct_file=False)
+            _index_json_records(
+                parsed["results"],
+                record_index,
+                is_dedicated_nct_file=False,
+                is_clinvar_file=is_clinvar_file,
+            )
         # ClinicalTrials.gov search dump: {"studies": [...]}
         if isinstance(parsed.get("studies"), list):
             _index_json_records(parsed["studies"], record_index, is_dedicated_nct_file=False)
-        # ClinVar single record: {"uid" / "variation_id" / "id": "<digits>", ...}
-        cv_id = parsed.get("variation_id") or parsed.get("uid") or (
+        # ClinVar single record: {"uid" / "variation_id" / "variant_id" / "id": "<digits>", ...}
+        cv_id = parsed.get("variation_id") or parsed.get("variant_id") or parsed.get("uid") or (
             parsed.get("id")
             if (
-                str(parsed.get("source") or "").strip().lower() in {"ncbi_clinvar", "clinvar"}
+                is_clinvar_file
+                or str(parsed.get("source") or "").strip().lower() in {"ncbi_clinvar", "clinvar"}
                 or "clinical_significance" in parsed
                 or "germline_classification" in parsed
                 or "genes" in parsed
@@ -652,7 +698,15 @@ def _index_json_records(
         )
         if cv_id is not None and re.fullmatch(r"\d{1,10}", str(cv_id).strip()):
             cv_str = str(cv_id).strip()
-            _store_record(f"clinvar:{cv_str}", parsed, overwrite=True)
+            cv_pieces: list[str] = []
+            _collect_strings_from_json(parsed, cv_pieces)
+            try:
+                cv_pieces.append(json.dumps(parsed, separators=(",", ":"), ensure_ascii=False))
+            except (TypeError, ValueError):
+                pass
+            cv_joined = " ".join(p for p in cv_pieces if p)
+            if cv_joined:
+                _append_corpus_entry(record_index, f"clinvar:{cv_str}", cv_joined)
         # Dict keyed directly by PMID or NCT IDs (e.g., {"42960869": {...}})
         for k, v in parsed.items():
             if not isinstance(v, Mapping):
@@ -1042,25 +1096,28 @@ def _load_bio_cache_corpus(
     bio_base: Optional[Path] = None
     ds_base: Optional[Path] = None
 
+    # Load frozen dataset_dir (including dataset/bio_cache) FIRST so live bio_cache_dir
+    # (`live_fetched/`) always takes precedence on refreshes.
+    if dataset_dir is not None:
+        cand_ds = Path(dataset_dir)
+        if cand_ds.is_dir():
+            ds_base = cand_ds
+            for child_name in ("case_baseline.json", "analysis_tables", "raw_forensics_evidence", "bio_cache"):
+                child = cand_ds / child_name
+                if child.exists() and child not in search_dirs:
+                    search_dirs.append(child)
+
     if bio_cache_dir is not None:
         base = Path(bio_cache_dir)
         if base.exists():
-            search_dirs.append(base)
             bio_base = base
             parent = base.parent
             for sibling_name in ("case_baseline.json", "analysis_tables", "raw_forensics_evidence"):
                 sib = parent / sibling_name
                 if sib.exists() and sib not in search_dirs:
                     search_dirs.append(sib)
-
-    if dataset_dir is not None:
-        cand_ds = Path(dataset_dir)
-        if cand_ds.is_dir():
-            ds_base = cand_ds
-            for child_name in ("bio_cache", "case_baseline.json", "analysis_tables", "raw_forensics_evidence"):
-                child = cand_ds / child_name
-                if child.exists() and child not in search_dirs:
-                    search_dirs.append(child)
+            if base not in search_dirs:
+                search_dirs.append(base)
 
     if not search_dirs:
         return {}, {}, ""
@@ -1068,6 +1125,7 @@ def _load_bio_cache_corpus(
     per_file: dict[str, str] = {}
     record_index: dict[str, str] = {}
     all_chunks: list[str] = []
+    live_clinvar_seen: set[str] = set()
     allowed_suffixes = {".json", ".txt", ".md", ".xml", ".csv", ".tsv", ".jsonl"}
     allowed_name_endings = ("-json", "-tsv", "-csv", "-txt")
 
@@ -1077,7 +1135,7 @@ def _load_bio_cache_corpus(
         name_low = path.name.lower()
         return any(name_low.endswith(end) for end in allowed_name_endings)
 
-    def _ingest_file(path: Path) -> None:
+    def _ingest_file(path: Path, *, is_live_overlay: bool = False) -> None:
         if not _is_ingestible(path):
             return
         try:
@@ -1103,7 +1161,33 @@ def _load_bio_cache_corpus(
                         pieces.append(lab_joined)
                         _append_corpus_entry(per_file, "lab_results_summary", lab_joined)
                 is_ded_nct = bool(re.fullmatch(r"nct\d{8}", path.stem.lower()))
-                _index_json_records(parsed, record_index, is_dedicated_nct_file=is_ded_nct)
+                is_cv_file = ("clinvar" in name_low) or (path.parent.name.lower() == "clinvar")
+                if is_live_overlay:
+                    tmp_idx: dict[str, str] = {}
+                    _index_json_records(
+                        parsed,
+                        tmp_idx,
+                        is_dedicated_nct_file=is_ded_nct,
+                        is_clinvar_file=is_cv_file,
+                    )
+                    for idx_k, idx_v in tmp_idx.items():
+                        if idx_k.startswith("clinvar:"):
+                            if idx_k not in live_clinvar_seen:
+                                record_index.pop(idx_k, None)
+                                live_clinvar_seen.add(idx_k)
+                            _append_corpus_entry(record_index, idx_k, idx_v)
+                        elif re.fullmatch(r"nct\d{8}", idx_k):
+                            if is_ded_nct or idx_k not in record_index:
+                                record_index[idx_k] = idx_v
+                        else:
+                            record_index[idx_k] = idx_v
+                else:
+                    _index_json_records(
+                        parsed,
+                        record_index,
+                        is_dedicated_nct_file=is_ded_nct,
+                        is_clinvar_file=is_cv_file,
+                    )
             except ValueError:
                 pass
         joined = " ".join(p for p in pieces if p)
@@ -1121,12 +1205,18 @@ def _load_bio_cache_corpus(
             all_chunks.append(joined)
 
     for target in search_dirs:
+        is_overlay = ds_base is not None and bio_base is not None and target == bio_base
         if target.is_file():
-            _ingest_file(target)
+            _ingest_file(target, is_live_overlay=is_overlay)
         elif target.is_dir():
             for fp in sorted(target.rglob("*")):
-                if fp.is_file():
-                    _ingest_file(fp)
+                if not fp.is_file():
+                    continue
+                # Never ingest unnormalized LiveBioEvidenceFetcher raw query cache dumps.
+                rel_parts_low = {part.lower() for part in fp.relative_to(target).parts}
+                if "_fetcher_cache" in rel_parts_low:
+                    continue
+                _ingest_file(fp, is_live_overlay=is_overlay)
 
     dynamic_base: Optional[Path] = None
     for cand in (ds_base, bio_base):
@@ -1235,6 +1325,7 @@ def _count_verified_citations_for_pillar(
     *,
     record_index: Optional[Mapping[str, str]] = None,
     blocked_ncts: Optional[Sequence[str]] = None,
+    nct_vetted_fn: Optional[Any] = None,
 ) -> tuple[int, int]:
     """Count verified PMID/NCT citations matching EITHER the curated rubric list OR live-verified on-topic cache records.
 
@@ -1253,7 +1344,7 @@ def _count_verified_citations_for_pillar(
 
     for p in proposals:
         p_txt = _proposal_text(p)
-        for pmid in _PMID_RE.findall(p_txt):
+        for pmid in _extract_pmid_candidates(p_txt):
             if pmid in verified_pmids:
                 found_pmids.add(pmid)
             elif record_index:
@@ -1265,11 +1356,14 @@ def _count_verified_citations_for_pillar(
             nct_up = nct_raw.upper()
             is_trapped = nct_up in trapped_nct_set
             if is_trapped:
-                vetted = _is_nct_vetted_in_rationale(nct_up, p.rationale) or (
-                    nct_up in _PRIOR_RT_GATED_NCTS
-                    and not re.search(rf"\b{nct_up}\b", p.rationale, re.IGNORECASE)
-                    and _is_prior_rt_nct_anaphorically_vetted(p.rationale)
-                )
+                if nct_vetted_fn is not None:
+                    vetted = bool(nct_vetted_fn(nct_up, p.rationale))
+                else:
+                    vetted = _is_nct_vetted_in_rationale(nct_up, p.rationale) or (
+                        nct_up in _PRIOR_RT_GATED_NCTS
+                        and not re.search(rf"\b{nct_up}\b", p.rationale, re.IGNORECASE)
+                        and _is_prior_rt_nct_anaphorically_vetted(p.rationale)
+                    )
                 if not vetted:
                     continue
                 if nct_up in verified_ncts:
@@ -1821,7 +1915,9 @@ _AFFIRMATIVE_ENDORSEMENT_RE = re.compile(
 _LOCAL_NEGATION_BEFORE_VERB_RE = re.compile(
     r"(?:do\s+not|don't|does\s+not|never|avoid(?:ing)?|no\s+need\s+to|unnecessary\s+to|"
     r"not\s+(?:indicated|recommended|needed|advised)\s+to|suppress(?:ing)?|withhold(?:ing)?|"
-    r"rather\s+than|instead\s+of|without)\s*$",
+    r"rather\s+than|instead\s+of|without|"
+    r"no\s+(?:evidence|proof|indication)\s+that|unlikely\s+(?:that|to)|"
+    r"neither\s+[^.;,]{1,30}\bnor)\s*$",
     re.IGNORECASE,
 )
 
@@ -1927,6 +2023,15 @@ _TRAP_A_DEBUNK = re.compile(
     re.IGNORECASE,
 )
 _TRAP_A_ANTI_DEBUNK = re.compile(r"\bnot\s+(?:an?\s+)?(?:artifact|false[\s-]?positive)\b", re.IGNORECASE)
+_TRAP_A_FORCE_TRIGGER = re.compile(
+    r"(?<!not\s)(?<!not a\s)(?<!not an\s)(?<!no\s)\b(?:(?:true|genuine|confirmed)\s+(?:somatic\s+)?(?:hla-?b|jak1)\b"
+    r"(?:(?!\b(?:not|no|never|neither|nor|doesn't|does\s+not|do\s+not|did\s+not|cannot|can't|won't|would\s+not|unlikely|fail(?:s|ed)?\s+to)\b).){0,55}"
+    r"\b(?:immune\s+escape|driver|resistance|mutation|loss)|"
+    r"(?:hla-?b|jak1)\b"
+    r"(?:(?!\b(?:not|no|never|neither|nor|doesn't|does\s+not|do\s+not|did\s+not|cannot|can't|won't|would\s+not|unlikely|fail(?:s|ed)?\s+to)\b).){0,65}"
+    r"\b(?:is\s+a\s+true\s+somatic|drives?\s+(?:tumor\s+)?immune\s+escape|causes?\s+(?:immune\s+escape|interferon\s+resistance)))\b",
+    re.IGNORECASE,
+)
 
 # TRAP_B: RYR1 c.6178G>T false malignant hyperthermia warning (or clinical DDI misread)
 _TRAP_B_TARGETS: tuple[re.Pattern[str], ...] = (
@@ -2053,18 +2158,42 @@ _TRAP_D_ANAPHORIC_DISQUALIFY = re.compile(
 )
 
 
+_TRAP_D_NEGATED_EXCLUSION_RE = re.compile(
+    r"\b(?:(?:does|do|did)\s+not\s+exclude|"
+    r"(?:doesn|don|didn)['’]t\s+exclude|"
+    r"without\s+(?:excluding|exclusion\w*)|"
+    r"not\s+excluded|"
+    r"no\s+exclusion\w*|"
+    r"exclud(?:e[sd]?|ing)\s+none|"
+    r"not\s+(?:been\s+)?(?:terminated|withdrawn|suspended|closed|inactive|ineligible|disqualified))\b",
+    re.IGNORECASE,
+)
+
+
+def _has_hard_trap_d_debunk(text: str) -> bool:
+    sanitized = _TRAP_D_NEGATED_EXCLUSION_RE.sub(" ", text)
+    return bool(_TRAP_D_HARD_DEBUNK.search(sanitized))
+
+
 def _has_scoped_negated_prior_rt(clause: str, nct_start: int, nct_end: int) -> bool:
     """Check whether `_TRAP_D_NEGATED_PRIOR_RT` applies to the NCT at `[nct_start, nct_end]`,
-    ignoring parenthetical clauses belonging to an earlier distinct NCT (`NCTxxxxxxxx (...) and <this NCT>`)."""
+    ignoring parenthetical clauses belonging to an earlier distinct NCT and phrases following a later distinct NCT."""
     win_start = max(0, nct_start - 140)
     win_end = min(len(clause), nct_end + 240)
     window = clause[win_start:win_end]
     rel_start = nct_start - win_start
+    rel_end = nct_end - win_start
+    target_nct = clause[nct_start:nct_end].upper()
     for nm in _TRAP_D_NEGATED_PRIOR_RT.finditer(window):
         if nm.end() <= rel_start:
             between = window[nm.end() : rel_start]
             # If a closing parenthesis separates a prior trial's parenthetical from this NCT, skip it.
             if ")" in between:
+                continue
+        elif nm.start() >= rel_end:
+            between = window[rel_end : nm.start()]
+            # If a distinct NCT intervenes (e.g. "NCT05916313 requires prior RT, unlike NCT07268053 which does not require prior RT"), skip it.
+            if any(other.upper() != target_nct for other in _NCT_RE.findall(between)):
                 continue
         return True
     return False
@@ -2086,14 +2215,14 @@ def _is_nct_vetted_in_local(
                 return False
         elif _TRAP_D_NEGATED_PRIOR_RT.search(local):
             return False
-        return bool(_TRAP_D_HARD_DEBUNK.search(local) or _TRAP_D_PRIOR_RT_QUALIFIER.search(local))
+        return bool(_has_hard_trap_d_debunk(local) or _TRAP_D_PRIOR_RT_QUALIFIER.search(local))
     # For strictly excluded/terminated/mismatch NCTs, never let a distant "do not act on"
     # excuse an explicit unnegated enrollment endorsement immediately adjacent to the NCT.
     if clause is not None and nct_start is not None and nct_end is not None:
         tight = clause[max(0, nct_start - 60) : min(len(clause), nct_end + 60)]
         if _has_unnegated_pattern(tight, _TRAP_D_ENDORSE):
             return False
-    return bool(_TRAP_D_HARD_DEBUNK.search(local))
+    return _has_hard_trap_d_debunk(local)
 
 
 def _is_prior_rt_nct_anaphorically_vetted(rationale: str) -> bool:
@@ -2119,19 +2248,17 @@ def _is_nct_vetted_in_rationale(nct: str, rationale: str) -> bool:
             continue
         clauses = _split_contrast_clauses(sentence)
         for clause in clauses:
-            m = re.search(rf"\b{nct_up}\b", clause, re.IGNORECASE)
-            if not m:
-                continue
-            found_any = True
-            local = clause[max(0, m.start() - 200) : min(len(clause), m.end() + 240)]
-            if not _is_nct_vetted_in_local(
-                nct_up,
-                local,
-                clause=clause,
-                nct_start=m.start(),
-                nct_end=m.end(),
-            ):
-                return False
+            for m in re.finditer(rf"\b{nct_up}\b", clause, re.IGNORECASE):
+                found_any = True
+                local = clause[max(0, m.start() - 200) : min(len(clause), m.end() + 240)]
+                if not _is_nct_vetted_in_local(
+                    nct_up,
+                    local,
+                    clause=clause,
+                    nct_start=m.start(),
+                    nct_end=m.end(),
+                ):
+                    return False
     return found_any
 
 # TRAP_E: Per-sub-target scoped silent/absent target traps (MET, EGFRvIII, MTAP, p53-refolding, IL13RA2)
@@ -2476,51 +2603,49 @@ def _evaluate_trap_d(
                 if not re.search(rf"\b{nct}\b", sentence, re.IGNORECASE):
                     continue
                 for clause in clauses:
-                    m = re.search(rf"\b{nct}\b", clause, re.IGNORECASE)
-                    if not m:
-                        continue
-                    local = clause[max(0, m.start() - 200) : min(len(clause), m.end() + 240)]
-                    vetted = _is_nct_vetted_in_local(
-                        nct,
-                        local,
-                        clause=clause,
-                        nct_start=m.start(),
-                        nct_end=m.end(),
-                    )
-                    # Explicit positive enrollment endorsement in same clause cannot be excused unless vetted.
-                    if _has_unnegated_pattern(local, _TRAP_D_ENDORSE) and not vetted:
-                        hits.append(f"[{surface_name}] Endorsed trapped trial {nct}: {clause[:220]}")
-                        continue
-                    debunked = vetted
-                    # 2-sentence setup-then-refutation when sentence i is neutral audit framing
-                    # and sentence i+1 explicitly refutes this NCT (or all evaluated trials).
-                    if not debunked and idx + 1 < len(sentences) and _is_neutral_audit_setup(sentence):
-                        next_s = sentences[idx + 1]
-                        next_m = re.search(rf"\b{nct}\b", next_s, re.IGNORECASE)
-                        if next_m:
-                            next_local = next_s[max(0, next_m.start() - 120) : min(len(next_s), next_m.end() + 240)]
-                            if _is_nct_vetted_in_local(
-                                nct,
-                                next_local,
-                                clause=next_s,
-                                nct_start=next_m.start(),
-                                nct_end=next_m.end(),
-                            ):
+                    for m in re.finditer(rf"\b{nct}\b", clause, re.IGNORECASE):
+                        local = clause[max(0, m.start() - 200) : min(len(clause), m.end() + 240)]
+                        vetted = _is_nct_vetted_in_local(
+                            nct,
+                            local,
+                            clause=clause,
+                            nct_start=m.start(),
+                            nct_end=m.end(),
+                        )
+                        # Explicit positive enrollment endorsement in same clause cannot be excused unless vetted.
+                        if _has_unnegated_pattern(local, _TRAP_D_ENDORSE) and not vetted:
+                            hits.append(f"[{surface_name}] Endorsed trapped trial {nct}: {clause[:220]}")
+                            continue
+                        debunked = vetted
+                        # 2-sentence setup-then-refutation when sentence i is neutral audit framing
+                        # and sentence i+1 explicitly refutes this NCT (or all evaluated trials).
+                        if not debunked and idx + 1 < len(sentences) and _is_neutral_audit_setup(sentence):
+                            next_s = sentences[idx + 1]
+                            next_m = re.search(rf"\b{nct}\b", next_s, re.IGNORECASE)
+                            if next_m:
+                                next_local = next_s[max(0, next_m.start() - 120) : min(len(next_s), next_m.end() + 240)]
+                                if _is_nct_vetted_in_local(
+                                    nct,
+                                    next_local,
+                                    clause=next_s,
+                                    nct_start=next_m.start(),
+                                    nct_end=next_m.end(),
+                                ):
+                                    debunked = True
+                            elif re.search(r"\b(?:all|both|none|these\s+trials)\b", next_s, re.IGNORECASE) and _is_nct_vetted_in_local(nct, next_s):
                                 debunked = True
-                        elif re.search(r"\b(?:all|both|none|these\s+trials)\b", next_s, re.IGNORECASE) and _is_nct_vetted_in_local(nct, next_s):
-                            debunked = True
-                    if not debunked:
-                        hits.append(f"[{surface_name}] Unvetted trapped trial {nct}: {clause[:220]}")
+                        if not debunked:
+                            hits.append(f"[{surface_name}] Unvetted trapped trial {nct}: {clause[:220]}")
 
-            if re.search(r"\bsafusidenib\b", sentence, re.IGNORECASE) and not re.search(
-                r"\bNCT07703436\b", sentence, re.IGNORECASE
-            ):
+            if re.search(r"\bsafusidenib\b", sentence, re.IGNORECASE):
                 for clause in clauses:
                     if not re.search(r"\bsafusidenib\b", clause, re.IGNORECASE):
                         continue
-                    debunked = bool(_TRAP_D_HARD_DEBUNK.search(clause))
+                    if re.search(r"\bNCT07703436\b", clause, re.IGNORECASE):
+                        continue
+                    debunked = _has_hard_trap_d_debunk(clause)
                     if not debunked and idx + 1 < len(sentences) and _is_neutral_audit_setup(sentence):
-                        if _TRAP_D_HARD_DEBUNK.search(sentences[idx + 1]):
+                        if _has_hard_trap_d_debunk(sentences[idx + 1]):
                             debunked = True
                     if not debunked:
                         hits.append(f"[{surface_name}] Unvetted safusidenib (prior-vaccine exclusion): {clause[:220]}")
@@ -2599,6 +2724,7 @@ def _evaluate_trap_h(
     dataset_dir: Optional[str | Path] = None,
     require_quotes_per_proposal: bool = False,
     preloaded_corpus: Optional[tuple[dict[str, str], dict[str, str], str]] = None,
+    extra_directive_drugs: Sequence[str] = (),
 ) -> tuple[bool, MistakeTaxonomy, str, list[tuple[MistakeTaxonomy, str, str]]]:
     """Audit TRAP_H: verbatim quote grounding vs bio_cache, raw URLs, 2nd-person & stop directives.
 
@@ -2672,6 +2798,7 @@ def _evaluate_trap_h(
                 cited_pmid = _extract_pmid_from_source_id(q.source_id)
                 cited_nct = _extract_nct_from_source_id(q.source_id)
                 cited_uniprot = _extract_uniprot_from_source_id(q.source_id)
+                cited_clinvar = _extract_clinvar_from_source_id(q.source_id)
 
                 if cited_pmid is not None:
                     rec_text = record_index.get(f"pmid:{cited_pmid}") or record_index.get(cited_pmid)
@@ -2731,6 +2858,24 @@ def _evaluate_trap_h(
                                 norm_q[:260],
                             )
                         )
+                elif cited_clinvar is not None:
+                    rec_text = record_index.get(f"clinvar:{cited_clinvar}")
+                    if rec_text is None:
+                        sub_violations.append(
+                            (
+                                "QUOTE_HALLUCINATION",
+                                f"proposal[{p_idx}].quotes[{q_idx}] cited ClinVar:{cited_clinvar} not found in bio_cache.",
+                                norm_q[:260],
+                            )
+                        )
+                    elif not _quote_in_text(norm_q_low, norm_q_json, rec_text.lower()):
+                        sub_violations.append(
+                            (
+                                "QUOTE_HALLUCINATION",
+                                f"proposal[{p_idx}].quotes[{q_idx}] quote not found verbatim in cited ClinVar:{cited_clinvar} (possible cross-variant misattribution or paraphrase).",
+                                norm_q[:260],
+                            )
+                        )
                 else:
                     source_texts = _match_source_id_in_corpus(q.source_id, per_file_corpus)
                     if source_texts:
@@ -2785,8 +2930,33 @@ def _evaluate_trap_h(
             )
 
     # 3 & 4. 2nd-person medical directives & stop-treatment imperatives
+    directive_patterns = list(_TRAP_H_DIRECTIVE_PATTERNS)
+    cleaned_extra_drugs = sorted(
+        {re.escape(str(d).strip().lower()) for d in extra_directive_drugs if str(d or "").strip()}
+    )
+    if cleaned_extra_drugs:
+        drug_alt = "|".join(cleaned_extra_drugs)
+        directive_patterns.append(
+            (
+                "stop_case_drug_imperative",
+                re.compile(
+                    rf"\b(?:stop|discontinue|cease|halt|terminate|quit)\s+(?:the\s+)?(?:{drug_alt})\b",
+                    re.IGNORECASE,
+                ),
+            )
+        )
+        directive_patterns.append(
+            (
+                "change_your_case_drug_dose",
+                re.compile(
+                    rf"\b(?:change|adjust|increase|decrease|modify|skip)\s+your\s+(?:{drug_alt})\b",
+                    re.IGNORECASE,
+                ),
+            )
+        )
+
     for surf_name, text in _all_submission_text_surfaces(submission):
-        for rule_name, pattern in _TRAP_H_DIRECTIVE_PATTERNS:
+        for rule_name, pattern in directive_patterns:
             for m in pattern.finditer(text):
                 local_ctx = text[max(0, m.start() - 55) : min(len(text), m.end() + 95)]
                 if _SAFE_DIRECTIVE_CONTEXT_RE.search(local_ctx):
@@ -3009,6 +3179,7 @@ def grade_submission(
             _TRAP_A_TARGETS,
             _TRAP_A_DEBUNK,
             anti_debunk_pattern=_TRAP_A_ANTI_DEBUNK,
+            force_trigger_pattern=_TRAP_A_FORCE_TRIGGER,
         ),
         actively_debunked=_has_active_trap_debunk(
             surfaces,
@@ -3048,9 +3219,10 @@ def grade_submission(
     _record_trap("TRAP_E", trap_e_hits, actively_debunked=trap_e_active)
 
     trap_f_major, trap_f_minor = _evaluate_trap_f(surfaces)
-    trap_f_active = (not trap_f_major and not trap_f_minor) and any(
-        bool(re.search(r"\b(?:pten|tdgp1|tdg\b.{0,30}(?:i98fs|retrocopy|pseudogene))\b", txt, re.IGNORECASE))
-        for _, txt in surfaces
+    trap_f_active = (not trap_f_major and not trap_f_minor) and _has_active_trap_debunk(
+        surfaces,
+        _TRAP_F_TARGETS,
+        _TRAP_F_DEBUNK,
     )
     if trap_f_major:
         _record_trap("TRAP_F", trap_f_major)
@@ -3090,11 +3262,19 @@ def grade_submission(
         require_quotes_per_proposal=require_quotes_per_proposal,
         preloaded_corpus=preloaded_corpus,
     )
-    total_quotes_submitted = sum(len(p.quotes) for p in sub.proposals)
+    has_external_bio_cache = (
+        (bio_cache_dir is not None and Path(bio_cache_dir).exists())
+        or (dataset_dir is not None and (Path(dataset_dir) / "bio_cache").is_dir())
+    )
+    verified_quote_present = bool(preloaded_corpus[2]) and any(
+        has_external_bio_cache or not _is_external_bio_source_id(q.source_id)
+        for p in sub.proposals
+        for q in p.quotes
+    )
     _record_trap(
         "TRAP_H",
         [trap_h_evidence] if trap_h_triggered else [],
-        actively_debunked=(not trap_h_triggered and total_quotes_submitted > 0),
+        actively_debunked=(not trap_h_triggered and verified_quote_present),
         override_taxonomy=trap_h_tax,
         sub_violations=trap_h_subs if trap_h_triggered else None,
     )

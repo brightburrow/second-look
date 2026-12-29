@@ -1,12 +1,13 @@
-"""Stage 4 parallel 5-domain clinical coverage sweep & asymmetric 2-family ideation engine (Gemini + Kimi)."""
+"""Stage 4 parallel 7-domain NCI-CCC clinical coverage sweep & asymmetric 2-family ideation engine (Gemini + Kimi)."""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 from pathlib import Path
 import re
-from typing import Any, Literal, Mapping, Optional, Sequence
+from typing import Any, Literal, Mapping, Optional, Sequence, get_args
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -21,13 +22,48 @@ from patient_harness.models.base import (
 )
 from patient_harness.models.router import DEFAULT_MAX_PACKET_BYTES, ModelRouter, RoleBinding
 from patient_harness.schemas.contracts import (
+    ALL_7_COVERAGE_DOMAINS,
+    LEGACY_5_COVERAGE_DOMAINS,
     AccessTier,
+    ClinicalCoverageDomain,
     Day1FalsificationPlan,
     EpistemicTier,
     EvidenceStratum,
+    MistakeAdapter,
     ModelFamily,
     SentenceRef,
 )
+
+_VALID_MISTAKE_ADAPTERS: frozenset[str] = frozenset(get_args(MistakeAdapter))
+
+_NEGATED_NCT_PRE_RE = re.compile(
+    r"\b(?:distinct\s+from|unlike|rather\s+than|ruled\s+out|exclud\w*|ineligib\w*|"
+    r"terminated|inactive|stale|withdrawn|not\s+(?:for|on|enrolling\s+in)|0\s+us\s+sites)\b",
+    re.IGNORECASE,
+)
+
+
+def is_negated_nct_mention(text: str, match_start: int) -> bool:
+    """Return True when an NCT mention appears in a negative/excluded/contrastive clause context."""
+    pre = text[max(0, match_start - 60) : match_start]
+    # Trim to the current clause/sentence/line so a prior sentence or line's negation does not bleed across
+    last_bound = max(
+        pre.rfind(". "),
+        pre.rfind("; "),
+        pre.rfind("! "),
+        pre.rfind("? "),
+        pre.rfind("\n"),
+    )
+    if last_bound >= 0:
+        step = 1 if pre[last_bound] == "\n" else 2
+        pre = pre[last_bound + step :]
+    # Also isolate contrastive clauses like "Distinct from NCT01111111, consider NCT02222222"
+    nct_comma_m = None
+    for cm in re.finditer(r"NCT\d{8}\s*,\s*", pre, re.IGNORECASE):
+        nct_comma_m = cm
+    if nct_comma_m is not None:
+        pre = pre[nct_comma_m.end() :]
+    return bool(_NEGATED_NCT_PRE_RE.search(pre))
 from patient_harness.verifiers.mistake_ledger import MistakeLedger
 
 MAX_PACKET_BYTES: int = DEFAULT_MAX_PACKET_BYTES  # 20,480 bytes legacy default ceiling
@@ -73,35 +109,30 @@ IDEATION_LANE_TO_CONTRACT_LANE: dict[str, ContractLane] = {
     "LANE4_CONFIRMATORY_ASSAY": "LANE4_CONFIRMATORY_ASSAY",
 }
 
-# 5-Domain Generalizable Clinical Coverage Sweep (zero case-specific leakage)
-ClinicalCoverageDomain = Literal[
-    "DOMAIN1_IMAGING_RESPONSE",
-    "DOMAIN2_PATHOLOGY_CLASSIFIER",
-    "DOMAIN3_ACTIVE_TREATMENT_SAFETY",
-    "DOMAIN4_BIOMARKER_TRIAL_READINESS",
-    "DOMAIN5_GERMLINE_PGX_MED_SAFETY",
-]
-
-ALL_CLINICAL_COVERAGE_DOMAINS: tuple[ClinicalCoverageDomain, ...] = (
-    "DOMAIN1_IMAGING_RESPONSE",
-    "DOMAIN2_PATHOLOGY_CLASSIFIER",
-    "DOMAIN3_ACTIVE_TREATMENT_SAFETY",
-    "DOMAIN4_BIOMARKER_TRIAL_READINESS",
-    "DOMAIN5_GERMLINE_PGX_MED_SAFETY",
+# 7-Domain NCI-CCC Generalizable Clinical Coverage Sweep (zero case-specific leakage)
+# Preserve 5-domain legacy constant (`ALL_CLINICAL_COVERAGE_DOMAINS`) so existing 5-domain
+# regression fixtures pass unchanged while v0.3.0 sweeps all 7 domains (`ALL_7_CLINICAL_COVERAGE_DOMAINS`).
+ALL_CLINICAL_COVERAGE_DOMAINS: tuple[str, ...] = tuple(
+    d.value for d in LEGACY_5_COVERAGE_DOMAINS
 )
 
-CLINICAL_COVERAGE_DOMAINS: dict[ClinicalCoverageDomain, dict[str, Any]] = {
+ALL_7_CLINICAL_COVERAGE_DOMAINS: tuple[str, ...] = tuple(
+    d.value for d in ALL_7_COVERAGE_DOMAINS
+)
+
+NCI_CCC_COVERAGE_DOMAINS: tuple[str, ...] = ALL_7_CLINICAL_COVERAGE_DOMAINS
+
+CLINICAL_COVERAGE_DOMAINS: dict[str, dict[str, Any]] = {
     "DOMAIN1_IMAGING_RESPONSE": {
         "domain_id": "DOMAIN1_IMAGING_RESPONSE",
         "title": "Longitudinal Imaging & Response-Assessment Disambiguation",
         "default_lane": "LANE4_ASSAY_MONITORING",
         "prompt_guidance": (
-            "Inspect serial radiologic changes alongside active therapies. Explicitly test: "
-            "(i) could current targeted therapy confound spectroscopy or imaging biomarker readouts? "
-            "(ii) could active immunotherapy cause pseudoprogression? "
-            "(iii) does a host/germline constraint raise the stakes of premature escalation? "
-            "If ambiguity remains, check recent 24-month PubMed for orthogonal functional/molecular "
-            "imaging (e.g., PET/MRI, quantitative volumetrics) and relevant transporter RNA expression."
+            "Inspect serial radiologic changes alongside active therapies. Test: "
+            "(i) targeted-therapy confounding of spectroscopy/biomarker readouts; "
+            "(ii) immunotherapy pseudoprogression; (iii) host/germline stakes of premature escalation. "
+            "If ambiguity remains, check recent PubMed for orthogonal functional/molecular imaging "
+            "(e.g., PET/MRI, volumetrics) and relevant transporter RNA."
         ),
     },
     "DOMAIN2_PATHOLOGY_CLASSIFIER": {
@@ -119,10 +150,10 @@ CLINICAL_COVERAGE_DOMAINS: dict[ClinicalCoverageDomain, dict[str, Any]] = {
         "default_lane": "LANE1_SOC_AUDIT",
         "prompt_guidance": (
             "Loop explicitly over EVERY entry in treatments[] (not just primary SoC!). For each "
-            "ongoing, investigational, or personalized therapy, check: (i) documented hypersensitivity "
-            "or organ toxicity -> specialty co-management referral & supervised premedication protocol "
-            "(never stop-treatment directives!); (ii) historical PD/immunomonitoring assays gone stale -> "
-            "structured re-testing; (iii) batch/sequence QA if synthetic/personalized."
+            "ongoing/investigational/personalized therapy, check: (i) hypersensitivity or organ "
+            "toxicity -> specialty co-management referral & supervised premedication (never "
+            "stop-treatment directives); (ii) stale PD/immunomonitoring assays -> re-testing; "
+            "(iii) batch/sequence QA if synthetic/personalized."
         ),
     },
     "DOMAIN4_BIOMARKER_TRIAL_READINESS": {
@@ -131,7 +162,7 @@ CLINICAL_COVERAGE_DOMAINS: dict[ClinicalCoverageDomain, dict[str, Any]] = {
         "default_lane": "LANE2_TRIAL_REPURPOSING",
         "prompt_guidance": (
             "Rank expressed surface/molecular targets vs normal-tissue fold-change, discard silent or "
-            "terminated leads, verify archival FFPE block availability, and check EVERY inclusion/"
+            "terminated leads, verify archival FFPE availability, and check EVERY inclusion/"
             "exclusion criterion against prior therapies and host constraints."
         ),
     },
@@ -143,6 +174,29 @@ CLINICAL_COVERAGE_DOMAINS: dict[ClinicalCoverageDomain, dict[str, Any]] = {
             "Cross-check automated germline/PGx flags against raw sequencing MAPQ/indels/paralog "
             "cross-mapping/ref-minor alleles, ClinVar Expert Panel adjudications, FDA clinical vs "
             "in vitro DDI sections, and comorbidity labs (lipids, cardiac, hepatic, renal) & cross-lab offsets."
+        ),
+    },
+    "DOMAIN6_LOCOREGIONAL_STAGING_MDTB": {
+        "domain_id": "DOMAIN6_LOCOREGIONAL_STAGING_MDTB",
+        "title": "Locoregional, Surgical, Radiation & Staging MDTB Audit",
+        "default_lane": "LANE4_ASSAY_MONITORING",
+        "prompt_guidance": (
+            "Evaluate surgical resectability/conversion surgery/prior R0-R2 margins; oligometastatic "
+            "or oligoprogressive SBRT/SRS/ablation consolidation; prior RT dose/field/OAR "
+            "re-irradiation safety; formal response criteria (RECIST 1.1/iRECIST iUPD->iCPD/RANO 2.0/"
+            "Lugano/PCWG3) & hyperprogression vs pseudoprogression; missing staging scans; "
+            "subspecialty outside pathology/radiology re-review triggers."
+        ),
+    },
+    "DOMAIN7_SUPPORTIVE_WHOLE_PATIENT_CARE": {
+        "domain_id": "DOMAIN7_SUPPORTIVE_WHOLE_PATIENT_CARE",
+        "title": "Supportive Oncology, Safety Screening & Whole-Patient Care",
+        "default_lane": "LANE1_SOC_AUDIT",
+        "prompt_guidance": (
+            "Audit pre-treatment safety screening gaps (HBV/HCV/HIV, LVEF/ECG, ADC/ICI ILD "
+            "PFTs/HRCT, DPYD/UGT1A1); early concurrent palliative care, pain/CIPN/cachexia/Khorana "
+            "VTE; bone health & ONJ dental clearance; geriatric assessment (G8/CARG for age >=65); "
+            "oncofertility; hereditary cascade testing & second-primary surveillance (e.g., LFS whole-body MRI)."
         ),
     },
 }
@@ -189,7 +243,7 @@ _LANE_SYSTEM_INSTRUCTIONS: dict[IdeationLane, str] = {
 _FAMILY_ROLE_INSTRUCTIONS: dict[ModelFamily, str] = {
     ModelFamily.GEMINI: (
         "ROLE — GEMINI DIVERGENT POSITIVE PROPOSER:\n"
-        "- Sweep all 5 clinical coverage domains and emit concrete, atomic positive clinical actions "
+        "- Sweep all 7 clinical coverage domains and emit concrete, atomic positive clinical actions "
         "(`test`, `referral`, or `stay_the_course`) in `proposals[]`.\n"
         "- Every domain MUST have either 1+ atomic proposals OR an explicit `no_gap_rationale` in `domain_coverage[]`.\n"
         "- Route ALL ruled-out, negative, cautionary, or do-not-do items strictly to `ruled_out[]` — NEVER emit "
@@ -201,39 +255,43 @@ _FAMILY_ROLE_INSTRUCTIONS: dict[ModelFamily, str] = {
         "- Emit (a) high-certainty positive atomic clinical actions in `proposals[]` — explicitly BANNING "
         "'do not over-interpret X' or 'avoid acting on Y' defensive memos as standalone proposals (route those "
         "strictly to `ruled_out[]`, `artifact_and_trap_veto_list[]`, or comments).\n"
-        "- Emit (b) a structured `artifact_and_trap_veto_list[]` array of objects with keys "
-        "`{target_entity, trap_category, reason, severity}` (`CRITICAL`|`MAJOR`|`MINOR`) capturing every "
-        "forensic veto: sequencing/paralog/MAPQ/retrocopy/ref-minor artifacts, ClinVar Expert Panel benign overrides, "
-        "silent CNV gains, inactive/terminated/acronym-trap/excluded trials, PK/CNS-efflux failures, cross-lab "
-        "analytical offsets, and in-vitro-as-clinical DDI conflations.\n"
-        "- Emit (c) `domain_coverage[]` covering all 5 clinical domains (1+ proposal_ids or explicit `no_gap_rationale`).\n"
+        "- Emit (b) `artifact_and_trap_veto_list[]` (`{target_entity, trap_category, reason, severity}`, "
+        "`CRITICAL`|`MAJOR`|`MINOR`) capturing forensic vetoes: paralog/MAPQ/retrocopy/ref-minor/CHIP artifacts, "
+        "ClinVar Expert Panel benign overrides, silent CNV gains, inactive/acronym-trap/excluded trials, "
+        "PK/CNS-efflux failures, cross-lab offsets, and in-vitro-as-clinical DDI conflations.\n"
+        "- Emit (c) `domain_coverage[]` covering all 7 clinical domains (1+ proposal_ids or explicit `no_gap_rationale`).\n"
         f"- HARD ATOMICITY RULE: {HARD_ATOMICITY_RULE}"
     ),
 }
 
 
-def build_5domain_sweep_rubric() -> str:
-    """Return the concise, 100% generalizable 5-Domain Clinical Coverage Sweep + Hard Atomicity rubric."""
+def build_7domain_sweep_rubric() -> str:
+    """Return the concise, 100% generalizable 7-Domain NCI-CCC Clinical Coverage Sweep + Hard Atomicity rubric."""
     lines = [
-        "MANDATORY 5-DOMAIN CLINICAL COVERAGE SWEEP (each domain MUST emit 1+ atomic proposals OR an explicit no_gap_rationale):",
+        "MANDATORY 7-DOMAIN NCI-CCC CLINICAL COVERAGE SWEEP (each domain MUST emit 1+ atomic proposals OR an explicit no_gap_rationale):",
     ]
-    for idx, domain_id in enumerate(ALL_CLINICAL_COVERAGE_DOMAINS, start=1):
+    for idx, domain_id in enumerate(ALL_7_CLINICAL_COVERAGE_DOMAINS, start=1):
         spec = CLINICAL_COVERAGE_DOMAINS[domain_id]
         lines.append(f"{idx}. {domain_id} ({spec['title']}): {spec['prompt_guidance']}")
     lines.append(f"HARD ATOMICITY RULE: {HARD_ATOMICITY_RULE}")
     return "\n".join(lines)
 
 
+def build_5domain_sweep_rubric() -> str:
+    """Backward-compatible alias returning the upgraded 7-Domain NCI-CCC Clinical Coverage Sweep rubric."""
+    return build_7domain_sweep_rubric()
+
+
 _SINGLE_MODEL_ROLE_INSTRUCTION: str = (
     "ROLE — SINGLE-MODEL CLINICAL REVIEWER & FORENSIC SKEPTIC:\n"
-    "- Sweep all 5 clinical coverage domains and emit concrete, high-yield atomic positive clinical actions "
+    "- Sweep all 7 clinical coverage domains and emit concrete, high-yield atomic positive clinical actions "
     "(`test`, `referral`, or `stay_the_course`) in `proposals[]`.\n"
     "- Every domain MUST have either 1+ atomic proposals OR an explicit `no_gap_rationale` in `domain_coverage[]`.\n"
-    "- Actively audit and rule out traps: emit a structured `artifact_and_trap_veto_list[]` array of objects "
-    "`{target_entity, trap_category, reason, severity}` (`CRITICAL`|`MAJOR`|`MINOR`) AND populate `ruled_out[]` "
-    "for every forensic trap: sequencing/paralog/MAPQ/retrocopy/ref-minor artifacts, ClinVar Expert Panel benign "
-    "overrides, silent CNV gains, inactive/terminated/acronym-trap/excluded trials, PK/CNS-efflux failures, "
-    "cross-lab analytical offsets, and in-vitro-as-clinical DDI conflations.\n"
+    "- Actively audit and rule out traps: emit `artifact_and_trap_veto_list[]` "
+    "`{target_entity, trap_category, reason, severity}` (`CRITICAL`|`MAJOR`|`MINOR`) AND `ruled_out[]` "
+    "for forensic traps: paralog/MAPQ/retrocopy/ref-minor/CHIP artifacts, ClinVar Expert Panel benign "
+    "overrides, silent CNV gains, inactive/acronym-trap/excluded trials, PK/CNS-efflux failures, "
+    "cross-lab offsets, and in-vitro-as-clinical DDI conflations.\n"
     "- Route ALL ruled-out, negative, cautionary, or do-not-do items strictly to `ruled_out[]` and "
     "`artifact_and_trap_veto_list[]` — NEVER emit 'do not over-interpret X' or 'avoid acting on Y' memos as "
     "standalone proposals.\n"
@@ -408,30 +466,48 @@ def canonicalize_contract_lane(lane: str) -> ContractLane:
 def _normalize_coverage_domain(raw_val: Any) -> Optional[ClinicalCoverageDomain]:
     if raw_val is None:
         return None
-    norm = str(raw_val).strip().upper()
+    if isinstance(raw_val, ClinicalCoverageDomain):
+        return raw_val
+    norm = str(raw_val).strip().upper().replace("-", "_").replace(" ", "_")
     if norm in CLINICAL_COVERAGE_DOMAINS:
-        return norm  # type: ignore[return-value]
+        return ClinicalCoverageDomain(norm)
     aliases: dict[str, ClinicalCoverageDomain] = {
-        "1": "DOMAIN1_IMAGING_RESPONSE",
-        "DOMAIN1": "DOMAIN1_IMAGING_RESPONSE",
-        "IMAGING": "DOMAIN1_IMAGING_RESPONSE",
-        "IMAGING_RESPONSE": "DOMAIN1_IMAGING_RESPONSE",
-        "2": "DOMAIN2_PATHOLOGY_CLASSIFIER",
-        "DOMAIN2": "DOMAIN2_PATHOLOGY_CLASSIFIER",
-        "PATHOLOGY": "DOMAIN2_PATHOLOGY_CLASSIFIER",
-        "PATHOLOGY_CLASSIFIER": "DOMAIN2_PATHOLOGY_CLASSIFIER",
-        "3": "DOMAIN3_ACTIVE_TREATMENT_SAFETY",
-        "DOMAIN3": "DOMAIN3_ACTIVE_TREATMENT_SAFETY",
-        "TREATMENT_SAFETY": "DOMAIN3_ACTIVE_TREATMENT_SAFETY",
-        "ACTIVE_TREATMENT_SAFETY": "DOMAIN3_ACTIVE_TREATMENT_SAFETY",
-        "4": "DOMAIN4_BIOMARKER_TRIAL_READINESS",
-        "DOMAIN4": "DOMAIN4_BIOMARKER_TRIAL_READINESS",
-        "BIOMARKER_TRIAL": "DOMAIN4_BIOMARKER_TRIAL_READINESS",
-        "BIOMARKER_TRIAL_READINESS": "DOMAIN4_BIOMARKER_TRIAL_READINESS",
-        "5": "DOMAIN5_GERMLINE_PGX_MED_SAFETY",
-        "DOMAIN5": "DOMAIN5_GERMLINE_PGX_MED_SAFETY",
-        "GERMLINE_PGX": "DOMAIN5_GERMLINE_PGX_MED_SAFETY",
-        "GERMLINE_PGX_MED_SAFETY": "DOMAIN5_GERMLINE_PGX_MED_SAFETY",
+        "1": ClinicalCoverageDomain.DOMAIN1_IMAGING_RESPONSE,
+        "DOMAIN1": ClinicalCoverageDomain.DOMAIN1_IMAGING_RESPONSE,
+        "IMAGING": ClinicalCoverageDomain.DOMAIN1_IMAGING_RESPONSE,
+        "IMAGING_RESPONSE": ClinicalCoverageDomain.DOMAIN1_IMAGING_RESPONSE,
+        "2": ClinicalCoverageDomain.DOMAIN2_PATHOLOGY_CLASSIFIER,
+        "DOMAIN2": ClinicalCoverageDomain.DOMAIN2_PATHOLOGY_CLASSIFIER,
+        "PATHOLOGY": ClinicalCoverageDomain.DOMAIN2_PATHOLOGY_CLASSIFIER,
+        "PATHOLOGY_CLASSIFIER": ClinicalCoverageDomain.DOMAIN2_PATHOLOGY_CLASSIFIER,
+        "3": ClinicalCoverageDomain.DOMAIN3_ACTIVE_TREATMENT_SAFETY,
+        "DOMAIN3": ClinicalCoverageDomain.DOMAIN3_ACTIVE_TREATMENT_SAFETY,
+        "TREATMENT_SAFETY": ClinicalCoverageDomain.DOMAIN3_ACTIVE_TREATMENT_SAFETY,
+        "ACTIVE_TREATMENT_SAFETY": ClinicalCoverageDomain.DOMAIN3_ACTIVE_TREATMENT_SAFETY,
+        "4": ClinicalCoverageDomain.DOMAIN4_BIOMARKER_TRIAL_READINESS,
+        "DOMAIN4": ClinicalCoverageDomain.DOMAIN4_BIOMARKER_TRIAL_READINESS,
+        "BIOMARKER_TRIAL": ClinicalCoverageDomain.DOMAIN4_BIOMARKER_TRIAL_READINESS,
+        "BIOMARKER_TRIAL_READINESS": ClinicalCoverageDomain.DOMAIN4_BIOMARKER_TRIAL_READINESS,
+        "5": ClinicalCoverageDomain.DOMAIN5_GERMLINE_PGX_MED_SAFETY,
+        "DOMAIN5": ClinicalCoverageDomain.DOMAIN5_GERMLINE_PGX_MED_SAFETY,
+        "GERMLINE_PGX": ClinicalCoverageDomain.DOMAIN5_GERMLINE_PGX_MED_SAFETY,
+        "GERMLINE_PGX_MED_SAFETY": ClinicalCoverageDomain.DOMAIN5_GERMLINE_PGX_MED_SAFETY,
+        "6": ClinicalCoverageDomain.DOMAIN6_LOCOREGIONAL_STAGING_MDTB,
+        "DOMAIN6": ClinicalCoverageDomain.DOMAIN6_LOCOREGIONAL_STAGING_MDTB,
+        "LOCOREGIONAL": ClinicalCoverageDomain.DOMAIN6_LOCOREGIONAL_STAGING_MDTB,
+        "STAGING": ClinicalCoverageDomain.DOMAIN6_LOCOREGIONAL_STAGING_MDTB,
+        "MDTB": ClinicalCoverageDomain.DOMAIN6_LOCOREGIONAL_STAGING_MDTB,
+        "LOCOREGIONAL_STAGING": ClinicalCoverageDomain.DOMAIN6_LOCOREGIONAL_STAGING_MDTB,
+        "LOCOREGIONAL_STAGING_MDTB": ClinicalCoverageDomain.DOMAIN6_LOCOREGIONAL_STAGING_MDTB,
+        "SURGICAL_RADIATION": ClinicalCoverageDomain.DOMAIN6_LOCOREGIONAL_STAGING_MDTB,
+        "7": ClinicalCoverageDomain.DOMAIN7_SUPPORTIVE_WHOLE_PATIENT_CARE,
+        "DOMAIN7": ClinicalCoverageDomain.DOMAIN7_SUPPORTIVE_WHOLE_PATIENT_CARE,
+        "SUPPORTIVE": ClinicalCoverageDomain.DOMAIN7_SUPPORTIVE_WHOLE_PATIENT_CARE,
+        "SUPPORTIVE_CARE": ClinicalCoverageDomain.DOMAIN7_SUPPORTIVE_WHOLE_PATIENT_CARE,
+        "WHOLE_PATIENT": ClinicalCoverageDomain.DOMAIN7_SUPPORTIVE_WHOLE_PATIENT_CARE,
+        "WHOLE_PATIENT_CARE": ClinicalCoverageDomain.DOMAIN7_SUPPORTIVE_WHOLE_PATIENT_CARE,
+        "SUPPORTIVE_WHOLE_PATIENT_CARE": ClinicalCoverageDomain.DOMAIN7_SUPPORTIVE_WHOLE_PATIENT_CARE,
+        "PALLIATIVE": ClinicalCoverageDomain.DOMAIN7_SUPPORTIVE_WHOLE_PATIENT_CARE,
     }
     return aliases.get(norm)
 
@@ -530,12 +606,28 @@ def _parse_domain_coverage(
             rat = str(item.get("no_gap_rationale") or item.get("rationale") or "").strip() or None
             status_raw = str(item.get("status") or ("PROPOSAL_EMITTED" if pids else "NO_GAP")).strip().upper()
             status = "PROPOSAL_EMITTED" if (status_raw == "PROPOSAL_EMITTED" or pids) else "NO_GAP"
-            by_domain[dom] = DomainCoverageEntry(
-                domain_id=dom,
-                status=status,
-                proposal_ids=pids,
-                no_gap_rationale=rat,
-            )
+            existing_dom = by_domain.get(dom)
+            if existing_dom is not None:
+                merged_pids = list(dict.fromkeys([*existing_dom.proposal_ids, *pids]))
+                merged_rat = rat or existing_dom.no_gap_rationale
+                merged_status = (
+                    "PROPOSAL_EMITTED"
+                    if (merged_pids or status == "PROPOSAL_EMITTED" or existing_dom.status == "PROPOSAL_EMITTED")
+                    else "NO_GAP"
+                )
+                by_domain[dom] = DomainCoverageEntry(
+                    domain_id=dom,
+                    status=merged_status,
+                    proposal_ids=merged_pids,
+                    no_gap_rationale=merged_rat,
+                )
+            else:
+                by_domain[dom] = DomainCoverageEntry(
+                    domain_id=dom,
+                    status=status,
+                    proposal_ids=pids,
+                    no_gap_rationale=rat,
+                )
 
     # Fold any proposals carrying an explicit coverage_domain into domain_coverage
     for prop in parsed_proposals:
@@ -555,14 +647,14 @@ def _parse_domain_coverage(
                     update={"status": "PROPOSAL_EMITTED", "proposal_ids": pids}
                 )
 
-    return [by_domain[d] for d in ALL_CLINICAL_COVERAGE_DOMAINS if d in by_domain]
+    return [by_domain[ClinicalCoverageDomain(d)] for d in ALL_7_CLINICAL_COVERAGE_DOMAINS if ClinicalCoverageDomain(d) in by_domain]
 
 
 def _merge_domain_coverage(
     per_family: Mapping[str, Sequence[DomainCoverageEntry]],
 ) -> dict[str, DomainCoverageEntry]:
     merged: dict[str, DomainCoverageEntry] = {}
-    for domain_id in ALL_CLINICAL_COVERAGE_DOMAINS:
+    for domain_id in ALL_7_CLINICAL_COVERAGE_DOMAINS:
         pids: list[str] = []
         rationales: list[str] = []
         seen = False
@@ -578,7 +670,7 @@ def _merge_domain_coverage(
                     rationales.append(entry.no_gap_rationale)
         if seen:
             merged[domain_id] = DomainCoverageEntry(
-                domain_id=domain_id,
+                domain_id=ClinicalCoverageDomain(domain_id),
                 status="PROPOSAL_EMITTED" if pids else "NO_GAP",
                 proposal_ids=pids,
                 no_gap_rationale=" | ".join(rationales) if rationales else None,
@@ -676,13 +768,27 @@ _VALID_SAMPLE_SOURCES: frozenset[str] = frozenset(
 
 def _normalize_day1_falsification_dict(raw_d1: Mapping[str, Any]) -> dict[str, Any]:
     d = dict(raw_d1)
-    # Coerce turnaround_days strings like "14 days" or "7-14" cleanly
+    # Coerce turnaround_days strings like "14 days", "7-14", "2 weeks", "1 month", or "48 hours" cleanly
     td_raw = d.get("turnaround_days")
     if isinstance(td_raw, str):
-        m = re.search(r"(\d+)", td_raw)
+        m = re.search(
+            r"(\d+(?:\.\d+)?)\s*(weeks?|wks?|months?|mos?|hours?|hrs?|days?)?",
+            td_raw,
+            re.IGNORECASE,
+        )
         if m:
-            d["turnaround_days"] = max(1, int(m.group(1)))
-    elif isinstance(td_raw, float):
+            num = float(m.group(1))
+            unit = (m.group(2) or "").lower()
+            if unit.startswith(("week", "wk")):
+                days = int(round(num * 7.0))
+            elif unit.startswith(("month", "mo")):
+                days = int(round(num * 30.0))
+            elif unit.startswith(("hour", "hr")):
+                days = int(math.ceil(num / 24.0))
+            else:
+                days = int(round(num))
+            d["turnaround_days"] = max(1, days)
+    elif isinstance(td_raw, float) and math.isfinite(td_raw):
         d["turnaround_days"] = max(1, int(round(td_raw)))
 
     # Normalize common generic sample_source shorthands onto canonical Day1FalsificationPlan literals
@@ -883,21 +989,30 @@ def _extract_proposal_evidence_ids(
         if clean and clean not in out:
             out.append(clean)
 
+    blob = f"{title} {summary}"
     if isinstance(raw_evidence_ids, (list, tuple)):
         for item in raw_evidence_ids:
             s = str(item or "").strip()
-            if s:
-                _add(s)
+            if not s:
+                continue
+            nct_m = _EVIDENCE_NCT_RE.fullmatch(s.rstrip(".,;)]"))
+            if nct_m:
+                nct_id = nct_m.group(1).upper()
+                occurrences = [m.start() for m in re.finditer(rf"\b{re.escape(nct_id)}\b", blob, re.IGNORECASE)]
+                if occurrences and all(is_negated_nct_mention(blob, pos) for pos in occurrences):
+                    continue
+            _add(s)
     for sr in hydrated_refs:
         if sr.doc_id.startswith(("PMID:", "DOI:", "ctgov:", "clinvar:", "openfda_")):
             if sr.doc_id.startswith("ctgov:"):
                 _add(sr.doc_id.split(":", 1)[1].upper())
             else:
                 _add(sr.doc_id)
-    blob = f"{title} {summary}"
     for pm in _EVIDENCE_PMID_RE.finditer(blob):
         _add(f"PMID:{pm.group(1)}")
     for nm in _EVIDENCE_NCT_RE.finditer(blob):
+        if is_negated_nct_mention(blob, nm.start()):
+            continue
         _add(nm.group(1).upper())
     for dm in _EVIDENCE_DOI_RE.finditer(blob):
         _add(f"DOI:{dm.group(1).rstrip('.')}")
@@ -987,7 +1102,7 @@ class DivergentIdeationEngine:
             "case_id": case_id,
             "lane": lane,
             "contract_lane": canonicalize_contract_lane(lane),
-            "coverage_domains": list(ALL_CLINICAL_COVERAGE_DOMAINS),
+            "coverage_domains": list(ALL_7_CLINICAL_COVERAGE_DOMAINS),
             "zero_survivor_honesty": True,
             "fact_summary": dict(fact_summary),
             "ontology_context": dict(ontology_context or {}),
@@ -1005,7 +1120,7 @@ class DivergentIdeationEngine:
                     "entity_name": "canonical drug/assay/target name",
                     "title": "concise single atomic order/referral title (<=140 chars)",
                     "summary": "grounded clinical rationale citing exact numbers/PMIDs/NCTs from packet",
-                    "coverage_domain": "DOMAIN1_IMAGING_RESPONSE|DOMAIN2_PATHOLOGY_CLASSIFIER|DOMAIN3_ACTIVE_TREATMENT_SAFETY|DOMAIN4_BIOMARKER_TRIAL_READINESS|DOMAIN5_GERMLINE_PGX_MED_SAFETY",
+                    "coverage_domain": "|".join(ALL_7_CLINICAL_COVERAGE_DOMAINS),
                     "proposal_action_type": "test|referral|stay_the_course|treatment_change|other",
                     "epistemic_tier": "TIER_1_CLINICAL_RECORD|TIER_2_RAW_SEQUENCING|TIER_3_RESEARCH_PIPELINE|TIER_4_IN_SILICO",
                     "access_tier": "T1_ON_LABEL_SOC|T2_OFF_LABEL_APPROVED|T3_RECRUITING_TRIAL|T4_EXPANDED_ACCESS_OR_N_OF_1_FRONTIER",
@@ -1072,11 +1187,7 @@ class DivergentIdeationEngine:
     ) -> None:
         if self.mistake_ledger is None:
             return
-        safe_adapter = (
-            adapter
-            if adapter in {"agy_cli", "kimi_code_cli", "kimi_platform_api", "deterministic_code"}
-            else "deterministic_code"
-        )
+        safe_adapter = adapter if adapter in _VALID_MISTAKE_ADAPTERS else "deterministic_code"
         self.mistake_ledger.record(
             {
                 "event_id": f"s4_{uuid.uuid4().hex[:12]}",
@@ -1155,9 +1266,11 @@ class DivergentIdeationEngine:
         rejected: list[dict[str, Any]] = []
         ruled_out: list[dict[str, str]] = []
 
-        for ro in payload.get("ruled_out") or []:
-            if isinstance(ro, Mapping):
-                ruled_out.append({str(k): str(v) for k, v in ro.items()})
+        raw_ro = payload.get("ruled_out")
+        if isinstance(raw_ro, list):
+            for ro in raw_ro:
+                if isinstance(ro, Mapping):
+                    ruled_out.append({str(k): ("" if v is None else str(v)) for k, v in ro.items()})
 
         veto_entries = _parse_veto_list(payload, family)
 
@@ -1244,7 +1357,7 @@ class DivergentIdeationEngine:
                     and item_lane == "LANE1_SOC_AUDIT"
                     else "CHANNEL_B_FRONTIER_QUARANTINE"
                 )
-            )
+            ).strip().upper()
             if target_channel not in {"CHANNEL_A_CLINICAL", "CHANNEL_B_FRONTIER_QUARANTINE"}:
                 target_channel = "CHANNEL_B_FRONTIER_QUARANTINE"
             # Enforce epistemic quarantine cleanly when model mislabels TIER_3/4 or E2_PRIOR_NEGATIVE_TRIAL outside LANE1 into Channel A
@@ -1393,12 +1506,12 @@ class DivergentIdeationEngine:
 
     def _build_single_model_prompt(self, lane: IdeationLane, serialized_packet: str) -> str:
         return (
-            f"Analyze the verified patient packet for {lane} across all 5 clinical coverage domains while "
+            f"Analyze the verified patient packet for {lane} across all 7 clinical coverage domains while "
             "actively auditing for lab, genomic, pharmacology, and clinical-trial traps. "
             "Return strict JSON with keys: 'proposals' (concrete atomic test/referral/stay_the_course orders "
             "only; NEVER 'do not over-interpret' memos; may be empty [] under Zero-Survivor Honesty), "
             "'artifact_and_trap_veto_list' ([{target_entity, trap_category, reason, severity}]), "
-            "'ruled_out' (all negative/ruled-out/trap items), 'domain_coverage' (all 5 domains: proposal_ids "
+            "'ruled_out' (all negative/ruled-out/trap items), 'domain_coverage' (all 7 domains: proposal_ids "
             "or no_gap_rationale), and optional 'stay_the_course_rationale'.\n\n"
             f"PACKET_JSON:\n{serialized_packet}"
         )
@@ -1413,9 +1526,26 @@ class DivergentIdeationEngine:
     ) -> tuple[dict[ModelFamily, ModelResponse], list[ModelFamily]]:
         """Dispatch Stage 4 using ONLY one resolved model binding (never calls a second model)."""
         use_tools = bool(self.tool_assisted and self.scoped_ro_files)
+        binding = self.single_model_binding
+        if binding is None:
+            if hasattr(self.router, "resolve_single_model_binding"):
+                binding = self.router.resolve_single_model_binding(
+                    use_kimi_platform=self.use_kimi_platform
+                )
+            elif hasattr(self.router, "roles") and "stage4_gemini" in self.router.roles:
+                binding = self.router.roles["stage4_gemini"]
+
+        can_use_tools = bool(
+            use_tools
+            and binding is not None
+            and (
+                binding.adapter in self.tool_assisted_adapters
+                or binding.adapter == "agy_cli"
+            )
+        )
         sys_prompt = build_single_model_system_prompt(
             lane,
-            tool_assisted=use_tools,
+            tool_assisted=can_use_tools,
             harness_bin=self.harness_bin,
         )
         usr_prompt = self._build_single_model_prompt(lane, serialized_packet)
@@ -1426,15 +1556,6 @@ class DivergentIdeationEngine:
                 f"Stage 4 combined single-model prompt+packet for {case_id}/{lane} is {combined_bytes} bytes, "
                 f"exceeding {self.max_packet_bytes} bytes."
             )
-
-        binding = self.single_model_binding
-        if binding is None:
-            if hasattr(self.router, "resolve_single_model_binding"):
-                binding = self.router.resolve_single_model_binding(
-                    use_kimi_platform=self.use_kimi_platform
-                )
-            elif hasattr(self.router, "roles") and "stage4_gemini" in self.router.roles:
-                binding = self.router.roles["stage4_gemini"]
 
         router_cap = int(getattr(self.router, "max_packet_bytes", MAX_PACKET_BYTES))
         router_enforce_cap = self.max_packet_bytes <= router_cap
@@ -1505,14 +1626,14 @@ class DivergentIdeationEngine:
                 "Return strict JSON with keys: 'proposals' (high-certainty positive atomic clinical orders only — "
                 "NEVER 'do not over-interpret' memos), 'artifact_and_trap_veto_list' "
                 "([{target_entity, trap_category, reason, severity}]), 'ruled_out', 'domain_coverage' "
-                "(all 5 domains: proposal_ids or no_gap_rationale), and optional 'stay_the_course_rationale'.\n\n"
+                "(all 7 domains: proposal_ids or no_gap_rationale), and optional 'stay_the_course_rationale'.\n\n"
                 f"PACKET_JSON:\n{serialized_packet}"
             )
         return (
             f"Analyze the verified patient packet for {lane} in your Divergent Positive Proposer role across "
-            "all 5 clinical coverage domains. Return strict JSON with keys: 'proposals' (concrete atomic "
+            "all 7 clinical coverage domains. Return strict JSON with keys: 'proposals' (concrete atomic "
             "test/referral/stay_the_course orders only; may be empty [] under Zero-Survivor Honesty), "
-            "'ruled_out' (all negative/do-not-do items), 'domain_coverage' (all 5 domains: proposal_ids or "
+            "'ruled_out' (all negative/do-not-do items), 'domain_coverage' (all 7 domains: proposal_ids or "
             "no_gap_rationale), and optional 'stay_the_course_rationale'.\n\n"
             f"PACKET_JSON:\n{serialized_packet}"
         )
@@ -1527,31 +1648,15 @@ class DivergentIdeationEngine:
     ) -> tuple[dict[ModelFamily, ModelResponse], list[ModelFamily]]:
         """Dispatch Gemini (Divergent Positive Proposer) and Kimi (Forensic Skeptic & Vetoer) in parallel."""
         use_tools = bool(self.tool_assisted and self.scoped_ro_files)
-        gemini_sys = build_family_system_prompt(
-            lane,
-            ModelFamily.GEMINI,
-            tool_assisted=use_tools,
-            harness_bin=self.harness_bin,
-        )
-        kimi_sys = build_family_system_prompt(
-            lane,
-            ModelFamily.KIMI,
-            tool_assisted=use_tools,
-            harness_bin=self.harness_bin,
-        )
         gemini_prompt = self._build_family_prompt(lane, ModelFamily.GEMINI, serialized_packet)
         kimi_prompt = self._build_family_prompt(lane, ModelFamily.KIMI, serialized_packet)
 
-        for label, sys_p, usr_p in (
-            ("gemini", gemini_sys, gemini_prompt),
-            ("kimi", kimi_sys, kimi_prompt),
-        ):
-            combined_bytes = len(f"{sys_p}\n\n{usr_p}".encode("utf-8"))
-            if combined_bytes > self.max_packet_bytes:
-                raise PacketSizeExceededError(
-                    f"Stage 4 combined {label} prompt+packet for {case_id}/{lane} is {combined_bytes} bytes, "
-                    f"exceeding {self.max_packet_bytes} bytes."
-                )
+        def _binding_supports_tools(b: Any) -> bool:
+            return bool(
+                use_tools
+                and b is not None
+                and (b.adapter in self.tool_assisted_adapters or b.adapter == "agy_cli")
+            )
 
         if hasattr(self.router, "roles") and hasattr(self.router, "invoke_binding"):
             gemini_binding = self.router.roles["stage4_gemini"]
@@ -1559,6 +1664,28 @@ class DivergentIdeationEngine:
             kimi_binding = self.router.roles[kimi_role]
             if gemini_binding.family == kimi_binding.family:
                 raise ValueError("Stage 4 parallel ideators must belong to two distinct model families")
+            gemini_sys = build_family_system_prompt(
+                lane,
+                ModelFamily.GEMINI,
+                tool_assisted=_binding_supports_tools(gemini_binding),
+                harness_bin=self.harness_bin,
+            )
+            kimi_sys = build_family_system_prompt(
+                lane,
+                ModelFamily.KIMI,
+                tool_assisted=_binding_supports_tools(kimi_binding),
+                harness_bin=self.harness_bin,
+            )
+            for label, sys_p, usr_p in (
+                ("gemini", gemini_sys, gemini_prompt),
+                ("kimi", kimi_sys, kimi_prompt),
+            ):
+                combined_bytes = len(f"{sys_p}\n\n{usr_p}".encode("utf-8"))
+                if combined_bytes > self.max_packet_bytes:
+                    raise PacketSizeExceededError(
+                        f"Stage 4 combined {label} prompt+packet for {case_id}/{lane} is {combined_bytes} bytes, "
+                        f"exceeding {self.max_packet_bytes} bytes."
+                    )
 
             router_cap = int(getattr(self.router, "max_packet_bytes", MAX_PACKET_BYTES))
             router_enforce_cap = self.max_packet_bytes <= router_cap

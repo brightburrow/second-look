@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from typing import Any, Callable, Literal, Mapping, Optional, Sequence
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence, get_args
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -30,6 +30,7 @@ class PatchImmutabilityError(PatchApplicationError):
     """Raised when a surgical JSON patch violates allowed_paths or immutability invariants."""
 
 
+_VALID_MISTAKE_ADAPTERS: frozenset[str] = frozenset(get_args(MistakeAdapter))
 _INVALID_TILDE_ESCAPE_RE = re.compile(r"~(?![01])")
 _RFC6901_ARRAY_INDEX_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 
@@ -509,13 +510,12 @@ class SurgicalPatchEngine:
                 if isinstance(cand_b, RoleBinding) or hasattr(cand_b, "model_slug"):
                     resolved_binding = cand_b
 
-        valid_adapters = {"agy_cli", "kimi_code_cli", "kimi_platform_api", "deterministic_code"}
         if resolved_binding is not None:
             fam_str = resolved_binding.family.value
             model_slug = resolved_binding.model_slug
             adapter = (
                 resolved_binding.adapter
-                if resolved_binding.adapter in valid_adapters
+                if resolved_binding.adapter in _VALID_MISTAKE_ADAPTERS
                 else adapter
             )  # type: ignore[assignment]
         else:
@@ -554,7 +554,8 @@ class SurgicalPatchEngine:
                 input_tokens_spent += int(resp.usage.input_tokens)
                 output_tokens_spent += int(resp.usage.output_tokens)
                 parsed = resp.structured_output or extract_json_from_text(resp.text) or {}
-                raw_patches = parsed.get("patches", []) if isinstance(parsed, Mapping) else []
+                raw_val = parsed.get("patches", []) if isinstance(parsed, Mapping) else []
+                raw_patches = [] if raw_val is None else raw_val
 
             attempt_tokens[attempt] = this_attempt_tokens
 

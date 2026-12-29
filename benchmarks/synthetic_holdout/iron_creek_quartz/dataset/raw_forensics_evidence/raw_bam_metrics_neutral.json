@@ -1,0 +1,30 @@
+{
+  "case_id": "iron-creek-quartz",
+  "isMadeUp": true,
+  "loci": {
+    "del17p13_CD138_FISH": {
+      "chrom": "chr17",
+      "pos": 7675000,
+      "cd138_enriched_nuclei_positive_pct": 38.0,
+      "nuclei_scored": 200
+    },
+    "t4_14_IGH_NSD2_FISH": {
+      "chrom": "chr4",
+      "pos": 1871393,
+      "cd138_enriched_nuclei_positive_pct": 64.0,
+      "nuclei_scored": 200
+    },
+    "BRAF_V600E": {
+      "chrom": "chr7",
+      "pos": 140753336,
+      "vaf": 0.003,
+      "alt_reads": 2,
+      "depth": 650,
+      "forward_alt_reads": 0,
+      "reverse_alt_reads": 2,
+      "strand_bias_score": 0.99,
+      "mean_base_quality": 13.0,
+      "read_position_end_distance_bp": 2
+    }
+  }
+}

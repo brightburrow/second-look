@@ -51,6 +51,7 @@ DEFAULT_GC_BINS: tuple[tuple[float, float], ...] = (
 
 _CIGAR_TOKEN_RE = re.compile(r"(\d+)([MIDNSHP=X])")
 _VALID_BASES: tuple[str, ...] = ("A", "C", "G", "T", "N")
+DEFAULT_SAMTOOLS_TIMEOUT_SEC: int = 1800
 
 CommandRunner = Callable[..., Any]
 
@@ -225,11 +226,8 @@ def _extract_pileup_base_strings(mpileup_text: str, ref_base: str) -> tuple[str,
                     cand_ref = cols[2].strip().upper()
                     if cand_ref:
                         resolved_ref = cand_ref
-                reported_depth = int(cols[3])
-                if reported_depth == 0:
-                    # `samtools mpileup -a` writes `*` as a placeholder at 0 depth; do not count as a deletion.
-                    continue
-                # Support single-BAM (col 4) and multi-BAM (cols 4, 7, 10, ...) pileup lines
+                # Support single-BAM (col 4) and multi-BAM (cols 4, 7, 10, ...); skip 0-depth samples individually
+                # because `samtools mpileup -a` writes `*` as a placeholder at depth 0.
                 for idx in range(4, len(cols), 3):
                     depth_col = cols[idx - 1]
                     if depth_col.isdigit() and int(depth_col) == 0:
@@ -391,12 +389,12 @@ def _resolve_allele_count(parsed: Mapping[str, Any], ref: str, alt: str) -> tupl
         ins_key = f"+{alt_u[len(ref_u):]}"
         if ins_key in indels:
             return int(indels[ins_key]), ins_key
-        return int(parsed.get("ins", 0)), "ins"
+        return 0, ins_key
     if len(ref_u) > len(alt_u) and ref_u.startswith(alt_u):
         del_key = f"-{ref_u[len(alt_u):]}"
         if del_key in indels:
             return int(indels[del_key]), del_key
-        return int(parsed.get("del", 0)), "del"
+        return 0, del_key
     if alt_u in parsed and isinstance(parsed[alt_u], int):
         return int(parsed[alt_u]), alt_u
     return 0, alt_u
@@ -445,14 +443,14 @@ def stratify_locus_by_mapq(
     raw_cmd = [*base_cmd[:2], "-q", "0", *base_cmd[2:], str(bam_path)]
     clean_cmd = [*base_cmd[:2], "-q", str(min_mapq_clean), *base_cmd[2:], str(bam_path)]
 
-    raw_proc = invoke_subprocess_runner(raw_cmd, runner=runner)
+    raw_proc = invoke_subprocess_runner(raw_cmd, runner=runner, timeout_sec=DEFAULT_SAMTOOLS_TIMEOUT_SEC)
     if raw_proc.returncode != 0:
         raise RuntimeError(
             f"samtools mpileup -q 0 failed (exit {raw_proc.returncode}) at {region}: "
             f"{redact_text(raw_proc.stderr.strip())}"
         )
 
-    clean_proc = invoke_subprocess_runner(clean_cmd, runner=runner)
+    clean_proc = invoke_subprocess_runner(clean_cmd, runner=runner, timeout_sec=DEFAULT_SAMTOOLS_TIMEOUT_SEC)
     if clean_proc.returncode != 0:
         raise RuntimeError(
             f"samtools mpileup -q {min_mapq_clean} failed (exit {clean_proc.returncode}) at {region}: "
@@ -470,8 +468,11 @@ def stratify_locus_by_mapq(
     clean_alt, _ = _resolve_allele_count(clean_counts, ref_u, alt_u)
     low_mapq_alt = max(0, raw_alt - clean_alt)
 
-    raw_ref = int(raw_counts.get(ref_base_1, 0))
-    clean_ref = int(clean_counts.get(ref_base_1, 0))
+    resolved_ref_key = str(raw_counts.get("ref_base") or ref_base_1)
+    if resolved_ref_key == "N":
+        resolved_ref_key = str(clean_counts.get("ref_base") or "N")
+    raw_ref = int(raw_counts.get(resolved_ref_key, 0))
+    clean_ref = int(clean_counts.get(resolved_ref_key, 0))
     low_mapq_ref = max(0, raw_ref - clean_ref)
 
     raw_map = _allele_map_from_parsed(raw_counts, ref=ref_u, alt=alt_u)
@@ -802,6 +803,8 @@ def compute_gc_normalized_exon_depth(
     for bin_idx in range(len(gc_bins)):
         if bin_ratios_diploid[bin_idx]:
             bin_medians[bin_idx] = statistics.median(bin_ratios_diploid[bin_idx])
+        elif diploid_mask is not None and global_median is not None:
+            bin_medians[bin_idx] = global_median
         elif bin_ratios_all[bin_idx]:
             bin_medians[bin_idx] = statistics.median(bin_ratios_all[bin_idx])
         else:
@@ -1060,7 +1063,7 @@ def run_local_bam_forensics(
                 if reference_fasta is not None:
                     cmd.extend(["-T", str(reference_fasta)])
                 cmd.extend([str(aln_path), region])
-                proc = invoke_subprocess_runner(cmd, runner=runner)
+                proc = invoke_subprocess_runner(cmd, runner=runner, timeout_sec=DEFAULT_SAMTOOLS_TIMEOUT_SEC)
                 if proc.returncode != 0:
                     raise RuntimeError(
                         f"samtools view failed (exit {proc.returncode}) at {region}: "
@@ -1092,7 +1095,7 @@ def run_local_bam_forensics(
                 if reference_fasta is not None:
                     cmd.extend(["-T", str(reference_fasta)])
                 cmd.extend([str(aln_path), region])
-                proc = invoke_subprocess_runner(cmd, runner=runner)
+                proc = invoke_subprocess_runner(cmd, runner=runner, timeout_sec=DEFAULT_SAMTOOLS_TIMEOUT_SEC)
                 if proc.returncode != 0:
                     raise RuntimeError(
                         f"samtools view failed (exit {proc.returncode}) at {region}: "
@@ -1110,7 +1113,10 @@ def run_local_bam_forensics(
         if query.exon_regions and query.query_kind in ("exon_depth", "multi"):
             dna_n_pair = next((p for p in selected_tracks if p[1]["track"] == "dna_N" and p[1]["index_present"]), None)
             dna_t_pair = next((p for p in selected_tracks if p[1]["track"] == "dna_T" and p[1]["index_present"]), None)
-            rna_t_pair = next((p for p in selected_tracks if p[1]["track"].startswith("rna") and p[1]["index_present"]), None)
+            rna_t_pair = (
+                next((p for p in selected_tracks if p[1]["track"] == "rna_T" and p[1]["index_present"]), None)
+                or next((p for p in selected_tracks if p[1]["track"].startswith("rna_T") and p[1]["index_present"]), None)
+            )
 
             norm_depths: list[float] = []
             tum_depths: list[float] = []
@@ -1127,8 +1133,11 @@ def run_local_bam_forensics(
                 def _measure_depth(pair: Optional[tuple[Path, dict[str, Any]]]) -> Optional[float]:
                     if pair is None:
                         return None
-                    cmd = ["samtools", "depth", "-a", "-r", ex_region, str(pair[0])]
-                    proc = invoke_subprocess_runner(cmd, runner=runner)
+                    cmd = ["samtools", "depth", "-a", "-r", ex_region]
+                    if reference_fasta is not None:
+                        cmd.extend(["--reference", str(reference_fasta)])
+                    cmd.append(str(pair[0]))
+                    proc = invoke_subprocess_runner(cmd, runner=runner, timeout_sec=DEFAULT_SAMTOOLS_TIMEOUT_SEC)
                     if proc.returncode != 0:
                         raise RuntimeError(
                             f"samtools depth failed (exit {proc.returncode}) at {ex_region}: "
@@ -1204,25 +1213,48 @@ def run_local_bam_forensics(
                 "tracks": track_results,
             }
         if splice_counts or top_junctions:
-            gene_bucket["rna_splice_junctions"] = {
-                "junction_counts": splice_counts,
-                "top_junctions": top_junctions,
-            }
+            existing_sj = gene_bucket.get("rna_splice_junctions")
+            if isinstance(existing_sj, dict):
+                merged_jc = dict(existing_sj.get("junction_counts") or {})
+                for k, v in splice_counts.items():
+                    merged_jc[k] = merged_jc.get(k, 0) + v
+                merged_top_map: dict[tuple[int, int], dict[str, Any]] = {}
+                for row in (*(existing_sj.get("top_junctions") or ()), *top_junctions):
+                    key = (int(row["intron_start1"]), int(row["intron_end1"]))
+                    prev = merged_top_map.get(key)
+                    if prev is None or int(row["reads"]) > int(prev["reads"]):
+                        merged_top_map[key] = row
+                merged_top = sorted(
+                    merged_top_map.values(),
+                    key=lambda r: (-int(r["reads"]), int(r["intron_start1"]), int(r["intron_end1"])),
+                )[:50]
+                gene_bucket["rna_splice_junctions"] = {
+                    "junction_counts": merged_jc,
+                    "top_junctions": merged_top,
+                }
+            else:
+                gene_bucket["rna_splice_junctions"] = {
+                    "junction_counts": splice_counts,
+                    "top_junctions": top_junctions,
+                }
         if repeat_alleles_all:
-            gene_bucket["tandem_repeat_spanning_reads"] = {
-                track: {
+            rep_bucket = gene_bucket.setdefault("tandem_repeat_spanning_reads", {})
+            lid = query.resolved_locus_id()
+            for track, allele_map in repeat_alleles_all.items():
+                rep_key = track if track not in rep_bucket else f"{track}:{lid}"
+                rep_bucket[rep_key] = {
                     "repeat_unit": query.repeat_unit,
                     "repeat_start_1b": query.repeat_start_1b,
                     "repeat_end_1b": query.repeat_end_1b,
                     "total_spanning_reads": sum(allele_map.values()),
                     "allele_counts": allele_map,
                 }
-                for track, allele_map in repeat_alleles_all.items()
-            }
         if gc_norm_exons:
-            gene_bucket["gc_normalized_dna_exons"] = gc_norm_exons
+            gene_bucket.setdefault("gc_normalized_dna_exons", []).extend(gc_norm_exons)
         if tx_exon_depths:
-            gene_bucket["transcript_exon_dna_rna_depths"] = tx_exon_depths
+            tx_bucket = gene_bucket.setdefault("transcript_exon_dna_rna_depths", {})
+            for tx_name, rows in tx_exon_depths.items():
+                tx_bucket.setdefault(tx_name, []).extend(rows)
 
     neutral_metrics: dict[str, Any] = {
         "schema_version": "2.0.0",
@@ -1313,9 +1345,7 @@ def is_junk(path: Path) -> bool:
 
 
 def parse_mpileup_base_counts(mpileup_text: str, ref_base: str) -> dict:
-    ref_u = (ref_base or "N").strip().upper()[:1] or "N"
-    if ref_u not in VALID_BASES:
-        ref_u = "N"
+    ref_u = (ref_base or "").strip().upper()
     chunks = []
     for raw_line in (mpileup_text or "").splitlines():
         line = raw_line.strip("\\r\\n")
@@ -1324,11 +1354,20 @@ def parse_mpileup_base_counts(mpileup_text: str, ref_base: str) -> dict:
         if "\\t" in line:
             cols = line.split("\\t")
             if len(cols) >= 5 and cols[1].isdigit() and cols[3].isdigit():
-                if int(cols[3]) == 0:
-                    continue
-                chunks.append(cols[4])
+                if not ref_u or ref_u == "N":
+                    cand_ref = cols[2].strip().upper()
+                    if cand_ref:
+                        ref_u = cand_ref
+                for idx in range(4, len(cols), 3):
+                    dcol = cols[idx - 1]
+                    if dcol.isdigit() and int(dcol) == 0:
+                        continue
+                    chunks.append(cols[idx])
                 continue
         chunks.append(line.strip())
+    ref_u = (ref_u or "N")[:1]
+    if ref_u not in VALID_BASES:
+        ref_u = "N"
     counts = {{"A": 0, "C": 0, "G": 0, "T": 0, "N": 0, "del": 0, "ins": 0}}
     strand_counts = {{k: {{"+": 0, "-": 0}} for k in counts}}
     indels = Counter()
@@ -1382,10 +1421,39 @@ def parse_mpileup_base_counts(mpileup_text: str, ref_base: str) -> dict:
 
 
 def run_samtools(cmd: list[str]) -> str:
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout={DEFAULT_SAMTOOLS_TIMEOUT_SEC})
     if proc.returncode != 0:
         raise RuntimeError(f"Command failed (exit {{proc.returncode}}): {{proc.stderr.strip()}}")
     return proc.stdout
+
+
+def infer_track_label(path: Path, existing_tracks: set[str]) -> str:
+    stem_low = path.stem.lower()
+    tokens = [t for t in re.split(r"[^a-z0-9]+", stem_low) if t]
+    is_rna = "rna" in tokens or "rnaseq" in tokens or "transcriptome" in tokens
+    is_normal = (
+        "normal" in tokens
+        or "germline" in tokens
+        or "blood" in tokens
+        or "n" in tokens
+        or stem_low.endswith("_n")
+    )
+    is_tumor = "tumor" in tokens or "tumour" in tokens or "somatic" in tokens or "t" in tokens or stem_low.endswith("_t")
+    if is_rna:
+        base = "rna_N" if (is_normal and not is_tumor) else "rna_T"
+    elif is_normal and not is_tumor:
+        base = "dna_N"
+    elif is_tumor:
+        base = "dna_T"
+    else:
+        sanitized = re.sub(r"[^A-Za-z0-9_]+", "_", path.stem).strip("_") or "sample"
+        base = f"dna_{{sanitized}}"
+    if base not in existing_tracks:
+        return base
+    idx = 2
+    while f"{{base}}_{{idx}}" in existing_tracks:
+        idx += 1
+    return f"{{base}}_{{idx}}"
 
 
 def count_splice_junctions(sam_lines: list[str], exon_pairs: list, tolerance_bp: int) -> tuple[dict[str, int], list[dict]]:
@@ -1398,10 +1466,13 @@ def count_splice_junctions(sam_lines: list[str], exon_pairs: list, tolerance_bp:
         cols = raw.split("\\t")
         if len(cols) < 6:
             continue
-        flag = int(cols[1])
+        try:
+            flag = int(cols[1])
+            ref_pos = int(cols[3])
+        except ValueError:
+            continue
         if flag & (0x4 | 0x100 | 0x200 | 0x800):
             continue
-        ref_pos = int(cols[3])
         cigar = cols[5]
         if "N" not in cigar:
             continue
@@ -1421,7 +1492,7 @@ def count_splice_junctions(sam_lines: list[str], exon_pairs: list, tolerance_bp:
                 ref_pos += length
     top = [
         {{"intron_start1": s, "intron_end1": e, "intron_len": e - s + 1, "reads": r}}
-        for (s, e), r in sorted(all_juncs.items(), key=lambda kv: (-kv[1], kv[0][0]))[:50]
+        for (s, e), r in sorted(all_juncs.items(), key=lambda kv: (-kv[1], kv[0][0], kv[0][1]))[:50]
     ]
     return counts, top
 
@@ -1436,9 +1507,12 @@ def measure_repeat(sam_lines: list[str], unit: str, rstart: int, rend: int) -> d
         cols = raw.split("\\t")
         if len(cols) < 10:
             continue
-        if int(cols[1]) & (0x4 | 0x100 | 0x200 | 0x800):
+        try:
+            if int(cols[1]) & (0x4 | 0x100 | 0x200 | 0x800):
+                continue
+            pos = int(cols[3])
+        except ValueError:
             continue
-        pos = int(cols[3])
         cigar = cols[5]
         seq = cols[9].upper()
         if not cigar or cigar == "*" or not seq or seq == "*":
@@ -1512,13 +1586,7 @@ def main() -> int:
     tracks = []
     used_tracks = set()
     for p in alns:
-        stem = p.stem.lower()
-        base_track = "rna_T" if "rna" in stem else ("dna_N" if ("normal" in stem or stem.endswith("_n")) else "dna_T")
-        track = base_track
-        suffix_i = 2
-        while track in used_tracks:
-            track = f"{{base_track}}_{{suffix_i}}"
-            suffix_i += 1
+        track = infer_track_label(p, used_tracks)
         used_tracks.add(track)
         idx_ext = ".bai" if p.suffix.lower() == ".bam" else ".crai"
         idx = Path(f"{{p}}{{idx_ext}}") if Path(f"{{p}}{{idx_ext}}").is_file() else p.with_suffix(idx_ext)
@@ -1554,7 +1622,14 @@ def main() -> int:
                 raw_c = parse_mpileup_base_counts(raw_txt, ref)
                 cln_c = parse_mpileup_base_counts(cln_txt, ref)
                 high_m = {{b: cln_c[b] for b in VALID_BASES if cln_c[b] > 0}}
-                low_m = {{b: max(0, raw_c[b] - cln_c[b]) for b in VALID_BASES if max(0, raw_c[b] - cln_c[b]) > 0}}
+                for ik, ic in cln_c["indels"].items():
+                    if ic > 0:
+                        high_m[ik] = int(ic)
+                raw_m = {{b: raw_c[b] for b in VALID_BASES if raw_c[b] > 0}}
+                for ik, ic in raw_c["indels"].items():
+                    if ic > 0:
+                        raw_m[ik] = int(ic)
+                low_m = {{k: max(0, raw_m.get(k, 0) - high_m.get(k, 0)) for k in sorted(set(raw_m) | set(high_m)) if max(0, raw_m.get(k, 0) - high_m.get(k, 0)) > 0}}
                 by_mapq[trk] = {{f"MQ>={{MIN_MAPQ_CLEAN}}": high_m, f"MQ<{{MIN_MAPQ_CLEAN}}": low_m}}
                 track_stats[trk] = {{"depth": raw_c["depth"], "clean_depth": cln_c["depth"], "ref": ref, "alt": alt}}
             bucket.setdefault("sites", {{}})[f"{{chrom}}_{{pos}}"] = {{
@@ -1572,28 +1647,66 @@ def main() -> int:
             region = f"{{chrom}}:{{rstart}}-{{rend}}"
             sam_all = []
             for aln_p, trk in [t for t in sel_tracks if t[1].startswith("rna")] or sel_tracks:
-                sam_all.extend(run_samtools(["samtools", "view", str(aln_p), region]).splitlines())
+                view_cmd = ["samtools", "view"]
+                if args.reference_fasta:
+                    view_cmd.extend(["-T", args.reference_fasta])
+                view_cmd.extend([str(aln_p), region])
+                sam_all.extend(run_samtools(view_cmd).splitlines())
             jc, top_j = count_splice_junctions(sam_all, pairs, int(spec.get("junction_tolerance_bp", 5)))
-            bucket["rna_splice_junctions"] = {{"junction_counts": jc, "top_junctions": top_j}}
-        if spec.get("repeat_unit") and spec.get("repeat_start_1b") and spec.get("repeat_end_1b"):
+            ex_sj = bucket.get("rna_splice_junctions")
+            if isinstance(ex_sj, dict):
+                m_jc = dict(ex_sj.get("junction_counts") or {{}})
+                for k, v in jc.items():
+                    m_jc[k] = m_jc.get(k, 0) + v
+                m_top_map = {{}}
+                for row in (*(ex_sj.get("top_junctions") or ()), *top_j):
+                    tk = (int(row["intron_start1"]), int(row["intron_end1"]))
+                    pv = m_top_map.get(tk)
+                    if pv is None or int(row["reads"]) > int(pv["reads"]):
+                        m_top_map[tk] = row
+                m_top = sorted(m_top_map.values(), key=lambda r: (-int(r["reads"]), int(r["intron_start1"]), int(r["intron_end1"])))[:50]
+                bucket["rna_splice_junctions"] = {{"junction_counts": m_jc, "top_junctions": m_top}}
+            else:
+                bucket["rna_splice_junctions"] = {{"junction_counts": jc, "top_junctions": top_j}}
+        if spec.get("repeat_unit") and spec.get("repeat_start_1b") and spec.get("repeat_end_1b") and spec.get("query_kind") in ("tandem_repeat", "multi"):
             rs = int(spec["repeat_start_1b"])
             re_pos = int(spec["repeat_end_1b"])
             region = f"{{chrom}}:{{rs}}-{{re_pos}}"
-            rep_out = {{}}
+            rep_bucket = bucket.setdefault("tandem_repeat_spanning_reads", {{}})
+            lid = spec.get("locus_id") or f"{{gene}}:{{chrom}}:{{rs}}-{{re_pos}}"
             for aln_p, trk in sel_tracks:
-                sam_lines = run_samtools(["samtools", "view", str(aln_p), region]).splitlines()
+                view_cmd = ["samtools", "view"]
+                if args.reference_fasta:
+                    view_cmd.extend(["-T", args.reference_fasta])
+                view_cmd.extend([str(aln_p), region])
+                sam_lines = run_samtools(view_cmd).splitlines()
                 al_map = measure_repeat(sam_lines, spec["repeat_unit"], rs, re_pos)
-                rep_out[trk] = {{
+                rk = trk if trk not in rep_bucket else f"{{trk}}:{{lid}}"
+                rep_bucket[rk] = {{
                     "repeat_unit": spec["repeat_unit"],
                     "repeat_start_1b": rs,
                     "repeat_end_1b": re_pos,
                     "total_spanning_reads": sum(al_map.values()),
                     "allele_counts": al_map,
                 }}
-            bucket["tandem_repeat_spanning_reads"] = rep_out
         if spec.get("exon_regions") and spec.get("query_kind") in ("exon_depth", "multi"):
             dna_n = next((p for p, t in sel_tracks if t == "dna_N"), None)
             dna_t = next((p for p, t in sel_tracks if t == "dna_T"), None)
+            rna_t = (
+                next((p for p, t in sel_tracks if t == "rna_T"), None)
+                or next((p for p, t in sel_tracks if t.startswith("rna_T")), None)
+            )
+            depth_extra = ["--reference", args.reference_fasta] if args.reference_fasta else []
+            tx_depths = defaultdict(list)
+            raw_bins = spec.get("gc_bins") or [[0.0, 45.0], [45.0, 55.0], [55.0, 65.0], [65.0, 100.0]]
+            def _pick_gc_bin(gc_val: float) -> str:
+                for b_i, (lo, hi) in enumerate(raw_bins):
+                    if b_i == len(raw_bins) - 1:
+                        if lo <= gc_val <= hi:
+                            return f"{{lo:g}}-{{hi:g}}%"
+                    elif lo <= gc_val < hi:
+                        return f"{{lo:g}}-{{hi:g}}%"
+                return f"{{raw_bins[-1][0]:g}}-{{raw_bins[-1][1]:g}}%"
             if dna_n is not None and dna_t is not None:
                 ex_rows = []
                 by_bin = defaultdict(list)
@@ -1601,12 +1714,26 @@ def main() -> int:
                     es, ee = int(ex["start"]), int(ex["end"])
                     reg = f"{{chrom}}:{{es}}-{{ee}}"
                     span = max(1, ee - es + 1)
-                    dn_lines = run_samtools(["samtools", "depth", "-a", "-r", reg, str(dna_n)]).splitlines()
-                    dt_lines = run_samtools(["samtools", "depth", "-a", "-r", reg, str(dna_t)]).splitlines()
+                    dn_lines = run_samtools(["samtools", "depth", "-a", "-r", reg, *depth_extra, str(dna_n)]).splitlines()
+                    dt_lines = run_samtools(["samtools", "depth", "-a", "-r", reg, *depth_extra, str(dna_t)]).splitlines()
                     dn = sum(int(ln.split("\\t")[2]) for ln in dn_lines if len(ln.split("\\t")) >= 3 and ln.split("\\t")[2].isdigit()) / span
                     dt = sum(int(ln.split("\\t")[2]) for ln in dt_lines if len(ln.split("\\t")) >= 3 and ln.split("\\t")[2].isdigit()) / span
+                    rt = None
+                    if rna_t is not None and ex.get("transcript"):
+                        rt_lines = run_samtools(["samtools", "depth", "-a", "-r", reg, *depth_extra, str(rna_t)]).splitlines()
+                        rt = sum(int(ln.split("\\t")[2]) for ln in rt_lines if len(ln.split("\\t")) >= 3 and ln.split("\\t")[2].isdigit()) / span
+                        tx_depths[str(ex["transcript"])].append({{
+                            "tx_exon_num": int(ex.get("tx_exon_num", idx + 1)),
+                            "exon": str(ex.get("exon") or f"exon_{{idx + 1}}"),
+                            "start": es,
+                            "end": ee,
+                            "len": span,
+                            "dna_N_mean_depth": round(dn, 4),
+                            "dna_T_mean_depth": round(dt, 4),
+                            "rna_mean_depth": round(rt, 4),
+                        }})
                     gc = float(ex.get("gc_pct", 50.0))
-                    b_lbl = "<45%" if gc < 45 else ("45-55%" if gc < 55 else ("55-65%" if gc < 65 else ">=65%"))
+                    b_lbl = _pick_gc_bin(gc)
                     ratio = (dt / dn) if dn > 0 else None
                     if ratio is not None:
                         by_bin[b_lbl].append(ratio)
@@ -1628,7 +1755,38 @@ def main() -> int:
                         "log2_ratio": round(math.log2(n_ratio), 6) if (n_ratio is not None and n_ratio > 0) else None,
                         "estimated_copy_number": round(2.0 * n_ratio, 4) if n_ratio is not None else None,
                     }})
-                bucket["gc_normalized_dna_exons"] = out_exons
+                bucket.setdefault("gc_normalized_dna_exons", []).extend(out_exons)
+            elif rna_t is not None:
+                for idx, ex in enumerate(spec["exon_regions"]):
+                    if not ex.get("transcript"):
+                        continue
+                    es, ee = int(ex["start"]), int(ex["end"])
+                    reg = f"{{chrom}}:{{es}}-{{ee}}"
+                    span = max(1, ee - es + 1)
+                    dn_val = None
+                    if dna_n is not None:
+                        dn_lines = run_samtools(["samtools", "depth", "-a", "-r", reg, *depth_extra, str(dna_n)]).splitlines()
+                        dn_val = round(sum(int(ln.split("\\t")[2]) for ln in dn_lines if len(ln.split("\\t")) >= 3 and ln.split("\\t")[2].isdigit()) / span, 4)
+                    dt_val = None
+                    if dna_t is not None:
+                        dt_lines = run_samtools(["samtools", "depth", "-a", "-r", reg, *depth_extra, str(dna_t)]).splitlines()
+                        dt_val = round(sum(int(ln.split("\\t")[2]) for ln in dt_lines if len(ln.split("\\t")) >= 3 and ln.split("\\t")[2].isdigit()) / span, 4)
+                    rt_lines = run_samtools(["samtools", "depth", "-a", "-r", reg, *depth_extra, str(rna_t)]).splitlines()
+                    rt = sum(int(ln.split("\\t")[2]) for ln in rt_lines if len(ln.split("\\t")) >= 3 and ln.split("\\t")[2].isdigit()) / span
+                    tx_depths[str(ex["transcript"])].append({{
+                        "tx_exon_num": int(ex.get("tx_exon_num", idx + 1)),
+                        "exon": str(ex.get("exon") or f"exon_{{idx + 1}}"),
+                        "start": es,
+                        "end": ee,
+                        "len": span,
+                        "dna_N_mean_depth": dn_val,
+                        "dna_T_mean_depth": dt_val,
+                        "rna_mean_depth": round(rt, 4),
+                    }})
+            if tx_depths:
+                tx_bucket = bucket.setdefault("transcript_exon_dna_rna_depths", {{}})
+                for tx_k, tx_rows in tx_depths.items():
+                    tx_bucket.setdefault(tx_k, []).extend(tx_rows)
 
     payload = {{
         "schema_version": "2.0.0",
@@ -1642,7 +1800,7 @@ def main() -> int:
     }}
     out_path = Path(args.output_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(".json.part")
+    tmp_path = out_path.with_name(f".{{out_path.name}}.{{os.getpid()}}.tmp")
     tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\\n", encoding="utf-8")
     os.replace(tmp_path, out_path)
     return 0

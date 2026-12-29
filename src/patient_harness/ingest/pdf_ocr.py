@@ -8,6 +8,7 @@ files automatically, and returns a validated `PdfOcrResult`.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import shutil
 import subprocess
@@ -91,8 +92,8 @@ def run_pdf_ocr(
         raise ValueError(f"dpi must be a positive integer, got {dpi!r}")
     if isinstance(max_pages, bool) or max_pages < 0:
         raise ValueError(f"max_pages must be >= 0, got {max_pages!r}")
-    if isinstance(timeout_s, bool) or timeout_s <= 0.0:
-        raise ValueError(f"timeout_s must be > 0, got {timeout_s!r}")
+    if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s <= 0.0:
+        raise ValueError(f"timeout_s must be a finite number > 0, got {timeout_s!r}")
 
     path = Path(pdf_path)
     if not path.is_file():

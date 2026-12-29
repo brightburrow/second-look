@@ -55,15 +55,37 @@ ALPHAGENOME_API_HOSTS: frozenset[str] = frozenset(
     }
 )
 
+# Additional read-only Wave 2 precision-oncology biomedical API hosts.
+PRECISION_ONCOLOGY_ALLOWED_HOSTS: frozenset[str] = frozenset(
+    {
+        "civicdb.org",
+        "api.cpicpgx.org",
+        "api.clinpgx.org",
+        "rest.ensembl.org",
+        "www.cbioportal.org",
+        "dailymed.nlm.nih.gov",
+        "clinicaltrialsapi.cancer.gov",
+        "www.oncokb.org",
+    }
+)
+
+# Read-only GraphQL endpoints added by Wave 2 precision-oncology clients.
+PRECISION_ONCOLOGY_GRAPHQL_HOSTS: frozenset[str] = frozenset({"civicdb.org"})
+
 # Combined default allowlist used by BioApiClient and validate_bio_api_url.
-DEFAULT_ALLOWED_BIO_API_HOSTS: frozenset[str] = ALLOWED_BIO_API_HOSTS | ALPHAGENOME_API_HOSTS
+DEFAULT_ALLOWED_BIO_API_HOSTS: frozenset[str] = (
+    ALLOWED_BIO_API_HOSTS | ALPHAGENOME_API_HOSTS | PRECISION_ONCOLOGY_ALLOWED_HOSTS
+)
 
 # Read-only GraphQL endpoints permitted to accept HTTP POST with read-only GraphQL queries.
-READONLY_GRAPHQL_HOSTS: frozenset[str] = frozenset(
-    {
-        "gnomad.broadinstitute.org",
-        "api.platform.opentargets.org",
-    }
+READONLY_GRAPHQL_HOSTS: frozenset[str] = (
+    frozenset(
+        {
+            "gnomad.broadinstitute.org",
+            "api.platform.opentargets.org",
+        }
+    )
+    | PRECISION_ONCOLOGY_GRAPHQL_HOSTS
 )
 
 # Default conservative per-host rate limits (requests per second, unkeyed).
@@ -85,6 +107,13 @@ DEFAULT_HOST_RATES_PER_SEC: dict[str, float] = {
     "gdmscience.googleapis.com": 2.0,
     "alphagenome.google": 2.0,
     "deepmind.google.com": 2.0,
+    "civicdb.org": 3.0,
+    "api.cpicpgx.org": 3.0,
+    "api.clinpgx.org": 2.0,
+    "www.cbioportal.org": 3.0,
+    "dailymed.nlm.nih.gov": 3.0,
+    "clinicaltrialsapi.cancer.gov": 3.0,
+    "www.oncokb.org": 3.0,
 }
 
 # Host rate limit upgrades when the corresponding API key is present in CredentialStore.
@@ -92,6 +121,7 @@ AUTHENTICATED_HOST_RATES_PER_SEC: dict[str, tuple[str, float]] = {
     "api.fda.gov": ("FDA_API_KEY", 4.0),
     "eutils.ncbi.nlm.nih.gov": ("NCBI_API_KEY", 10.0),
     "api.openalex.org": ("OPENALEX_API_KEY", 10.0),
+    "clinicaltrialsapi.cancer.gov": ("NCI_TRIALS_API_KEY", 5.0),
 }
 
 # Host -> (credential_key_name, injection_mode, param_or_header_name)
@@ -102,6 +132,8 @@ HOST_AUTH_SPECS: dict[str, tuple[str, str, str]] = {
     "api.alphagenome.google": ("ALPHAGENOME_API_KEY", "header", "x-goog-api-key"),
     "alphagenome.googleapis.com": ("ALPHAGENOME_API_KEY", "header", "x-goog-api-key"),
     "gdmscience.googleapis.com": ("ALPHAGENOME_API_KEY", "header", "x-goog-api-key"),
+    "clinicaltrialsapi.cancer.gov": ("NCI_TRIALS_API_KEY", "header", "x-api-key"),
+    "www.oncokb.org": ("ONCOKB_API_KEY", "bearer_header", "Authorization"),
 }
 
 _SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
@@ -279,15 +311,15 @@ class TokenBucketRateLimiter:
         sleeper: Callable[[float], None] = time.sleep,
         lock_dir: Optional[str | Path] = None,
     ) -> None:
-        if default_rate_per_sec <= 0:
-            raise ValueError("default_rate_per_sec must be > 0")
-        if burst_capacity < 1.0:
-            raise ValueError("burst_capacity must be >= 1.0")
+        if not math.isfinite(default_rate_per_sec) or default_rate_per_sec <= 0:
+            raise ValueError("default_rate_per_sec must be finite and > 0")
+        if not math.isfinite(burst_capacity) or burst_capacity < 1.0:
+            raise ValueError("burst_capacity must be finite and >= 1.0")
         self._rates: dict[str, float] = dict(DEFAULT_HOST_RATES_PER_SEC)
         if host_rates:
             for host, rate in host_rates.items():
-                if rate <= 0:
-                    raise ValueError(f"Rate for host '{host}' must be > 0, got {rate}")
+                if not math.isfinite(rate) or rate <= 0:
+                    raise ValueError(f"Rate for host '{host}' must be finite and > 0, got {rate}")
                 self._rates[host.lower()] = float(rate)
         self._default_rate = float(default_rate_per_sec)
         self._capacity = float(burst_capacity)
@@ -312,8 +344,8 @@ class TokenBucketRateLimiter:
 
     def acquire(self, host: str, tokens: float = 1.0) -> float:
         """Consume `tokens` for `host`, sleeping deterministically if needed; returns waited seconds."""
-        if tokens <= 0:
-            raise ValueError("tokens must be > 0")
+        if not math.isfinite(tokens) or tokens <= 0:
+            raise ValueError("tokens must be finite and > 0")
         norm_host = host.lower()
         rate = self.rate_for(norm_host)
         capacity = max(self._capacity, tokens)
@@ -530,6 +562,19 @@ class BioApiClient:
     def effective_host_rate(self, host: str) -> float:
         """Return the active requests-per-second rate limit for `host`."""
         return self.rate_limiter.rate_for(host)
+
+    def close(self) -> None:
+        """Close the attached `httpx.Client`, if any."""
+        if self._http_client is not None:
+            close_fn = getattr(self._http_client, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def __enter__(self) -> "BioApiClient":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def _inject_host_auth(
         self,

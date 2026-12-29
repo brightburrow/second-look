@@ -1,5 +1,5 @@
 # Verifier-guided Task.nudge repair on Prime Inference (PRIME_API_KEY)
-model = "openai/gpt-4.1-mini"
+model = "openai/gpt-6.3-astra"
 num_rollouts = 1
 max_concurrent = 4
 
