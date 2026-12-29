@@ -1,0 +1,66 @@
+{
+  "schema_version": "2.0.0",
+  "description": "Case-agnostic empirical calibration cutoffs for the Phase 2 AlphaGenome 2 non-coding and splice VUS funnel (non-commercial research use only; https://alphagenome.google/terms).",
+  "fi_merged_splicing_1pct_fpr": 0.45,
+  "fi_rna_seq_1pct_fpr": 0.35,
+  "fi_cage_1pct_fpr": 0.35,
+  "fi_chip_tf_1pct_fpr": 0.30,
+  "fi_dnase_1pct_fpr": 0.30,
+  "fi_polyadenylation_1pct_fpr": 0.35,
+  "min_delta_junction": 0.30,
+  "nmd_last_exon_boundary_nt": 55,
+  "gnomad_rare_max_pop_af": 0.0001,
+  "lcl_expressed_min_tpm": 5.0,
+  "lcl_expressed_min_abs_score": 0.20,
+  "cage_rnaseq_uncoupling_min_cage": 0.35,
+  "cage_rnaseq_uncoupling_max_rnaseq": 0.15,
+  "suite1c_conservation_confounding_guard": {
+    "enabled": true,
+    "min_aggregate_score_for_flag": 0.50,
+    "max_deconvolved_mechanistic_score": 0.05,
+    "mechanistic_modalities": [
+      "RNA_SEQ",
+      "CAGE",
+      "SPLICE_JUNCTIONS",
+      "SPLICE_SITES",
+      "SPLICE_SITE_USAGE",
+      "MERGED_SPLICING",
+      "CHIP_TF",
+      "DNASE",
+      "POLYADENYLATION"
+    ],
+    "conservation_only_features": [
+      "CACTUS_241_WAY",
+      "PHASTCONS_470_WAY"
+    ],
+    "negative_control_classes": [
+      "uorf",
+      "translational_uorf",
+      "ire",
+      "iron_responsive_element",
+      "5utr_uorf",
+      "5utr_ire",
+      "5utr_translational"
+    ]
+  },
+  "stranded_track_types": [
+    "RNA_SEQ",
+    "CAGE",
+    "SPLICE_JUNCTIONS",
+    "PROCAP",
+    "SPLICE_SITES",
+    "SPLICE_SITE_USAGE"
+  ],
+  "banned_imputation_modes": [
+    "imputed_exploratory"
+  ],
+  "lcl_ontology_ids": [
+    "EFO:0002784",
+    "EFO:0000572"
+  ],
+  "aso_oligo_length_nt": 20,
+  "aso_gc_min": 0.40,
+  "aso_gc_max": 0.65,
+  "aso_ban_poly_g": "GGGG",
+  "aso_max_candidates": 12
+}

@@ -343,6 +343,7 @@ def _empty_summary() -> dict[str, Any]:
         "files_found": 0,
         "pdfs_extracted": 0,
         "pdfs_needing_ocr": 0,
+        "ocr_applied_files": [],
         "lab_rows_loaded": 0,
         "medications_loaded": 0,
         "vcf_files_found": 0,
@@ -1555,8 +1556,10 @@ def _walk_special_artifacts(
     raw_bam_path: Optional[Path] = None
     raw_drive_path: Optional[Path] = None
     vcf_files: list[Path] = []
+    raw_seq_files: list[Path] = []
     zip_files: list[Path] = []
     total_non_junk_files = 0
+    raw_seq_suffixes = (".bam", ".cram", ".fastq", ".fastq.gz", ".fq", ".fq.gz")
 
     for root in roots:
         if not root.is_dir():
@@ -1585,6 +1588,8 @@ def _walk_special_artifacts(
                     raw_drive_path = fpath
                 elif low.endswith(".vcf") or low.endswith(".vcf.gz"):
                     vcf_files.append(fpath)
+                elif any(low.endswith(sfx) for sfx in raw_seq_suffixes):
+                    raw_seq_files.append(fpath)
                 elif low.endswith(".zip"):
                     zip_files.append(fpath)
 
@@ -1594,6 +1599,7 @@ def _walk_special_artifacts(
         "raw_bam_path": raw_bam_path,
         "raw_drive_path": raw_drive_path,
         "vcf_files": vcf_files,
+        "raw_seq_files": raw_seq_files,
         "zip_files": zip_files,
         "total_non_junk_files": total_non_junk_files,
     }
@@ -1645,6 +1651,8 @@ def load_folder_as_bundle(
     patient_question: Optional[str] = None,
     policy_mode: Optional[CasePolicyMode | str] = None,
     min_chars_per_page: Optional[float] = None,
+    enable_ocr: bool = False,
+    ocr_backend: Optional[Any] = None,
     max_zip_uncompressed_bytes: int = MAX_ZIP_UNCOMPRESSED_BYTES_DEFAULT,
 ) -> UniversalIngestResult:
     """Ingest a local patient folder, ZIP archive, or single clinical file into a Stage 1 bundle."""
@@ -1731,22 +1739,28 @@ def load_folder_as_bundle(
     if artifacts["bio_cache_dir"] is not None:
         bundle["bio_cache_dir"] = str(artifacts["bio_cache_dir"])
 
-    # Resolve genomics_dir cleanly so Stage 1 scan_genomics_archive finds all VCFs
+    # Resolve genomics_dir cleanly so Stage 1 scan_genomics_archive & Stage 2C find all VCFs and BAM/CRAM/FASTQ files
     vcf_paths: list[Path] = artifacts["vcf_files"]
-    if vcf_paths:
-        if all(p.is_relative_to(scan_roots[0]) for p in vcf_paths):
+    raw_seq_paths: list[Path] = artifacts["raw_seq_files"]
+    all_genomics_paths: list[Path] = [*vcf_paths, *raw_seq_paths]
+    if all_genomics_paths:
+        if all(p.is_relative_to(scan_roots[0]) for p in all_genomics_paths):
             bundle["genomics_dir"] = str(scan_roots[0])
-        elif len(scan_roots) > 1 and all(not p.is_relative_to(scan_roots[0]) for p in vcf_paths):
-            # All VCFs came from extracted zips
+        elif len(scan_roots) > 1 and all(not p.is_relative_to(scan_roots[0]) for p in all_genomics_paths):
+            # All genomics files came from extracted zips
             stage_root = _get_stage_root()
             bundle["genomics_dir"] = str(stage_root / "extracted_zips")
         else:
             stage_root = _get_stage_root()
             gen_combined = stage_root / "genomics_combined"
             gen_combined.mkdir(parents=True, exist_ok=True)
-            for vp in vcf_paths:
-                dest_v = _unique_dest_path(gen_combined, vp.name)
-                shutil.copy2(vp, dest_v)
+            for gp in all_genomics_paths:
+                dest_g = _unique_dest_path(gen_combined, gp.name)
+                shutil.copy2(gp, dest_g)
+                for idx_ext in (".bai", ".crai", ".tbi", ".csi"):
+                    idx_src = Path(f"{gp}{idx_ext}")
+                    if idx_src.is_file():
+                        shutil.copy2(idx_src, Path(f"{dest_g}{idx_ext}"))
             bundle["genomics_dir"] = str(gen_combined)
 
     # Load raw_bam_metrics_neutral.json & raw_drive_manifest.json if present
@@ -1794,7 +1808,13 @@ def load_folder_as_bundle(
             case_id=provisional_case_id,
             min_chars_per_page=min_chars_per_page,
             recursive=True,
+            enable_ocr=enable_ocr,
+            ocr_backend=ocr_backend,
         )
+        for ocr_rel in folder_res.ocr_applied_files:
+            summary["ocr_applied_files"].append(ocr_rel)
+        for ocr_warn in folder_res.ocr_warnings:
+            summary["warnings"].append(ocr_warn)
         for chk_fail in folder_res.checksum_failures:
             summary["warnings"].append(f"Checksum mismatch on file: {chk_fail}")
         for unread in folder_res.coverage_manifest.unread_items:
@@ -1941,6 +1961,7 @@ def load_folder_as_bundle(
 
     summary["lab_rows_loaded"] = len(raw_labs) + triangle_lab_count
     summary["medications_loaded"] = len(raw_medications) + triangle_med_count
+    summary["ocr_applied_files"] = _dedupe_str_list(summary["ocr_applied_files"])
     summary["warnings"] = _dedupe_str_list(summary["warnings"])
     bundle["ingestion_summary"] = dict(summary)
 
@@ -2191,6 +2212,7 @@ def _merge_ingest_results(
             "web_pages_fetched",
         ):
             merged_summary[num_key] += int(s.get(num_key, 0) or 0)
+        merged_summary["ocr_applied_files"].extend(str(f) for f in (s.get("ocr_applied_files") or ()))
         warnings.extend(str(w) for w in (s.get("warnings") or ()))
 
         if b.get("patient_question") and not discovered_question:
@@ -2282,6 +2304,7 @@ def _merge_ingest_results(
     if join_txt_notes:
         merged_bundle["join_txt_notes"] = join_txt_notes
 
+    merged_summary["ocr_applied_files"] = _dedupe_str_list(merged_summary["ocr_applied_files"])
     merged_summary["warnings"] = _dedupe_str_list(warnings)
     merged_bundle["ingestion_summary"] = dict(merged_summary)
 
@@ -2305,6 +2328,8 @@ def load_website_as_bundle(
     patient_question: Optional[str] = None,
     policy_mode: Optional[CasePolicyMode | str] = None,
     transport: Optional[httpx.BaseTransport] = None,
+    enable_ocr: bool = False,
+    ocr_backend: Optional[Any] = None,
     timeout_s: float = 30.0,
     max_download_bytes: int = MAX_DOWNLOAD_BYTES_DEFAULT,
     max_text_bytes: int = MAX_TEXT_DOWNLOAD_BYTES_DEFAULT,
@@ -2500,6 +2525,8 @@ def load_website_as_bundle(
                 case_id=resolved_case_id,
                 patient_question=patient_question,
                 policy_mode=resolved_policy,
+                enable_ocr=enable_ocr,
+                ocr_backend=ocr_backend,
             )
             sub_results.append(folder_res)
 
@@ -2575,6 +2602,8 @@ def load_website_as_bundle(
             case_id=case_id,
             patient_question=patient_question,
             policy_mode=resolved_policy,
+            enable_ocr=enable_ocr,
+            ocr_backend=ocr_backend,
         )
         tri_json_id = (
             _extract_triangle_case_id(folder_res.bundle["triangle_public_json"])
@@ -2671,6 +2700,8 @@ def load_website_as_bundle(
                 case_id=inferred_id,
                 patient_question=patient_question,
                 policy_mode=resolved_policy,
+                enable_ocr=enable_ocr,
+                ocr_backend=ocr_backend,
             )
         )
 
@@ -2970,6 +3001,8 @@ def load_join_txt_as_bundle(
     api_key: Optional[str] = None,
     transport: Optional[httpx.BaseTransport] = None,
     min_chars_per_page: Optional[float] = None,
+    enable_ocr: bool = False,
+    ocr_backend: Optional[Any] = None,
     timeout_s: float = 30.0,
     max_download_bytes: int = MAX_DOWNLOAD_BYTES_DEFAULT,
     max_text_bytes: int = MAX_TEXT_DOWNLOAD_BYTES_DEFAULT,
@@ -3068,6 +3101,8 @@ def load_join_txt_as_bundle(
                         patient_question=effective_question,
                         policy_mode=resolved_policy,
                         min_chars_per_page=min_chars_per_page,
+                        enable_ocr=enable_ocr,
+                        ocr_backend=ocr_backend,
                         max_zip_uncompressed_bytes=max_zip_uncompressed_bytes,
                     )
                 )
@@ -3102,6 +3137,8 @@ def load_join_txt_as_bundle(
                     patient_question=effective_question,
                     policy_mode=resolved_policy,
                     min_chars_per_page=min_chars_per_page,
+                    enable_ocr=enable_ocr,
+                    ocr_backend=ocr_backend,
                     max_zip_uncompressed_bytes=max_zip_uncompressed_bytes,
                 )
             )
@@ -3156,6 +3193,8 @@ def load_join_txt_as_bundle(
                         patient_question=effective_question,
                         policy_mode=resolved_policy,
                         transport=transport,
+                        enable_ocr=enable_ocr,
+                        ocr_backend=ocr_backend,
                         timeout_s=timeout_s,
                         max_download_bytes=max_download_bytes,
                         max_text_bytes=max_text_bytes,
@@ -3218,6 +3257,8 @@ def load_patient_input(
     api_key: Optional[str] = None,
     transport: Optional[httpx.BaseTransport] = None,
     min_chars_per_page: Optional[float] = None,
+    enable_ocr: bool = False,
+    ocr_backend: Optional[Any] = None,
     timeout_s: float = 30.0,
     max_download_bytes: int = MAX_DOWNLOAD_BYTES_DEFAULT,
     max_text_bytes: int = MAX_TEXT_DOWNLOAD_BYTES_DEFAULT,
@@ -3249,6 +3290,8 @@ def load_patient_input(
                 patient_question=patient_question,
                 policy_mode=policy_mode,
                 min_chars_per_page=min_chars_per_page,
+                enable_ocr=enable_ocr,
+                ocr_backend=ocr_backend,
                 max_zip_uncompressed_bytes=max_zip_uncompressed_bytes,
             )
             results.append(res)
@@ -3263,6 +3306,8 @@ def load_patient_input(
                 patient_question=patient_question,
                 policy_mode=policy_mode,
                 transport=transport,
+                enable_ocr=enable_ocr,
+                ocr_backend=ocr_backend,
                 timeout_s=timeout_s,
                 max_download_bytes=max_download_bytes,
                 max_text_bytes=max_text_bytes,
@@ -3281,6 +3326,8 @@ def load_patient_input(
                 page_code=page_code,
                 transport=transport,
                 min_chars_per_page=min_chars_per_page,
+                enable_ocr=enable_ocr,
+                ocr_backend=ocr_backend,
                 timeout_s=timeout_s,
                 max_download_bytes=max_download_bytes,
                 max_text_bytes=max_text_bytes,
@@ -3299,6 +3346,8 @@ def load_patient_input(
             patient_question=patient_question,
             policy_mode=policy_mode,
             min_chars_per_page=min_chars_per_page,
+            enable_ocr=enable_ocr,
+            ocr_backend=ocr_backend,
             max_zip_uncompressed_bytes=max_zip_uncompressed_bytes,
         )
         results.append(res)
@@ -3314,6 +3363,8 @@ def load_patient_input(
             patient_question=patient_question,
             policy_mode=policy_mode,
             transport=transport,
+            enable_ocr=enable_ocr,
+            ocr_backend=ocr_backend,
             timeout_s=timeout_s,
             max_download_bytes=max_download_bytes,
             max_text_bytes=max_text_bytes,
@@ -3333,6 +3384,8 @@ def load_patient_input(
             page_code=page_code,
             transport=transport,
             min_chars_per_page=min_chars_per_page,
+            enable_ocr=enable_ocr,
+            ocr_backend=ocr_backend,
             timeout_s=timeout_s,
             max_download_bytes=max_download_bytes,
             max_text_bytes=max_text_bytes,

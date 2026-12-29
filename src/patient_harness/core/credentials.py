@@ -109,6 +109,27 @@ KNOWN_CREDENTIALS: dict[str, CredentialSpec] = {
         signup_url="https://platform.moonshot.ai/",
         optional=True,
     ),
+    "OPENAI_API_KEY": CredentialSpec(
+        name="OPENAI_API_KEY",
+        service="OpenAI Direct API",
+        description="Optional OpenAI API key for direct GPT/o-series runs without CLI installation (also honors OPENAI_BASE_URL)",
+        signup_url="https://platform.openai.com/api-keys",
+        optional=True,
+    ),
+    "ANTHROPIC_API_KEY": CredentialSpec(
+        name="ANTHROPIC_API_KEY",
+        service="Anthropic Direct API",
+        description="Optional Anthropic API key for direct Claude runs without CLI installation",
+        signup_url="https://console.anthropic.com/settings/keys",
+        optional=True,
+    ),
+    "GEMINI_API_KEY": CredentialSpec(
+        name="GEMINI_API_KEY",
+        service="Google Gemini Direct API",
+        description="Optional Google Gemini API key for direct Gemini runs without CLI installation (also falls back to GOOGLE_API_KEY)",
+        signup_url="https://aistudio.google.com/apikey",
+        optional=True,
+    ),
     "TRIANGLE_API_KEY": CredentialSpec(
         name="TRIANGLE_API_KEY",
         service="Triangle Open Data",
@@ -117,6 +138,8 @@ KNOWN_CREDENTIALS: dict[str, CredentialSpec] = {
         optional=True,
     ),
 }
+
+KNOWN_CREDENTIAL_SPECS: dict[str, CredentialSpec] = KNOWN_CREDENTIALS
 
 _VAULT_HEADER = (
     "# Second Look — User Credential Vault (chmod 0600)\n"
@@ -492,6 +515,7 @@ __all__ = [
     "CredentialStore",
     "DEFAULT_VAULT_PATH",
     "KNOWN_CREDENTIALS",
+    "KNOWN_CREDENTIAL_SPECS",
     "KeyStatus",
     "LEGACY_USER_VAULT_PATH",
     "LEGACY_USER_VAULT_REL_PATH",

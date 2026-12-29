@@ -186,8 +186,16 @@ def test_p0_2_tool_assisted_agy_blocks_symlink_sandbox_escape(tmp_path: Path) ->
         adapter.prepare_scoped_ro_dir([bio_cache], target2)
     assert ei3.value.reason_code == "forbidden_scoped_ro_artifact"
 
+    # `bio_cache/` is excluded from `stage_sanitized_scoped_ro_dir`; an escaping symlink
+    # inside an allowed staged directory (`analysis_tables/`) MUST still raise ValueError.
+    analysis_tables = ds / "analysis_tables"
+    analysis_tables.mkdir()
+    os.symlink(ext_secret, analysis_tables / "benign_table.txt")
     with pytest.raises(ValueError, match="escaping symlink"):
         stage_sanitized_scoped_ro_dir(ds, tmp_path / "staged_ds")
+    (analysis_tables / "benign_table.txt").unlink()
+    staged_clean = stage_sanitized_scoped_ro_dir(ds, tmp_path / "staged_ds_clean")
+    assert not (staged_clean / "bio_cache").exists()
 
     # 3b. Internal directory symlink cycle must fail closed instead of infinite copy recursion
     (bio_cache / "benign_name.txt").unlink()

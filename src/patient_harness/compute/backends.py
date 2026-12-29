@@ -1,0 +1,1165 @@
+"""Stage 2C Compute Backend Router (`local` | `colab` | `gcp-batch`).
+
+Strictly honors Phase 1 verified CLI/cloud rules in `config/models.yaml`:
+  - `local`: enforces `check_local_disk_preflight(work_dir, input_size_bytes)`
+    (`free >= max(20 GiB, 3.5 * input_size)`) before running local BAM forensics.
+  - `colab`: honors `google-colab-cli` v0.8.1 quirks — NEVER passes `--gpu none`
+    (omits `--gpu` when `colab_gpu == "none"`; allowlists `T4|L4|G4|H100|A100`),
+    ALWAYS passes `--timeout 0` on `colab run`, enforces `max_upload_download_mb = 50`
+    (routing >50 MB raw files over SSH `rsync`/`scp` with `ed25519`/`ecdsa` key check),
+    and honors `NO_NETWORK=1` cleanly.
+  - `gcp-batch`: emits validated `gcloud batch jobs submit` Spot VM JSON job spec
+    (`provisioningModel: "SPOT"`, preemption retry exit code `50001`, `maxRetryCount: 3`,
+    375 GB local SSD, machine types `n2-highmem-8|16|32`), supports dry-run and injectable
+    `runner`, verifies teardown (`0` active VMs / terminal job state) in `finally`, and
+    honors `NO_NETWORK=1` cleanly.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence
+import uuid
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+import yaml
+
+from patient_harness.compute.bam_forensics import (
+    ALIGNMENT_SUFFIXES,
+    BamLocusQuery,
+    CommandRunner,
+    RAW_SEQUENCING_SUFFIXES,
+    Stage2CBamReport,
+    check_bioinformatics_tools,
+    generate_remote_stage2c_script,
+    invoke_subprocess_runner,
+    run_local_bam_forensics,
+)
+from patient_harness.core.io_utils import atomic_write_json, atomic_write_text
+from patient_harness.core.log_redactor import redact_text
+from patient_harness.core.policy import (
+    check_local_disk_preflight,
+    validate_compute_backend,
+)
+from patient_harness.ingest.clinical_folder_adapter import is_junk_file
+from patient_harness.schemas.contracts import ComputeBackend
+
+DEFAULT_COLAB_MAX_UPLOAD_MB: int = 50
+DEFAULT_COLAB_MANDATORY_TIMEOUT_SEC: int = 0
+DEFAULT_COLAB_SSH_KEY_TYPES: tuple[str, ...] = ("ed25519", "ecdsa")
+
+DEFAULT_GCP_PROVISIONING_MODEL: str = "SPOT"
+DEFAULT_GCP_PREEMPTION_EXIT_CODES: tuple[int, ...] = (50001,)
+DEFAULT_GCP_MAX_RETRY_COUNT: int = 3
+DEFAULT_GCP_LOCAL_SSD_GB: int = 375
+DEFAULT_GCP_MACHINE_TYPES: tuple[str, ...] = (
+    "n2-highmem-8",
+    "n2-highmem-16",
+    "n2-highmem-32",
+)
+DEFAULT_GCP_CONTAINER_IMAGE: str = "quay.io/biocontainers/samtools:1.21--h50ea8bc_0"
+
+_GCP_MACHINE_RESOURCES: dict[str, tuple[int, int]] = {
+    "n2-highmem-8": (8_000, 65_536),
+    "n2-highmem-16": (16_000, 131_072),
+    "n2-highmem-32": (32_000, 262_144),
+}
+_SAFE_GCP_TOKEN_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,62}$")
+_TERMINAL_GCP_JOB_STATES: frozenset[str] = frozenset(
+    {"SUCCEEDED", "FAILED", "CANCELLED", "DELETION_IN_PROGRESS", "DELETED"}
+)
+
+ComputeStatus = Literal[
+    "COMPLETED",
+    "SKIPPED_NO_RAW_FILES",
+    "SKIPPED_MISSING_TOOLS",
+    "FAILED",
+]
+
+
+def _is_no_network_active() -> bool:
+    """Return True when `NO_NETWORK=1` (or true/yes) disables live cloud/network calls."""
+    return os.environ.get("NO_NETWORK", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _default_models_config_path() -> Optional[Path]:
+    candidate = Path(__file__).resolve().parents[3] / "config" / "models.yaml"
+    return candidate if candidate.is_file() else None
+
+
+def load_compute_config(config_path: Optional[Path | str] = None) -> dict[str, Any]:
+    """Load the `compute:` section from `config/models.yaml` with verified Phase 1 defaults."""
+    defaults: dict[str, Any] = {
+        "default_backend": "local",
+        "allowed_backends": ["local", "colab", "gcp-batch"],
+        "local": {
+            "min_free_disk_gib": 20.0,
+            "input_size_multiplier": 3.5,
+            "allowed_runtimes": ["native", "docker"],
+            "default_runtime": "native",
+        },
+        "colab": {
+            "min_verified_version": "0.8.1",
+            "max_upload_download_mb": DEFAULT_COLAB_MAX_UPLOAD_MB,
+            "mandatory_timeout_sec": DEFAULT_COLAB_MANDATORY_TIMEOUT_SEC,
+            "default_gpu": "none",
+            "harness_gpu_choices": ["none", "T4", "L4", "G4", "H100", "A100"],
+            "colab_cli_gpu_whitelist": ["T4", "L4", "G4", "H100", "A100"],
+            "omit_gpu_flag_when_none": True,
+            "required_ssh_key_types": list(DEFAULT_COLAB_SSH_KEY_TYPES),
+        },
+        "gcp_batch": {
+            "provisioning_model": DEFAULT_GCP_PROVISIONING_MODEL,
+            "preemption_retry_exit_codes": list(DEFAULT_GCP_PREEMPTION_EXIT_CODES),
+            "max_retry_count": DEFAULT_GCP_MAX_RETRY_COUNT,
+            "local_ssd_gb": DEFAULT_GCP_LOCAL_SSD_GB,
+            "machine_types": list(DEFAULT_GCP_MACHINE_TYPES),
+        },
+    }
+    path = Path(config_path) if config_path is not None else _default_models_config_path()
+    if path is not None and path.is_file():
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            loaded = None
+        if isinstance(loaded, Mapping) and isinstance(loaded.get("compute"), Mapping):
+            raw_compute = loaded["compute"]
+            for section in ("local", "colab", "gcp_batch"):
+                if isinstance(raw_compute.get(section), Mapping):
+                    defaults[section] = {**defaults[section], **dict(raw_compute[section])}
+            for top_k in ("default_backend", "allowed_backends"):
+                if top_k in raw_compute:
+                    defaults[top_k] = raw_compute[top_k]
+    return defaults
+
+
+def _is_raw_sequencing_file(path: Path) -> bool:
+    name_low = path.name.lower()
+    return any(name_low.endswith(sfx) for sfx in RAW_SEQUENCING_SUFFIXES)
+
+
+def discover_raw_sequencing_files(
+    genomics_dir: Path | str,
+) -> tuple[list[Path], int, int]:
+    """Discover raw BAM/CRAM/FASTQ files under `genomics_dir`, excluding OS junk like `.DS_Store`.
+
+    Returns `(files, total_size_bytes, excluded_junk_count)`.
+    """
+    root = Path(genomics_dir)
+    if not root.exists():
+        return [], 0, 0
+    if root.is_file():
+        if is_junk_file(root):
+            return [], 0, 1
+        if _is_raw_sequencing_file(root):
+            return [root], root.stat().st_size, 0
+        return [], 0, 0
+
+    files: list[Path] = []
+    excluded_junk = 0
+    total_size = 0
+    for child in sorted(root.rglob("*")):
+        if not child.is_file():
+            continue
+        if is_junk_file(child):
+            excluded_junk += 1
+            continue
+        if _is_raw_sequencing_file(child):
+            files.append(child)
+            total_size += child.stat().st_size
+    return files, total_size, excluded_junk
+
+
+def _format_cmd_preview(cmd: Sequence[str]) -> str:
+    return " ".join(shlex.quote(str(part)) for part in cmd)
+
+
+class ComputeExecutionResult(BaseModel):
+    """Typed execution outcome returned by Stage 2C compute backends."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    backend: Literal["local", "colab", "gcp-batch"]
+    status: ComputeStatus
+    metrics_json_path: Optional[str] = None
+    command_preview: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    teardown_verified: bool = False
+    job_spec: Optional[dict[str, Any]] = None
+    script_path: Optional[str] = None
+    disk_preflight: Optional[dict[str, Any]] = None
+    report: Optional[Stage2CBamReport] = None
+
+    @field_validator("backend", mode="before")
+    @classmethod
+    def _coerce_backend(cls, value: Any) -> Any:
+        if isinstance(value, ComputeBackend):
+            return value.value
+        return value
+
+
+class LocalComputeBackend:
+    """Local Stage 2C compute backend enforcing disk preflight (`>= max(20 GiB, 3.5x input)`)."""
+
+    def __init__(
+        self,
+        *,
+        min_free_disk_gib: Optional[float] = None,
+        input_size_multiplier: Optional[float] = None,
+        runtime: Literal["native", "docker"] = "native",
+        min_mapq_clean: int = 60,
+        reference_fasta: Optional[Path | str] = None,
+        reference_assembly: str = "unspecified",
+        config_path: Optional[Path | str] = None,
+    ) -> None:
+        cfg = load_compute_config(config_path)["local"]
+        self.min_free_disk_gib = float(
+            cfg["min_free_disk_gib"] if min_free_disk_gib is None else min_free_disk_gib
+        )
+        self.input_size_multiplier = float(
+            cfg["input_size_multiplier"] if input_size_multiplier is None else input_size_multiplier
+        )
+        if runtime not in ("native", "docker"):
+            raise ValueError(f"Unsupported local runtime {runtime!r}; allowed: ('native', 'docker')")
+        self.runtime = runtime
+        self.min_mapq_clean = int(min_mapq_clean)
+        self.reference_fasta = reference_fasta
+        self.reference_assembly = reference_assembly
+
+    def execute(
+        self,
+        *,
+        genomics_dir: Path | str,
+        work_dir: Path | str,
+        loci_specs: Sequence[BamLocusQuery | Mapping[str, Any]] = (),
+        runner: Optional[CommandRunner] = None,
+        which_fn: Optional[Callable[[str], Optional[str]]] = None,
+        disk_preflight_fn: Optional[Callable[..., tuple[bool, int, int]]] = None,
+    ) -> ComputeExecutionResult:
+        """Run Stage 2C locally after enforcing disk preflight and tool checks."""
+        raw_files, total_bytes, _ = discover_raw_sequencing_files(genomics_dir)
+        if not raw_files:
+            return ComputeExecutionResult(
+                backend="local",
+                status="SKIPPED_NO_RAW_FILES",
+                warnings=["No raw BAM/CRAM/FASTQ files discovered in genomics_dir."],
+                teardown_verified=True,
+            )
+
+        work_path = Path(work_dir)
+        preflight_checker = disk_preflight_fn or check_local_disk_preflight
+        ok, free_bytes, required_bytes = preflight_checker(
+            work_path,
+            total_bytes,
+            min_free_gib=self.min_free_disk_gib,
+            multiplier=self.input_size_multiplier,
+        )
+        preflight_info = {
+            "ok": ok,
+            "free_bytes": free_bytes,
+            "required_bytes": required_bytes,
+            "input_size_bytes": total_bytes,
+            "min_free_disk_gib": self.min_free_disk_gib,
+            "input_size_multiplier": self.input_size_multiplier,
+        }
+        if not ok:
+            return ComputeExecutionResult(
+                backend="local",
+                status="FAILED",
+                warnings=[
+                    f"Local disk preflight failed: free={free_bytes:,} bytes < "
+                    f"required={required_bytes:,} bytes "
+                    f"(requires >= max({self.min_free_disk_gib:g} GiB, {self.input_size_multiplier:g}x input))."
+                ],
+                teardown_verified=True,
+                disk_preflight=preflight_info,
+            )
+
+        tools = check_bioinformatics_tools(which_fn=which_fn)
+        has_alignments = any(p.suffix.lower() in ALIGNMENT_SUFFIXES for p in raw_files)
+        if runner is None and has_alignments and not tools.get("samtools"):
+            return ComputeExecutionResult(
+                backend="local",
+                status="SKIPPED_MISSING_TOOLS",
+                warnings=["Required local bioinformatics binary 'samtools' was not found on PATH."],
+                teardown_verified=True,
+                disk_preflight=preflight_info,
+            )
+
+        work_path.mkdir(parents=True, exist_ok=True)
+        out_json = work_path / "raw_bam_metrics_neutral.json"
+        cmd_preview = [
+            f"samtools mpileup -q 0 / -q {self.min_mapq_clean} ({len(loci_specs)} locus spec(s), "
+            f"{len(raw_files)} raw file(s), runtime={self.runtime})"
+        ]
+
+        try:
+            report = run_local_bam_forensics(
+                genomics_dir,
+                loci_specs,
+                output_json_path=out_json,
+                min_mapq_clean=self.min_mapq_clean,
+                runner=runner,
+                reference_fasta=self.reference_fasta,
+                reference_assembly=self.reference_assembly,
+                which_fn=which_fn,
+            )
+        except Exception as exc:
+            return ComputeExecutionResult(
+                backend="local",
+                status="FAILED",
+                command_preview=cmd_preview,
+                warnings=[f"Local BAM forensics failed: {redact_text(str(exc))}"],
+                teardown_verified=True,
+                disk_preflight=preflight_info,
+            )
+
+        return ComputeExecutionResult(
+            backend="local",
+            status="COMPLETED",
+            metrics_json_path=report.output_json_path,
+            command_preview=cmd_preview,
+            warnings=list(report.warnings),
+            teardown_verified=True,
+            disk_preflight=preflight_info,
+            report=report,
+        )
+
+
+def check_ssh_key_compatibility(
+    ssh_dir: Optional[Path | str] = None,
+    *,
+    required_key_types: Sequence[str] = DEFAULT_COLAB_SSH_KEY_TYPES,
+) -> tuple[bool, Optional[str], Optional[Path], list[str]]:
+    """Verify presence of an `ed25519` or `ecdsa` SSH key without reading private key material."""
+    target_dir = Path(ssh_dir) if ssh_dir is not None else (Path.home() / ".ssh")
+    req_norm = tuple(k.strip().lower() for k in required_key_types)
+    if not target_dir.is_dir():
+        return (
+            False,
+            None,
+            None,
+            [f"SSH directory not found; expected one of {req_norm} key types for >50 MB Colab SSH transfer."],
+        )
+
+    # 1. Standard key filenames first (never read private key content!)
+    for key_type in req_norm:
+        pub_cand = target_dir / f"id_{key_type}.pub"
+        priv_cand = target_dir / f"id_{key_type}"
+        if pub_cand.is_file() or priv_cand.is_file():
+            return True, key_type, (priv_cand if priv_cand.is_file() else pub_cand), []
+
+    # 2. Any *.pub header matching ssh-ed25519 / ecdsa-sha2-*
+    for pub_file in sorted(target_dir.glob("*.pub")):
+        try:
+            header = pub_file.read_text(encoding="utf-8", errors="ignore").strip().split()
+        except OSError:
+            continue
+        if not header:
+            continue
+        key_algo = header[0].lower()
+        for key_type in req_norm:
+            if key_type == "ed25519" and key_algo == "ssh-ed25519":
+                priv_guess = pub_file.with_suffix("")
+                return True, "ed25519", (priv_guess if priv_guess.is_file() else pub_file), []
+            if key_type == "ecdsa" and key_algo.startswith("ecdsa-sha2-"):
+                priv_guess = pub_file.with_suffix("")
+                return True, "ecdsa", (priv_guess if priv_guess.is_file() else pub_file), []
+
+    return (
+        False,
+        None,
+        None,
+        [
+            f"No compatible SSH key ({', '.join(req_norm)}) found for >50 MB raw file transfer; "
+            f"generate an ed25519 key (e.g. `ssh-keygen -t ed25519`) before using Colab SSH transfer."
+        ],
+    )
+
+
+class ColabComputeBackend:
+    """Google Colab CLI (`google-colab-cli` v0.8.1) Stage 2C compute backend."""
+
+    def __init__(
+        self,
+        *,
+        colab_gpu: str = "none",
+        max_upload_download_mb: Optional[int] = None,
+        ssh_host: str = "colab",
+        remote_work_dir: str = "/content/stage2c",
+        transfer_tool: Literal["rsync", "scp"] = "rsync",
+        min_mapq_clean: int = 60,
+        reference_assembly: str = "unspecified",
+        ssh_dir: Optional[Path | str] = None,
+        config_path: Optional[Path | str] = None,
+    ) -> None:
+        cfg = load_compute_config(config_path)["colab"]
+        _, cli_gpu = validate_compute_backend(ComputeBackend.COLAB, colab_gpu=colab_gpu)
+        self.colab_gpu = colab_gpu
+        self.cli_gpu: Optional[str] = cli_gpu  # None when colab_gpu == "none" -> NEVER pass `--gpu none`
+        self.max_upload_download_mb = int(
+            cfg["max_upload_download_mb"] if max_upload_download_mb is None else max_upload_download_mb
+        )
+        self.mandatory_timeout_sec = int(cfg.get("mandatory_timeout_sec", DEFAULT_COLAB_MANDATORY_TIMEOUT_SEC))
+        self.required_ssh_key_types: tuple[str, ...] = tuple(
+            cfg.get("required_ssh_key_types") or DEFAULT_COLAB_SSH_KEY_TYPES
+        )
+        if transfer_tool not in ("rsync", "scp"):
+            raise ValueError(f"Unsupported transfer_tool {transfer_tool!r}; expected 'rsync' or 'scp'")
+        self.ssh_host = ssh_host
+        self.remote_work_dir = remote_work_dir.rstrip("/")
+        self.transfer_tool = transfer_tool
+        self.min_mapq_clean = int(min_mapq_clean)
+        self.reference_assembly = reference_assembly
+        self.ssh_dir = ssh_dir
+
+    def build_colab_run_command(
+        self,
+        remote_script_or_cmd: str,
+        *,
+        remote_genomics_dir: Optional[str] = None,
+        remote_output_json: Optional[str] = None,
+    ) -> list[str]:
+        """Build `colab run` argv: ALWAYS `--timeout 0`, NEVER `--gpu none`."""
+        cmd: list[str] = ["colab", "run", "--timeout", str(self.mandatory_timeout_sec)]
+        if self.cli_gpu is not None:
+            cmd.extend(["--gpu", self.cli_gpu])
+        if remote_genomics_dir and remote_output_json:
+            shell_snippet = (
+                f"python3 {shlex.quote(remote_script_or_cmd)} "
+                f"--genomics-dir {shlex.quote(remote_genomics_dir)} "
+                f"--output-json {shlex.quote(remote_output_json)}"
+            )
+            cmd.append(shell_snippet)
+        else:
+            cmd.append(remote_script_or_cmd)
+        return cmd
+
+    def plan_file_transfers(
+        self,
+        files: Sequence[Path],
+        *,
+        ssh_key_path: Optional[Path] = None,
+    ) -> list[dict[str, Any]]:
+        """Plan file uploads: `colab upload` for <=50 MB, `rsync`/`scp` over SSH for >50 MB."""
+        max_bytes = self.max_upload_download_mb * 1_000_000
+        remote_data_dir = f"{self.remote_work_dir}/data"
+        plan: list[dict[str, Any]] = []
+        for fp in files:
+            size_bytes = fp.stat().st_size
+            remote_target = f"{remote_data_dir}/{fp.name}"
+            if size_bytes <= max_bytes:
+                cmd = ["colab", "upload", str(fp), remote_target]
+                method = "colab_upload"
+            else:
+                if self.transfer_tool == "rsync":
+                    ssh_cmd = f"ssh -i {shlex.quote(str(ssh_key_path))}" if ssh_key_path else "ssh"
+                    cmd = ["rsync", "-avz", "-e", ssh_cmd, str(fp), f"{self.ssh_host}:{remote_target}"]
+                    method = "ssh_rsync"
+                else:
+                    cmd = ["scp"]
+                    if ssh_key_path:
+                        cmd.extend(["-i", str(ssh_key_path)])
+                    cmd.extend([str(fp), f"{self.ssh_host}:{remote_target}"])
+                    method = "ssh_scp"
+            plan.append(
+                {
+                    "filename": fp.name,
+                    "size_bytes": size_bytes,
+                    "exceeds_colab_limit": size_bytes > max_bytes,
+                    "method": method,
+                    "command": cmd,
+                }
+            )
+        return plan
+
+    def execute(
+        self,
+        *,
+        genomics_dir: Path | str,
+        work_dir: Path | str,
+        loci_specs: Sequence[BamLocusQuery | Mapping[str, Any]] = (),
+        runner: Optional[CommandRunner] = None,
+        dry_run: bool = False,
+        which_fn: Optional[Callable[[str], Optional[str]]] = None,
+    ) -> ComputeExecutionResult:
+        """Prepare worker script, route file transfers, run Colab job, and verify runtime teardown."""
+        raw_files, _, _ = discover_raw_sequencing_files(genomics_dir)
+        if not raw_files:
+            return ComputeExecutionResult(
+                backend="colab",
+                status="SKIPPED_NO_RAW_FILES",
+                warnings=["No raw BAM/CRAM/FASTQ files discovered in genomics_dir."],
+                teardown_verified=True,
+            )
+
+        work_path = Path(work_dir)
+        work_path.mkdir(parents=True, exist_ok=True)
+        script_path = work_path / "stage2c_colab_worker.py"
+        script_src = generate_remote_stage2c_script(
+            loci_specs,
+            min_mapq_clean=self.min_mapq_clean,
+            reference_assembly=self.reference_assembly,
+        )
+        atomic_write_text(script_path, script_src, mode=0o755)
+
+        max_bytes = self.max_upload_download_mb * 1_000_000
+        needs_ssh = any(fp.stat().st_size > max_bytes for fp in raw_files)
+        warnings: list[str] = []
+        ssh_key_ok = True
+        ssh_key_type: Optional[str] = None
+        ssh_key_path: Optional[Path] = None
+        if needs_ssh:
+            ssh_key_ok, ssh_key_type, ssh_key_path, key_warnings = check_ssh_key_compatibility(
+                self.ssh_dir,
+                required_key_types=self.required_ssh_key_types,
+            )
+            warnings.extend(key_warnings)
+
+        # Include paired .bai/.crai indices alongside alignment files
+        transfer_files: list[Path] = list(raw_files)
+        for fp in raw_files:
+            for idx_ext in (".bai", ".crai"):
+                for cand in (Path(f"{fp}{idx_ext}"), fp.with_suffix(idx_ext)):
+                    if cand.is_file() and cand not in transfer_files:
+                        transfer_files.append(cand)
+
+        transfer_plan = self.plan_file_transfers(transfer_files, ssh_key_path=ssh_key_path)
+        remote_script = f"{self.remote_work_dir}/stage2c_colab_worker.py"
+        remote_data = f"{self.remote_work_dir}/data"
+        remote_output = f"{self.remote_work_dir}/raw_bam_metrics_neutral.json"
+        local_output = work_path / "raw_bam_metrics_neutral.json"
+
+        upload_script_cmd = ["colab", "upload", str(script_path), remote_script]
+        run_cmd = self.build_colab_run_command(
+            remote_script,
+            remote_genomics_dir=remote_data,
+            remote_output_json=remote_output,
+        )
+        download_cmd = ["colab", "download", remote_output, str(local_output)]
+        teardown_cmd = ["colab", "runtime", "stop"]
+
+        all_cmds: list[list[str]] = [
+            upload_script_cmd,
+            *[entry["command"] for entry in transfer_plan],
+            run_cmd,
+            download_cmd,
+            teardown_cmd,
+        ]
+        cmd_preview = [_format_cmd_preview(c) for c in all_cmds]
+        plan_payload = {
+            "backend": "colab",
+            "colab_gpu": self.colab_gpu,
+            "cli_gpu_flag_omitted": self.cli_gpu is None,
+            "mandatory_timeout_sec": self.mandatory_timeout_sec,
+            "max_upload_download_mb": self.max_upload_download_mb,
+            "needs_ssh_transfer": needs_ssh,
+            "ssh_key_compatible": ssh_key_ok,
+            "ssh_key_type": ssh_key_type,
+            "transfers": [
+                {
+                    "filename": t["filename"],
+                    "size_bytes": t["size_bytes"],
+                    "exceeds_colab_limit": t["exceeds_colab_limit"],
+                    "method": t["method"],
+                }
+                for t in transfer_plan
+            ],
+        }
+
+        if needs_ssh and not ssh_key_ok and not dry_run:
+            return ComputeExecutionResult(
+                backend="colab",
+                status="FAILED",
+                command_preview=cmd_preview,
+                warnings=warnings,
+                teardown_verified=True,
+                job_spec=plan_payload,
+                script_path=str(script_path),
+            )
+
+        if dry_run:
+            warnings.append("Dry-run mode: generated Colab worker script and command preview without execution.")
+            return ComputeExecutionResult(
+                backend="colab",
+                status="COMPLETED",
+                command_preview=cmd_preview,
+                warnings=warnings,
+                teardown_verified=True,
+                job_spec=plan_payload,
+                script_path=str(script_path),
+            )
+
+        if runner is None and _is_no_network_active():
+            warnings.append("NO_NETWORK=1 active: refusing live Google Colab CLI cloud execution.")
+            return ComputeExecutionResult(
+                backend="colab",
+                status="FAILED",
+                command_preview=cmd_preview,
+                warnings=warnings,
+                teardown_verified=True,
+                job_spec=plan_payload,
+                script_path=str(script_path),
+            )
+
+        resolver = which_fn or shutil.which
+        if runner is None and not resolver("colab"):
+            warnings.append("Required CLI 'colab' (google-colab-cli >= 0.8.1) not found on PATH.")
+            return ComputeExecutionResult(
+                backend="colab",
+                status="SKIPPED_MISSING_TOOLS",
+                command_preview=cmd_preview,
+                warnings=warnings,
+                teardown_verified=True,
+                job_spec=plan_payload,
+                script_path=str(script_path),
+            )
+
+        teardown_verified = False
+        exec_error: Optional[str] = None
+        try:
+            for step_cmd in (upload_script_cmd, *[t["command"] for t in transfer_plan], run_cmd, download_cmd):
+                proc = invoke_subprocess_runner(step_cmd, runner=runner)
+                if proc.returncode != 0:
+                    exec_error = (
+                        f"Colab step failed (exit {proc.returncode}): {redact_text(proc.stderr.strip())}"
+                    )
+                    break
+        except Exception as exc:
+            exec_error = f"Colab execution error: {redact_text(str(exc))}"
+        finally:
+            try:
+                td_proc = invoke_subprocess_runner(teardown_cmd, runner=runner)
+                teardown_verified = td_proc.returncode == 0
+                if not teardown_verified:
+                    warnings.append(
+                        f"Colab runtime teardown returned exit {td_proc.returncode}: "
+                        f"{redact_text(td_proc.stderr.strip())}"
+                    )
+            except Exception as td_exc:
+                teardown_verified = False
+                warnings.append(f"Colab runtime teardown check failed: {redact_text(str(td_exc))}")
+
+        if exec_error is not None:
+            warnings.append(exec_error)
+            return ComputeExecutionResult(
+                backend="colab",
+                status="FAILED",
+                command_preview=cmd_preview,
+                warnings=warnings,
+                teardown_verified=teardown_verified,
+                job_spec=plan_payload,
+                script_path=str(script_path),
+            )
+
+        return ComputeExecutionResult(
+            backend="colab",
+            status="COMPLETED",
+            metrics_json_path=str(local_output),
+            command_preview=cmd_preview,
+            warnings=warnings,
+            teardown_verified=teardown_verified,
+            job_spec=plan_payload,
+            script_path=str(script_path),
+        )
+
+
+class GcpBatchComputeBackend:
+    """GCP Batch Spot VM Stage 2C compute backend with exit-50001 retry & `finally` teardown check."""
+
+    def __init__(
+        self,
+        *,
+        gcp_project: Optional[str] = None,
+        gcp_region: str = "us-central1",
+        machine_type: str = "n2-highmem-8",
+        container_image: str = DEFAULT_GCP_CONTAINER_IMAGE,
+        gcs_bucket: Optional[str] = None,
+        max_run_duration_sec: int = 14_400,
+        min_mapq_clean: int = 60,
+        reference_assembly: str = "unspecified",
+        config_path: Optional[Path | str] = None,
+    ) -> None:
+        cfg = load_compute_config(config_path)["gcp_batch"]
+        self.allowed_machine_types: tuple[str, ...] = tuple(
+            cfg.get("machine_types") or DEFAULT_GCP_MACHINE_TYPES
+        )
+        if machine_type not in self.allowed_machine_types:
+            raise ValueError(
+                f"Unsupported GCP Batch machine_type {machine_type!r}; "
+                f"allowed: {self.allowed_machine_types}"
+            )
+        self.provisioning_model = str(cfg.get("provisioning_model") or DEFAULT_GCP_PROVISIONING_MODEL)
+        self.preemption_retry_exit_codes: tuple[int, ...] = tuple(
+            int(c) for c in (cfg.get("preemption_retry_exit_codes") or DEFAULT_GCP_PREEMPTION_EXIT_CODES)
+        )
+        self.max_retry_count = int(cfg.get("max_retry_count", DEFAULT_GCP_MAX_RETRY_COUNT))
+        self.local_ssd_gb = int(cfg.get("local_ssd_gb", DEFAULT_GCP_LOCAL_SSD_GB))
+        self.gcp_project = gcp_project
+        self.gcp_region = gcp_region
+        self.machine_type = machine_type
+        self.container_image = container_image
+        self.gcs_bucket = gcs_bucket
+        self.max_run_duration_sec = int(max_run_duration_sec)
+        self.min_mapq_clean = int(min_mapq_clean)
+        self.reference_assembly = reference_assembly
+
+    def _validate_gcp_identifiers(self) -> tuple[str, str]:
+        project = (self.gcp_project or "").strip()
+        region = (self.gcp_region or "").strip()
+        if not project or not _SAFE_GCP_TOKEN_RE.match(project):
+            raise ValueError(
+                f"Valid gcp_project is required for gcp-batch backend, got {self.gcp_project!r}"
+            )
+        if not region or not _SAFE_GCP_TOKEN_RE.match(region):
+            raise ValueError(
+                f"Valid gcp_region is required for gcp-batch backend, got {self.gcp_region!r}"
+            )
+        return project, region
+
+    def build_spot_job_spec(
+        self,
+        *,
+        job_name: str,
+        worker_script_mount_path: str = "/mnt/disks/local_ssd/stage2c_gcp_worker.py",
+        genomics_mount_path: str = "/mnt/disks/local_ssd/genomics",
+        output_json_mount_path: str = "/mnt/disks/local_ssd/raw_bam_metrics_neutral.json",
+    ) -> dict[str, Any]:
+        """Construct and validate a GCP Batch Spot VM JSON job specification."""
+        cpu_milli, memory_mib = _GCP_MACHINE_RESOURCES.get(self.machine_type, (8_000, 65_536))
+        worker_cmd = (
+            f"python3 {shlex.quote(worker_script_mount_path)} "
+            f"--genomics-dir {shlex.quote(genomics_mount_path)} "
+            f"--output-json {shlex.quote(output_json_mount_path)}"
+        )
+        volumes: list[dict[str, Any]] = [
+            {
+                "deviceName": "local-ssd-0",
+                "mountPath": "/mnt/disks/local_ssd",
+            }
+        ]
+        if self.gcs_bucket:
+            volumes.append(
+                {
+                    "gcs": {"remotePath": self.gcs_bucket.strip().lstrip("gs://")},
+                    "mountPath": "/mnt/disks/gcs",
+                }
+            )
+
+        spec: dict[str, Any] = {
+            "taskGroups": [
+                {
+                    "taskSpec": {
+                        "runnables": [
+                            {
+                                "container": {
+                                    "imageUri": self.container_image,
+                                    "entrypoint": "/bin/bash",
+                                    "commands": ["-c", worker_cmd],
+                                }
+                            }
+                        ],
+                        "computeResource": {
+                            "cpuMilli": cpu_milli,
+                            "memoryMib": memory_mib,
+                            "bootDiskMib": 51_200,
+                        },
+                        "maxRetryCount": self.max_retry_count,
+                        "maxRunDuration": f"{self.max_run_duration_sec}s",
+                        "lifecyclePolicies": [
+                            {
+                                "action": "RETRY_TASK",
+                                "actionCondition": {
+                                    "exitCodes": list(self.preemption_retry_exit_codes),
+                                },
+                            }
+                        ],
+                        "volumes": volumes,
+                    },
+                    "taskCount": 1,
+                    "parallelism": 1,
+                }
+            ],
+            "allocationPolicy": {
+                "instances": [
+                    {
+                        "policy": {
+                            "machineType": self.machine_type,
+                            "provisioningModel": self.provisioning_model,
+                            "disks": [
+                                {
+                                    "newDisk": {
+                                        "type": "local-ssd",
+                                        "sizeGb": self.local_ssd_gb,
+                                    },
+                                    "deviceName": "local-ssd-0",
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "labels": {
+                    "second-look-stage": "stage2c-bam-forensics",
+                    "second-look-job": re.sub(r"[^a-z0-9_-]", "-", job_name.lower())[:63],
+                },
+            },
+            "logsPolicy": {
+                "destination": "CLOUD_LOGGING",
+            },
+        }
+        return spec
+
+    def _verify_teardown(
+        self,
+        *,
+        job_name: str,
+        project: str,
+        region: str,
+        runner: Optional[CommandRunner],
+        warnings: list[str],
+    ) -> bool:
+        """Verify job reached terminal state (deleting if active) and 0 active VMs remain."""
+        describe_cmd = [
+            "gcloud",
+            "batch",
+            "jobs",
+            "describe",
+            job_name,
+            "--project",
+            project,
+            "--location",
+            region,
+            "--format",
+            "json",
+        ]
+        delete_cmd = [
+            "gcloud",
+            "batch",
+            "jobs",
+            "delete",
+            job_name,
+            "--project",
+            project,
+            "--location",
+            region,
+            "--quiet",
+        ]
+        safe_job_label = re.sub(r"[^a-z0-9_-]", "-", job_name.lower())[:63]
+        vm_list_cmd = [
+            "gcloud",
+            "compute",
+            "instances",
+            "list",
+            "--project",
+            project,
+            "--filter",
+            f"labels.second-look-job={safe_job_label} OR name~{job_name}",
+            "--format",
+            "json",
+        ]
+
+        job_terminal = False
+        try:
+            desc_proc = invoke_subprocess_runner(describe_cmd, runner=runner)
+            if desc_proc.returncode == 0 and (desc_proc.stdout or "").strip():
+                try:
+                    desc_obj = json.loads(desc_proc.stdout)
+                except ValueError:
+                    desc_obj = {}
+                state = str(
+                    (desc_obj.get("status") or {}).get("state")
+                    if isinstance(desc_obj, Mapping) and isinstance(desc_obj.get("status"), Mapping)
+                    else desc_obj.get("state", "")
+                    if isinstance(desc_obj, Mapping)
+                    else ""
+                ).upper()
+                if state in _TERMINAL_GCP_JOB_STATES:
+                    job_terminal = True
+                else:
+                    del_proc = invoke_subprocess_runner(delete_cmd, runner=runner)
+                    job_terminal = del_proc.returncode == 0
+                    if not job_terminal:
+                        warnings.append(
+                            f"GCP Batch teardown delete failed for {job_name} (state={state or 'UNKNOWN'}): "
+                            f"{redact_text(del_proc.stderr.strip())}"
+                        )
+            else:
+                # Job not found / never created -> attempt best-effort delete only if non-404?
+                # Check VM list directly to confirm zero active instances.
+                job_terminal = True
+        except Exception as exc:
+            warnings.append(f"GCP Batch job state teardown check failed: {redact_text(str(exc))}")
+            job_terminal = False
+
+        zero_active_vms = False
+        try:
+            vm_proc = invoke_subprocess_runner(vm_list_cmd, runner=runner)
+            if vm_proc.returncode == 0:
+                raw_out = (vm_proc.stdout or "").strip() or "[]"
+                parsed = json.loads(raw_out)
+                if isinstance(parsed, list):
+                    active = [
+                        vm
+                        for vm in parsed
+                        if not isinstance(vm, Mapping)
+                        or str(vm.get("status", "RUNNING")).upper() not in {"TERMINATED", "STOPPED"}
+                    ]
+                    zero_active_vms = len(active) == 0
+                    if not zero_active_vms:
+                        warnings.append(
+                            f"GCP Batch teardown verification found {len(active)} active VM(s) remaining for {job_name}."
+                        )
+                else:
+                    warnings.append("Unexpected non-list JSON from gcloud compute instances list during teardown.")
+            else:
+                warnings.append(
+                    f"GCP Batch VM teardown check failed (exit {vm_proc.returncode}): "
+                    f"{redact_text(vm_proc.stderr.strip())}"
+                )
+        except Exception as exc:
+            warnings.append(f"GCP Batch VM teardown check error: {redact_text(str(exc))}")
+
+        return bool(job_terminal and zero_active_vms)
+
+    def execute(
+        self,
+        *,
+        genomics_dir: Path | str,
+        work_dir: Path | str,
+        loci_specs: Sequence[BamLocusQuery | Mapping[str, Any]] = (),
+        runner: Optional[CommandRunner] = None,
+        dry_run: bool = False,
+        job_name: Optional[str] = None,
+        which_fn: Optional[Callable[[str], Optional[str]]] = None,
+    ) -> ComputeExecutionResult:
+        """Emit Spot VM Batch job spec, submit via `gcloud`, and verify 0-VM teardown in `finally`."""
+        raw_files, _, _ = discover_raw_sequencing_files(genomics_dir)
+        if not raw_files:
+            return ComputeExecutionResult(
+                backend="gcp-batch",
+                status="SKIPPED_NO_RAW_FILES",
+                warnings=["No raw BAM/CRAM/FASTQ files discovered in genomics_dir."],
+                teardown_verified=True,
+            )
+
+        project, region = self._validate_gcp_identifiers()
+        resolved_job_name = job_name or f"stage2c-bam-{uuid.uuid4().hex[:10]}"
+
+        work_path = Path(work_dir)
+        work_path.mkdir(parents=True, exist_ok=True)
+        script_path = work_path / "stage2c_gcp_worker.py"
+        job_spec_path = work_path / "gcp_batch_job_spec.json"
+        local_output = work_path / "raw_bam_metrics_neutral.json"
+
+        script_src = generate_remote_stage2c_script(
+            loci_specs,
+            min_mapq_clean=self.min_mapq_clean,
+            reference_assembly=self.reference_assembly,
+        )
+        atomic_write_text(script_path, script_src, mode=0o755)
+
+        job_spec = self.build_spot_job_spec(job_name=resolved_job_name)
+        atomic_write_json(job_spec_path, job_spec)
+
+        submit_cmd = [
+            "gcloud",
+            "batch",
+            "jobs",
+            "submit",
+            resolved_job_name,
+            "--project",
+            project,
+            "--location",
+            region,
+            "--config",
+            str(job_spec_path),
+            "--format",
+            "json",
+        ]
+        describe_cmd = [
+            "gcloud",
+            "batch",
+            "jobs",
+            "describe",
+            resolved_job_name,
+            "--project",
+            project,
+            "--location",
+            region,
+            "--format",
+            "json",
+        ]
+        safe_job_label = re.sub(r"[^a-z0-9_-]", "-", resolved_job_name.lower())[:63]
+        vm_check_cmd = [
+            "gcloud",
+            "compute",
+            "instances",
+            "list",
+            "--project",
+            project,
+            "--filter",
+            f"labels.second-look-job={safe_job_label} OR name~{resolved_job_name}",
+            "--format",
+            "json",
+        ]
+        cmd_preview = [
+            _format_cmd_preview(submit_cmd),
+            _format_cmd_preview(describe_cmd),
+            _format_cmd_preview(vm_check_cmd),
+        ]
+        warnings: list[str] = []
+
+        if dry_run:
+            warnings.append("Dry-run mode: generated validated GCP Batch Spot VM JSON spec without submission.")
+            return ComputeExecutionResult(
+                backend="gcp-batch",
+                status="COMPLETED",
+                command_preview=cmd_preview,
+                warnings=warnings,
+                teardown_verified=True,
+                job_spec=job_spec,
+                script_path=str(script_path),
+            )
+
+        if runner is None and _is_no_network_active():
+            warnings.append("NO_NETWORK=1 active: refusing live GCP Batch cloud job submission.")
+            return ComputeExecutionResult(
+                backend="gcp-batch",
+                status="FAILED",
+                command_preview=cmd_preview,
+                warnings=warnings,
+                teardown_verified=True,
+                job_spec=job_spec,
+                script_path=str(script_path),
+            )
+
+        resolver = which_fn or shutil.which
+        if runner is None and not resolver("gcloud"):
+            warnings.append("Required CLI 'gcloud' not found on PATH for gcp-batch backend.")
+            return ComputeExecutionResult(
+                backend="gcp-batch",
+                status="SKIPPED_MISSING_TOOLS",
+                command_preview=cmd_preview,
+                warnings=warnings,
+                teardown_verified=True,
+                job_spec=job_spec,
+                script_path=str(script_path),
+            )
+
+        teardown_verified = False
+        exec_error: Optional[str] = None
+        try:
+            submit_proc = invoke_subprocess_runner(submit_cmd, runner=runner)
+            if submit_proc.returncode != 0:
+                exec_error = (
+                    f"gcloud batch jobs submit failed (exit {submit_proc.returncode}): "
+                    f"{redact_text(submit_proc.stderr.strip())}"
+                )
+        except Exception as exc:
+            exec_error = f"GCP Batch submission raised error: {redact_text(str(exc))}"
+        finally:
+            teardown_verified = self._verify_teardown(
+                job_name=resolved_job_name,
+                project=project,
+                region=region,
+                runner=runner,
+                warnings=warnings,
+            )
+
+        if exec_error is not None:
+            warnings.append(exec_error)
+            return ComputeExecutionResult(
+                backend="gcp-batch",
+                status="FAILED",
+                command_preview=cmd_preview,
+                warnings=warnings,
+                teardown_verified=teardown_verified,
+                job_spec=job_spec,
+                script_path=str(script_path),
+            )
+
+        return ComputeExecutionResult(
+            backend="gcp-batch",
+            status="COMPLETED",
+            metrics_json_path=str(local_output),
+            command_preview=cmd_preview,
+            warnings=warnings,
+            teardown_verified=teardown_verified,
+            job_spec=job_spec,
+            script_path=str(script_path),
+        )
+
+
+def dispatch_stage2c_compute(
+    compute_backend: str | ComputeBackend,
+    *,
+    genomics_dir: Path | str,
+    work_dir: Path | str,
+    loci_specs: Sequence[BamLocusQuery | Mapping[str, Any]] = (),
+    colab_gpu: str = "none",
+    gcp_project: Optional[str] = None,
+    gcp_region: str = "us-central1",
+    runner: Optional[CommandRunner] = None,
+    dry_run: bool = False,
+    machine_type: str = "n2-highmem-8",
+    min_mapq_clean: int = 60,
+    reference_fasta: Optional[Path | str] = None,
+    reference_assembly: str = "unspecified",
+    ssh_dir: Optional[Path | str] = None,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
+    disk_preflight_fn: Optional[Callable[..., tuple[bool, int, int]]] = None,
+) -> ComputeExecutionResult:
+    """Route Stage 2C BAM/FASTQ forensics across `local`, `colab`, and `gcp-batch`."""
+    resolved_backend, _ = validate_compute_backend(compute_backend, colab_gpu=colab_gpu)
+
+    if resolved_backend == ComputeBackend.LOCAL:
+        backend = LocalComputeBackend(
+            min_mapq_clean=min_mapq_clean,
+            reference_fasta=reference_fasta,
+            reference_assembly=reference_assembly,
+        )
+        return backend.execute(
+            genomics_dir=genomics_dir,
+            work_dir=work_dir,
+            loci_specs=loci_specs,
+            runner=runner,
+            which_fn=which_fn,
+            disk_preflight_fn=disk_preflight_fn,
+        )
+
+    if resolved_backend == ComputeBackend.COLAB:
+        colab_backend = ColabComputeBackend(
+            colab_gpu=colab_gpu,
+            min_mapq_clean=min_mapq_clean,
+            reference_assembly=reference_assembly,
+            ssh_dir=ssh_dir,
+        )
+        return colab_backend.execute(
+            genomics_dir=genomics_dir,
+            work_dir=work_dir,
+            loci_specs=loci_specs,
+            runner=runner,
+            dry_run=dry_run,
+            which_fn=which_fn,
+        )
+
+    gcp_backend = GcpBatchComputeBackend(
+        gcp_project=gcp_project,
+        gcp_region=gcp_region,
+        machine_type=machine_type,
+        min_mapq_clean=min_mapq_clean,
+        reference_assembly=reference_assembly,
+    )
+    return gcp_backend.execute(
+        genomics_dir=genomics_dir,
+        work_dir=work_dir,
+        loci_specs=loci_specs,
+        runner=runner,
+        dry_run=dry_run,
+        which_fn=which_fn,
+    )

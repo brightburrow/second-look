@@ -13,7 +13,7 @@
 
 Some findings in your records may warrant prompt review with your oncology care team:
 {% for flag in ledger.patient_safety_profile.acute_red_flags %}
-- {{ flag }}
+- {{ flag | clean_patient_flag }}
 {% endfor %}
 Please contact your care team promptly to review these items.
 {% endif %}
@@ -24,7 +24,7 @@ Please contact your care team promptly to review these items.
 
 - **Documents Reviewed:** {{ ledger.coverage_manifest.docs_extracted }} of {{ ledger.coverage_manifest.docs_total }} clinical documents included in this review.
 {% if active_medications %}
-- **Current Therapies Noted:** {% for med in active_medications %}{{ med.canonical_name }} ({{ med.dose_and_schedule }}){% if not loop.last %}; {% endif %}{% endfor %}.
+- **Current Therapies Noted:** {% for med in active_medications %}{{ med.canonical_name }}{% if med.dose_and_schedule and med.dose_and_schedule | lower != 'unspecified' %} ({{ med.dose_and_schedule }}){% endif %}{% if not loop.last %}; {% endif %}{% endfor %}.
 {% endif %}
 {% if channel_a_takeaways %}
 - **Key Points for Discussion with Your Care Team:**

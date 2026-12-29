@@ -1,4 +1,4 @@
-"""Verified 3-family, 2-CLI + Platform API multi-LLM adapter & router package."""
+"""Verified multi-family CLI + Direct Cloud HTTP API adapter & router package."""
 
 from patient_harness.models.agy_cli import (
     AGY_EFFORT_LEVELS,
@@ -30,6 +30,20 @@ from patient_harness.models.base import (
     extract_json_from_text,
     scrub_subprocess_env,
 )
+from patient_harness.models.direct_api import (
+    ANTHROPIC_API_VERSION,
+    ANTHROPIC_DIRECT_DEFAULT_BASE_URL,
+    DIRECT_API_ADAPTER_NAMES,
+    DIRECT_PROVIDER_KEY_NAMES,
+    GEMINI_DIRECT_DEFAULT_BASE_URL,
+    OPENAI_DIRECT_DEFAULT_BASE_URL,
+    AnthropicDirectAdapter,
+    GeminiDirectAdapter,
+    OpenAiDirectAdapter,
+    create_direct_api_adapter,
+    detect_direct_api_adapter_for_model,
+    get_direct_api_key_availability,
+)
 from patient_harness.models.kimi_cli import (
     KIMI_CODE_ALLOWED_MODELS,
     KIMI_CODE_TOOLS_DISABLED_VALUE,
@@ -50,6 +64,7 @@ from patient_harness.models.kimi_platform import (
     classify_platform_error,
 )
 from patient_harness.models.router import (
+    AdapterKey,
     DEFAULT_MAX_PACKET_BYTES,
     DEFAULT_ROUTER_CONFIG,
     ModelRouter,
@@ -71,17 +86,25 @@ from patient_harness.models.tool_assisted_cli import (
 __all__ = [
     "AGY_EFFORT_LEVELS",
     "ALLOWED_KIMI_THINKING_EFFORTS",
+    "ANTHROPIC_API_VERSION",
+    "ANTHROPIC_DIRECT_DEFAULT_BASE_URL",
     "AdapterError",
+    "AdapterKey",
     "AdapterProfile",
     "AgyCliAdapter",
     "AgyQuotaPreflightResult",
+    "AnthropicDirectAdapter",
     "DEFAULT_MAX_DENIED_RECOVERIES",
     "DEFAULT_MAX_PACKET_BYTES",
     "DEFAULT_ROUTER_CONFIG",
+    "DIRECT_API_ADAPTER_NAMES",
+    "DIRECT_PROVIDER_KEY_NAMES",
     "FORBIDDEN_ENV_EXACT",
     "FORBIDDEN_ENV_PREFIXES",
     "FORBIDDEN_K3_PARAMS",
     "FailClosedAdapterError",
+    "GEMINI_DIRECT_DEFAULT_BASE_URL",
+    "GeminiDirectAdapter",
     "KIMI_CODE_ALLOWED_MODELS",
     "KIMI_CODE_TOOLS_DISABLED_VALUE",
     "KIMI_DISABLED_TOOLS",
@@ -103,6 +126,8 @@ __all__ = [
     "ModelRequest",
     "ModelResponse",
     "ModelRouter",
+    "OPENAI_DIRECT_DEFAULT_BASE_URL",
+    "OpenAiDirectAdapter",
     "QuotaPauseError",
     "RoleBinding",
     "SAFE_BASE_ENV_KEYS",
@@ -114,7 +139,10 @@ __all__ = [
     "TransientRateLimitError",
     "build_tool_assisted_agy_settings",
     "classify_platform_error",
+    "create_direct_api_adapter",
+    "detect_direct_api_adapter_for_model",
     "extract_json_from_text",
+    "get_direct_api_key_availability",
     "infer_agy_family",
     "merge_cumulative_usage",
     "normalize_agy_usage",

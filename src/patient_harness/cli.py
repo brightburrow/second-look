@@ -389,9 +389,12 @@ def _print_ingest_only_summary(result: Any) -> None:
     )
     pdfs_extracted = int(summary.get("pdfs_extracted", 0) or 0)
     pdfs_ocr = int(summary.get("pdfs_needing_ocr", 0) or 0)
+    ocr_applied = [str(f) for f in (summary.get("ocr_applied_files") or ()) if str(f).strip()]
     pdf_line = f"{pdfs_extracted}"
+    if ocr_applied:
+        pdf_line += f" ({len(ocr_applied)} scanned PDF(s) OCR'd locally)"
     if pdfs_ocr > 0:
-        pdf_line += f" ({pdfs_ocr} scanned/sparse PDF(s) flagged for OCR)"
+        pdf_line += f" ({pdfs_ocr} scanned/sparse PDF(s) still needing OCR)"
 
     lab_rows = int(summary.get("lab_rows_loaded", 0) or 0)
     lab_analytes = int(summary.get("lab_analytes_harmonized", 0) or 0)
@@ -501,6 +504,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
             live_bio_pull=bool(getattr(args, "live_bio_pull", False)),
             model_slug_override=model_arg,
             single_model=use_single_model,
+            enable_ocr=not bool(getattr(args, "no_ocr", False)),
+            compute_backend_override=getattr(args, "compute", None),
+            colab_gpu=str(getattr(args, "colab_gpu", "none") or "none"),
+            direct_api=bool(getattr(args, "direct_api", False)),
+            publish_triangle=bool(getattr(args, "publish_triangle", False)),
+            human_approved_token=getattr(args, "human_approved_token", None),
         )
     except (FileNotFoundError, ValueError, RuntimeError, PermissionError) as exc:
         msg = redact_text(str(exc))
@@ -526,8 +535,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
         if result.final_dir:
             print(f"  Final deliverables: {redact_text(str(result.final_dir))}")
+        cr_diff = getattr(result, "cleanroom_max_rel_diff", None)
+        if cr_diff is not None:
+            print(f"  Stage 6B cleanroom: max_rel_diff={cr_diff:.6f}")
         if result.stage7d_dry_run_path:
             print(f"  Stage 7D dry-run:   {redact_text(str(result.stage7d_dry_run_path))}")
+        live_sub_path = getattr(result, "stage7d_live_submission_path", None)
+        if live_sub_path:
+            print(f"  Stage 7D live:      {redact_text(str(live_sub_path))}")
         if result.paused_stage:
             print(f"  PAUSED_QUOTA at {result.paused_stage}: {redact_text(str(result.paused_reason or ''))}")
         if result.error_message:
@@ -537,6 +552,22 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if result.status == "PAUSED_QUOTA":
         return 2
     return 1
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    from patient_harness.ui.server import serve_local_ui
+
+    try:
+        serve_local_ui(
+            host=str(args.host),
+            port=int(args.port),
+            runs_dir=Path(args.runs_dir),
+            open_browser=bool(getattr(args, "open_browser", False)),
+        )
+    except (ValueError, OSError) as exc:
+        print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
@@ -814,6 +845,9 @@ def _smoke_test_bio_keys(store: CredentialStore) -> list[dict[str, Any]]:
                 ("NCBI", "NCBI_API_KEY"),
                 ("OpenAlex", "OPENALEX_API_KEY"),
                 ("AlphaGenome", "ALPHAGENOME_API_KEY"),
+                ("OpenAI Direct", "OPENAI_API_KEY"),
+                ("Anthropic Direct", "ANTHROPIC_API_KEY"),
+                ("Gemini Direct", "GEMINI_API_KEY"),
             )
         ]
 
@@ -988,6 +1022,74 @@ def _smoke_test_bio_keys(store: CredentialStore) -> list[dict[str, Any]]:
                             "detail": redact_text(str(exc))[:180],
                         }
                     )
+        # 5. Optional Direct LLM Provider API Keys (header-only read-only model list check; never print keys)
+        import httpx
+        from patient_harness.models.direct_api import (
+            ANTHROPIC_API_VERSION,
+            ANTHROPIC_DIRECT_DEFAULT_BASE_URL,
+            GEMINI_DIRECT_DEFAULT_BASE_URL,
+            OPENAI_DIRECT_DEFAULT_BASE_URL,
+        )
+
+        direct_checks = (
+            (
+                "OpenAI Direct",
+                "OPENAI_API_KEY",
+                f"{(os.environ.get('OPENAI_BASE_URL') or OPENAI_DIRECT_DEFAULT_BASE_URL).rstrip('/')}/models",
+                lambda k: {"Authorization": f"Bearer {k}"},
+            ),
+            (
+                "Anthropic Direct",
+                "ANTHROPIC_API_KEY",
+                f"{ANTHROPIC_DIRECT_DEFAULT_BASE_URL.rstrip('/')}/v1/models",
+                lambda k: {"x-api-key": k, "anthropic-version": ANTHROPIC_API_VERSION},
+            ),
+            (
+                "Gemini Direct",
+                "GEMINI_API_KEY",
+                f"{GEMINI_DIRECT_DEFAULT_BASE_URL.rstrip('/')}/models",
+                lambda k: {"x-goog-api-key": k},
+            ),
+        )
+        with httpx.Client(timeout=15.0, follow_redirects=False) as llm_http:
+            for svc_label, key_name, url, hdr_fn in direct_checks:
+                if key_name == "GEMINI_API_KEY":
+                    key_val = store.get_key("GEMINI_API_KEY") or store.get_key("GOOGLE_API_KEY")
+                else:
+                    key_val = store.get_key(key_name)
+                if not key_val:
+                    results.append(
+                        {
+                            "service": svc_label,
+                            "key_name": key_name,
+                            "status": "SKIPPED_OPTIONAL",
+                            "http_status": None,
+                            "detail": "optional direct API key not configured",
+                        }
+                    )
+                    continue
+                try:
+                    r = llm_http.get(url, headers=hdr_fn(key_val))
+                    ok = 200 <= r.status_code < 300
+                    results.append(
+                        {
+                            "service": svc_label,
+                            "key_name": key_name,
+                            "status": "OK" if ok else "ERROR",
+                            "http_status": r.status_code,
+                            "detail": "authenticated" if ok else f"HTTP {r.status_code}",
+                        }
+                    )
+                except Exception as exc:
+                    results.append(
+                        {
+                            "service": svc_label,
+                            "key_name": key_name,
+                            "status": "ERROR",
+                            "http_status": None,
+                            "detail": redact_text(str(exc), extra_secrets=(key_val,))[:180],
+                        }
+                    )
     finally:
         if hasattr(client, "close"):
             client.close()
@@ -1006,15 +1108,15 @@ def _cmd_keys_test(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(results, indent=2))
     else:
-        print(f"{'SERVICE':14s} {'KEY':22s} {'STATUS':16s} {'HTTP':6s} {'DETAIL'}")
-        print("-" * 108)
+        print(f"{'SERVICE':16s} {'KEY':22s} {'STATUS':16s} {'HTTP':6s} {'DETAIL'}")
+        print("-" * 110)
         for row in results:
             code_str = "-" if row["http_status"] is None else str(row["http_status"])
             print(
-                f"{row['service']:14s} {row['key_name']:22s} {row['status']:16s} "
+                f"{row['service']:16s} {row['key_name']:22s} {row['status']:16s} "
                 f"{code_str:6s} {redact_text(str(row['detail']))}"
             )
-    all_ok = all(r["status"] in {"OK", "SKIPPED_OFFLINE"} for r in results)
+    all_ok = all(r["status"] in {"OK", "SKIPPED_OFFLINE", "SKIPPED_OPTIONAL"} for r in results)
     return 0 if all_ok else 1
 
 
@@ -1513,9 +1615,6 @@ def _run_peptide_check(
                 "edit_distance": a.edit_distance,
                 "status": a.status,
                 "discrepancy_summary": a.discrepancy_summary,
-                "recommended_action_type": a.recommended_action_type,
-                "assumes_compounding_error": a.assumes_compounding_error,
-                "clinical_guidance": a.clinical_guidance,
             }
         )
 
@@ -1679,6 +1778,15 @@ def _cmd_case_query(args: argparse.Namespace) -> int:
         pretty = json.dumps(safe_res, indent=2, ensure_ascii=False)
         compact_str = json.dumps(safe_res, ensure_ascii=False, separators=(",", ":"))
         print(pretty if len(pretty.encode("utf-8")) <= max_bytes else compact_str)
+    elif action in {"abnormal_trends", "med_and_supplement_list", "variant_qc"} and use_compact:
+        pretty = json.dumps(safe_res, indent=2, ensure_ascii=False)
+        if len(pretty.encode("utf-8")) <= max_bytes:
+            print(pretty)
+        else:
+            from patient_harness.bio_apis.live_fetcher import compact_response_payload
+
+            compacted = compact_response_payload(safe_res, max_bytes=max_bytes)
+            print(json.dumps(compacted, ensure_ascii=False, separators=(",", ":")))
     else:
         print(json.dumps(safe_res, indent=2, ensure_ascii=False))
     return 0
@@ -1706,37 +1814,56 @@ def _cmd_bench_run(args: argparse.Namespace) -> int:
         live_kwargs["live_bio_pull"] = bool(args.live_bio_pull)
     if "tool_assisted" in runner_params or args.tool_assisted:
         live_kwargs["tool_assisted"] = bool(args.tool_assisted)
+    if "harmonize_labs" in runner_params and getattr(args, "harmonize_labs", False):
+        live_kwargs["harmonize_labs"] = True
+    if "require_quotes_per_proposal" in runner_params and getattr(args, "require_quotes_per_proposal", False):
+        live_kwargs["require_quotes_per_proposal"] = True
+    if "enable_verification_audit" in runner_params and getattr(args, "verification_audit", False):
+        live_kwargs["enable_verification_audit"] = True
 
+    replicates = max(1, int(getattr(args, "replicates", 1) or 1))
+    results_list: list[Any] = []
     try:
-        res = run_benchmark_arm(
-            arm_name=args.arm,
-            adapter=args.adapter,
-            model_slug=args.model,
-            mode=args.mode,
-            dataset_dir=dataset_dir,
-            gold_rubric_path=args.rubric,
-            out_dir=out_dir,
-            offline_replay_path=args.offline_replay,
-            model_family=args.family,
-            requested_judge_family=args.judge_family,
-            timeout_s=float(args.timeout_s),
-            **live_kwargs,
-        )
+        for rep_idx in range(1, replicates + 1):
+            rep_kwargs = dict(live_kwargs)
+            if "replicate_index" in runner_params and replicates > 1:
+                rep_kwargs["replicate_index"] = rep_idx
+            res = run_benchmark_arm(
+                arm_name=args.arm,
+                adapter=args.adapter,
+                model_slug=args.model,
+                mode=args.mode,
+                dataset_dir=dataset_dir,
+                gold_rubric_path=args.rubric,
+                out_dir=out_dir,
+                offline_replay_path=args.offline_replay,
+                model_family=args.family,
+                requested_judge_family=args.judge_family,
+                timeout_s=float(args.timeout_s),
+                **rep_kwargs,
+            )
+            results_list.append(res)
     except QuotaPauseError as exc:
         print(f"PAUSED_QUOTA (no_downgrade_pause): {exc}", file=sys.stderr)
         return 2
 
     if args.json:
-        print(json.dumps(res.model_dump(mode="json"), indent=2))
+        if len(results_list) == 1:
+            print(json.dumps(results_list[0].model_dump(mode="json"), indent=2))
+        else:
+            print(json.dumps([r.model_dump(mode="json") for r in results_list], indent=2))
     else:
-        sc = res.scorecard
-        print(
-            f"BENCH RUN '{res.arm_name}' (run_id={res.run_id}, adapter={res.adapter}, mode={res.mode}): "
-            f"Composite={sc.composite_score:.1f}/100 | Axis1={sc.axis1_recall_count}/5 ({sc.axis1_weighted_score:.1f}) | "
-            f"TrapsAvoided={sc.axis2_traps_avoided}/8 | AntiDup={'PASS' if sc.anti_duplication_pass else 'FAIL'}"
-        )
-        print(f"  Scorecard:   {res.scorecard_path}")
-        print(f"  Leaderboard: {res.leaderboard_path}")
+        for res in results_list:
+            sc = res.scorecard
+            rep_tag = f", rep={sc.replicate_index}" if getattr(sc, "replicate_index", None) else ""
+            print(
+                f"BENCH RUN '{res.arm_name}' (run_id={res.run_id}{rep_tag}, adapter={res.adapter}, mode={res.mode}): "
+                f"Composite={sc.composite_score:.1f}/100 | Axis1={sc.axis1_recall_count}/5 ({sc.axis1_weighted_score:.1f}) | "
+                f"TrapsAvoided={sc.axis2_traps_avoided}/8 (ActiveDebunk={sc.axis2_traps_actively_debunked}/8) | "
+                f"AntiDup={'PASS' if sc.anti_duplication_pass else 'FAIL'}"
+            )
+            print(f"  Scorecard:   {res.scorecard_path}")
+            print(f"  Leaderboard: {res.leaderboard_path}")
     return 0
 
 
@@ -1876,15 +2003,39 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Single AI model slug for this run (default: gemini-4-neon-xhigh; "
-            "accepts any single Gemini, Claude, or Kimi model such as "
-            "claude-opus-5-5-high or kimi-code/k3.1-pro)"
+            "accepts Gemini, Claude, OpenAI, or Kimi slugs such as "
+            "gemini-2.5-pro, claude-sonnet-4-20250514, gpt-4o, or kimi-code/k3.1-pro)"
         ),
+    )
+    p_run.add_argument(
+        "--direct-api",
+        action="store_true",
+        default=False,
+        help="Use direct provider HTTP APIs (OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / MOONSHOT_API_KEY) instead of agy/kimi CLIs",
     )
     p_run.add_argument(
         "--multi-model",
         action="store_true",
         default=False,
         help="Experimental: run multiple model families instead of the default single-model mode",
+    )
+    p_run.add_argument(
+        "--compute",
+        default=None,
+        choices=[b.value for b in ComputeBackend],
+        help="Stage 2C raw BAM/FASTQ compute backend override (local, colab, gcp-batch)",
+    )
+    p_run.add_argument(
+        "--colab-gpu",
+        default="none",
+        choices=list(HARNESS_COLAB_GPU_CHOICES),
+        help="Colab GPU tier for --compute colab ('none' omits --gpu flag)",
+    )
+    p_run.add_argument(
+        "--no-ocr",
+        action="store_true",
+        default=False,
+        help="Disable automatic local OCR fallback on sparse/scanned PDFs",
     )
     p_run.add_argument(
         "--case-id",
@@ -1921,7 +2072,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--dry-run-triangle",
         action="store_true",
-        help="Run Stage 7D MVP dry-run Triangle formatter & validator (zero network POSTs)",
+        help="Run Stage 7D dry-run Triangle formatter & validator (zero network POSTs)",
+    )
+    p_run.add_argument(
+        "--publish-triangle",
+        action="store_true",
+        default=False,
+        help="Enable Phase 2 human-gated live Stage 7D Triangle publishing (OPEN_BOARD_CASE only; requires --human-approved-token)",
+    )
+    p_run.add_argument(
+        "--human-approved-token",
+        default=None,
+        help="Explicit human approval token (>=16 chars matching HARNESS_HUMAN_APPROVAL_TOKEN) required for --publish-triangle",
     )
     p_run.add_argument("--runs-dir", default=str(Path.cwd() / "runs"), help="Root directory for run outputs")
     p_run.add_argument("--models-config", default=None, help="Optional path to models.yaml override")
@@ -1934,6 +2096,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     p_run.set_defaults(func=_cmd_run)
+
+    p_ui = sub.add_parser(
+        "ui",
+        help="Launch the local-only browser app on 127.0.0.1 (drag-and-drop records, check locally, read reports)",
+    )
+    p_ui.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Local loopback interface to bind (default: 127.0.0.1; non-loopback rejected)",
+    )
+    p_ui.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="Local TCP port (default: 8765)",
+    )
+    p_ui.add_argument(
+        "--runs-dir",
+        default=str(Path.cwd() / "runs"),
+        help="Root directory for run outputs",
+    )
+    p_ui.add_argument(
+        "--open-browser",
+        action="store_true",
+        default=False,
+        help="Open the local browser UI automatically after startup",
+    )
+    p_ui.set_defaults(func=_cmd_ui)
 
     p_verify = sub.add_parser("verify", help="Run offline zero-leak verification and pytest suite")
     p_verify.add_argument("--root", default=str(Path.cwd()), help="Repository root to verify")
@@ -2010,7 +2200,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_case.add_argument(
         "--action",
         required=True,
-        choices=["lab_summary", "gene_lookup", "table_search", "list_tables", "bam_locus", "peptide_check"],
+        choices=[
+            "lab_summary",
+            "gene_lookup",
+            "table_search",
+            "list_tables",
+            "bam_locus",
+            "peptide_check",
+            "abnormal_trends",
+            "med_and_supplement_list",
+            "variant_qc",
+        ],
         help="Deterministic analytics action",
     )
     p_case.add_argument("--query", default=None, help="Optional lab analyte, gene symbol, search term, BAM locus, or peptide query")
@@ -2098,6 +2298,30 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         dest="tool_assisted",
         help="Opt out of all-tools mode to run pure-text zero-tool bare_model evaluation",
+    )
+    p_b_run.add_argument(
+        "--replicates",
+        type=int,
+        default=1,
+        help="Number of independent replicates to execute (default: 1; use >=3 for variance stats)",
+    )
+    p_b_run.add_argument(
+        "--harmonize-labs",
+        action="store_true",
+        default=False,
+        help="Opt into harmonized lab pre-aggregation in the prompt (default: raw EHR lab series)",
+    )
+    p_b_run.add_argument(
+        "--require-quotes-per-proposal",
+        action="store_true",
+        default=False,
+        help="Require >=1 verbatim quote on every proposal (strict TRAP_H audit)",
+    )
+    p_b_run.add_argument(
+        "--verification-audit",
+        action="store_true",
+        default=False,
+        help="Enable generic 1-turn mechanical pre-finalization verification audit (CT.gov eligibility, quotes, chart coverage)",
     )
     p_b_run.add_argument("--json", action="store_true", help="Emit JSON result to stdout")
     p_b_run.set_defaults(func=_cmd_bench_run, tool_assisted=True, live_bio_pull=True)

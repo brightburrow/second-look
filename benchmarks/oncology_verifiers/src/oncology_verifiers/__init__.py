@@ -1,13 +1,18 @@
-"""Native Prime Intellect ``verifiers.v1`` package for precision oncology (``kind-fern-shore``)."""
+"""Native Prime Intellect ``verifiers.v1`` package for Second Look precision oncology."""
 
 from oncology_verifiers.taskset import (
+    AMBER_TASKS_FILE,
     SYNTHETIC_DEMO_TASKS_FILE,
     TASKS_FILE,
+    CaseName,
     OncologyConfig,
     OncologyTask,
     OncologyTaskConfig,
     OncologyTaskData,
     OncologyTaskset,
+    SubsetGroup,
+    SubsetName,
+    TaskKind,
     load_environment,
     load_raw_tasks,
     load_reference_replies,
@@ -26,14 +31,19 @@ from oncology_verifiers.verifier import (
 )
 
 __all__ = [
+    "AMBER_TASKS_FILE",
     "ONCOLOGY_ANSWER_SCHEMA",
     "SYNTHETIC_DEMO_TASKS_FILE",
     "TASKS_FILE",
+    "CaseName",
     "OncologyConfig",
     "OncologyTask",
     "OncologyTaskConfig",
     "OncologyTaskData",
     "OncologyTaskset",
+    "SubsetGroup",
+    "SubsetName",
+    "TaskKind",
     "VerificationResult",
     "find_directive",
     "find_secret_or_path",

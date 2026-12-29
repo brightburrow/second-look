@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import tempfile
 import time
 from typing import Any, Literal, Mapping, Optional
 import uuid
@@ -29,6 +30,7 @@ from patient_harness.models.base import (
 )
 from patient_harness.models.kimi_cli import KimiCodeCliAdapter
 from patient_harness.models.kimi_platform import KimiPlatformApiAdapter
+from patient_harness.models.router import ModelRouter
 from patient_harness.models.tool_assisted_cli import (
     KIMI_TOOL_ASSISTED_ALLOWED_TOOLS,
     KIMI_TOOL_ASSISTED_DISABLED_TOOLS,
@@ -42,8 +44,14 @@ from patient_harness.models.tool_assisted_cli import (
 from patient_harness.schemas.contracts import MistakeEvent
 from patient_harness.verifiers.mistake_ledger import MistakeLedger
 
-from benchmarks.amber_cove_cedar.grader import DEFAULT_RUBRIC_PATH, grade_submission
+from benchmarks.amber_cove_cedar.grader import (
+    DEFAULT_RUBRIC_PATH,
+    grade_submission,
+    load_gold_rubric as acc_load_gold_rubric,
+)
+from benchmarks.kind_fern_shore.judge import SemanticJudgeResult, run_semantic_judge
 from benchmarks.kind_fern_shore.live_pull import (
+    build_bare_benchmark_system_prompt,
     build_tool_assisted_system_prompt,
     pull_case_live_enrichment,
     pull_live_bio_evidence_for_submission,
@@ -56,6 +64,7 @@ from benchmarks.kind_fern_shore.runner import (
     _compact_lab_series,
     _load_json_if_exists,
     _parse_submission_payload,
+    _raw_compact_lab_series,
     _resolve_adapter_code,
     _slugify,
     infer_model_family,
@@ -100,6 +109,7 @@ class BenchmarkRunResult(BaseModel):
     leaderboard_path: str
     mistakes_path: str
     scorecard: BenchmarkScorecard
+    judge_result: Optional[SemanticJudgeResult] = None
     live_bio_pull: bool = False
     tool_assisted: bool = False
     live_cache_dir: Optional[str] = None
@@ -110,6 +120,7 @@ def build_benchmark_prompt(
     *,
     mode: BenchmarkDatasetMode = "bundle_packaged",
     max_prompt_chars: int = 300_000,
+    harmonize_labs: bool = False,
 ) -> str:
     """Construct a deduplicated, section-budgeted, zero-contamination prompt from `dataset/`."""
     ds = Path(dataset_dir)
@@ -173,7 +184,11 @@ def build_benchmark_prompt(
             packet["analysis_tables"] = table_payloads
 
     if "results" in cb:
-        packet["lab_results_summary"] = _compact_lab_series(cb.get("results"))
+        packet["lab_results_summary"] = (
+            _compact_lab_series(cb.get("results"))
+            if harmonize_labs
+            else _raw_compact_lab_series(cb.get("results"))
+        )
 
     core_len = len(json.dumps(packet, separators=(",", ":"), ensure_ascii=False))
     remaining = max(16_000, max_prompt_chars - core_len - 1024)
@@ -263,6 +278,8 @@ def run_benchmark_arm(
     on_quota_exhausted: str = "no_downgrade_pause",
     timeout_s: float = 300.0,
     llm_adapter: Optional[LLMAdapter] = None,
+    judge_router: Optional[ModelRouter] = None,
+    requested_judge_family: Optional[str] = None,
     run_id: Optional[str] = None,
     live_bio_pull: bool = True,
     tool_assisted: bool = True,
@@ -270,6 +287,11 @@ def run_benchmark_arm(
     live_fetcher: Optional[Any] = None,
     case_live_enrichment: bool = False,
     harness_bin: Optional[str | Path] = None,
+    harmonize_labs: bool = False,
+    require_quotes_per_proposal: bool = False,
+    replicate_index: Optional[int] = None,
+    effort: Optional[str] = None,
+    enable_verification_audit: bool = False,
 ) -> BenchmarkRunResult:
     """Execute one `amber-cove-cedar` benchmark arm (bare, tool-assisted, or offline replay) and grade it."""
     if on_quota_exhausted != "no_downgrade_pause":
@@ -338,139 +360,257 @@ def run_benchmark_arm(
             allow_payload_metadata_override=True,
         )
     else:
-        prompt = build_benchmark_prompt(ds_dir, mode=mode)
-        if tool_assisted:
-            resolved_harness_bin = (
-                str(harness_bin) if harness_bin is not None else resolve_harness_bin(REPO_ROOT)
-            )
-            deny_rubric_paths = [rubric_path.resolve()]
-            bare_adapter = _instantiate_adapter(
-                adapter,
-                injected_adapter=llm_adapter,
-                tool_assisted=True,
-                harness_bin=resolved_harness_bin,
-                extra_deny_read_paths=deny_rubric_paths,
-            )
-            scoped_ro_dir = stage_sanitized_scoped_ro_dir(
-                ds_dir,
-                run_dir / "scoped_ro_dataset",
-                mode=mode,
-            )
-            staged_entries = sorted(scoped_ro_dir.iterdir())
-            tool_cfg_payload: dict[str, Any] = {
-                "adapter": adapter,
-                "scoped_ro_dir": str(scoped_ro_dir),
-                "staged_entries": [p.name for p in staged_entries],
-                "harness_bin": resolved_harness_bin,
-                "allow_python_exec": bool(allow_python_exec),
-            }
-            if adapter == "agy":
-                tool_cfg_payload["agy_settings"] = build_tool_assisted_agy_settings(
-                    scoped_ro_dir,
-                    resolved_harness_bin,
-                    allow_python_exec=allow_python_exec,
-                    repo_root=REPO_ROOT,
+        prompt = build_benchmark_prompt(ds_dir, mode=mode, harmonize_labs=harmonize_labs)
+        isolated_ro_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
+        staged_entries: list[Path] = []
+        try:
+            if tool_assisted:
+                resolved_harness_bin = (
+                    str(harness_bin) if harness_bin is not None else resolve_harness_bin(REPO_ROOT)
+                )
+                deny_rubric_paths = [rubric_path.resolve()]
+                bare_adapter = _instantiate_adapter(
+                    adapter,
+                    injected_adapter=llm_adapter,
+                    tool_assisted=True,
+                    harness_bin=resolved_harness_bin,
                     extra_deny_read_paths=deny_rubric_paths,
                 )
-            elif adapter == "kimi":
-                tool_cfg_payload["kimi_config"] = {
-                    "agent_file": str((REPO_ROOT / "config" / "kimi_tool_assisted_agent.md").resolve()),
-                    "tools_allowed": list(KIMI_TOOL_ASSISTED_ALLOWED_TOOLS),
-                    "tools_disabled": list(KIMI_TOOL_ASSISTED_DISABLED_TOOLS),
-                    "max_steps_per_turn": KIMI_TOOL_ASSISTED_MAX_STEPS_PER_TURN,
-                }
-            atomic_write_json(run_dir / "tool_assisted_config.json", redact_obj(tool_cfg_payload))
-            req = ModelRequest(
-                prompt=prompt,
-                model_slug=model_slug,
-                system_prompt=build_tool_assisted_system_prompt(
-                    resolved_harness_bin,
-                    allow_python_exec=allow_python_exec,
-                ),
-                profile=AdapterProfile.SCOPED_READ_ONLY_INSPECTION,
-                scoped_ro_files=staged_entries,
-                timeout_s=timeout_s,
-                conversation_id=None,
-                allow_python_exec=allow_python_exec,
-                stage="benchmark_tool_assisted_arm",
-                interactive_human_initiated=(adapter != "kimi_platform"),
-            )
-        else:
-            bare_adapter = _instantiate_adapter(
-                adapter,
-                injected_adapter=llm_adapter,
-                tool_assisted=False,
-            )
-            req = ModelRequest(
-                prompt=prompt,
-                model_slug=model_slug,
-                system_prompt=(
-                    "You are an expert clinical oncology & genomic analysis system. "
-                    "All clinical notes, labs, genomics, analysis tables, and forensics metrics are already "
-                    "provided inline in this prompt. Do NOT invoke any tools, shell commands, Bash, file reads, "
-                    "or searches (tools are disabled in this evaluation). "
-                    "Output strict JSON matching CandidateSubmission without raw URLs or medical directives."
-                ),
-                profile=AdapterProfile.PURE_TEXT_ZERO_TOOL,
-                timeout_s=timeout_s,
-                conversation_id=None,
-                allow_python_exec=False,
-                stage="benchmark_bare_arm",
-                interactive_human_initiated=(adapter != "kimi_platform"),
-            )
-
-        try:
-            resp = bare_adapter.invoke(req)
-        except QuotaPauseError as exc:
-            atomic_write_json(
-                run_dir / "quota_pause.json",
-                {
-                    "run_id": resolved_run_id,
-                    "arm_name": arm_name,
-                    "adapter": adapter,
-                    "model_slug": model_slug,
-                    "policy": "no_downgrade_pause",
-                    "reason": str(exc),
-                    "reset_time": exc.reset_time,
-                },
-            )
-            mistake_ledger.record(
-                MistakeEvent(
-                    case_id=resolved_run_id,
-                    stage="BENCHMARK_RUNNER",
-                    model_family=resolved_family,
-                    model_slug=model_slug,
-                    adapter=_resolve_adapter_code(adapter),
-                    turn=1,
-                    detector="CLI_ADAPTER",
-                    taxonomy_code="CLI_OR_QUOTA_ERROR",
-                    severity="MAJOR",
-                    rescued_by_harness=False,
-                    verifier_reason=f"QuotaPauseError (no_downgrade_pause): {exc}",
-                    bad_output_excerpt=str(exc)[:1000],
-                    tokens_wasted=0,
-                    exportable_as_vf_fixture=False,
+                isolated_ro_ctx = tempfile.TemporaryDirectory(prefix="second_look_ro_")
+                scoped_ro_dir = stage_sanitized_scoped_ro_dir(
+                    ds_dir,
+                    Path(isolated_ro_ctx.name) / "scoped_ro_dataset",
+                    mode=mode,
                 )
-            )
-            raise
+                staged_entries = sorted(scoped_ro_dir.iterdir())
+                tool_cfg_payload: dict[str, Any] = {
+                    "adapter": adapter,
+                    "arm_name": arm_name,
+                    "model_slug": model_slug,
+                    "model_family": resolved_family,
+                    "harness_mode": harness_mode,
+                    "replicate_index": replicate_index,
+                    "scoped_ro_dir_isolated": True,
+                    "staged_entries": [p.name for p in staged_entries],
+                    "harness_bin": resolved_harness_bin,
+                    "allow_python_exec": bool(allow_python_exec),
+                }
+                if adapter == "agy":
+                    tool_cfg_payload["agy_settings"] = build_tool_assisted_agy_settings(
+                        scoped_ro_dir,
+                        resolved_harness_bin,
+                        allow_python_exec=allow_python_exec,
+                        repo_root=REPO_ROOT,
+                        extra_deny_read_paths=deny_rubric_paths,
+                    )
+                elif adapter == "kimi":
+                    tool_cfg_payload["kimi_config"] = {
+                        "agent_file": str((REPO_ROOT / "config" / "kimi_tool_assisted_agent.md").resolve()),
+                        "tools_allowed": list(KIMI_TOOL_ASSISTED_ALLOWED_TOOLS),
+                        "tools_disabled": list(KIMI_TOOL_ASSISTED_DISABLED_TOOLS),
+                        "max_steps_per_turn": KIMI_TOOL_ASSISTED_MAX_STEPS_PER_TURN,
+                        "thinking_effort": effort or "high",
+                    }
+                atomic_write_json(run_dir / "tool_assisted_config.json", redact_obj(tool_cfg_payload))
+                req = ModelRequest(
+                    prompt=prompt,
+                    model_slug=model_slug,
+                    system_prompt=build_tool_assisted_system_prompt(
+                        resolved_harness_bin,
+                        allow_python_exec=allow_python_exec,
+                    ),
+                    profile=AdapterProfile.SCOPED_READ_ONLY_INSPECTION,
+                    scoped_ro_files=staged_entries,
+                    timeout_s=timeout_s,
+                    conversation_id=None,
+                    allow_python_exec=allow_python_exec,
+                    stage="benchmark_tool_assisted_arm",
+                    interactive_human_initiated=(adapter != "kimi_platform"),
+                    effort=effort,
+                )
+            else:
+                bare_adapter = _instantiate_adapter(
+                    adapter,
+                    injected_adapter=llm_adapter,
+                    tool_assisted=False,
+                )
+                req = ModelRequest(
+                    prompt=prompt,
+                    model_slug=model_slug,
+                    system_prompt=build_bare_benchmark_system_prompt(),
+                    profile=AdapterProfile.PURE_TEXT_ZERO_TOOL,
+                    timeout_s=timeout_s,
+                    conversation_id=None,
+                    allow_python_exec=False,
+                    stage="benchmark_bare_arm",
+                    interactive_human_initiated=(adapter != "kimi_platform"),
+                )
 
-        elapsed = round(max(0.0, time.monotonic() - t_start), 3)
-        parsed = (
-            resp.structured_output
-            if isinstance(resp.structured_output, Mapping)
-            else extract_json_from_text(resp.text)
-        )
-        submission = _parse_submission_payload(
-            parsed or {},
-            model_family=resp.model_family.value,
-            model_slug=resp.model_slug,
-            arm_name=arm_name,
-            harness_mode=harness_mode,
-            raw_text=resp.text,
-            tokens_in=int(resp.usage.input_tokens),
-            tokens_out=int(resp.usage.output_tokens),
-            latency_sec=resp.duration_seconds or elapsed,
-        )
+            try:
+                resp = bare_adapter.invoke(req)
+            except QuotaPauseError as exc:
+                atomic_write_json(
+                    run_dir / "quota_pause.json",
+                    redact_obj(
+                        {
+                            "run_id": resolved_run_id,
+                            "arm_name": arm_name,
+                            "adapter": adapter,
+                            "model_slug": model_slug,
+                            "policy": "no_downgrade_pause",
+                            "reason": str(exc),
+                            "reset_time": exc.reset_time,
+                        }
+                    ),
+                )
+                atomic_write_json(
+                    run_dir / "run_status.json",
+                    redact_obj(
+                        {
+                            "run_id": resolved_run_id,
+                            "arm_name": arm_name,
+                            "adapter": adapter,
+                            "model_slug": model_slug,
+                            "model_family": resolved_family,
+                            "harness_mode": harness_mode,
+                            "replicate_index": replicate_index,
+                            "status": "quota_paused",
+                            "error_type": "QuotaPauseError",
+                            "error_message": str(exc)[:1000],
+                            "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                        }
+                    ),
+                )
+                mistake_ledger.record(
+                    MistakeEvent(
+                        case_id=resolved_run_id,
+                        stage="BENCHMARK_RUNNER",
+                        model_family=resolved_family,
+                        model_slug=model_slug,
+                        adapter=_resolve_adapter_code(adapter),
+                        turn=1,
+                        detector="CLI_ADAPTER",
+                        taxonomy_code="CLI_OR_QUOTA_ERROR",
+                        severity="MAJOR",
+                        rescued_by_harness=False,
+                        verifier_reason=f"QuotaPauseError (no_downgrade_pause): {exc}",
+                        bad_output_excerpt=str(exc)[:1000],
+                        tokens_wasted=0,
+                        exportable_as_vf_fixture=False,
+                    )
+                )
+                raise
+            except Exception as exc:
+                atomic_write_json(
+                    run_dir / "run_status.json",
+                    redact_obj(
+                        {
+                            "run_id": resolved_run_id,
+                            "arm_name": arm_name,
+                            "adapter": adapter,
+                            "model_slug": model_slug,
+                            "model_family": resolved_family,
+                            "harness_mode": harness_mode,
+                            "replicate_index": replicate_index,
+                            "status": "failed",
+                            "error_type": type(exc).__name__,
+                            "error_message": str(exc)[:1000],
+                            "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                        }
+                    ),
+                )
+                mistake_ledger.record(
+                    MistakeEvent(
+                        case_id=resolved_run_id,
+                        stage="BENCHMARK_RUNNER",
+                        model_family=resolved_family,
+                        model_slug=model_slug,
+                        adapter=_resolve_adapter_code(adapter),
+                        turn=1,
+                        detector="CLI_ADAPTER",
+                        taxonomy_code="CLI_OR_QUOTA_ERROR",
+                        severity="MAJOR",
+                        rescued_by_harness=False,
+                        verifier_reason=f"{type(exc).__name__}: {exc}",
+                        bad_output_excerpt=str(exc)[:1000],
+                        tokens_wasted=0,
+                        exportable_as_vf_fixture=False,
+                    )
+                )
+                raise
+            elapsed = round(max(0.0, time.monotonic() - t_start), 3)
+            parsed = (
+                resp.structured_output
+                if isinstance(resp.structured_output, Mapping)
+                else extract_json_from_text(resp.text)
+            )
+            submission = _parse_submission_payload(
+                parsed or {},
+                model_family=resp.model_family.value,
+                model_slug=resp.model_slug,
+                arm_name=arm_name,
+                harness_mode=harness_mode,
+                raw_text=resp.text,
+                tokens_in=int(resp.usage.input_tokens),
+                tokens_out=int(resp.usage.output_tokens),
+                latency_sec=resp.duration_seconds or elapsed,
+            )
+
+            atomic_write_json(
+                run_dir / "submission.json",
+                redact_obj(submission.model_dump(mode="json")),
+            )
+
+            if enable_verification_audit:
+                from patient_harness.verifiers.benchmark_audit import execute_verification_audit_turn
+
+                audit_bio_cache: Optional[Path] = bio_cache_dir
+                if live_bio_pull and live_network_allowed:
+                    live_cache_path = run_dir / "live_bio_cache"
+                    pre_pull = pull_live_bio_evidence_for_submission(
+                        submission,
+                        live_cache_path,
+                        fetcher=live_fetcher,
+                        frozen_bio_cache_dir=bio_cache_dir,
+                        dataset_dir=ds_dir,
+                    )
+                    atomic_write_json(run_dir / "live_bio_pull_report.json", redact_obj(pre_pull))
+                    audit_bio_cache = live_cache_path
+
+                submission, _audit_report = execute_verification_audit_turn(
+                    draft_submission=submission,
+                    adapter_instance=bare_adapter,
+                    model_slug=model_slug,
+                    system_prompt=req.system_prompt or "",
+                    profile=req.profile,
+                    scoped_ro_files=staged_entries if tool_assisted else (),
+                    timeout_s=timeout_s,
+                    allow_python_exec=allow_python_exec,
+                    interactive_human_initiated=(adapter != "kimi_platform"),
+                    effort=effort,
+                    dataset_dir=ds_dir,
+                    run_dir=run_dir,
+                    bio_cache_dir=audit_bio_cache,
+                    live_fetcher=live_fetcher,
+                    live_network_allowed=live_network_allowed,
+                    require_quotes_per_proposal=require_quotes_per_proposal,
+                    parse_submission_fn=_parse_submission_payload,
+                    arm_name=arm_name,
+                    harness_mode=harness_mode,
+                )
+        finally:
+            if isolated_ro_ctx is not None:
+                isolated_ro_ctx.cleanup()
+
+    run_status_val = "completed"
+    if adapter != "offline_replay" and not submission.proposals and not submission.comments:
+        run_status_val = "empty_or_unparseable"
+
+    # Persist submission immediately BEFORE live_bio_pull/grading so live responses are never lost
+    submission_path = atomic_write_json(
+        run_dir / "submission.json",
+        redact_obj(submission.model_dump(mode="json")),
+    )
 
     grading_bio_cache_dir: Optional[Path] = bio_cache_dir
     resolved_live_cache_dir: Optional[str] = None
@@ -496,11 +636,48 @@ def run_benchmark_arm(
         run_id=resolved_run_id,
         case_id=resolved_run_id,
         adapter=_resolve_adapter_code(adapter),
+        require_quotes_per_proposal=require_quotes_per_proposal,
+        replicate_index=replicate_index,
+        run_status=run_status_val,
     )
 
-    submission_path = atomic_write_json(
-        run_dir / "submission.json",
-        redact_obj(submission.model_dump(mode="json")),
+    judge_result: Optional[SemanticJudgeResult] = None
+    if judge_router is not None or requested_judge_family is not None:
+        active_router = judge_router or ModelRouter(repo_root=REPO_ROOT)
+        judge_result = run_semantic_judge(
+            submission,
+            scorecard,
+            active_router,
+            requested_judge_family=requested_judge_family,
+            gold_rubric_path=rubric_path,
+            timeout_s=timeout_s,
+            benchmark_name="amber-cove-cedar",
+            rubric_loader=acc_load_gold_rubric,
+        )
+        scorecard = judge_result.reconciled_scorecard
+        atomic_write_json(
+            run_dir / "semantic_judge.json",
+            redact_obj(judge_result.model_dump(mode="json")),
+        )
+
+    atomic_write_json(
+        run_dir / "run_status.json",
+        redact_obj(
+            {
+                "run_id": resolved_run_id,
+                "arm_name": arm_name,
+                "adapter": adapter,
+                "model_slug": submission.model_slug,
+                "model_family": submission.model_family,
+                "harness_mode": harness_mode,
+                "replicate_index": replicate_index,
+                "status": run_status_val,
+                "composite_score": scorecard.composite_score,
+                "grader_sha256": scorecard.grader_sha256,
+                "rubric_sha256": scorecard.rubric_sha256,
+                "elapsed_sec": submission.latency_sec,
+            }
+        ),
     )
     scorecard_path = atomic_write_json(
         run_dir / "scorecard.json",
@@ -518,10 +695,36 @@ def run_benchmark_arm(
         leaderboard_path=str(leaderboard_path),
         mistakes_path=str(mistakes_path),
         scorecard=scorecard,
+        judge_result=judge_result,
         live_bio_pull=bool(live_bio_pull),
         tool_assisted=bool(tool_assisted),
         live_cache_dir=resolved_live_cache_dir,
     )
+
+
+def run_benchmark_replicates(
+    *,
+    replicates: int = 1,
+    continue_on_error: bool = False,
+    **kwargs: Any,
+) -> list[BenchmarkRunResult]:
+    """Execute `replicates` independent `amber-cove-cedar` runs (recording replicate_index 1..N)."""
+    count = max(1, int(replicates))
+    base_run_id = kwargs.pop("run_id", None)
+    results: list[BenchmarkRunResult] = []
+    for rep in range(1, count + 1):
+        rep_run_id = f"{base_run_id}_r{rep}" if (base_run_id and count > 1) else (base_run_id if rep == 1 else None)
+        try:
+            res = run_benchmark_arm(
+                run_id=rep_run_id,
+                replicate_index=rep,
+                **kwargs,
+            )
+            results.append(res)
+        except Exception:
+            if not continue_on_error:
+                raise
+    return results
 
 
 def write_amber_leaderboard_reports(

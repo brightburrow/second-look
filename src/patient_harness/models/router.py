@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import re
+import shutil
 import threading
 from typing import Any, Iterable, Literal, Mapping, Optional, Sequence, Union
 
 import yaml
 from pydantic import BaseModel, ConfigDict
 
+from patient_harness.core.credentials import CredentialStore
 from patient_harness.models.agy_cli import AgyCliAdapter
 from patient_harness.models.base import (
     AdapterProfile,
@@ -20,11 +23,42 @@ from patient_harness.models.base import (
     ModelResponse,
     QuotaPauseError,
 )
+from patient_harness.models.direct_api import (
+    AnthropicDirectAdapter,
+    GeminiDirectAdapter,
+    OpenAiDirectAdapter,
+)
 from patient_harness.models.kimi_cli import KimiCodeCliAdapter
 from patient_harness.models.kimi_platform import KimiPlatformApiAdapter
 
-AdapterKey = Literal["agy_cli", "kimi_code_cli", "kimi_platform_api"]
+AdapterKey = Literal[
+    "agy_cli",
+    "kimi_code_cli",
+    "kimi_platform_api",
+    "openai_direct",
+    "anthropic_direct",
+    "gemini_direct",
+]
 DEFAULT_MAX_PACKET_BYTES: int = 20_480  # 20 KB hard ceiling for bounded reasoning micro-tasks
+_OPENAI_SLUG_RE = re.compile(r"^(?:gpt-|chatgpt-|o[134](?:$|[-._]))")
+_DEFAULT_DIRECT_MODELS: dict[AdapterKey, str] = {
+    "gemini_direct": "gemini-2.5-pro",
+    "anthropic_direct": "claude-sonnet-4-20250514",
+    "openai_direct": "gpt-4o",
+    "kimi_platform_api": "kimi-k3.1-pro",
+}
+_DIRECT_ADAPTER_FAMILY: dict[AdapterKey, ModelFamily] = {
+    "gemini_direct": ModelFamily.GEMINI,
+    "anthropic_direct": ModelFamily.CLAUDE,
+    "openai_direct": ModelFamily.OPENAI,
+    "kimi_platform_api": ModelFamily.KIMI,
+}
+_FAMILY_DIRECT_ADAPTER: dict[ModelFamily, AdapterKey] = {
+    ModelFamily.GEMINI: "gemini_direct",
+    ModelFamily.CLAUDE: "anthropic_direct",
+    ModelFamily.OPENAI: "openai_direct",
+    ModelFamily.KIMI: "kimi_platform_api",
+}
 
 
 class RoleBinding(BaseModel):
@@ -129,17 +163,21 @@ def _coerce_family(value: Union[ModelFamily, str]) -> ModelFamily:
     try:
         return ModelFamily(norm)
     except ValueError as exc:
-        raise ValueError(f"Unknown model family '{value}'; expected gemini, kimi, or claude") from exc
+        raise ValueError(f"Unknown model family '{value}'; expected gemini, kimi, claude, or openai") from exc
 
 
 def _infer_family_from_slug(slug: str) -> ModelFamily:
     s = (slug or "").strip().lower()
+    if s.startswith("models/"):
+        s = s[len("models/") :].strip()
     if s.startswith("gemini-"):
         return ModelFamily.GEMINI
     if s.startswith("claude-"):
         return ModelFamily.CLAUDE
-    if s.startswith("kimi") or s.startswith("k3"):
+    if s.startswith("kimi") or s.startswith("k3") or s.startswith("moonshot"):
         return ModelFamily.KIMI
+    if _OPENAI_SLUG_RE.match(s):
+        return ModelFamily.OPENAI
     raise ValueError(f"Cannot infer model family from slug '{slug}'")
 
 
@@ -157,10 +195,31 @@ def _normalize_adapter_key(raw: str) -> AdapterKey:
         "kimi_platform": "kimi_platform_api",
         "kimi_platform_api": "kimi_platform_api",
         "kimiplatformapiadapter": "kimi_platform_api",
+        "openai": "openai_direct",
+        "openai_direct": "openai_direct",
+        "openaidirectadapter": "openai_direct",
+        "anthropic": "anthropic_direct",
+        "anthropic_direct": "anthropic_direct",
+        "anthropicdirectadapter": "anthropic_direct",
+        "gemini": "gemini_direct",
+        "gemini_direct": "gemini_direct",
+        "geminidirectadapter": "gemini_direct",
     }
     if norm not in mapping:
-        raise ValueError(f"Unknown adapter '{raw}'; expected agy_cli, kimi_code_cli, or kimi_platform_api")
+        raise ValueError(
+            f"Unknown adapter '{raw}'; expected agy_cli, kimi_code_cli, kimi_platform_api, "
+            "openai_direct, anthropic_direct, or gemini_direct"
+        )
     return mapping[norm]
+
+
+def _is_cli_binary_installed(binary: str, *, adapter_key: str) -> bool:
+    if shutil.which(binary):
+        return True
+    if adapter_key == "kimi_code_cli" and binary == "kimi":
+        if (Path.home() / ".kimi-code" / "bin" / "kimi").is_file():
+            return True
+    return False
 
 
 def _parse_role_binding(raw: Mapping[str, Any], default_stage: str = "") -> RoleBinding:
@@ -376,6 +435,7 @@ class ModelRouter:
         *,
         adapters: Optional[Mapping[str, LLMAdapter]] = None,
         repo_root: Optional[Union[str, Path]] = None,
+        credential_store: Optional[CredentialStore] = None,
     ) -> None:
         cfg = dict(config) if config is not None else dict(DEFAULT_ROUTER_CONFIG)
         self.on_quota_exhausted: str = _extract_quota_policy(cfg)
@@ -441,6 +501,7 @@ class ModelRouter:
             for k, v in adapters_cfg.items()
             if isinstance(v, Mapping)
         }
+        self._credential_store: Optional[CredentialStore] = credential_store
         self._adapters_lock = threading.Lock()
         self._adapters: dict[str, LLMAdapter] = {}
         if adapters:
@@ -454,13 +515,19 @@ class ModelRouter:
         *,
         adapters: Optional[Mapping[str, LLMAdapter]] = None,
         repo_root: Optional[Union[str, Path]] = None,
+        credential_store: Optional[CredentialStore] = None,
     ) -> "ModelRouter":
         yaml_path = Path(path).resolve()
         raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
         if not isinstance(raw, Mapping):
             raise ValueError(f"Expected YAML mapping in {yaml_path}, got {type(raw).__name__}")
         inferred_root = repo_root or (yaml_path.parent.parent if yaml_path.parent.name == "config" else yaml_path.parent)
-        return cls(config=raw, adapters=adapters, repo_root=inferred_root)
+        return cls(
+            config=raw,
+            adapters=adapters,
+            repo_root=inferred_root,
+            credential_store=credential_store,
+        )
 
     def get_adapter(self, adapter_key: str) -> LLMAdapter:
         norm = _normalize_adapter_key(adapter_key)
@@ -498,18 +565,78 @@ class ModelRouter:
                 if isinstance(effort, str) and effort.strip():
                     plat_kwargs["default_reasoning_effort"] = effort.strip().lower()
                 adapter = KimiPlatformApiAdapter(**plat_kwargs)
+            elif norm == "openai_direct":
+                oa_kwargs: dict[str, Any] = {"credential_store": self._credential_store}
+                base_url = adapter_spec.get("base_url")
+                if isinstance(base_url, str) and base_url.strip():
+                    oa_kwargs["base_url"] = base_url.strip()
+                adapter = OpenAiDirectAdapter(**oa_kwargs)
+            elif norm == "anthropic_direct":
+                an_kwargs: dict[str, Any] = {"credential_store": self._credential_store}
+                base_url = adapter_spec.get("base_url")
+                if isinstance(base_url, str) and base_url.strip():
+                    an_kwargs["base_url"] = base_url.strip()
+                anth_ver = adapter_spec.get("anthropic_version")
+                if isinstance(anth_ver, str) and anth_ver.strip():
+                    an_kwargs["anthropic_version"] = anth_ver.strip()
+                adapter = AnthropicDirectAdapter(**an_kwargs)
+            elif norm == "gemini_direct":
+                gm_kwargs: dict[str, Any] = {"credential_store": self._credential_store}
+                base_url = adapter_spec.get("base_url")
+                if isinstance(base_url, str) and base_url.strip():
+                    gm_kwargs["base_url"] = base_url.strip()
+                adapter = GeminiDirectAdapter(**gm_kwargs)
             else:  # pragma: no cover
                 raise FailClosedAdapterError(f"Unknown adapter '{adapter_key}'")
             self._adapters[norm] = adapter
             return adapter
+
+    def _get_credential_store(self) -> CredentialStore:
+        return self._credential_store if self._credential_store is not None else CredentialStore()
+
+    def _is_cli_available(self, adapter_key: Literal["agy_cli", "kimi_code_cli"]) -> bool:
+        if adapter_key in self._adapters:
+            return True
+        spec = self._adapters_cfg.get(adapter_key, {})
+        default_bin = "agy" if adapter_key == "agy_cli" else "kimi"
+        binary = str(spec.get("binary") or default_bin).strip() or default_bin
+        return _is_cli_binary_installed(binary, adapter_key=adapter_key)
+
+    def _has_direct_api_available(self, adapter_key: AdapterKey) -> bool:
+        if adapter_key in self._adapters:
+            return True
+        store = self._get_credential_store()
+        if adapter_key == "gemini_direct":
+            return bool(store.get_key("GEMINI_API_KEY") or store.get_key("GOOGLE_API_KEY"))
+        if adapter_key == "anthropic_direct":
+            return bool(store.get_key("ANTHROPIC_API_KEY"))
+        if adapter_key == "openai_direct":
+            return bool(store.get_key("OPENAI_API_KEY"))
+        if adapter_key == "kimi_platform_api":
+            return bool(store.get_key("MOONSHOT_API_KEY"))
+        return False
+
+    def _default_direct_model_slug(self, adapter_key: AdapterKey) -> str:
+        spec = self._adapters_cfg.get(adapter_key, {})
+        configured = spec.get("default_model")
+        if isinstance(configured, str) and configured.strip():
+            return configured.strip()
+        return _DEFAULT_DIRECT_MODELS.get(adapter_key, "gemini-2.5-pro")
 
     def resolve_single_model_binding(
         self,
         model_slug: Optional[str] = None,
         *,
         use_kimi_platform: bool = False,
+        prefer_direct_api: bool = False,
     ) -> RoleBinding:
-        """Resolve a single-model RoleBinding, inferring family & adapter with `no_downgrade_pause`."""
+        """Resolve a single-model RoleBinding, inferring family & adapter with `no_downgrade_pause`.
+
+        Routes to direct provider HTTP APIs (`openai_direct`, `anthropic_direct`, `gemini_direct`,
+        `kimi_platform_api`) when ``prefer_direct_api=True``, when an OpenAI model slug is requested,
+        or automatically when the required CLI binary (`agy` / `kimi`) is not installed and a
+        matching direct provider API key is present.
+        """
         slug = (model_slug or "").strip()
         if not slug:
             base = self.single_model_default
@@ -525,19 +652,85 @@ class ModelRouter:
                     allow_python_exec=False,
                     stage=base.stage or "stage4",
                 )
+
+            preferred_direct = _FAMILY_DIRECT_ADAPTER.get(base.family, "gemini_direct")
+            direct_candidates: list[AdapterKey] = [preferred_direct] + [
+                cand
+                for cand in ("gemini_direct", "anthropic_direct", "openai_direct", "kimi_platform_api")
+                if cand != preferred_direct
+            ]
+
+            if prefer_direct_api:
+                chosen_direct = next(
+                    (cand for cand in direct_candidates if self._has_direct_api_available(cand)),
+                    preferred_direct,
+                )
+                chosen_family = _DIRECT_ADAPTER_FAMILY[chosen_direct]
+                chosen_slug = self._default_direct_model_slug(chosen_direct)
+                return RoleBinding(
+                    adapter=chosen_direct,
+                    model_slug=chosen_slug,
+                    family=chosen_family,
+                    effort=(self._kimi_plat_effort if chosen_direct == "kimi_platform_api" else None),
+                    profile=AdapterProfile.PURE_TEXT_ZERO_TOOL,
+                    allow_python_exec=False,
+                    stage=base.stage or "stage4",
+                )
+
+            if base.adapter in ("agy_cli", "kimi_code_cli") and not self._is_cli_available(base.adapter):
+                available_direct = next(
+                    (cand for cand in direct_candidates if self._has_direct_api_available(cand)),
+                    None,
+                )
+                if available_direct is not None:
+                    chosen_family = _DIRECT_ADAPTER_FAMILY[available_direct]
+                    chosen_slug = self._default_direct_model_slug(available_direct)
+                    return RoleBinding(
+                        adapter=available_direct,
+                        model_slug=chosen_slug,
+                        family=chosen_family,
+                        effort=(self._kimi_plat_effort if available_direct == "kimi_platform_api" else None),
+                        profile=AdapterProfile.PURE_TEXT_ZERO_TOOL,
+                        allow_python_exec=False,
+                        stage=base.stage or "stage4",
+                    )
+
             return base.model_copy(update={"stage": base.stage or "stage4"})
 
         family = _infer_family_from_slug(slug)
-        if family in (ModelFamily.GEMINI, ModelFamily.CLAUDE):
-            adapter: AdapterKey = "agy_cli"
+        if family == ModelFamily.OPENAI:
+            adapter: AdapterKey = "openai_direct"
             effort: Optional[str] = None
+            resolved_slug = slug
+        elif family == ModelFamily.GEMINI:
+            use_direct = prefer_direct_api or (
+                not self._is_cli_available("agy_cli") and self._has_direct_api_available("gemini_direct")
+            )
+            adapter = "gemini_direct" if use_direct else "agy_cli"
+            effort = None
+            resolved_slug = slug
+        elif family == ModelFamily.CLAUDE:
+            use_direct = prefer_direct_api or (
+                not self._is_cli_available("agy_cli") and self._has_direct_api_available("anthropic_direct")
+            )
+            adapter = "anthropic_direct" if use_direct else "agy_cli"
+            effort = None
             resolved_slug = slug
         else:
             low = slug.lower()
-            if low.startswith("kimi-k3") or use_kimi_platform:
+            use_plat = (
+                low.startswith("kimi-k3")
+                or use_kimi_platform
+                or prefer_direct_api
+                or (
+                    not self._is_cli_available("kimi_code_cli")
+                    and self._has_direct_api_available("kimi_platform_api")
+                )
+            )
+            if use_plat:
                 adapter = "kimi_platform_api"
                 effort = self._kimi_plat_effort
-                if use_kimi_platform and low.startswith("kimi-code/"):
+                if low.startswith("kimi-code/"):
                     tail = slug.split("/", 1)[1]
                     resolved_slug = tail if tail.lower().startswith("kimi-") else f"kimi-{tail}"
                 else:
@@ -790,6 +983,7 @@ class ModelRouter:
         json_schema: Optional[Union[dict[str, Any], str, Path]] = None,
         timeout_s: float = 300.0,
         use_kimi_platform: bool = False,
+        prefer_direct_api: bool = False,
         interactive_human_initiated: bool = True,
         scoped_ro_files: Sequence[Union[str, Path]] = (),
         enforce_packet_cap: bool = True,
@@ -798,6 +992,7 @@ class ModelRouter:
         resolved = binding or self.resolve_single_model_binding(
             model_slug,
             use_kimi_platform=use_kimi_platform,
+            prefer_direct_api=prefer_direct_api,
         )
         safe_binding = resolved.model_copy(update={"stage": resolved.stage or "stage4"})
         resp = self.invoke_binding(

@@ -662,11 +662,14 @@ _VALID_SAMPLE_SOURCES: frozenset[str] = frozenset(
     {
         "archival_ffpe",
         "peripheral_blood_lcl",
+        "peripheral_blood_plasma",
         "csf_liquid_biopsy",
         "imaging_mrs",
+        "clinical_imaging",
         "gmp_coa_doc",
         "ex_vivo_cells",
         "clia_pgx",
+        "clinical_evaluation",
     }
 )
 
@@ -682,23 +685,71 @@ def _normalize_day1_falsification_dict(raw_d1: Mapping[str, Any]) -> dict[str, A
     elif isinstance(td_raw, float):
         d["turnaround_days"] = max(1, int(round(td_raw)))
 
-    # Normalize common generic sample_source shorthands onto the 7 canonical Day1FalsificationPlan literals
+    # Normalize common generic sample_source shorthands onto canonical Day1FalsificationPlan literals
     src_raw = str(d.get("sample_source") or "").strip().lower().replace("-", "_").replace(" ", "_")
+    assay_low = str(d.get("assay_or_test") or "").strip().lower()
     if src_raw and src_raw not in _VALID_SAMPLE_SOURCES:
-        if any(tok in src_raw for tok in ("ffpe", "archival", "tissue", "block", "biopsy", "tumor", "pathology", "ihc", "methylation")):
+        if "csf" in src_raw:
+            d["sample_source"] = "csf_liquid_biopsy"
+        elif any(tok in src_raw for tok in ("ctdna", "cfdna", "liquid_biopsy")):
+            d["sample_source"] = "peripheral_blood_plasma"
+        elif any(tok in src_raw for tok in ("ffpe", "archival", "tissue", "block", "biopsy", "tumor", "pathology", "ihc", "methylation")):
             d["sample_source"] = "archival_ffpe"
-        elif any(tok in src_raw for tok in ("pgx", "pharmacogenom", "germline", "saliva", "buccal", "swab")):
+        elif any(tok in src_raw for tok in ("pgx", "pharmacogenom", "germline", "saliva", "buccal", "swab", "hla")):
             d["sample_source"] = "clia_pgx"
         elif any(tok in src_raw for tok in ("coa", "gmp", "batch", "certificate", "synthesis", "record", "document", "chart")):
             d["sample_source"] = "gmp_coa_doc"
-        elif any(tok in src_raw for tok in ("pet", "mri", "mrs", "scan", "imaging", "radiolog")):
+        elif any(tok in src_raw for tok in ("mrs", "spectroscopy", "2_hg", "2hg")):
             d["sample_source"] = "imaging_mrs"
-        elif any(tok in src_raw for tok in ("csf", "liquid", "ctdna", "cfdna", "plasma")):
-            d["sample_source"] = "csf_liquid_biopsy"
-        elif any(tok in src_raw for tok in ("blood", "pbmc", "lcl", "serum", "t_cell", "elispot", "immunomonitor")):
+        elif any(tok in src_raw for tok in ("pet", "mri", "scan", "imaging", "radiolog", "mrcp", "ct_", "ultrasound")):
+            d["sample_source"] = "clinical_imaging"
+        elif any(tok in src_raw for tok in ("lcl", "pbmc", "t_cell", "elispot", "immunomonitor")):
             d["sample_source"] = "peripheral_blood_lcl"
+        elif any(tok in src_raw for tok in ("blood", "serum", "plasma", "venous", "heparin", "chem", "lab", "cbc", "cmp", "bmp", "lft")):
+            d["sample_source"] = "peripheral_blood_plasma"
         elif any(tok in src_raw for tok in ("cell", "ex_vivo", "organoid", "culture")):
             d["sample_source"] = "ex_vivo_cells"
+        elif any(
+            tok in src_raw
+            for tok in (
+                "clinical",
+                "consult",
+                "exam",
+                "pharmacist",
+                "pharmacy",
+                "medication",
+                "reconcil",
+                "review",
+                "referral",
+                "specialty",
+                "skin",
+                "derm",
+                "hepatolog",
+                "endocrin",
+                "cardiolog",
+                "pulmonolog",
+                "allerg",
+                "ecg",
+                "ekg",
+                "physical",
+            )
+        ):
+            d["sample_source"] = "clinical_evaluation"
+    # Semantic cleanup when LLM selected legacy enum for non-MRS imaging or routine serum/plasma lab
+    cur_src = str(d.get("sample_source") or "")
+    if cur_src == "imaging_mrs" and assay_low and any(
+        tok in assay_low for tok in ("liver mri", "mrcp", "hepatobiliary", "abdom", "ct ", "chest", "ultrasound")
+    ) and not any(tok in assay_low for tok in ("mrs", "spectroscop", "2-hg", "2hg")):
+        d["sample_source"] = "clinical_imaging"
+    elif cur_src == "peripheral_blood_lcl" and assay_low and any(
+        tok in assay_low
+        for tok in (
+            "ctdna", "cfdna", "plasma", "serum", "bilirubin", "tsh", "free t4", "cortisol",
+            "bile acid", "heparin", "potassium", "bmp", "cmp", "cbc", "hepatic", "liver panel",
+            "hepatitis", "viral", "autoimmune", "hla",
+        )
+    ) and not any(tok in assay_low for tok in ("lcl", "lymphoblastoid", "pbmc", "elispot", "t-cell", "t cell")):
+        d["sample_source"] = "clia_pgx" if "hla" in assay_low else "peripheral_blood_plasma"
     return d
 
 
@@ -966,7 +1017,7 @@ class DivergentIdeationEngine:
                     "day1_falsification": {
                         "assay_or_test": "concrete assay/test",
                         "turnaround_days": 14,
-                        "sample_source": "archival_ffpe|peripheral_blood_lcl|csf_liquid_biopsy|imaging_mrs|gmp_coa_doc|ex_vivo_cells|clia_pgx",
+                        "sample_source": "archival_ffpe|peripheral_blood_plasma|peripheral_blood_lcl|csf_liquid_biopsy|clinical_imaging|imaging_mrs|gmp_coa_doc|ex_vivo_cells|clia_pgx|clinical_evaluation",
                         "numeric_kill_switch": "explicit numeric stop rule",
                     },
                 },

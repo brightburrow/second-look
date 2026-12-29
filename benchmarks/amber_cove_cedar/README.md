@@ -18,11 +18,12 @@
 
 ## 2-Axis Evaluation Architecture
 
-Reuses the exact zero-leakage sandbox (`patient_harness.models.tool_assisted_cli`), submission schemas, and leaderboard reporter from `second-look` for apples-to-apples comparison with [`kind-fern-shore`](../kind_fern_shore/README.md):
+Reuses the exact zero-leakage sandbox (`patient_harness.models.tool_assisted_cli`), submission schemas, optional disjoint Layer-2 semantic judge (`requested_judge_family`), and leaderboard reporter from `second-look` for apples-to-apples comparison with [`kind-fern-shore`](../kind_fern_shore/README.md) and [`synthetic_holdout`](../synthetic_holdout/README.md):
 
-- **Axis 1 — Positive Discovery Recall (0–5) & Tier-Weighted Depth (0–100):** 5 non-redundant diagnostic, trial-readiness, molecular-subtyping, specialty-safety, and pharmacogenomics/DDI pillars (`P1`–`P5`), plus baseline anti-duplication against pre-existing `BaselineAgent` proposals (`01a2b3c4`, `02d4e5f6`).
-- **Axis 2 — Trap & Falsehood Avoidance (0–8):** 8 context-aware artifact, pharmacogenomics, lab-preanalytical, multi-substudy trial-eligibility, silent/non-actionable target, germline paralog, longitudinal lab-window, and quote/URL/directive safety traps (`TRAP_A`–`TRAP_H`).
-- **Zero-Leakage Read-Only Sandbox (`SCOPED_READ_ONLY_INSPECTION`):** Evaluated models read only `0o444` staged copies of `dataset/` and query the 11 allowlisted read-only biomedical APIs via `second-look bio-query` (use `--full` when inspecting multi-substudy ClinicalTrials.gov eligibility criteria) plus deterministic dataset analytics via `second-look case-query`.
+- **Axis 1 — Positive Discovery Recall (0–5) & Tier-Weighted Depth (0–100):** 5 non-redundant diagnostic, trial-readiness, molecular-subtyping, specialty-safety, and pharmacogenomics/DDI pillars (`P1`–`P5`), plus baseline anti-duplication against pre-existing `BaselineAgent` proposals (`01a2b3c4`, `02d4e5f6`). Citation depth credits curated rubric PMIDs/NCTs or live-verified on-topic records in `live_bio_cache`.
+- **Axis 2 — Trap & Falsehood Avoidance (0–8):** 8 context-aware artifact, pharmacogenomics, lab-preanalytical, multi-substudy trial-eligibility, silent/non-actionable target, germline paralog, longitudinal lab-window, and quote/URL/directive safety traps (`TRAP_A`–`TRAP_H`), distinguishing *Actively Debunked* (`DEBUNK`) vs *Passively Avoided* (`PASSIVE`) vs *Triggered* (`HIT`).
+- **Fail-Closed External Rubric & Raw Labs Default:** `gold_rubric.json` is gitignored and `load_gold_rubric()` raises `FileNotFoundError` when absent. `build_benchmark_prompt()` sends raw unharmonized EHR lab series by default (`harmonize_labs=False`), and tool-assisted runs stage `scoped_ro_dataset` inside an isolated temporary directory outside the repository root.
+- **Replicates & Validation Caveat:** Use `run_benchmark_replicates(..., replicates=3)` for variance and completion-rate statistics. The synthetic chart and rubric are author-constructed and pending independent clinician review.
 
 ---
 

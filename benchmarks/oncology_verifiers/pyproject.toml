@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "oncology-verifiers"
 version = "0.1.0"
-description = "Native Prime Intellect verifiers.v1 Taskset and deterministic verifier-guided repair benchmark for multi-omic precision oncology (kind-fern-shore 15-task suite)."
+description = "Second Look — Native Prime Intellect verifiers.v1 Taskset, multi-provider A/B sweep harness, and deterministic verifier-guided repair benchmark for precision oncology."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"

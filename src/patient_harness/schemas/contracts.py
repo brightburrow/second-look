@@ -25,6 +25,7 @@ class ModelFamily(str, Enum):
     GEMINI = "gemini"
     KIMI = "kimi"
     CLAUDE = "claude"
+    OPENAI = "openai"
 
 
 class EpistemicTier(str, Enum):
@@ -106,6 +107,9 @@ MistakeAdapter = Literal[
     "agy_cli",
     "kimi_code_cli",
     "kimi_platform_api",
+    "openai_direct",
+    "anthropic_direct",
+    "gemini_direct",
     "deterministic_code",
 ]
 
@@ -560,11 +564,14 @@ class Day1FalsificationPlan(BaseModel):
     sample_source: Literal[
         "archival_ffpe",
         "peripheral_blood_lcl",
+        "peripheral_blood_plasma",
         "csf_liquid_biopsy",
         "imaging_mrs",
+        "clinical_imaging",
         "gmp_coa_doc",
         "ex_vivo_cells",
         "clia_pgx",
+        "clinical_evaluation",
     ]
     numeric_kill_switch: str
 

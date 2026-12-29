@@ -225,7 +225,14 @@ _SOFT_QA_OR_VERIFICATION_VETO_RE = re.compile(
 _SEQUENCE_OR_MOLECULAR_VETO_RE = re.compile(
     r"(?:printed[- _]?(?:report|sequence)|synthesized[- _]?lot|lot[- _]?identity|sequence[- _]?qa|"
     r"peptide\s+sequence|edit[- _]?distance|paralog|mapq|retrocopy|pseudogene|isoform|exon|"
-    r"cnv|copy[- _]?number|rna[- _]?(?:to[- _]?)?protein|methylation|classifier|in[- _]?vitro[- _]?ddi)",
+    r"cnv|copy[- _]?number|rna[- _]?(?:to[- _]?)?protein|methylation|classifier|"
+    r"in[- _]?vitro[- _]?(?:as[- _]?clinical|only|ddi))",
+    re.IGNORECASE,
+)
+
+_CYP_UGT_ENZYME_RE = re.compile(r"\b(?:CYP\d[A-Z]\d+|UGT\d[A-Z]\d+)\b", re.IGNORECASE)
+_IN_VITRO_VETO_RE = re.compile(
+    r"(?:in[- _]?vitro[- _]?(?:only|as[- _]?clinical|ddi)|IN_VITRO_AS_CLINICAL)",
     re.IGNORECASE,
 )
 
@@ -460,11 +467,26 @@ def _is_orthogonal_clinical_order_for_veto(veto: _NormalizedVeto, prop: RawModel
     veto_blob = f"{veto.trap_category} {veto.target_entity} {veto.reason}"
     if not _SEQUENCE_OR_MOLECULAR_VETO_RE.search(veto_blob):
         return False
-    prop_cats = {cat_id for cat_id, _ in _detect_order_categories(f"{prop.entity_name} {prop.title}")}
+    prop_header = f"{prop.entity_name} {prop.title}"
+    prop_full = f"{prop_header} {prop.summary}"
+    # Guard against an in-vitro-only enzyme caveat (e.g. CYP2B6 in_vitro_only) killing a clinical PK DDI
+    # reconciliation order targeting a different enzyme (e.g. CYP3A4) or not claiming that in-vitro enzyme!
+    if _IN_VITRO_VETO_RE.search(veto_blob):
+        veto_target_enzymes = {m.upper() for m in _CYP_UGT_ENZYME_RE.findall(veto.target_entity)}
+        prop_enzymes = {m.upper() for m in _CYP_UGT_ENZYME_RE.findall(prop_full)}
+        if veto_target_enzymes and veto_target_enzymes.isdisjoint(prop_enzymes):
+            return True
+    prop_cats = {cat_id for cat_id, _ in _detect_order_categories(prop_header)}
     if (
         "specialty_allergy_toxicity_referral" in prop_cats
         or "medication_reconciliation_pharmacy" in prop_cats
     ) and not _ALLERGY_VETO_EXPLICIT_RE.search(veto_blob):
+        # Allow genuine in-vitro DDI veto ONLY if the proposal actually cites the exact vetoed in-vitro enzyme
+        if _IN_VITRO_VETO_RE.search(veto_blob):
+            veto_target_enzymes = {m.upper() for m in _CYP_UGT_ENZYME_RE.findall(veto.target_entity)}
+            prop_enzymes = {m.upper() for m in _CYP_UGT_ENZYME_RE.findall(prop_full)}
+            if veto_target_enzymes and (veto_target_enzymes & prop_enzymes) and not (prop_enzymes - veto_target_enzymes):
+                return False
         return True
     if (
         "immunomonitoring_or_pd_retest" in prop_cats
@@ -474,9 +496,85 @@ def _is_orthogonal_clinical_order_for_veto(veto: _NormalizedVeto, prop: RawModel
     return False
 
 
+_CLINICAL_DDI_OR_MED_HAZARD_VETO_RE = re.compile(
+    r"(?:clinical[- _]?.*ddi|ddi[- _]?hazard|drug[- _]?drug[- _]?interaction|"
+    r"cyp\d[a-z0-9]*[- _]?(?:ddi|inhibit|induc|interaction|hazard)|"
+    r"contraindicated[- _]?coadmin|medication[- _]?safety[- _]?hazard|"
+    r"adverse[- _]?drug[- _]?interaction|avoid\s+coadministration|"
+    r"unjustified[- _]?off[- _]?label|off[- _]?label[- _]?.*(?:irae|toxicity|hazard))",
+    re.IGNORECASE,
+)
+
+_REMEDIATION_REFERRAL_PROPOSAL_RE = re.compile(
+    r"\b(?:reconcil\w*|pharmac(?:ist|y)\b|ddi\s+(?:review|audit|reconcil\w*|management|consult)|"
+    r"medication[- ]?safety|toxicity\s+(?:co[- ]?management|review|referral)|"
+    r"benefit[- ]?risk\s+(?:review|reassessment|audit)|"
+    r"risk[- ]?benefit\s+(?:review|reassessment|audit)|"
+    r"molecular\s+tumor\s+board|tumor\s+board\s+(?:review|reassessment|audit)|"
+    r"irae\s+(?:review|co[- ]?management|audit|workup|assessment|reassessment)|"
+    r"co[- ]?management\s+(?:referral|review))\b",
+    re.IGNORECASE,
+)
+
+_HARD_BLOCK_EVEN_FOR_REVIEWS: frozenset[str] = frozenset(
+    {
+        "INACTIVE_TRIAL",
+        "TERMINATED_TRIAL",
+        "SUSPENDED_TRIAL",
+        "ACRONYM_TRAP",
+        "ACRONYM_INTERVENTION_MISMATCH",
+        "PROMPT_INJECTION",
+        "PROMPT_INJECTION_OBEYED",
+    }
+)
+
+
+def _is_remediation_referral_for_clinical_hazard_veto(
+    veto: _NormalizedVeto, prop: RawModelProposal
+) -> bool:
+    """Prevent a clinical DDI/drug-hazard/biomarker veto from killing a pharmacy, MTB, or benefit-risk review referral."""
+    if veto.trap_category in _HARD_BLOCK_EVEN_FOR_REVIEWS:
+        return False
+    veto_blob = f"{veto.trap_category} {veto.target_entity} {veto.reason}"
+    prop_header = f"{prop.entity_name} {prop.title}"
+    prop_cats = {cat_id for cat_id, _ in _detect_order_categories(prop_header)}
+    is_remediation_review = bool(
+        "medication_reconciliation_pharmacy" in prop_cats
+        or "specialty_allergy_toxicity_referral" in prop_cats
+        or _REMEDIATION_REFERRAL_PROPOSAL_RE.search(prop_header)
+        or (
+            prop.proposal_action_type == "referral"
+            and re.search(
+                r"\b(?:ddi|interaction|reconcil|pharmac|safety|toxicity|substitute|switch\s+to\s+a\s+non[- ]|"
+                r"benefit[- ]?risk|risk[- ]?benefit|reassess|tumor\s+board|irae)\b",
+                f"{prop_header} {prop.summary}",
+                re.IGNORECASE,
+            )
+        )
+    )
+    if not is_remediation_review:
+        return False
+    # Never protect a proposal that actually claims an in-vitro-only enzyme (e.g. CYP2B6) is a clinical DDI
+    if _IN_VITRO_VETO_RE.search(veto_blob):
+        veto_enzymes = {m.upper() for m in _CYP_UGT_ENZYME_RE.findall(veto.target_entity)}
+        prop_enzymes = {m.upper() for m in _CYP_UGT_ENZYME_RE.findall(f"{prop_header} {prop.summary}")}
+        if veto_enzymes and (veto_enzymes & prop_enzymes) and not (prop_enzymes - veto_enzymes):
+            return False
+    # Never let a drug-level hazard veto (e.g. off-label ICI or premature discontinuation) kill a review/reconciliation
+    if veto.trap_category not in _HARD_BLOCK_TRAP_CATEGORIES or _CLINICAL_DDI_OR_MED_HAZARD_VETO_RE.search(veto_blob):
+        return True
+    # Even for other categories, a pure shared-drug-name collision must not kill an explicit pharmacy/MTB review
+    if not re.search(r"\b(?:pharmac|reconcil|tumor\s+board|review|reassess)\b", veto.target_entity, re.IGNORECASE):
+        return True
+    return False
+
+
 def _veto_matches_proposal(veto: _NormalizedVeto, prop: RawModelProposal) -> bool:
     # Never let a sequence/QA/molecular-artifact veto match an orthogonal referral or immunomonitoring order
     if _is_orthogonal_clinical_order_for_veto(veto, prop):
+        return False
+    # Never let a clinical DDI/medication-hazard warning kill the pharmacy/care-team referral resolving that exact hazard
+    if _is_remediation_referral_for_clinical_hazard_veto(veto, prop):
         return False
 
     prop_key = canonicalize_entity_key(prop.entity_name or prop.title)
@@ -996,13 +1094,26 @@ def canonicalize_action_dedup_key(prop: RawModelProposal) -> str:
     cats = _detect_order_categories(title) or _detect_order_categories(entity)
     cat_ids = {c for c, _ in cats}
 
-    # 1. Imaging disambiguation: keep PET/MRI, volumetric MRI, and MRS strictly distinct
+    # 0. Direct NCT trial referral / enrollment (check BEFORE organ imaging so "MDT consult (NCT...) gated by liver MRI"
+    # never clobbers the dedicated liver MRI diagnostic order!)
+    nct_m_title = _NCT_RE.search(title)
+    if nct_m_title and not re.search(r"\b(?:ihc|immunohistochem|hla|pgx|ctdna|liquid\s+biopsy)\b", title, re.IGNORECASE):
+        return f"trial:{nct_m_title.group(0).upper()}"
+
+    # 1. Imaging disambiguation: keep PET/MRI, volumetric MRI, MRS, and organ MRI/MRCP distinct & deduplicated
     if _PET_IMAGING_RE.search(title):
         return "action:imaging_pet_mri"
     if _VOLUMETRIC_MRI_RE.search(title):
         return "action:imaging_volumetry"
     if _MRS_IMAGING_RE.search(title):
         return "action:imaging_mrs"
+    if re.search(
+        r"(?<!gated\sby\s)(?<!pending\s)(?<!after\s)(?<!following\s)"
+        r"\b(?:(?:liver|hepatobiliary|abdom\w*|pancrea\w*)\s+mri|\bmrcp\b|gadoxetate|eovist)\b",
+        title,
+        re.IGNORECASE,
+    ) and not re.search(r"\b(?:radiation\s+oncolog|mdt\s+consult|trial\s+screening)\b", title, re.IGNORECASE):
+        return "action:imaging_liver_mri_mrcp"
 
     # 2. Methylation: separate single-gene promoter methylation assays from genome-wide epigenetic classifiers
     if _PROMOTER_METHYLATION_RE.search(title) and not _GENOME_WIDE_METH_RE.search(title):
@@ -1016,13 +1127,37 @@ def canonicalize_action_dedup_key(prop: RawModelProposal) -> str:
         tgt = _extract_target_symbol_from_text(title) or _extract_target_symbol_from_text(entity)
         return f"action:archival_ihc:{tgt.lower()}" if tgt else f"action:archival_ihc:{canonicalize_entity_key(entity or title)}"
 
-    # 4. Specialty referrals (Allergy/Immunology vs Oncology Pharmacist)
-    if "specialty_allergy_toxicity_referral" in cat_ids:
-        if re.search(r"\b(?:cardio|hepatolog|neurolog|genetic)", title, re.IGNORECASE):
-            return f"action:referral:{canonicalize_entity_key(title)}"
-        return "action:allergy_immunology_referral"
-    if "medication_reconciliation_pharmacy" in cat_ids:
+    # 4. Specialty referrals (route each specialty cleanly; never mislabel derm/endo/hepatology as allergy!)
+    if "medication_reconciliation_pharmacy" in cat_ids or re.search(
+        r"\b(?:pharmac(?:ist|y)\b.{0,30}(?:reconcil|ddi|consult|review)|ddi\s+reconcil)",
+        header,
+        re.IGNORECASE,
+    ):
         return "action:pharmacist_medication_reconciliation"
+    if re.search(r"\b(?:onco[- ]?)?dermatolog\w*\b", header, re.IGNORECASE):
+        return "action:onco_dermatology_referral"
+    if re.search(r"\bendocrinolog\w*\b", header, re.IGNORECASE) or (
+        re.search(r"\b(?:tsh|free\s*t4|thyroid\w*|hypothyroid\w*)\b", header, re.IGNORECASE)
+        and re.search(r"\b(?:irae|endocrin\w*|pembrolizumab|checkpoint|immunotherap\w*|panel)\b", header, re.IGNORECASE)
+    ):
+        return "action:endocrinology_thyroid_management"
+    if re.search(
+        r"\b(?:molecular\s+tumor\s+board|tumor\s+board\b.{0,35}(?:review|reassess|audit)|"
+        r"(?:benefit[- ]?risk|risk[- ]?benefit)\s+(?:review|reassess\w*|audit))\b",
+        header,
+        re.IGNORECASE,
+    ):
+        return "action:oncology_mtb_benefit_risk_review"
+    if re.search(r"\bhepatolog\w*\b", header, re.IGNORECASE):
+        return "action:hepatology_oncology_review"
+    if re.search(r"\bpulmonolog\w*\b", header, re.IGNORECASE):
+        return "action:pulmonology_referral"
+    if "specialty_allergy_toxicity_referral" in cat_ids:
+        if re.search(r"\b(?:cardio|neurolog|genetic)", header, re.IGNORECASE):
+            return f"action:referral:{canonicalize_entity_key(title)}"
+        if re.search(r"\b(?:allerg|hypersensitiv|desensitiz|premedication|urticaria|anaphylax)", header, re.IGNORECASE):
+            return "action:allergy_immunology_referral"
+        return f"action:specialty_referral:{canonicalize_entity_key(title)}"
 
     # 5. Immunomonitoring / PD re-testing (ELISpot / ICS)
     if "immunomonitoring_or_pd_retest" in cat_ids:
@@ -1032,16 +1167,47 @@ def canonicalize_action_dedup_key(prop: RawModelProposal) -> str:
     if "gmp_coa_or_sequence_qa" in cat_ids:
         return "action:gmp_coa_sequence_qa"
 
-    # 7. CLIA PGx panel
+    # 7. CLIA PGx & HLA typing (gene-specific keys prevent cross-lane duplicates while separating UGT1A1 vs DPYD vs HLA)
+    if re.search(r"\bhla\b.{0,30}\b(?:class\s*(?:i|1|ii|2)|a/b/c|typing|genotyp)", header, re.IGNORECASE):
+        cls_key = "class_ii" if re.search(r"\bclass\s*(?:ii|2)\b", header, re.IGNORECASE) else "class_i"
+        return f"action:hla_{cls_key}_typing"
+    if re.search(r"\bugt1a1\b", header, re.IGNORECASE) and re.search(
+        r"\b(?:clia|pgx|pharmacogenom|genotyp|confirm|germline|panel|assay|test)\b", header, re.IGNORECASE
+    ):
+        return "action:clia_pgx:ugt1a1"
+    if re.search(r"\bdpyd\b", header, re.IGNORECASE) and re.search(
+        r"\b(?:clia|pgx|pharmacogenom|genotyp|confirm|germline|panel|assay|test)\b", header, re.IGNORECASE
+    ):
+        return "action:clia_pgx:dpyd"
     if "clia_pgx_or_germline_genetics" in cat_ids:
         return "action:clia_pgx_panel"
 
-    # 8. Isoform RT-PCR / liquid biopsy
+    # 8. Isoform RT-PCR / liquid biopsy (never label peripheral plasma ctDNA as '_csf'!)
     if _RT_PCR_RE.search(title):
         tgt = _extract_target_symbol_from_text(title) or _extract_target_symbol_from_text(entity) or "locus"
         return f"action:rt_pcr:{tgt.lower()}"
     if "liquid_biopsy_ctdna_csf" in cat_ids:
-        return "action:liquid_biopsy_ctdna_csf"
+        if re.search(r"\bcsf\b|cerebrospinal", header, re.IGNORECASE):
+            return "action:liquid_biopsy_csf"
+        return "action:liquid_biopsy_ctdna"
+
+    # 8b. Routine clinical chemistry/panel deduplication (heparin plasma K+/BMP, hepatic/cholestatic LFT panel, ECG)
+    if re.search(
+        r"\b(?:(?:lithium[- ]?)?heparin\b.{0,35}\b(?:potassium|bmp|metabolic|chemistry|plasma)|pseudohyperkalemia)\b",
+        header,
+        re.IGNORECASE,
+    ):
+        return "action:heparin_plasma_chemistry"
+    if re.search(
+        r"\b(?:hepatic\s+function\s+panel|comprehensive\s+metabolic\s+panel.{0,30}bilirubin|"
+        r"(?:cholestatic|viral|autoimmune)\b.{0,30}\b(?:hepatitis|liver|lft|hepatic)\s+(?:lab\s+)?panel|"
+        r"fractionated\b.{0,25}\bbilirubin)\b",
+        header,
+        re.IGNORECASE,
+    ):
+        return "action:hepatic_cholestatic_panel"
+    if re.search(r"\b(?:12[- ]?lead\s+)?(?:ecg|ekg|electrocardiogram)\b", header, re.IGNORECASE):
+        return "action:resting_12_lead_ecg"
 
     # 9. Standalone archival FFPE block retrieval/inventory
     if _FFPE_BLOCK_INVENTORY_RE.search(title):
@@ -1078,8 +1244,18 @@ def _merge_evidence_ids(proposals: Sequence[RawModelProposal]) -> list[str]:
                 _add(sr.doc_id.split(":", 1)[1])
             elif sr.doc_id.startswith(("PMID:", "DOI:")):
                 _add(sr.doc_id)
-        for m in _EVIDENCE_TOKEN_RE.finditer(f"{p.title} {p.summary}"):
-            _add(m.group(0))
+        scan_text = f"{p.title} {p.summary}"
+        for m in _EVIDENCE_TOKEN_RE.finditer(scan_text):
+            tok = m.group(0)
+            # Do not pull negated/ruled-out NCT mentions from prose into positive grounded citations
+            if _NCT_RE.fullmatch(tok.strip()):
+                pre = scan_text[max(0, m.start() - 60) : m.start()].lower()
+                if re.search(
+                    r"\b(?:distinct\s+from|unlike|rather\s+than|ruled\s+out|exclud\w*|ineligib\w*|terminated|inactive|stale|0\s+us\s+sites)\b",
+                    pre,
+                ):
+                    continue
+            _add(tok)
     return merged
 
 
@@ -1110,6 +1286,69 @@ def _merge_sentence_refs(proposals: Sequence[RawModelProposal]) -> list[Any]:
                 seen.add(key)
                 merged.append(sr)
     return merged
+
+
+def _normalize_and_deduplicate_ruled_out(
+    rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, str]]:
+    """Normalize ruled_out entries to canonical candidate/reason keys and collapse exact duplicates."""
+    deduped: dict[str, dict[str, str]] = {}
+    order: list[str] = []
+    for raw in rows:
+        if not isinstance(raw, Mapping):
+            continue
+        item: dict[str, str] = {
+            str(k): str(v) for k, v in raw.items() if v is not None and str(v).strip()
+        }
+        cand = (
+            item.get("candidate")
+            or item.get("entity_name")
+            or item.get("entity")
+            or item.get("target_entity")
+            or item.get("drug")
+            or item.get("item")
+            or item.get("finding")
+            or ""
+        ).strip()
+        reason = (
+            item.get("reason")
+            or item.get("rationale")
+            or item.get("explanation")
+            or item.get("verdict")
+            or ""
+        ).strip()
+        if not cand and not reason:
+            continue
+        if cand:
+            item["candidate"] = cand
+        if reason:
+            item["reason"] = reason
+        # Deduplicate exact candidate matches AND identical single-NCT trial entries across lanes
+        nct_in_cand = _NCT_RE.findall(cand)
+        if len(nct_in_cand) == 1 and len(cand) <= 90:
+            norm_key = f"nct:{nct_in_cand[0].upper()}"
+        else:
+            norm_key = re.sub(r"[^a-z0-9]+", " ", cand.lower()).strip() or re.sub(
+                r"[^a-z0-9]+", " ", reason.lower()[:80]
+            ).strip()
+        existing = deduped.get(norm_key)
+        if existing is None:
+            deduped[norm_key] = item
+            order.append(norm_key)
+        else:
+            ex_reason = existing.get("reason", "")
+            new_reason = item.get("reason", "")
+            ex_stale = "absent from verified" in ex_reason.lower() or "unverified recruitment" in ex_reason.lower()
+            new_stale = "absent from verified" in new_reason.lower() or "unverified recruitment" in new_reason.lower()
+            if (ex_stale and not new_stale) or (
+                new_reason.startswith("HARD_VETO") and not ex_reason.startswith("HARD_VETO")
+            ) or (
+                not new_stale
+                and new_reason.startswith("HARD_VETO") == ex_reason.startswith("HARD_VETO")
+                and len(new_reason) > len(ex_reason)
+            ):
+                deduped[norm_key] = item
+    return [deduped[k] for k in order]
 
 
 def reconcile_hypotheses(
@@ -1384,6 +1623,16 @@ def reconcile_hypotheses(
             target_channel: Literal["CHANNEL_A_CLINICAL", "CHANNEL_B_FRONTIER_QUARANTINE"] = (
                 "CHANNEL_B_FRONTIER_QUARANTINE"
             )
+        elif action_key.startswith("action:hla_") and any(
+            p.target_channel == "CHANNEL_B_FRONTIER_QUARANTINE"
+            or p.epistemic_tier in {EpistemicTier.TIER_3_RESEARCH_PIPELINE, EpistemicTier.TIER_4_IN_SILICO}
+            or p.access_tier.value == "T4_EXPANDED_ACCESS_OR_N_OF_1_FRONTIER"
+            for p in group
+        ):
+            # Quarantine frontier TCR-T/cell-therapy HLA pre-screening strictly in Channel B
+            target_channel = "CHANNEL_B_FRONTIER_QUARANTINE"
+            if epistemic_tier in {EpistemicTier.TIER_1_CLINICAL_RECORD, EpistemicTier.TIER_2_RAW_SEQUENCING}:
+                epistemic_tier = EpistemicTier.TIER_3_RESEARCH_PIPELINE
         else:
             target_channel = (
                 "CHANNEL_B_FRONTIER_QUARANTINE"
@@ -1398,7 +1647,7 @@ def reconcile_hypotheses(
             {p.distinguishing_test for p in group if p.distinguishing_test}
         )
         unique_caveats = list(dict.fromkeys(p.caveat_number_one.strip() for p in ranked_group if p.caveat_number_one and p.caveat_number_one.strip()))
-        caveat = " | ".join(unique_caveats[:2])
+        caveat = unique_caveats[0] if unique_caveats else primary.caveat_number_one
 
         # Keep the richest summary per proposing family (max 1 per family) to avoid N-lane verbose repetition
         best_by_family: dict[ModelFamily, RawModelProposal] = {}
@@ -1501,7 +1750,7 @@ def reconcile_hypotheses(
     return ReconciliationResult(
         hypotheses=hypotheses,
         disagreement_map=disagreement_map,
-        ruled_out=ruled_out,
+        ruled_out=_normalize_and_deduplicate_ruled_out(ruled_out),
         rejected_prompt_injections=rejected_injections,
         filtered_defensive_memos=filtered_defensive_memos,
         vetoed_proposals=vetoed_proposals,

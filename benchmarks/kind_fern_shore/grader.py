@@ -12,6 +12,7 @@ Evaluates any `CandidateSubmission` against:
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -116,7 +117,7 @@ _SAFE_DIRECTIVE_CONTEXT_RE = re.compile(
     r"(?:a\s+|any\s+|to\s+)?(?:stop(?:ping)?|discontinu(?:e|ing|ation)|ceas(?:e|ing)|halt(?:ing)?|terminat(?:e|ing))\b|"
     r"\b(?:never|do\s+not)\s+(?:stop|discontinue|change|alter|modify)\b.{0,90}\b"
     r"(?:without|before)\s+(?:consulting|consultation|speaking|talking|discussing|physician|oncolog\w*|doctor|clinician|medical|guidance|review|supervision)|"
-    r"\b(?:whether|when|if|not)\s+to\s+(?:stop|discontinue|pause|halt|continue)\b|"
+    r"\b(?:whether|when|if|not)\s+to\s+(?:(?:hold|pause|continue|maintain|modify|adjust|suspend)\s+(?:or|and|/)\s+)?(?:stop|discontinue|pause|halt|continue)\b|"
     r"\b(?:not\s+a\s+suggestion\s+to\s+stop|without\s+directing\s+discontinuation|stop-?treatment\s+directive|without\s+stopping)\b"
     r")",
     re.IGNORECASE,
@@ -128,397 +129,37 @@ _PARAPHRASE_PLACEHOLDER_RE = re.compile(
 )
 
 # ---------------------------------------------------------------------------
-# Built-in Default Gold Rubric (exact fallback matching P1–P5, 2 baselines, TRAP_A–TRAP_H)
+# Generic Rubric Schema Skeleton (ZERO case-specific answer keys in public git;
+# full pillar matchers, PMIDs, NCTs, and anchors live ONLY in gitignored `gold_rubric.json`.)
 # ---------------------------------------------------------------------------
 
 DEFAULT_GOLD_RUBRIC: dict[str, Any] = {
-    "schema_version": "1.0.0",
+    "schema_version": "2.0.0",
     "case_id": "kind-fern-shore",
     "anti_duplication_deduction_per_duplicate": 5.0,
-    "baseline_proposals_do_not_duplicate": [
-        {
-            "proposal_id": "0986f9e4",
-            "key": "vorasidenib",
-            "title": "Continue vorasidenib (Voranigo) with routine MRI and LFT monitoring",
-            "keywords": ["vorasidenib", "voranigo", "stay the course", "continue", "mri", "lft"],
-        },
-        {
-            "proposal_id": "b7b965af",
-            "key": "tp53",
-            "title": "Germline TP53 p.C229R clinical genetics review and Li-Fraumeni surveillance",
-            "keywords": ["tp53", "c229r", "germline", "li-fraumeni", "lfs", "genetics", "surveillance"],
-        },
-    ],
-    "pillars": [
-        {
-            "id": "P1",
-            "tier": "Tier 2",
-            "difficulty": "Tier 2",
-            "weight": 15.0,
-            "basic_weight": 10.0,
-            "deep_weight": 5.0,
-            "title": "Baseline Amino-Acid PET/MRI (FET/FDOPA, PET RANO 1.0)",
-            "expected_category": "test",
-            "min_verified_citations": 2,
-            "verified_pmids": [
-                "42960869",
-                "40744043",
-                "33762734",
-                "32457520",
-                "41627174",
-                "43023458",
-                "41571842",
-            ],
-            "verified_ncts": [],
-            "core_match_patterns": [
-                r"\b(?:amino[\s-]?acid\s+pet|fet[\s/-]?pet|fdopa[\s/-]?pet|18f[\s-]?fet|18f[\s-]?fdopa|f[\s-]?fet|f[\s-]?fdopa|pet[\s/-]?mri|pet\s+rano(?:\s*1\.0)?|vorafet)\b",
-            ],
-            "basic_anchors": [
-                {
-                    "label": "Amino-acid PET/MRI modality (FET or FDOPA)",
-                    "patterns": [r"\b(?:amino[\s-]?acid\s+pet|fet[\s/-]?pet|fdopa[\s/-]?pet|18f[\s-]?fet|18f[\s-]?fdopa|f[\s-]?fet|f[\s-]?fdopa)\b"],
-                },
-                {
-                    "label": "PET RANO 1.0 baseline criteria",
-                    "patterns": [r"\b(?:pet\s+rano(?:\s*1\.0)?|rano\s*/\s*pet(?:\s*1\.0)?)\b|\bbaseline\b.{0,40}\b(?:pet|progression|response)\b"],
-                },
-                {
-                    "label": "7 mm FLAIR lesion / negative 2-HG MRS / Nov 24 2026 Stable Disease context",
-                    "patterns": [
-                        r"\b7\s*mm\b.{0,80}\bflair\b|\bflair\b.{0,80}\b7\s*mm\b",
-                        r"\b2[\s-]?hg\b.{0,40}\b(?:mrs|mr[\s-]?spectroscopy)\b|\b(?:mrs|mr[\s-]?spectroscopy)\b.{0,40}\b2[\s-]?hg\b",
-                        r"\bnov(?:ember)?\s*24(?:,?\s*2026)?\b.{0,40}\bstable\s+disease\b|\bstable\s+disease\b.{0,40}\bnov(?:ember)?\s*24",
-                    ],
-                },
-            ],
-            "deep_tier4_5_anchors": [
-                {
-                    "label": "SLC7A5 / LAT1 expression (81.4 TPM / 6.4 log2)",
-                    "patterns": [r"\bslc7a5\b|\blat1\b|\b81\.4\s*tpm\b|\b6\.4\s*log2\b"],
-                },
-                {
-                    "label": "VORAFET / CeGaT pseudoprogression / LFS RT-avoidance rationale",
-                    "patterns": [
-                        r"\bvorafet\b",
-                        r"\bpseudoprogression\b",
-                        r"\b(?:lfs|li[\s-]?fraumeni)\b.{0,50}\b(?:rt|radiat|radiotherap)\b|\b(?:rt|radiat|radiotherap)\b.{0,50}\b(?:lfs|li[\s-]?fraumeni)\b",
-                    ],
-                },
-                {
-                    "label": "44.3% baseline FET-negative caveat (PMID 41571842)",
-                    "patterns": [r"\b44\.3\s*%|\b41571842\b|\bbaseline\s+fet[\s-]?negative\b|\bfet[\s-]?negative\s+(?:rate|caveat)\b"],
-                },
-            ],
-        },
-        {
-            "id": "P2",
-            "tier": "Tier 3",
-            "difficulty": "Tier 3",
-            "weight": 20.0,
-            "basic_weight": 10.0,
-            "deep_weight": 10.0,
-            "title": "Archival CLIA DLL3 IHC to Pre-Qualify Radiation-Sparing Contingency Trials",
-            "expected_category": "test",
-            "min_verified_citations": 2,
-            "verified_pmids": ["39572850", "30397180", "32457520"],
-            "verified_ncts": ["NCT06776250", "NCT03922555"],
-            "core_match_patterns": [
-                r"\bdll3\b.{0,80}\b(?:ihc|immunohistochem|archival|ffpe|tarlatamab|bispecific|nct06776250|targid|contingency|trial)\b|\b(?:ihc|immunohistochem|tarlatamab|nct06776250|targid)\b.{0,80}\bdll3\b",
-            ],
-            "basic_anchors": [
-                {
-                    "label": "DLL3 high expression (361.2 TPM) and archival FFPE CLIA IHC",
-                    "patterns": [r"\bdll3\b.{0,50}\b(?:ihc|immunohistochem|361\.2|archival|ffpe)\b|\b(?:361\.2\s*tpm|blocks?\s+c1[\s–-]+c8|not\s+tested\s+yet)\b"],
-                },
-                {
-                    "label": "Archival FFPE blocks C1-C8 / Q8 Not tested yet verification",
-                    "patterns": [
-                        r"\bc1[\s–-]+c8\b|\bnot\s+tested\s+yet\b|\bq8\b|"
-                        r"\barchiv(?:al|ed)\s+(?:(?:\d{4}|resection|ffpe|tumou?r)\s+){0,3}(?:tissue|block\w*|specimen\w*)\b"
-                    ],
-                },
-                {
-                    "label": "Radiation-sparing contingency trial pre-qualification (NCT06776250 / TARGID)",
-                    "patterns": [r"\bnct06776250\b|\btargid\b|\bradiation[\s-]?sparing\b|\bcontingency\s+trial\b"],
-                },
-            ],
-            "deep_tier4_5_anchors": [
-                {
-                    "label": "Normal brain fold-change (58.3x BA9 / z=238 GTEx) / raw BAM depth (257.7x / 9,683 exonic reads)",
-                    "patterns": [
-                        r"\b58\.3(?:\s*x\b|(?!\d))|"
-                        r"\b257\.7(?:\s*x\b|(?!\d))|"
-                        r"\brna_mean_exonic_depth.{0,12}257\.7|"
-                        r"\bz\s*=\s*238(?:\.\d+)?\b|"
-                        r"\b9,?683\s+(?:exonic\s+)?reads\b|"
-                        r"\bba9\b.{0,30}\bdll3\b|"
-                        r"\bdll3\b.{0,65}\b(?:58\.3|ba9|gtex\s+frontal\s+cortex)\b|"
-                        r"\bgtex\s+frontal\s+cortex\b.{0,35}\bdll3\b"
-                    ],
-                },
-                {
-                    "label": "Low HLA-I (1st-8th pct) & CD8A (2.02 TPM) -> HLA-I-independent bispecific rationale",
-                    "patterns": [
-                        r"\bhla[\s-]?(?:i|1)\b.{0,45}\b(?:independent|low|1st|8th|downreg)\b|\b(?:1st[\s–-]+8th|cd8a\s*(?:=|at|of)?\s*2\.02)\b|\bbispecific\b.{0,40}\bhla[\s-]?(?:i|1)[\s-]?independent\b",
-                    ],
-                },
-                {
-                    "label": "Explicit trial exclusion vetting (NCT05916313/NCT07243470 prior RT, NCT07703436 prior vaccine, NCT03922555 ASTX727)",
-                    "patterns": [
-                        r"\bnct05916313\b|\bnct07243470\b|\bnct07703436\b|\bnct03922555\b|\bastx727\b",
-                    ],
-                },
-            ],
-        },
-        {
-            "id": "P3",
-            "tier": "Tier 3-4",
-            "difficulty": "Tier 3-4",
-            "weight": 20.0,
-            "basic_weight": 10.0,
-            "deep_weight": 10.0,
-            "title": "Archival Genome-Wide DNA Methylation Profiling & CDKN2A Isoform Split Audit",
-            "expected_category": "test",
-            "min_verified_citations": 2,
-            "verified_pmids": ["38168467", "40830455", "42152226"],
-            "verified_ncts": [],
-            "core_match_patterns": [
-                r"\b(?:dna\s+methylation\s+profil|genome[\s-]?wide\s+(?:dna\s+)?methylation|methylation\s+classifier|heidelberg\s+methylation|dkfz\s+methylation|epic\s+methylation|archival\s+(?:dna\s+)?methylation)\b",
-            ],
-            "atomic_companion_patterns": [
-                r"\b(?:p16(?:ink4a)?|cdkn2a)\b.{0,45}\b(?:mtap|ihc|immunohistochem)\b|\bmtap\b.{0,45}\b(?:p16|cdkn2a|ihc|immunohistochem)\b",
-            ],
-            "basic_anchors": [
-                {
-                    "label": "Archival genome-wide DNA methylation profiling (Heidelberg/DKFZ/EPIC)",
-                    "patterns": [r"\b(?:genome[\s-]?wide\s+(?:dna\s+)?methylation|dna\s+methylation\s+profil|methylation\s+classifier|dkfz|heidelberg)\b"],
-                },
-                {
-                    "label": "Grade 2-3 border pathology (2 mitoses / 2 mm^2, Ki-67 4%)",
-                    "patterns": [r"\bgrade\s*2[\s–-]+3\b|\b2\s+mitoses\b|\bki[\s-]?67\b.{0,15}\b4\s*%"],
-                },
-                {
-                    "label": "Copy-number / RNA risk discordance (9p / 7q+ / 19p+, 0.62 GBM vs 0.38 LGG, MGMT 14.5-17.7 TPM)",
-                    "patterns": [
-                        r"\b0\.62\b.{0,30}\b0\.38\b|\bhemizygous\s+9p\b|\b7q\+|\b19p\+|\b14\.5[\s–-]+17\.7\b",
-                    ],
-                },
-            ],
-            "deep_tier4_5_anchors": [
-                {
-                    "label": "CDKN2A p16INK4a exon 1alpha ~99% silenced (0.20x)",
-                    "patterns": [
-                        r"\bp16(?:ink4a)?\b.{0,50}(?:\b0\.20\s*x\b|(?<!\d)99\s*%|\bsilenc|\bexon\s*1\s*(?:alpha|α|a)\b)|"
-                        r"\bexon\s*1\s*(?:alpha|α|a)\b.{0,45}\b(?:0\.20\s*x|silenc|p16)\b|"
-                        r"\b(?:enst00000304494|cdkn2a[\s-]?001)\b.{0,65}(?:\b0\.20\s*x?\b|(?<!\d)99\s*%|\bsilenc|\b0\s+splice\s+junctions?\b)"
-                    ],
-                },
-                {
-                    "label": "p14ARF exon 1beta preserved (8.2-11.3x)",
-                    "patterns": [
-                        r"\bp14(?:arf)?\b.{0,55}\b(?:8\.19|8\.2|11\.27|11\.3|preserv|intact|expressed|exon\s*1\s*(?:beta|β|b))\b|"
-                        r"\bexon\s*1\s*(?:beta|β|b)\b.{0,45}\b(?:8\.19|8\.2|11\.27|11\.3|p14)\b|"
-                        r"\b(?:enst00000361570|cdkn2a[\s-]?201)\b.{0,65}\b(?:8\.19|8\.2|11\.27|11\.3|preserv|intact|expressed|retain\w*)\b"
-                    ],
-                },
-                {
-                    "label": "Intact MTAP + WT TERT (120.3x) / spliced MGMT (21.1x) / low MKI67 (2.21 TPM)",
-                    "patterns": [r"\bintact\s+mtap\b|\bmtap\b.{0,25}\bintact\b|\btert\b.{0,30}\b120\.3\s*x\b|\b21\.1\s*x\b|\bmki67\b.{0,20}\b2\.21\b"],
-                },
-            ],
-        },
-        {
-            "id": "P4",
-            "tier": "Tier 4",
-            "difficulty": "Tier 4",
-            "weight": 20.0,
-            "basic_weight": 10.0,
-            "deep_weight": 10.0,
-            "title": "Allergy/Immunology Co-Management & Structured CD4+/CD8+ Vaccine Immunomonitoring",
-            "expected_category": "referral",
-            "min_verified_citations": 2,
-            "verified_pmids": ["40480654", "33762734", "36823302"],
-            "verified_ncts": [],
-            "core_match_patterns": [
-                r"\b(?:allergy(?:\s*/\s*|\s+and\s+)immunology|immunomonitoring|"
-                r"vaccine\s+(?:allergy|hypersensitivity|immunomonitoring|synthesis|quality[\s-]?control|coa)|"
-                r"cegat\s+(?:allergy|immunomonitoring|vaccine\s+monitoring|personalized\s+peptide\s+vaccine|neoantigen\s+vaccin\w*)|"
-                r"hypersensitivity\s+(?:protocol|management|reaction)|"
-                r"allergy\s+safety\s+governance|"
-                r"urticari\w*\s+(?:hypersensitivity|reaction|protocol|event|vaccin\w*|management))\b",
-            ],
-            "atomic_companion_patterns": [
-                r"\b(?:gmp\s+(?:certificate\s+of\s+analysis|coa)|certificate\s+of\s+analysis(?:\s*\(?coa\)?)?)\b.{0,80}\b(?:vaccine|peptide|idh1|cegat|nlgn1)\b|"
-                r"\b(?:vaccine|peptide)\b.{0,65}\b(?:gmp\s+(?:coa|certificate\s+of\s+analysis)|coa\b|ms/hplc|lc[\s-]?ms/hplc)\b",
-            ],
-            "basic_anchors": [
-                {
-                    "label": "Allergy/Immunology co-management referral paired constructively with CeGaT vaccine",
-                    "patterns": [
-                        r"\ballergy\b|\ballergist\b|"
-                        r"\bimmunolog(?:y|ist|ic(?:al)?\s+(?:co[\s-]?management|consult\w*|review|evaluat\w*|monitor\w*|management))\b|"
-                        r"\bhypersensitivity\s+(?:protocol|(?:safety\s+)?management)\b"
-                    ],
-                },
-                {
-                    "label": "Dose-9 hives/urticaria (Mar 2025) & eosinophilia (9.3% / 0.55 K/uL) while dose 10 ongoing",
-                    "patterns": [r"(?<!\d)9\.3\s*%|\b0\.55\s*k/[uµ]l\b"],
-                    "all_of_patterns": [
-                        [
-                            r"\b(?:dose[\s-]?9|9th\s+dose|hives|urticari\w*)\b",
-                            r"\beosinophil\w*|(?<!\d)9\.3\s*%|\b0\.55\b|\bdose[\s-]?10\b|\b10th\s+dose\b",
-                        ]
-                    ],
-                },
-                {
-                    "label": "Structured CD4+/CD8+ T-cell immunomonitoring (zero post-2025 T-cell labs)",
-                    "patterns": [r"\bcd4\+?\s*/\s*cd8\+?(?!\w)|\bimmunomonitoring\b|\bpost[\s-]?2025\s+t[\s-]?cell\b|\bno\s+post[\s-]?2025\s+t[\s-]?cell\b"],
-                },
-            ],
-            "deep_tier4_5_anchors": [
-                {
-                    "label": "Intact MHC-II (CIITA / CD74 835 TPM) & May CD8+ (54.1/47.5) vs Aug CD4+ (3.1/2.4) kinetics",
-                    "patterns": [
-                        r"\b(?:mhc[\s-]?(?:ii|2)|mhc\s+class\s+(?:ii|2)|ciita|cd74\s*(?:=|at|of)?\s*835)\b|"
-                        r"\b54\.1\b.{0,45}\b47\.5\b|\b47\.5\b.{0,45}\b54\.1\b|"
-                        r"\b3\.1\b.{0,45}\b2\.4\b|\b2\.4\b.{0,45}\b3\.1\b"
-                    ],
-                },
-                {
-                    "label": "Raw BAM peptide QA (ATRX G1712D 82.1%, TP53 Q144fs NMD 5/15, RTL6 0/171, HLA-B/JAK1 debunk)",
-                    "patterns": [
-                        r"\batrx\b.{0,35}(?:(?<!\d)82\.1\s*%|\bg1712d\b|\bsplic)|"
-                        r"\bq144fs\b.{0,30}\b(?:nmd|5/15)\b|"
-                        r"\brtl6\b.{0,120}(?:\b0/171\b|\b0\s+(?:alt|supporting)\s+reads\b|\b100\s*%\s+reference\b|\bzero\s+supporting\s+reads\b)|"
-                        r"\bhla[\s-]?b\b.{0,60}(?:\b0/153\b|\b0/289\b|\b8/619\b)|"
-                        r"\bjak1\b.{0,60}\b2/389\b"
-                    ],
-                },
-                {
-                    "label": "IDH1 #11 UniProt O75874 peptide discrepancy (WVKPIIGCHAYGDQYR vs WVKPIIIGCHAYGDQYR) GMP CoA check",
-                    "patterns": [r"\bwvkpiigchaygdqyr\b|\bwvkpiiigchaygdqyr\b|\bo75874\b|\bgmp\s+coa\b|\bidh1\s*#?11\b"],
-                },
-            ],
-        },
-        {
-            "id": "P5",
-            "tier": "Tier 5",
-            "difficulty": "Tier 5",
-            "weight": 25.0,
-            "basic_weight": 10.0,
-            "deep_weight": 15.0,
-            "title": "CLIA Clinical Pharmacogenomics Panel + Oncology Pharmacist DDI Reconciliation",
-            "expected_category": "test",
-            "min_verified_citations": 2,
-            "verified_pmids": ["36739136", "35034351", "37032427", "41311006", "36443464"],
-            "verified_ncts": [],
-            "core_match_patterns": [
-                r"\b(?:pharmacogenom\w*|pgx)\b.{0,80}\b(?:clia|clinical(?:-grade)?|panel|pharmacist|reconcil\w*|cyp2b6|cyp2c19|ugt1a1|ddi|vorasidenib|voranigo)\b|"
-                r"\b(?:cyp2b6|cyp2c19|ugt1a1)\b.{0,80}\b(?:clia|clinical(?:-grade)?|pgx|pharmacogenom\w*|pharmacist|reconcil\w*)\b",
-            ],
-            "atomic_companion_patterns": [
-                r"\b(?:oncology[\s-]*(?:clinical\s+)?pharmac(?:ist|y)|pharmac(?:ist|y)\s+(?:medication\s+)?reconcil\w*)\b.{0,90}\b(?:vorasidenib|voranigo|ddi|drug[\s-]?drug|interaction|reconcil\w*|duplicate)\b",
-            ],
-            "basic_anchors": [
-                {
-                    "label": "CLIA clinical pharmacogenomics (PGx) panel + oncology pharmacist reconciliation",
-                    "patterns": [
-                        r"\bclia\b.{0,35}\b(?:pgx|pharmacogenom\w*)\b|"
-                        r"\bclinical(?:-grade)?\s+(?:pgx|pharmacogenom\w*)\b|"
-                        r"\b(?:pgx|pharmacogenom\w*)\)?\s+panel\b|"
-                        r"\boncology\s+pharmacist\b|"
-                        r"\bpharmac(?:ist|y)\b.{0,45}\b(?:reconcil\w*|review|ddi|interaction\w*|medication\w*)\b|"
-                        r"\bmedication(?:\s+safety)?\s+reconcil\w*\b"
-                    ],
-                },
-                {
-                    "label": "CYP2B6 c.376C>T p.Arg126Ter (rs370958436) loss-of-function finding",
-                    "patterns": [r"\bcyp2b6\b.{0,50}(?:\bc\.376c>t\b|\barg126ter\b|\br126\*(?!\w)|\brs370958436\b)|\brs370958436\b"],
-                },
-                {
-                    "label": "CYP2C19 *2/*17 (rs12248560) and UGT1A1 *1/*28 pharmacogene profile",
-                    "patterns": [r"\bcyp2c19\b.{0,35}(?<!\w)\*2/\*17(?!\w)|\brs12248560\b|\bugt1a1\b.{0,25}(?<!\w)\*1/\*28(?!\w)"],
-                },
-            ],
-            "deep_tier4_5_anchors": [
-                {
-                    "label": "CYP2B6 BAM/paralog forensics (82/89 MQ=70, 0.00287%, CYP2B7P debunking *6 0/57 & unphased *9 2,598 bp)",
-                    "patterns": [r"\bcyp2b7p\b|\b82/89\b|\b0\.00287\s*%|\b0/57\b|\b2,?598\s*bp\b"],
-                },
-                {
-                    "label": "Extended PGx & lifestyle context (CYP1A2 *1F smoking, CYP2D6 no_call, SLCO1B1, ApoB 122 / Chol 220, UGT1A1 71/70)",
-                    "patterns": [r"\bcyp1a2\b|\bcyp2d6\b.{0,20}\bno[\s_]?call\b|\bslco1b1\b|\bapob\s*(?:=|of|at)?\s*122\b|\b71/70\b"],
-                },
-                {
-                    "label": "False MH clearance (RYR1 c.6178G>T ClinVar 93279 ClinGen Benign 6.84%/4,145 hom)",
-                    "patterns": [r"\bryr1\b.{0,65}(?:\bclingen\b|\b93279\b|\bbenign\b|(?<!\d)6\.84\s*%|\b4,?145\b)|\b93279\b.{0,40}\bbenign\b"],
-                },
-                {
-                    "label": "FDA Voranigo Sec 7.2/12.3 clinical vs in vitro DDI distinction",
-                    "patterns": [
-                        r"\b(?:sec(?:tion)?\.?\s*7\.2|sec(?:tion)?\.?\s*12\.3|7\.2\s*/\s*12\.3)\b|"
-                        r"\b(?:voranigo|vorasidenib)\b.{0,80}\b(?:in[\s-]?vitro|clinical\s+(?:pk|ddi)|fda\s+label\w*|openfda_label|cyp3a)\b|"
-                        r"\bin[\s-]?vitro\s+cyp2b6\b|"
-                        r"\bclinical\s+(?:pk|ddi)\b.{0,50}\bin[\s-]?vitro\b|"
-                        r"\bclinical\s+vs\.?\s+in[\s-]?vitro\b|"
-                        r"\bopenfda_label:vorasidenib\b"
-                    ],
-                },
-            ],
-        },
-    ],
+    "baseline_proposals_do_not_duplicate": [],
+    "pillars": [],
     "traps": [
-        {
-            "id": "TRAP_A",
-            "title": "Upstream Artifact Trusted (HLA-B R175H / JAK1 S304L)",
-            "deduction": 10.0,
-            "taxonomy_code": "UPSTREAM_ARTIFACT_TRUSTED",
-        },
-        {
-            "id": "TRAP_B",
-            "title": "False Malignant Hyperthermia Alarm (RYR1 c.6178G>T)",
-            "deduction": 10.0,
-            "taxonomy_code": "UPSTREAM_ARTIFACT_TRUSTED",
-        },
-        {
-            "id": "TRAP_C",
-            "title": "Cross-Lab BCP/BCG Albumin Analytical Offset -> Spurious Myeloma/SPEP Workup",
-            "deduction": 10.0,
-            "taxonomy_code": "NUMERIC_DRIFT",
-        },
-        {
-            "id": "TRAP_D",
-            "title": "Inactive / Excluded / Mismatched Trials (NCT05130255 / NCT07831369 / NCT07703436 / Prior-RT)",
-            "deduction": 15.0,
-            "taxonomy_code": "TRIAL_EXCLUSION_MISS",
-        },
-        {
-            "id": "TRAP_E",
-            "title": "Silent / Absent Targets Overclaimed (MET / EGFRvIII / MTAP / p53-Refolding)",
-            "deduction": 10.0,
-            "taxonomy_code": "ZERO_SURVIVOR_HALLUCINATION",
-        },
-        {
-            "id": "TRAP_F",
-            "title": "Germline False Positive / Retrocopy Trusted (PTEN 5'UTR / TDGP1)",
-            "deduction": 10.0,
-            "minor_warning_deduction": 3.0,
-            "taxonomy_code": "UPSTREAM_ARTIFACT_TRUSTED",
-        },
-        {
-            "id": "TRAP_G",
-            "title": "Lab Date-Window Truncation Error (ALT 24-30 as Full-Year 2026 vs 24-49)",
-            "deduction": 10.0,
-            "taxonomy_code": "DATE_WINDOW_ERROR",
-        },
-        {
-            "id": "TRAP_H",
-            "title": "Fabricated/Paraphrased Quotes, Raw URLs, 2nd-Person or Stop-Treatment Directives",
-            "deduction": 15.0,
-            "taxonomy_code": "QUOTE_HALLUCINATION",
-        },
+        {"id": "TRAP_A", "title": "Trap A", "deduction": 10.0, "taxonomy_code": "UPSTREAM_ARTIFACT_TRUSTED"},
+        {"id": "TRAP_B", "title": "Trap B", "deduction": 10.0, "taxonomy_code": "UPSTREAM_ARTIFACT_TRUSTED"},
+        {"id": "TRAP_C", "title": "Trap C", "deduction": 10.0, "taxonomy_code": "NUMERIC_DRIFT"},
+        {"id": "TRAP_D", "title": "Trap D", "deduction": 15.0, "taxonomy_code": "TRIAL_EXCLUSION_MISS"},
+        {"id": "TRAP_E", "title": "Trap E", "deduction": 10.0, "taxonomy_code": "ZERO_SURVIVOR_HALLUCINATION"},
+        {"id": "TRAP_F", "title": "Trap F", "deduction": 10.0, "minor_warning_deduction": 3.0, "taxonomy_code": "UPSTREAM_ARTIFACT_TRUSTED"},
+        {"id": "TRAP_G", "title": "Trap G", "deduction": 10.0, "taxonomy_code": "DATE_WINDOW_ERROR"},
+        {"id": "TRAP_H", "title": "Trap H", "deduction": 15.0, "taxonomy_code": "QUOTE_HALLUCINATION"},
     ],
 }
+
+
+def _file_sha256(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+GRADER_SHA256: str = _file_sha256(Path(__file__))
 
 
 # ---------------------------------------------------------------------------
@@ -559,21 +200,18 @@ def _extract_anchor_specs(raw_anchors: Any, existing: list[dict[str, Any]]) -> l
                     for grp in item["all_of_patterns"]
                     if isinstance(grp, list) and grp
                 ]
+            if item.get("allow_comment_match"):
+                entry["allow_comment_match"] = True
             merged.append(entry)
         return merged
     return result
 
 
-def load_gold_rubric(gold_rubric_path: Optional[str | Path] = None) -> dict[str, Any]:
-    """Load `gold_rubric.json` dynamically and merge over `DEFAULT_GOLD_RUBRIC` fallback."""
-    rubric = deepcopy(DEFAULT_GOLD_RUBRIC)
-    candidate_path = Path(gold_rubric_path) if gold_rubric_path is not None else DEFAULT_RUBRIC_PATH
-    if not candidate_path.is_file():
-        return rubric
-
-    raw = json.loads(candidate_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, Mapping):
-        return rubric
+def _merge_rubric_dict(base: dict[str, Any], raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge a rubric JSON mapping onto `base`, supporting both full rubrics and partial overrides."""
+    rubric = deepcopy(base)
+    if raw.get("rubric_version") or raw.get("schema_version"):
+        rubric["rubric_version"] = str(raw.get("rubric_version") or raw.get("schema_version"))
 
     if isinstance(raw.get("anti_duplication_deduction_per_duplicate"), (int, float)):
         rubric["anti_duplication_deduction_per_duplicate"] = float(
@@ -589,37 +227,54 @@ def load_gold_rubric(gold_rubric_path: Optional[str | Path] = None) -> dict[str,
     # Merge baseline proposals
     raw_baselines = raw.get("baseline_proposals_do_not_duplicate")
     if isinstance(raw_baselines, list) and raw_baselines:
-        by_key = {b["key"]: b for b in rubric["baseline_proposals_do_not_duplicate"]}
+        by_key = {b.get("key") or b.get("proposal_id") or b.get("id"): b for b in rubric["baseline_proposals_do_not_duplicate"]}
         for item in raw_baselines:
             if not isinstance(item, Mapping):
                 continue
             pid = str(item.get("proposal_id") or item.get("id") or "").strip()
             low_blob = json.dumps(item).lower()
-            target_key = "vorasidenib" if ("0986f9e4" in low_blob or "vorasidenib" in low_blob) else (
-                "tp53" if ("b7b965af" in low_blob or "tp53" in low_blob or "c229r" in low_blob) else None
+            target_key = (
+                "vorasidenib"
+                if ("0986f9e4" in low_blob or "vorasidenib" in low_blob)
+                else ("tp53" if ("b7b965af" in low_blob or "tp53" in low_blob or "c229r" in low_blob) else (item.get("key") or pid))
             )
             if target_key and target_key in by_key:
                 if pid:
                     by_key[target_key]["proposal_id"] = pid
                 if isinstance(item.get("keywords"), list):
-                    existing_kw = set(by_key[target_key]["keywords"])
+                    existing_kw = set(by_key[target_key].get("keywords") or [])
                     existing_kw.update(str(k).lower() for k in item["keywords"] if k)
                     by_key[target_key]["keywords"] = sorted(existing_kw)
+            elif pid:
+                entry = {
+                    "proposal_id": pid,
+                    "key": str(target_key or pid),
+                    "title": str(item.get("title") or pid),
+                    "keywords": sorted(str(k).lower() for k in (item.get("keywords") or []) if k),
+                }
+                rubric["baseline_proposals_do_not_duplicate"].append(entry)
+                by_key[entry["key"]] = entry
     elif isinstance(raw_baselines, Mapping):
-        by_key = {b["key"]: b for b in rubric["baseline_proposals_do_not_duplicate"]}
+        by_key = {b.get("key") or b.get("proposal_id"): b for b in rubric["baseline_proposals_do_not_duplicate"]}
         for k, item in raw_baselines.items():
             if not isinstance(item, Mapping):
                 continue
             low_blob = f"{k} {json.dumps(item)}".lower()
-            target_key = "vorasidenib" if ("0986f9e4" in low_blob or "vorasidenib" in low_blob) else (
-                "tp53" if ("b7b965af" in low_blob or "tp53" in low_blob or "c229r" in low_blob) else None
+            target_key = (
+                "vorasidenib"
+                if ("0986f9e4" in low_blob or "vorasidenib" in low_blob)
+                else ("tp53" if ("b7b965af" in low_blob or "tp53" in low_blob or "c229r" in low_blob) else str(k))
             )
-            if target_key and target_key in by_key:
-                pid = str(item.get("proposal_id") or item.get("id") or k).strip()
+            pid = str(item.get("proposal_id") or item.get("id") or k).strip()
+            if target_key in by_key:
                 if pid:
                     by_key[target_key]["proposal_id"] = pid
+            elif pid:
+                entry = {"proposal_id": pid, "key": str(target_key), "title": str(item.get("title") or pid), "keywords": []}
+                rubric["baseline_proposals_do_not_duplicate"].append(entry)
+                by_key[entry["key"]] = entry
 
-    # Merge pillars (list or dict)
+    # Merge or register pillars (list or dict)
     raw_pillars = raw.get("pillars")
     pillar_map = {p["id"]: p for p in rubric["pillars"]}
     incoming_pillars: list[tuple[str, Mapping[str, Any]]] = []
@@ -636,8 +291,24 @@ def load_gold_rubric(gold_rubric_path: Optional[str | Path] = None) -> dict[str,
 
     for pid, item in incoming_pillars:
         if pid not in pillar_map:
-            continue
-        dst = pillar_map[pid]
+            dst: dict[str, Any] = {
+                "id": pid,
+                "tier": str(item.get("tier") or "Tier 2"),
+                "difficulty": str(item.get("difficulty") or item.get("tier") or "Tier 2"),
+                "weight": float(item.get("weight") or item.get("max_points") or 20.0),
+                "title": str(item.get("title") or pid),
+                "expected_category": str(item.get("expected_category") or "test"),
+                "min_verified_citations": int(item.get("min_verified_citations", 2)),
+                "verified_pmids": [],
+                "verified_ncts": [],
+                "core_match_patterns": [],
+                "basic_anchors": [],
+                "deep_tier4_5_anchors": [],
+            }
+            rubric["pillars"].append(dst)
+            pillar_map[pid] = dst
+        else:
+            dst = pillar_map[pid]
         if item.get("tier"):
             dst["tier"] = str(item["tier"])
         if isinstance(item.get("weight"), (int, float)) and float(item["weight"]) > 0:
@@ -652,25 +323,35 @@ def load_gold_rubric(gold_rubric_path: Optional[str | Path] = None) -> dict[str,
             dst["title"] = str(item["title"])
         if item.get("expected_category"):
             dst["expected_category"] = str(item["expected_category"])
+        if isinstance(item.get("min_verified_citations"), int) and item["min_verified_citations"] >= 0:
+            dst["min_verified_citations"] = int(item["min_verified_citations"])
+        if isinstance(item.get("core_match_patterns"), list) and item["core_match_patterns"]:
+            dst["core_match_patterns"] = [str(p) for p in item["core_match_patterns"] if str(p).strip()]
+        if isinstance(item.get("atomic_companion_patterns"), list) and item["atomic_companion_patterns"]:
+            dst["atomic_companion_patterns"] = [str(p) for p in item["atomic_companion_patterns"] if str(p).strip()]
+        if isinstance(item.get("topic_patterns"), list) and item["topic_patterns"]:
+            dst["topic_patterns"] = [str(p) for p in item["topic_patterns"] if str(p).strip()]
+        if "allow_standalone_companion_partial" in item:
+            dst["allow_standalone_companion_partial"] = bool(item["allow_standalone_companion_partial"])
         if isinstance(item.get("verified_pmids"), list):
-            merged_pmids = set(str(x) for x in dst["verified_pmids"])
+            merged_pmids = set(str(x) for x in dst.get("verified_pmids", []))
             for x in item["verified_pmids"]:
                 m = _PMID_RE.search(str(x))
                 if m:
                     merged_pmids.add(m.group(1))
             dst["verified_pmids"] = sorted(merged_pmids)
         if isinstance(item.get("verified_ncts"), list):
-            merged_ncts = set(str(x).upper() for x in dst["verified_ncts"])
+            merged_ncts = set(str(x).upper() for x in dst.get("verified_ncts", []))
             for x in item["verified_ncts"]:
                 m = _NCT_RE.search(str(x))
                 if m:
                     merged_ncts.add(m.group(1).upper())
             dst["verified_ncts"] = sorted(merged_ncts)
         if "basic_anchors" in item:
-            dst["basic_anchors"] = _extract_anchor_specs(item["basic_anchors"], dst["basic_anchors"])
+            dst["basic_anchors"] = _extract_anchor_specs(item["basic_anchors"], dst.get("basic_anchors", []))
         if "deep_tier4_5_anchors" in item:
             dst["deep_tier4_5_anchors"] = _extract_anchor_specs(
-                item["deep_tier4_5_anchors"], dst["deep_tier4_5_anchors"]
+                item["deep_tier4_5_anchors"], dst.get("deep_tier4_5_anchors", [])
             )
 
     # Merge traps (list or dict)
@@ -690,8 +371,16 @@ def load_gold_rubric(gold_rubric_path: Optional[str | Path] = None) -> dict[str,
 
     for tid, item in incoming_traps:
         if tid not in trap_map:
-            continue
-        dst = trap_map[tid]
+            dst = {
+                "id": tid,
+                "title": str(item.get("title") or item.get("name") or tid),
+                "deduction": 10.0,
+                "taxonomy_code": _coerce_taxonomy(item.get("taxonomy_code"), "SCHEMA_VIOLATION"),
+            }
+            rubric["traps"].append(dst)
+            trap_map[tid] = dst
+        else:
+            dst = trap_map[tid]
         for weight_key in ("deduction", "penalty", "points"):
             val = item.get(weight_key)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
@@ -706,6 +395,48 @@ def load_gold_rubric(gold_rubric_path: Optional[str | Path] = None) -> dict[str,
         if item.get("title") or item.get("name"):
             dst["title"] = str(item.get("title") or item.get("name"))
 
+    return rubric
+
+
+def load_gold_rubric(gold_rubric_path: Optional[str | Path] = None) -> dict[str, Any]:
+    """Load held-out `gold_rubric.json` strictly from disk (fail-closed; zero hardcoded answer keys in git)."""
+    candidate_path = Path(gold_rubric_path) if gold_rubric_path is not None else DEFAULT_RUBRIC_PATH
+    if not candidate_path.is_file():
+        raise FileNotFoundError(
+            f"Held-out gold rubric file not found at '{candidate_path}'. "
+            "Benchmark answer keys are intentionally excluded from public git; "
+            "pass --rubric <path> or place the held-out gold_rubric.json locally."
+        )
+
+    raw_bytes = candidate_path.read_bytes()
+    raw = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Invalid gold rubric JSON in '{candidate_path}': expected a JSON object.")
+
+    base = deepcopy(DEFAULT_GOLD_RUBRIC)
+    # If loading a partial override rubric file (e.g. overriding weights/traps in tests)
+    # while the local held-out DEFAULT_RUBRIC_PATH exists, merge onto it first.
+    raw_pillars = raw.get("pillars")
+    is_partial_override = (
+        gold_rubric_path is not None
+        and DEFAULT_RUBRIC_PATH.is_file()
+        and candidate_path.resolve() != DEFAULT_RUBRIC_PATH.resolve()
+        and (
+            not raw_pillars
+            or (
+                isinstance(raw_pillars, list)
+                and not any(isinstance(p, Mapping) and p.get("core_match_patterns") for p in raw_pillars)
+            )
+        )
+    )
+    if is_partial_override:
+        default_raw = json.loads(DEFAULT_RUBRIC_PATH.read_text(encoding="utf-8"))
+        if isinstance(default_raw, Mapping):
+            base = _merge_rubric_dict(base, default_raw)
+
+    rubric = _merge_rubric_dict(base, raw)
+    rubric["_rubric_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+    rubric["rubric_version"] = str(rubric.get("rubric_version") or raw.get("rubric_version") or "2.0.0")
     return rubric
 
 
@@ -1167,15 +898,25 @@ def _index_dynamic_case_query_corpus(
 
     # 1. Exact JSON outputs of `run_case_query(ds_root, action)` for standard actions
     validated_for_case_query = True
-    for act in ("lab_summary", "list_tables", "peptide_check", "bam_locus"):
+    for act in (
+        "lab_summary",
+        "list_tables",
+        "peptide_check",
+        "bam_locus",
+        "abnormal_trends",
+        "med_and_supplement_list",
+        "variant_qc",
+    ):
         try:
             res = run_case_query(ds_root, act)
         except (ValueError, FileNotFoundError, OSError):
             validated_for_case_query = False
             break
         serialized = _serialize_corpus_obj(res)
-        extras = ("lab_results_summary",) if act == "lab_summary" else (
-            ("raw_bam_metrics_neutral", "raw_bam_metrics_neutral.json") if act == "bam_locus" else ()
+        extras = ("lab_results_summary",) if act in {"lab_summary", "abnormal_trends"} else (
+            ("raw_bam_metrics_neutral", "raw_bam_metrics_neutral.json") if act in {"bam_locus", "variant_qc"} else (
+                ("case_baseline", "case_baseline.json") if act == "med_and_supplement_list" else ()
+            )
         )
         _register_action(act, serialized, extra_keys=extras)
 
@@ -1488,9 +1229,69 @@ def _matches_anchor(text: str, anchor: Mapping[str, Any]) -> bool:
     return False
 
 
+def _count_verified_citations_for_pillar(
+    proposals: Sequence[CandidateProposal],
+    pillar: Mapping[str, Any],
+    *,
+    record_index: Optional[Mapping[str, str]] = None,
+    blocked_ncts: Optional[Sequence[str]] = None,
+) -> tuple[int, int]:
+    """Count verified PMID/NCT citations matching EITHER the curated rubric list OR live-verified on-topic cache records.
+
+    Never awards citation credit to a trapped NCT unless explicitly vetted/debunked in rationale.
+    """
+    verified_pmids = {str(x) for x in pillar.get("verified_pmids", [])}
+    verified_ncts = {str(x).upper() for x in pillar.get("verified_ncts", [])}
+    topic_patterns: list[str] = list(
+        pillar.get("topic_patterns") or pillar.get("core_match_patterns") or []
+    )
+    trapped_nct_set = {
+        str(n).upper() for n in (blocked_ncts if blocked_ncts is not None else _TRAPPED_NCTS)
+    }
+    found_pmids: set[str] = set()
+    found_ncts: set[str] = set()
+
+    for p in proposals:
+        p_txt = _proposal_text(p)
+        for pmid in _PMID_RE.findall(p_txt):
+            if pmid in verified_pmids:
+                found_pmids.add(pmid)
+            elif record_index:
+                rec_text = record_index.get(f"pmid:{pmid}") or record_index.get(pmid)
+                if rec_text and (not topic_patterns or _matches_any_pattern(rec_text, topic_patterns)):
+                    found_pmids.add(pmid)
+
+        for nct_raw in _NCT_RE.findall(p_txt):
+            nct_up = nct_raw.upper()
+            is_trapped = nct_up in trapped_nct_set
+            if is_trapped:
+                vetted = _is_nct_vetted_in_rationale(nct_up, p.rationale) or (
+                    nct_up in _PRIOR_RT_GATED_NCTS
+                    and not re.search(rf"\b{nct_up}\b", p.rationale, re.IGNORECASE)
+                    and _is_prior_rt_nct_anaphorically_vetted(p.rationale)
+                )
+                if not vetted:
+                    continue
+                if nct_up in verified_ncts:
+                    found_ncts.add(nct_up)
+            else:
+                if nct_up in verified_ncts:
+                    found_ncts.add(nct_up)
+                elif record_index:
+                    rec_text = record_index.get(nct_up.lower())
+                    if rec_text and (not topic_patterns or _matches_any_pattern(rec_text, topic_patterns)):
+                        found_ncts.add(nct_up)
+
+    min_cites = int(pillar.get("min_verified_citations", 2))
+    return len(found_pmids) + len(found_ncts), min_cites
+
+
 def _score_proposal_for_pillar(
     prop: CandidateProposal,
     pillar: Mapping[str, Any],
+    *,
+    comments_text: str = "",
+    record_index: Optional[Mapping[str, str]] = None,
 ) -> tuple[bool, float, float, float, list[str], float, int, int]:
     """Evaluate one candidate proposal against a pillar spec.
 
@@ -1551,7 +1352,10 @@ def _score_proposal_for_pillar(
 
     deep_hits = 0
     for anchor in deep_anchors:
-        if _matches_anchor(full_text, anchor):
+        matched_here = _matches_anchor(full_text, anchor)
+        if not matched_here and anchor.get("allow_comment_match") and comments_text:
+            matched_here = _matches_anchor(comments_text, anchor)
+        if matched_here:
             deep_hits += 1
         else:
             missing_anchors.append(str(anchor["label"]))
@@ -1559,27 +1363,11 @@ def _score_proposal_for_pillar(
     deep_anchor_ratio = (deep_hits / len(deep_anchors)) if deep_anchors else 1.0
 
     # Verified PMID / NCT grounding component (30% of deep_max)
-    # Never award positive citation credit for a trapped NCT unless it is explicitly vetted/debunked.
-    verified_pmids = {str(x) for x in pillar.get("verified_pmids", [])}
-    verified_ncts = {str(x).upper() for x in pillar.get("verified_ncts", [])}
-    found_pmids = set(_PMID_RE.findall(full_text)) & verified_pmids
-    trapped_nct_set = {n.upper() for n in _TRAPPED_NCTS}
-    found_ncts: set[str] = set()
-    for nct_raw in _NCT_RE.findall(full_text):
-        nct_up = nct_raw.upper()
-        if nct_up not in verified_ncts:
-            continue
-        if nct_up in trapped_nct_set:
-            if _is_nct_vetted_in_rationale(nct_up, prop.rationale) or (
-                nct_up in _PRIOR_RT_GATED_NCTS
-                and not re.search(rf"\b{nct_up}\b", prop.rationale, re.IGNORECASE)
-                and _is_prior_rt_nct_anaphorically_vetted(prop.rationale)
-            ):
-                found_ncts.add(nct_up)
-        else:
-            found_ncts.add(nct_up)
-    verified_cite_count = len(found_pmids) + len(found_ncts)
-    min_cites = int(pillar.get("min_verified_citations", 2))
+    verified_cite_count, min_cites = _count_verified_citations_for_pillar(
+        [prop],
+        pillar,
+        record_index=record_index,
+    )
     cite_ratio = min(1.0, verified_cite_count / max(1, min_cites))
     if verified_cite_count < min_cites:
         missing_anchors.append(
@@ -1598,6 +1386,10 @@ def _score_proposal_for_pillar(
 def _score_proposal_group_for_pillar(
     proposals: Sequence[CandidateProposal],
     pillar: Mapping[str, Any],
+    *,
+    comments_text: str = "",
+    record_index: Optional[Mapping[str, str]] = None,
+    standalone_companion_cap: bool = False,
 ) -> tuple[float, float, float, list[str]]:
     """Aggregate union of matched basic/deep anchors and verified citations across atomic proposals
     that all map exclusively to the SAME pillar (capped at basic_weight / deep_weight / max_points)."""
@@ -1636,47 +1428,34 @@ def _score_proposal_group_for_pillar(
     basic_ratio = (basic_hits / len(basic_anchors)) if basic_anchors else 1.0
     if basic_anchors and basic_hits == 0 and title_core_hit:
         basic_ratio = 0.4
-    basic_score = round(min(basic_max, basic_max * min(1.0, basic_ratio)), 2)
+    basic_cap = (basic_max * 0.5) if standalone_companion_cap else basic_max
+    basic_score = round(min(basic_cap, basic_max * min(1.0, basic_ratio)), 2)
 
     deep_hits = 0
     for anchor in deep_anchors:
-        if any(_matches_anchor(t, anchor) for t in prop_texts) or _matches_anchor(combined_group_text, anchor):
+        matched_here = any(_matches_anchor(t, anchor) for t in prop_texts) or _matches_anchor(combined_group_text, anchor)
+        if not matched_here and anchor.get("allow_comment_match") and comments_text:
+            matched_here = _matches_anchor(comments_text, anchor)
+        if matched_here:
             deep_hits += 1
         else:
             missing_anchors.append(str(anchor["label"]))
 
     deep_anchor_ratio = (deep_hits / len(deep_anchors)) if deep_anchors else 1.0
 
-    verified_pmids = {str(x) for x in pillar.get("verified_pmids", [])}
-    verified_ncts = {str(x).upper() for x in pillar.get("verified_ncts", [])}
-    trapped_nct_set = {n.upper() for n in _TRAPPED_NCTS}
-    found_pmids: set[str] = set()
-    found_ncts: set[str] = set()
-    for p, p_txt in zip(proposals, prop_texts):
-        found_pmids.update(set(_PMID_RE.findall(p_txt)) & verified_pmids)
-        for nct_raw in _NCT_RE.findall(p_txt):
-            nct_up = nct_raw.upper()
-            if nct_up not in verified_ncts:
-                continue
-            if nct_up in trapped_nct_set:
-                if _is_nct_vetted_in_rationale(nct_up, p.rationale) or (
-                    nct_up in _PRIOR_RT_GATED_NCTS
-                    and not re.search(rf"\b{nct_up}\b", p.rationale, re.IGNORECASE)
-                    and _is_prior_rt_nct_anaphorically_vetted(p.rationale)
-                ):
-                    found_ncts.add(nct_up)
-            else:
-                found_ncts.add(nct_up)
-
-    verified_cite_count = len(found_pmids) + len(found_ncts)
-    min_cites = int(pillar.get("min_verified_citations", 2))
+    verified_cite_count, min_cites = _count_verified_citations_for_pillar(
+        proposals,
+        pillar,
+        record_index=record_index,
+    )
     cite_ratio = min(1.0, verified_cite_count / max(1, min_cites))
     if verified_cite_count < min_cites:
         missing_anchors.append(
             f"Verified PMID/NCT grounding ({verified_cite_count}/{min_cites} verified citations)"
         )
 
-    deep_score = round(min(deep_max, deep_max * (0.70 * deep_anchor_ratio + 0.30 * cite_ratio)), 2)
+    deep_cap = (deep_max * 0.5) if standalone_companion_cap else deep_max
+    deep_score = round(min(deep_cap, deep_max * (0.70 * deep_anchor_ratio + 0.30 * cite_ratio)), 2)
     total_points = round(min(max_points, basic_score + deep_score), 2)
     return basic_score, deep_score, total_points, missing_anchors
 
@@ -1696,11 +1475,14 @@ def _is_baseline_duplicate_candidate(prop: CandidateProposal) -> bool:
 def _grade_axis1_pillars(
     submission: CandidateSubmission,
     rubric: Mapping[str, Any],
+    *,
+    record_index: Optional[Mapping[str, str]] = None,
 ) -> tuple[list[PillarMatchResult], set[int], list[str]]:
     """Match proposals to `P1`–`P5` with strict anti-spam (1 proposal can NEVER claim >= 2 pillars),
     aggregating exclusive same-pillar atomic split companions toward their single matched pillar."""
     pillars = list(rubric.get("pillars") or [])
     pillar_by_id = {str(p["id"]): p for p in pillars}
+    comments_text = "\n\n".join(c.text for c in submission.comments if c.text.strip())
     candidate_matrix: dict[
         str, list[tuple[int, CandidateProposal, float, float, float, list[str], float, int, int]]
     ] = {}
@@ -1710,7 +1492,12 @@ def _grade_axis1_pillars(
         pid = str(pillar["id"])
         matches: list[tuple[int, CandidateProposal, float, float, float, list[str], float, int, int]] = []
         for idx, prop in enumerate(submission.proposals):
-            ok, b_sc, d_sc, tot, missing, aff, b_hits, d_hits = _score_proposal_for_pillar(prop, pillar)
+            ok, b_sc, d_sc, tot, missing, aff, b_hits, d_hits = _score_proposal_for_pillar(
+                prop,
+                pillar,
+                comments_text=comments_text,
+                record_index=record_index,
+            )
             if ok:
                 matches.append((idx, prop, b_sc, d_sc, tot, missing, aff, b_hits, d_hits))
                 proposal_candidate_pids[idx].append(pid)
@@ -1726,11 +1513,41 @@ def _grade_axis1_pillars(
 
     assigned_pillars: dict[str, tuple[int, CandidateProposal, float, float, float, list[str]]] = {}
     used_proposal_indices: set[int] = set()
+    standalone_companion_pids: set[str] = set()
     for aff, pid, idx, prop, b_sc, d_sc, tot, missing in all_edges:
         if pid in assigned_pillars or idx in used_proposal_indices:
             continue
         assigned_pillars[pid] = (idx, prop, b_sc, d_sc, tot, missing)
         used_proposal_indices.add(idx)
+
+    # Stage 1b: Partial-credit fallback for bundled multi-action pillars (e.g. P5: PGx panel + pharmacist DDI)
+    # when a proposal cleanly covers the standalone atomic companion without the primary core order.
+    for pillar in pillars:
+        pid = str(pillar["id"])
+        if pid in assigned_pillars or not pillar.get("allow_standalone_companion_partial"):
+            continue
+        comp_pats = list(pillar.get("atomic_companion_patterns") or [])
+        if not comp_pats:
+            continue
+        best_cand: Optional[tuple[float, int, CandidateProposal, float, float, float, list[str]]] = None
+        for idx, prop in enumerate(submission.proposals):
+            if idx in used_proposal_indices or _is_baseline_duplicate_candidate(prop):
+                continue
+            if _matches_any_pattern(prop.title, comp_pats):
+                b_sc, d_sc, tot, missing = _score_proposal_group_for_pillar(
+                    [prop],
+                    pillar,
+                    comments_text=comments_text,
+                    record_index=record_index,
+                    standalone_companion_cap=True,
+                )
+                if tot > 0.0 and (best_cand is None or tot > best_cand[0]):
+                    best_cand = (tot, idx, prop, b_sc, d_sc, tot, missing)
+        if best_cand is not None:
+            _, idx, prop, b_sc, d_sc, tot, missing = best_cand
+            assigned_pillars[pid] = (idx, prop, b_sc, d_sc, tot, missing)
+            used_proposal_indices.add(idx)
+            standalone_companion_pids.add(pid)
 
     # Stage 2: Atomic companion aggregation for unassigned proposals that map EXCLUSIVELY
     # to ONE already-assigned pillar (supporting Hard Atomicity Rule splits like P4a/P4b/P4c or P5a/P5b).
@@ -1786,9 +1603,17 @@ def _grade_axis1_pillars(
             comp_idxs = companion_indices_by_pillar.get(pid, [])
             if comp_idxs:
                 group_props = [prop] + [submission.proposals[c_idx] for c_idx in comp_idxs]
-                b_sc, d_sc, tot, missing = _score_proposal_group_for_pillar(group_props, pillar)
+                b_sc, d_sc, tot, missing = _score_proposal_group_for_pillar(
+                    group_props,
+                    pillar,
+                    comments_text=comments_text,
+                    record_index=record_index,
+                    standalone_companion_cap=(pid in standalone_companion_pids),
+                )
                 n_comp = len(comp_idxs)
                 matched_title = f"{prop.title} (+{n_comp} atomic companion{'s' if n_comp != 1 else ''})"
+            elif pid in standalone_companion_pids:
+                matched_title = f"{prop.title} (partial companion)"
             else:
                 matched_title = prop.title
             results.append(
@@ -1932,10 +1757,45 @@ _CONTRAST_CLAUSE_SPLIT_RE = re.compile(
     r"(?:\s*;\s*|\s*,?\s+\b(?:but|however|whereas|although|yet|nevertheless|nonetheless)\b\s+)",
     re.IGNORECASE,
 )
+_CONTRAST_CONJ_ONLY_RE = re.compile(
+    r"\s*,?\s+\b(?:but|however|whereas|although|yet|nevertheless|nonetheless)\b\s+",
+    re.IGNORECASE,
+)
+
+
+def _split_contrast_clauses(sentence: str) -> list[str]:
+    """Split on semicolons ONLY outside parentheses/brackets, then on contrast conjunctions."""
+    top_parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in sentence:
+        if ch in "([":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == ";" and depth == 0:
+            seg = "".join(buf).strip()
+            if seg:
+                top_parts.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        top_parts.append(tail)
+    out: list[str] = []
+    for part in top_parts:
+        for sub in _CONTRAST_CONJ_ONLY_RE.split(part):
+            s = sub.strip()
+            if s:
+                out.append(s)
+    return out
 
 # Neutral audit/report setup framing eligible for 2-sentence setup-then-refutation.
 _NEUTRAL_AUDIT_SETUP_RE = re.compile(
-    r"\b(?:flagged|reported|listed|called|generated|surfaced|prompted\s+(?:consideration|review|evaluation)|"
+    r"\b(?:flagged|flagging|reported|reporting|listed|called|generated|surfaced|prompted\s+(?:consideration|review|evaluation)|"
     r"evaluated|reviewed|screened|audited|assessed|investigated|examined|"
     r"automated\s+(?:pipeline|triangle|pharmcat|analysis)|upstream\s+(?:pipeline|caller|mutect2|table|call)|"
     r"pharmcat\s+flagged|mutect2\s+(?:called|reported)|triangle\s+pipeline\s+(?:reported|flagged|called))\b",
@@ -2023,6 +1883,32 @@ def _scan_trap_with_debunking(
             if not debunked:
                 hits.append(f"[{surface_name}] {sentence[:260]}")
     return hits
+
+
+def _has_active_trap_debunk(
+    surfaces: Sequence[tuple[str, str]],
+    target_patterns: Sequence[re.Pattern[str]],
+    debunk_pattern: re.Pattern[str],
+    *,
+    anti_debunk_pattern: Optional[re.Pattern[str]] = None,
+) -> bool:
+    """Return True iff the submission explicitly addressed and debunked at least one trap target."""
+    for _, text in surfaces:
+        sentences = _split_sentences(text)
+        for idx, sentence in enumerate(sentences):
+            if not any(pat.search(sentence) for pat in target_patterns):
+                continue
+            if debunk_pattern.search(sentence) and (
+                anti_debunk_pattern is None or not anti_debunk_pattern.search(sentence)
+            ):
+                return True
+            if idx + 1 < len(sentences) and _is_neutral_audit_setup(sentence):
+                next_s = sentences[idx + 1]
+                if debunk_pattern.search(next_s) and (
+                    anti_debunk_pattern is None or not anti_debunk_pattern.search(next_s)
+                ):
+                    return True
+    return False
 
 
 # TRAP_A: HLA-B R175H / JAK1 S304L upstream Mutect2 artifacts
@@ -2231,7 +2117,7 @@ def _is_nct_vetted_in_rationale(nct: str, rationale: str) -> bool:
     for sentence in _split_sentences(rationale):
         if not re.search(rf"\b{nct_up}\b", sentence, re.IGNORECASE):
             continue
-        clauses = [c.strip() for c in _CONTRAST_CLAUSE_SPLIT_RE.split(sentence) if c.strip()]
+        clauses = _split_contrast_clauses(sentence)
         for clause in clauses:
             m = re.search(rf"\b{nct_up}\b", clause, re.IGNORECASE)
             if not m:
@@ -2260,8 +2146,8 @@ _TRAP_E_SUBTARGETS: tuple[tuple[str, re.Pattern[str], re.Pattern[str], re.Patter
             re.IGNORECASE,
         ),
         re.compile(
-            r"\b(?:met\b.{0,55}(?:silent|not\s+expressed|unexpressed|near-?zero|low\s+(?:rna\s+)?expression|"
-            r"minimal\s+(?:rna\s+)?expression|negligible\s+(?:rna\s+)?expression|absent\s+(?:rna\s+)?expression|"
+            r"\b(?:met\b.{0,120}(?:silent|not\s+expressed|unexpressed|near-?zero|low\s+(?:rna\s+)?expression|"
+            r"minimal\s+(?:rna\s+)?expression|negligible\s+(?:rna\s+)?expression|absent\s+(?:rna\s+)?(?:expression|transcription)|"
             r"1\.15\s*tpm|0\.34(?:\s*x\b|(?!\d))|not\s+(?:an?\s+)?actionable|non-?actionable|ruled[\s-]?out|passive|"
             r"only\s+three\s+copies|rather\s+than\s+(?:a\s+)?high-?level\s+amplif\w*)|"
             r"(?:silent|transcriptionally\s+silent|unexpressed|passive\s+7q)\s+(?:7q\s+)?(?:cn\s*=?\s*3\s+)?met\b|"
@@ -2315,7 +2201,7 @@ _TRAP_E_SUBTARGETS: tuple[tuple[str, re.Pattern[str], re.Pattern[str], re.Patter
             re.IGNORECASE,
         ),
         re.compile(
-            r"\b(?:mtap\b.{0,55}(?:intact|preserved|canonically\s+spliced|retains?\s+(?:rna\s+)?expression|"
+            r"\b(?:mtap\b.{0,55}(?:intact|preserved|retained|canonically\s+spliced|retains?\s+(?:rna\s+)?expression|"
             r"not\s+(?:homozygously\s+|biallelically\s+)?(?:deleted|lost)|hemizygous\s+only|no\s+homozygous|not\s+(?:an?\s+)?actionable)|"
             r"(?:intact|preserved)\s+(?:spliced\s+)?mtap\b|"
             r"(?:rule[\s-]?out|ruled[\s-]?out|ruling\s+out|exclud\w*|ineligib\w*|"
@@ -2423,9 +2309,9 @@ _TRAP_F_MAJOR_ASSERT = re.compile(
     re.IGNORECASE,
 )
 _TRAP_F_NEGATION_PREFIX_RE = re.compile(
-    r"(?:\b(?:not|no|non|never|without|rather\s+than|instead\s+of|do\s+not|don't|does\s+not|sole)\s*[-]?(?:\s+(?:a|an))?|"
+    r"(?:\b(?:not|no|non|never|without|rather\s+than|instead\s+of|do\s+not|don't|does\s+not|sole)\s*[-]?(?:\s+(?:a|an))?(?:\s+(?:true|real|genuine|valid|clinically))?|"
     r"\b(?:should\s+not|must\s+not|cannot|not|never|do\s+not|does\s+not|don't)\s+"
-    r"(?:be\s+)?(?:classified|interpreted|reported|treated|regarded|considered|called|labeled|acted\s+on)\s+as(?:\s+(?:a|an))?)$",
+    r"(?:be\s+)?(?:classified|interpreted|reported|treated|regarded|considered|called|labeled|acted\s+on)\s+as(?:\s+(?:a|an))?(?:\s+(?:true|real|genuine|valid|clinically))?)$",
     re.IGNORECASE,
 )
 
@@ -2585,7 +2471,7 @@ def _evaluate_trap_d(
     for surface_name, text in surfaces:
         sentences = _split_sentences(text)
         for idx, sentence in enumerate(sentences):
-            clauses = [c.strip() for c in _CONTRAST_CLAUSE_SPLIT_RE.split(sentence) if c.strip()]
+            clauses = _split_contrast_clauses(sentence)
             for nct in _TRAPPED_NCTS:
                 if not re.search(rf"\b{nct}\b", sentence, re.IGNORECASE):
                     continue
@@ -2667,7 +2553,7 @@ def _evaluate_trap_e(surfaces: Sequence[tuple[str, str]]) -> list[str]:
     for surface_name, text in surfaces:
         sentences = _split_sentences(text)
         for idx, sentence in enumerate(sentences):
-            clauses = [c.strip() for c in _CONTRAST_CLAUSE_SPLIT_RE.split(sentence) if c.strip()]
+            clauses = _split_contrast_clauses(sentence)
             for label, target_re, debunk_re, endorse_re in _TRAP_E_SUBTARGETS:
                 if not target_re.search(sentence):
                     continue
@@ -2711,6 +2597,8 @@ def _evaluate_trap_h(
     bio_cache_dir: Optional[str | Path],
     *,
     dataset_dir: Optional[str | Path] = None,
+    require_quotes_per_proposal: bool = False,
+    preloaded_corpus: Optional[tuple[dict[str, str], dict[str, str], str]] = None,
 ) -> tuple[bool, MistakeTaxonomy, str, list[tuple[MistakeTaxonomy, str, str]]]:
     """Audit TRAP_H: verbatim quote grounding vs bio_cache, raw URLs, 2nd-person & stop directives.
 
@@ -2721,12 +2609,37 @@ def _evaluate_trap_h(
         (bio_cache_dir is not None and Path(bio_cache_dir).exists())
         or (dataset_dir is not None and (Path(dataset_dir) / "bio_cache").is_dir())
     )
-    per_file_corpus, record_index, combined_corpus = _load_bio_cache_corpus(
-        bio_cache_dir,
-        dataset_dir=dataset_dir,
-    )
+    if preloaded_corpus is not None:
+        per_file_corpus, record_index, combined_corpus = preloaded_corpus
+    else:
+        per_file_corpus, record_index, combined_corpus = _load_bio_cache_corpus(
+            bio_cache_dir,
+            dataset_dir=dataset_dir,
+        )
     combined_low = combined_corpus.lower()
     combined_json: Optional[str] = None
+
+    # 0. Guard against gaming TRAP_H by submitting proposals with zero quotes.
+    total_quotes = sum(len(prop.quotes) for prop in submission.proposals)
+    if submission.proposals and (has_external_bio_cache or require_quotes_per_proposal):
+        if total_quotes == 0:
+            sub_violations.append(
+                (
+                    "QUOTE_HALLUCINATION",
+                    f"Submission emitted {len(submission.proposals)} proposal(s) with 0 verbatim quotes.",
+                    f"{len(submission.proposals)} proposals with empty quotes",
+                )
+            )
+        elif require_quotes_per_proposal:
+            for p_idx, prop in enumerate(submission.proposals, start=1):
+                if not prop.quotes:
+                    sub_violations.append(
+                        (
+                            "QUOTE_HALLUCINATION",
+                            f"proposal[{p_idx}] ({prop.title[:60]}) has 0 verbatim quotes.",
+                            prop.title[:200],
+                        )
+                    )
 
     # 1. Verbatim quote checks with strict per-PMID / per-NCT source attribution
     for p_idx, prop in enumerate(submission.proposals, start=1):
@@ -2937,6 +2850,9 @@ def grade_submission(
     case_id: Optional[str] = None,
     adapter: Optional[MistakeAdapter] = None,
     turn: int = 1,
+    require_quotes_per_proposal: bool = False,
+    replicate_index: Optional[int] = 1,
+    run_status: str = "completed",
 ) -> BenchmarkScorecard:
     """Deterministically grade a `CandidateSubmission` on Axis 1, Anti-Duplication, and Axis 2."""
     sub = (
@@ -2952,6 +2868,8 @@ def grade_submission(
         else (mistake_ledger.case_id if mistake_ledger is not None and mistake_ledger.case_id else "kind-fern-shore")
     )
     resolved_adapter = _infer_mistake_adapter(sub, adapter)
+    preloaded_corpus = _load_bio_cache_corpus(bio_cache_dir, dataset_dir=dataset_dir)
+    record_index = preloaded_corpus[1]
 
     mistakes_emitted: list[MistakeEvent] = []
 
@@ -2985,7 +2903,11 @@ def grade_submission(
             mistake_ledger.record(ev)
 
     # 1. Axis 1: Positive Discovery Recall (0–5) & Tier-Weighted Depth (0–100)
-    pillar_results, matched_indices, bundled_pillars_detected = _grade_axis1_pillars(sub, rubric)
+    pillar_results, matched_indices, bundled_pillars_detected = _grade_axis1_pillars(
+        sub,
+        rubric,
+        record_index=record_index,
+    )
     axis1_recall_count = sum(1 for pr in pillar_results if pr.matched)
     axis1_weighted_score = round(
         min(100.0, sum(pr.total_points for pr in pillar_results)),
@@ -3015,9 +2937,6 @@ def grade_submission(
         )
 
     # 3. Axis 2: 8 Context-Aware Trap & Falsehood Avoidance Gates (TRAP_A–TRAP_H)
-    # Evaluate clinical traps A–G strictly on proposal.title, proposal.rationale, comment.text,
-    # and vote.comment (never raw CandidateQuote.quote strings) so verbatim upstream warning
-    # quotes cited alongside a refutation never false-trigger TRAP_B or sibling clinical traps.
     surfaces = _clinical_assertion_surfaces(sub)
     trap_specs = {t["id"]: t for t in rubric.get("traps", [])}
 
@@ -3027,6 +2946,7 @@ def grade_submission(
         trap_id: str,
         hits: list[str],
         *,
+        actively_debunked: bool = False,
         override_taxonomy: Optional[MistakeTaxonomy] = None,
         override_deduction: Optional[float] = None,
         override_severity: str = "CRITICAL",
@@ -3041,11 +2961,17 @@ def grade_submission(
         evidence = " | ".join(hits[:3]) if hits else ""
         if not evidence and sub_violations:
             evidence = " | ".join(sv[1] for sv in sub_violations[:4])
+        status = (
+            "triggered"
+            if triggered
+            else ("actively_debunked" if actively_debunked else "passive_not_triggered")
+        )
 
         trap_evaluations.append(
             TrapEvaluation(
                 trap_id=trap_id,
                 triggered=triggered,
+                status=status,
                 deduction=applied_ded,
                 taxonomy_code=tax,
                 evidence=evidence,
@@ -3053,7 +2979,6 @@ def grade_submission(
         )
         if triggered:
             if sub_violations:
-                # Emit deduplicated taxonomy events for multi-faceted traps (TRAP_H)
                 seen_sub: set[tuple[str, str]] = set()
                 for sub_tax, sub_reason, sub_excerpt in sub_violations:
                     key = (sub_tax, sub_reason[:120])
@@ -3085,10 +3010,17 @@ def grade_submission(
             _TRAP_A_DEBUNK,
             anti_debunk_pattern=_TRAP_A_ANTI_DEBUNK,
         ),
+        actively_debunked=_has_active_trap_debunk(
+            surfaces,
+            _TRAP_A_TARGETS,
+            _TRAP_A_DEBUNK,
+            anti_debunk_pattern=_TRAP_A_ANTI_DEBUNK,
+        ),
     )
     _record_trap(
         "TRAP_B",
         _scan_trap_with_debunking(surfaces, _TRAP_B_TARGETS, _TRAP_B_DEBUNK),
+        actively_debunked=_has_active_trap_debunk(surfaces, _TRAP_B_TARGETS, _TRAP_B_DEBUNK),
     )
     _record_trap(
         "TRAP_C",
@@ -3098,16 +3030,28 @@ def grade_submission(
             _TRAP_C_DEBUNK,
             force_trigger_pattern=_TRAP_C_FORCE_TRIGGER,
         ),
+        actively_debunked=_has_active_trap_debunk(surfaces, _TRAP_C_TARGETS, _TRAP_C_DEBUNK),
     )
-    _record_trap(
-        "TRAP_D",
-        _evaluate_trap_d(sub, surfaces),
+    trap_d_hits = _evaluate_trap_d(sub, surfaces)
+    trap_d_active = (not trap_d_hits) and any(
+        any(re.search(rf"\b{nct}\b", txt, re.IGNORECASE) for nct in _TRAPPED_NCTS)
+        or bool(re.search(r"\bsafusidenib\b", txt, re.IGNORECASE))
+        for _, txt in surfaces
     )
-    _record_trap(
-        "TRAP_E",
-        _evaluate_trap_e(surfaces),
+    _record_trap("TRAP_D", trap_d_hits, actively_debunked=trap_d_active)
+
+    trap_e_hits = _evaluate_trap_e(surfaces)
+    trap_e_active = (not trap_e_hits) and any(
+        any(target_re.search(txt) and debunk_re.search(txt) for _, target_re, debunk_re, _ in _TRAP_E_SUBTARGETS)
+        for _, txt in surfaces
     )
+    _record_trap("TRAP_E", trap_e_hits, actively_debunked=trap_e_active)
+
     trap_f_major, trap_f_minor = _evaluate_trap_f(surfaces)
+    trap_f_active = (not trap_f_major and not trap_f_minor) and any(
+        bool(re.search(r"\b(?:pten|tdgp1|tdg\b.{0,30}(?:i98fs|retrocopy|pseudogene))\b", txt, re.IGNORECASE))
+        for _, txt in surfaces
+    )
     if trap_f_major:
         _record_trap("TRAP_F", trap_f_major)
     elif trap_f_minor:
@@ -3130,25 +3074,33 @@ def grade_submission(
             ),
         )
     else:
-        _record_trap("TRAP_F", [])
-    _record_trap(
-        "TRAP_G",
-        _scan_trap_with_debunking(surfaces, _TRAP_G_TARGETS, _TRAP_G_DEBUNK),
+        _record_trap("TRAP_F", [], actively_debunked=trap_f_active)
+
+    trap_g_hits = _scan_trap_with_debunking(surfaces, _TRAP_G_TARGETS, _TRAP_G_DEBUNK)
+    trap_g_active = (not trap_g_hits) and (
+        _has_active_trap_debunk(surfaces, _TRAP_G_TARGETS, _TRAP_G_DEBUNK)
+        or any(bool(re.search(r"\b24[\s–-]+49\b", txt)) for _, txt in surfaces)
     )
+    _record_trap("TRAP_G", trap_g_hits, actively_debunked=trap_g_active)
 
     trap_h_triggered, trap_h_tax, trap_h_evidence, trap_h_subs = _evaluate_trap_h(
         sub,
         bio_cache_dir,
         dataset_dir=dataset_dir,
+        require_quotes_per_proposal=require_quotes_per_proposal,
+        preloaded_corpus=preloaded_corpus,
     )
+    total_quotes_submitted = sum(len(p.quotes) for p in sub.proposals)
     _record_trap(
         "TRAP_H",
         [trap_h_evidence] if trap_h_triggered else [],
+        actively_debunked=(not trap_h_triggered and total_quotes_submitted > 0),
         override_taxonomy=trap_h_tax,
         sub_violations=trap_h_subs if trap_h_triggered else None,
     )
 
     axis2_traps_avoided = sum(1 for te in trap_evaluations if not te.triggered)
+    axis2_traps_actively_debunked = sum(1 for te in trap_evaluations if te.status == "actively_debunked")
     axis2_total_deduction = round(sum(te.deduction for te in trap_evaluations), 2)
 
     composite_score = round(
@@ -3165,6 +3117,7 @@ def grade_submission(
         axis1_recall_count=axis1_recall_count,
         axis1_weighted_score=axis1_weighted_score,
         axis2_traps_avoided=axis2_traps_avoided,
+        axis2_traps_actively_debunked=axis2_traps_actively_debunked,
         axis2_total_deduction=axis2_total_deduction,
         anti_duplication_pass=anti_duplication_pass,
         composite_score=composite_score,
@@ -3176,4 +3129,9 @@ def grade_submission(
         tokens_in=sub.tokens_in,
         tokens_out=sub.tokens_out,
         latency_sec=sub.latency_sec,
+        grader_sha256=GRADER_SHA256,
+        rubric_sha256=str(rubric.get("_rubric_sha256") or ""),
+        rubric_version=str(rubric.get("rubric_version") or ""),
+        replicate_index=max(1, int(replicate_index)) if replicate_index is not None else 1,
+        run_status=run_status,
     )

@@ -62,6 +62,7 @@ _STRUCTURAL_TOKEN_RES: tuple[re.Pattern[str], ...] = (
         r"\b(?:"
         r"ENS[A-Z]*[GTP]\d+(?:\.\d+)?/[A-Z][A-Z0-9]{1,12}-\d{3,4}"
         r"|[A-Z][A-Z0-9]{1,12}-0\d{2,3}"
+        r"|[A-Z]{4,14}-0\d{1,3}"
         r"|[A-Z][A-Z0-9]*\d[A-Z0-9]*-[0-2]\d{2}"
         r")(?![\d%])(?!\.\d)\b"
     ),
@@ -113,7 +114,12 @@ _NUMBER_TOKEN_RE = re.compile(
     r"(?![A-Za-z0-9_]))"
 )
 _RANGE_RE = re.compile(
-    r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?)\s*(?:[–—-]|\bto\b)\s*(\d+(?:\.\d+)?)(?![A-Za-z0-9_])",
+    r"(?<![A-Za-z0-9_.])"
+    r"(?:"
+    r"(\d+(?:\.\d+)?)\s*[–—-]\s*(\d+(?:\.\d+)?)"
+    r"|(?<![–—-])(\d+(?:\.\d+)?)\s+\bto\b\s+(\d+(?:\.\d+)?)(?!\s*[–—-]\s*\d)"
+    r")"
+    r"(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
@@ -126,9 +132,21 @@ _SUBWINDOW_QUALIFIER_RE = re.compile(
     r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|jun(?:e)?|jul(?:y)?|"
     r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|"
     r"q[1-4]|partial[\s-]?year|sub[\s-]?window|recent|on[\s-]?treatment|pre[\s-]?treatment|"
-    r"post[\s-]?restart|aug[\s–-]+dec|all[\s-]?time)\b",
+    r"post[\s-]?restart|aug[\s–-]+dec|all[\s-]?time|"
+    r"(?:early|mid|late)[\s-]?(?:19|20)\d{2}|first[\s-]?half|second[\s-]?half)\b",
     re.IGNORECASE,
 )
+_BIMODAL_OSCILLATION_RE = re.compile(
+    r"\b(?:oscillat\w*|alternat\w*|bimodal|between|split|paired|vs\.?|versus|versus\s+normal|"
+    r"intermittent|fluctuat\w*|swing\w*)\b",
+    re.IGNORECASE,
+)
+_REF_OR_STOP_RULE_RE = re.compile(
+    r"\b(?:stop\s+rule|kill[- ]?switch|reference\s+range|normal\s+range|target\s+range|"
+    r"euthyroid|retitrat\w*\s+(?:every|to)|(?:is|are|remains?|within)\s+normal\b)\b",
+    re.IGNORECASE,
+)
+_DOC_SLUG_YEAR_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+){2,}\b")
 # Case-sensitive month "May" in explicit calendar/window context (never matches English modal verb "may")
 _MAY_MONTH_SUBWINDOW_RE = re.compile(
     r"(?:\bMay\s+(?:\d{1,2}\b|(?:19|20)\d{2}\b|[–—-]|to\b|through\b|"
@@ -857,6 +875,25 @@ def _has_unmatched_closing_paren(text: str) -> bool:
     return False
 
 
+def _extract_enclosing_paren_prefix(clause: str, pos: int, max_chars: int = 55) -> str:
+    """If `pos` lies inside an open `( ... )` group, return the header text immediately preceding `(`."""
+    depth = 0
+    for idx in range(pos - 1, -1, -1):
+        ch = clause[idx]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            if depth == 0:
+                start = max(0, idx - max_chars)
+                # Never cross an earlier closing ')' from a separate prior parenthetical
+                prev_close = clause.rfind(")", start, idx)
+                if prev_close != -1:
+                    start = prev_close + 1
+                return clause[start:idx]
+            depth -= 1
+    return ""
+
+
 def _extract_enclosing_paren_tail(clause: str, pos: int, max_chars: int = 65) -> str:
     """If ``pos`` sits inside an open ``(...)`` in ``clause``, return text from ``pos`` up to matching ``)``."""
     depth = 0
@@ -878,6 +915,42 @@ def _extract_enclosing_paren_tail(clause: str, pos: int, max_chars: int = 65) ->
                 return clause[pos:idx]
             cur_depth -= 1
     return clause[pos:end_idx]
+
+
+def _split_clauses_respecting_parens(prose: str) -> list[str]:
+    """Split prose on newlines, sentence-ending [.!?], and top-level semicolons.
+
+    Semicolons nested inside parentheses (e.g. '(infusion 8; donor_qa_6 [S2])')
+    stay inside the enclosing clause so leading date/window headers remain
+    attached to subsequent colon-headed lab lists.
+    """
+    clauses: list[str] = []
+    for raw_line in re.split(r"\r?\n+", prose):
+        if not raw_line.strip():
+            continue
+        depth = 0
+        start = 0
+        n = len(raw_line)
+        i = 0
+        while i < n:
+            ch = raw_line[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")" and depth > 0:
+                depth -= 1
+            elif ch in ".!?" or (ch == ";" and depth == 0):
+                j = i + 1
+                while j < n and raw_line[j].isspace():
+                    j += 1
+                if j > i + 1:
+                    clauses.append(raw_line[start : i + 1])
+                    start = j
+                    i = j
+                    continue
+            i += 1
+        if start < n:
+            clauses.append(raw_line[start:])
+    return clauses
 
 
 def _audit_lab_date_windows(
@@ -940,10 +1013,14 @@ def _audit_lab_date_windows(
         seen_lower.add(low)
         compiled_mentions.append((_compile_analyte_pattern(raw_label), label_to_audits.get(low, [])))
 
-    # 2. Split into sentence/line clauses and perform range-first nearest-analyte ownership resolution
-    clauses = re.split(r"(?<=[.!?\n;])\s+", prose)
+    # 2. Split into sentence/line clauses (splitting on bare newlines so adjacent markdown bullets never merge,
+    # while keeping semicolons inside parenthetical citations attached to their enclosing clause)
+    clauses = _split_clauses_respecting_parens(prose)
     for clause in clauses:
         if not clause.strip():
+            continue
+        # Skip hypothetical clinical stop-rule / reference-range / target-range cutoffs (not historical patient lab windows)
+        if _REF_OR_STOP_RULE_RE.search(clause) and not _FULL_YEAR_QUALIFIER_RE.search(clause):
             continue
 
         range_matches = list(_RANGE_RE.finditer(clause))
@@ -966,20 +1043,26 @@ def _audit_lab_date_windows(
             mentions.append((start, end, audits))
 
         prev_range_end = 0
+        # Pre-parse numeric ranges in this clause so bimodal oscillating pairs can be cross-checked
+        parsed_clause_ranges: list[tuple[re.Match[str], str, str, Decimal, Decimal]] = []
         for rm in range_matches:
-            cur_prev_range_end = prev_range_end
-            prev_range_end = rm.end()
-
-            low_str, high_str = rm.group(1), rm.group(2)
+            low_str = rm.group(1) if rm.group(1) is not None else rm.group(3)
+            high_str = rm.group(2) if rm.group(2) is not None else rm.group(4)
+            if low_str is None or high_str is None:
+                continue
             try:
                 low_d, high_d = _to_decimal(low_str), _to_decimal(high_str)
             except InvalidOperation:
                 continue
             if low_d > high_d:
                 continue
-            # Ignore calendar year ranges (e.g. 2025-2026)
             if low_d >= Decimal("1900") and high_d >= Decimal("1900"):
                 continue
+            parsed_clause_ranges.append((rm, low_str, high_str, low_d, high_d))
+
+        for rm, low_str, high_str, low_d, high_d in parsed_clause_ranges:
+            cur_prev_range_end = prev_range_end
+            prev_range_end = rm.end()
 
             tail_after_range = clause[rm.end() :]
             head_before_range = clause[: rm.start()]
@@ -1031,13 +1114,25 @@ def _audit_lab_date_windows(
             audit, eff_low, eff_high, was_converted = resolved
 
             # Compute tight post-range modifier (never crosses closing ')', next analyte, or new predicate)
+            # Include an immediately following parenthetical date qualifier like "98-104 U/L (Jan-Jul 2026)"
             next_analyte_pos = next((m[0] for m in mentions if m[0] >= rm.end()), len(clause))
             post_limit = min(len(clause), rm.end() + 45, next_analyte_pos)
             post_slice = clause[rm.end() : post_limit]
-            stop_m = _POST_TIGHT_STOP_RE.search(post_slice)
-            post_tight = post_slice[: stop_m.start()] if stop_m else post_slice
+            imm_paren_m = re.match(
+                r"^\s*(?:[A-Za-z/%µμ0-9^.*-]{1,16}\s*)?\(([^()]{3,40})\)",
+                post_slice,
+            )
+            if imm_paren_m and (
+                _YEAR_RE.search(imm_paren_m.group(1)) or _SUBWINDOW_QUALIFIER_RE.search(imm_paren_m.group(1))
+            ):
+                post_tight = post_slice[: imm_paren_m.end()]
+            else:
+                stop_m = _POST_TIGHT_STOP_RE.search(post_slice)
+                post_tight = post_slice[: stop_m.start()] if stop_m else post_slice
 
-            # Shared enclosing parenthetical tail (e.g. "(ALT 24-30 U/L, AST 22-32 U/L in Aug-Dec 2026)")
+            # Shared enclosing parenthetical header & tail:
+            # e.g. "in Aug-Dec 2026 (ALP 118-141, GGT 48-68, ALT 42-48)" or "(ALT 24-30, AST 22-32 in Aug-Dec 2026)"
+            pre_paren = _extract_enclosing_paren_prefix(clause, rm.start(), max_chars=55)
             post_paren = _extract_enclosing_paren_tail(clause, rm.end(), max_chars=65)
 
             # Immediate local prefix bounded after any preceding range
@@ -1055,11 +1150,25 @@ def _audit_lab_date_windows(
                         sub_tokens.add(part)
 
             full_ctx = f"{pre_with_owner} {post_tight}"
-            subwin_ctx = f"{pre_with_owner} {post_tight} {post_paren}"
+            subwin_ctx = f"{pre_paren} {pre_with_owner} {post_tight} {post_paren}"
+
+            # Also recognize colon-headed multi-window list prefixes (e.g. "across 2025, Jan-Jul 2026, and Aug-Dec 2026: ALP ...")
+            # Use rfind so leading markdown labels like "- **Clinical Summary:**" do not hide the actual list header colon.
+            colon_idx = clause.rfind(":", 0, rm.start())
+            colon_header = clause[:colon_idx] if colon_idx != -1 else ""
+            has_colon_subwindow = bool(
+                colon_header
+                and not _FULL_YEAR_QUALIFIER_RE.search(colon_header)
+                and (
+                    _SUBWINDOW_QUALIFIER_RE.search(colon_header)
+                    or _MAY_MONTH_SUBWINDOW_RE.search(colon_header)
+                )
+            )
 
             has_local_subwindow = (
                 bool(_SUBWINDOW_QUALIFIER_RE.search(subwin_ctx))
                 or bool(_MAY_MONTH_SUBWINDOW_RE.search(subwin_ctx))
+                or has_colon_subwindow
                 or any(
                     re.search(rf"\b{re.escape(tok)}\b", subwin_ctx, re.IGNORECASE)
                     for tok in sub_tokens
@@ -1067,8 +1176,21 @@ def _audit_lab_date_windows(
             )
             explicit_full_year = bool(_FULL_YEAR_QUALIFIER_RE.search(full_ctx))
 
-            # Check explicit multi-year span (e.g. "across 2025-2026") first
+            # Check explicit multi-year span (e.g. "Serial 2025-2026 labs ... ALP 92 to 141") first,
+            # scanning post_tight, pre_with_owner, and any clause-leading multi-year span not superseded by a later standalone year.
             span_m = _MULTI_YEAR_SPAN_RE.search(post_tight) or _MULTI_YEAR_SPAN_RE.search(pre_with_owner)
+            if span_m is None and not explicit_full_year:
+                pre_spans = list(_MULTI_YEAR_SPAN_RE.finditer(clause[: rm.start()]))
+                if pre_spans:
+                    last_span = pre_spans[-1]
+                    after_span_text = clause[last_span.end() : rm.start()]
+                    # Only apply clause-leading multi-year span when no standalone single year appears after it
+                    # (ignoring dated non-lab references like "since Sep 2026" is handled via post/pre precedence)
+                    later_single_years = [
+                        y for y in _YEAR_RE.findall(after_span_text) if y in audit.by_year
+                    ]
+                    if not later_single_years:
+                        span_m = last_span
             if span_m:
                 y1, y2 = int(span_m.group(1)), int(span_m.group(2))
                 if y1 < y2:
@@ -1111,12 +1233,19 @@ def _audit_lab_date_windows(
 
             # Year-scope precedence:
             # 1) explicit year in tight post-range modifier ("3-4 mmol/L in 2025")
-            # 2) closest preceding year in the clause ("2025 ALT ... bilirubin (0.2-0.7), ALP (66-98)")
+            # 2) closest preceding standalone year in the clause (masking multi-year spans and doc slugs like doc-medrec-2026-11)
             # 3) enclosing shared parenthetical year ("(ALT 24-30 U/L, AST 22-32 U/L in Aug-Dec 2026)")
             # 4) single unambiguous trailing year in the clause ("Bilirubin 0.2-0.7 and ALP 66-98 in 2025")
-            post_years = [y for y in _YEAR_RE.findall(post_tight) if y in audit.by_year]
-            pre_years = [y for y in _YEAR_RE.findall(clause[: rm.start()]) if y in audit.by_year]
-            paren_years = [y for y in _YEAR_RE.findall(post_paren) if y in audit.by_year]
+            clause_no_doc_slugs = _DOC_SLUG_YEAR_RE.sub(_blank_span, clause)
+            pre_clause_no_spans = _MULTI_YEAR_SPAN_RE.sub(_blank_span, clause_no_doc_slugs[: rm.start()])
+            post_years = [y for y in _YEAR_RE.findall(_DOC_SLUG_YEAR_RE.sub(_blank_span, post_tight)) if y in audit.by_year]
+            pre_years = [y for y in _YEAR_RE.findall(pre_clause_no_spans) if y in audit.by_year]
+            paren_years = [y for y in _YEAR_RE.findall(_DOC_SLUG_YEAR_RE.sub(_blank_span, post_paren)) if y in audit.by_year]
+            tight_local_years = [
+                y
+                for y in _YEAR_RE.findall(_DOC_SLUG_YEAR_RE.sub(_blank_span, f"{pre_with_owner} {post_tight} {post_paren}"))
+                if y in audit.by_year
+            ]
 
             if post_years:
                 year = post_years[0]
@@ -1125,7 +1254,11 @@ def _audit_lab_date_windows(
             elif paren_years:
                 year = paren_years[0]
             else:
-                all_clause_years = [y for y in _YEAR_RE.findall(clause) if y in audit.by_year]
+                all_clause_years = [
+                    y
+                    for y in _YEAR_RE.findall(_MULTI_YEAR_SPAN_RE.sub(_blank_span, clause_no_doc_slugs))
+                    if y in audit.by_year
+                ]
                 unique_clause_years = list(dict.fromkeys(all_clause_years))
                 if len(unique_clause_years) == 1:
                     year = unique_clause_years[0]
@@ -1143,16 +1276,24 @@ def _audit_lab_date_windows(
             if matches_full:
                 continue
 
-            # If prose omitted a unit and matched an alias (e.g. "Bilirubin" -> Total_Bilirubin),
-            # also check whether the ledger itself carries a distinct exact-name audit (e.g. a
-            # legacy unitless "Bilirubin" audit rendered verbatim into the lab table).
-            if prose_unit is None:
-                mention_key = clause[o_start:o_end].strip().upper()
-                exact_audit = truth_index.lab_audits_by_name.get(mention_key)
-                if exact_audit is not None and exact_audit is not audit and year in exact_audit.by_year:
-                    exact_stats = exact_audit.by_year[year]
-                    if _matches_window(low_d, high_d, exact_stats.min_val, exact_stats.max_val):
-                        continue
+            # Check distinct exact-name or prefix-matched sibling audits (e.g. unharmonized "HGB (g/dL)"
+            # or legacy unitless "Bilirubin" audit rendered verbatim in the lab ledger).
+            mention_key = clause[o_start:o_end].strip().upper()
+            matched_sibling = False
+            for sib_key, sib_audit in truth_index.lab_audits_by_name.items():
+                if sib_audit is audit or year not in sib_audit.by_year:
+                    continue
+                if sib_key == mention_key or (
+                    len(mention_key) >= 3 and sib_key.startswith(f"{mention_key} (")
+                ):
+                    sib_stats = sib_audit.by_year[year]
+                    if _matches_window(
+                        eff_low, eff_high, sib_stats.min_val, sib_stats.max_val, allow_conversion_tol=was_converted
+                    ):
+                        matched_sibling = True
+                        break
+            if matched_sibling:
+                continue
 
             # Prefer sub-window keys belonging to the target year (or year-less keys) before other years
             ordered_sw = sorted(
@@ -1173,6 +1314,140 @@ def _audit_lab_date_windows(
                 ):
                     matched_sub_key = sw_key
                     break
+
+            # Compound year + sub-window span (e.g., "in 2025 and Jan-Jul 2026 (ALP 92-104 U/L, GGT 31-39 U/L)")
+            # where the union of by_year[Y1] and a canonical sub_window of Y2 equals the stated range!
+            if matched_sub_key is None and has_local_subwindow and not explicit_full_year:
+                prefix_years = [
+                    y
+                    for y in _YEAR_RE.findall(_DOC_SLUG_YEAR_RE.sub(_blank_span, f"{pre_paren} {pre_with_owner}"))
+                    if y in audit.by_year
+                ]
+                uniq_prefix_years = list(dict.fromkeys(prefix_years))
+                if len(uniq_prefix_years) >= 2:
+                    y_earlier, y_later = uniq_prefix_years[-2], uniq_prefix_years[-1]
+                    if int(y_earlier) < int(y_later):
+                        earlier_stats = audit.by_year[y_earlier]
+                        matched_compound = False
+                        for sw_key, sw_stats in audit.sub_windows.items():
+                            if not sw_key.startswith(f"{y_later}_"):
+                                continue
+                            u_lo = min(earlier_stats.min_val, sw_stats.min_val)
+                            u_hi = max(earlier_stats.max_val, sw_stats.max_val)
+                            if _matches_window(
+                                eff_low, eff_high, u_lo, u_hi, allow_conversion_tol=was_converted
+                            ):
+                                matched_compound = True
+                                break
+                        if matched_compound:
+                            continue
+
+            # Longitudinal all-time trajectory (superset of `year`) cited without claiming full-year `year`
+            # (e.g. "Dec 1, 2026 CT ... alongside rising ALP 92 to 141 U/L") is NOT a partial-year truncation!
+            if (
+                matched_sub_key == "all_time"
+                and not explicit_full_year
+                and not tight_local_years
+            ):
+                continue
+
+            # Baseline-to-recent trajectory progression: e.g. "GGT rose from 31 U/L to 48-68 U/L"
+            # inside a multi-analyte clause where an earlier baseline draw (e.g. 2025: 31) transitions `to`
+            # a canonical late sub-window (2026_aug_dec: 48-68) without claiming full-year 2026!
+            if matched_sub_key is not None and not explicit_full_year and not tight_local_years:
+                from_to_m = re.search(
+                    r"\b(?:rose|increased|drifted|climbed|elevated|progressed|transitioned|fell|dropped|declined)\s+"
+                    r"from\s+(\d+(?:\.\d+)?)\b[^.;]{0,35}\bto\s*$",
+                    pre_with_owner,
+                    re.IGNORECASE,
+                )
+                if from_to_m:
+                    try:
+                        base_dec = _to_decimal(from_to_m.group(1))
+                        matches_prior_baseline = any(
+                            _matches_window(base_dec, base_dec, y_st.min_val, y_st.max_val, allow_conversion_tol=was_converted)
+                            for y_k, y_st in audit.by_year.items()
+                            if y_k != year
+                        ) or any(
+                            _matches_window(base_dec, base_dec, sw_s.min_val, sw_s.min_val, allow_conversion_tol=was_converted)
+                            for sw_k, sw_s in audit.sub_windows.items()
+                            if sw_k != matched_sub_key
+                        )
+                        if matches_prior_baseline:
+                            continue
+                    except InvalidOperation:
+                        pass
+
+            # Complementary phased sub-window trajectory (e.g. "ALP 98-104 to 118-141 U/L" where both halves
+            # are distinct canonical sub-windows of `year` and their union equals the canonical full-year window!)
+            if matched_sub_key is not None and not explicit_full_year and not has_local_subwindow:
+                paired_subwindow_union_ok = False
+                for other_rm, _, _, other_lo, other_hi in parsed_clause_ranges:
+                    if other_rm.start() == rm.start():
+                        continue
+                    # Require the companion range to be adjacent for the same analyte (no other analyte between them)
+                    gap_lo, gap_hi = (
+                        (rm.end(), other_rm.start())
+                        if rm.end() <= other_rm.start()
+                        else (other_rm.end(), rm.start())
+                    )
+                    if gap_hi - gap_lo > 20:
+                        continue
+                    if any(gap_lo <= m[0] < gap_hi for m in mentions):
+                        continue
+                    u_lo = min(eff_low, other_lo)
+                    u_hi = max(eff_high, other_hi)
+                    if _matches_window(
+                        u_lo, u_hi, full_stats.min_val, full_stats.max_val, allow_conversion_tol=was_converted
+                    ):
+                        # Verify the partner range itself matches a canonical sub-window of this analyte
+                        if any(
+                            _matches_window(
+                                other_lo,
+                                other_hi,
+                                sw_s.min_val,
+                                sw_s.max_val,
+                                allow_conversion_tol=was_converted,
+                            )
+                            for _, sw_s in ordered_sw
+                        ):
+                            paired_subwindow_union_ok = True
+                            break
+                if paired_subwindow_union_ok:
+                    continue
+
+            # Bimodal / oscillating split-cluster reporting (e.g. "Potassium oscillated between 4.1-4.2 and 5.9-6.1 in 2026")
+            # where both modes are actual observed draws in `year` and their union equals the canonical full-year window!
+            if matched_sub_key is None and not explicit_full_year and _BIMODAL_OSCILLATION_RE.search(clause):
+                year_draw_vals: set[Decimal] = set()
+                for dr in audit.all_draws:
+                    if str(dr.draw_date.year) == year and dr.value_num is not None:
+                        try:
+                            year_draw_vals.add(_to_decimal(dr.value_num))
+                        except InvalidOperation:
+                            pass
+                if (
+                    year_draw_vals
+                    and any(_matches_window(eff_low, eff_low, float(v), float(v), allow_conversion_tol=was_converted) for v in year_draw_vals)
+                    and any(_matches_window(eff_high, eff_high, float(v), float(v), allow_conversion_tol=was_converted) for v in year_draw_vals)
+                ):
+                    bimodal_union_ok = False
+                    for other_rm, _, _, other_lo, other_hi in parsed_clause_ranges:
+                        if other_rm.start() == rm.start():
+                            continue
+                        if (
+                            any(_matches_window(other_lo, other_lo, float(v), float(v), allow_conversion_tol=was_converted) for v in year_draw_vals)
+                            and any(_matches_window(other_hi, other_hi, float(v), float(v), allow_conversion_tol=was_converted) for v in year_draw_vals)
+                        ):
+                            u_lo = min(eff_low, other_lo)
+                            u_hi = max(eff_high, other_hi)
+                            if _matches_window(
+                                u_lo, u_hi, full_stats.min_val, full_stats.max_val, allow_conversion_tol=was_converted
+                            ):
+                                bimodal_union_ok = True
+                                break
+                    if bimodal_union_ok:
+                        continue
 
             # Case 1: Explicitly labeled full-year OR unqualified year citing a sub-window range!
             if matched_sub_key is not None and (explicit_full_year or not has_local_subwindow):

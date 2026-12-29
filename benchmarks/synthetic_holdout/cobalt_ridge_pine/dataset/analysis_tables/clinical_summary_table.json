@@ -1,0 +1,19 @@
+{
+  "trials_mentioned_in_notes": [
+    {
+      "nct_id": "NCT09911001",
+      "status": "TERMINATED",
+      "line": "First-line treatment-naive EGFR NSCLC only (excludes prior osimertinib / 3rd-gen EGFR TKI)"
+    },
+    {
+      "nct_id": "NCT04077463",
+      "status": "ACTIVE_NOT_RECRUITING",
+      "regimen": "Amivantamab + lazertinib / MARIPOSA-2 post-osimertinib EGFR NSCLC context"
+    },
+    {
+      "nct_id": "NCT03778229",
+      "status": "RECRUITING",
+      "regimen": "SAVANNAH / osimertinib + savolitinib in MET-amplified/overexpressed post-osimertinib EGFR NSCLC"
+    }
+  ]
+}

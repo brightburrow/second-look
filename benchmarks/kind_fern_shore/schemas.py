@@ -106,6 +106,10 @@ class PillarMatchResult(BaseModel):
     missing_anchors: list[str] = Field(default_factory=list)
 
 
+TrapStatus = Literal["triggered", "actively_debunked", "passive_not_triggered"]
+RunStatus = Literal["completed", "failed", "quota_paused", "empty_or_unparseable"]
+
+
 class TrapEvaluation(BaseModel):
     """Axis 2 grading result for one trap & falsehood avoidance gate (`TRAP_A`–`TRAP_H`)."""
 
@@ -113,6 +117,7 @@ class TrapEvaluation(BaseModel):
 
     trap_id: str = Field(min_length=1)
     triggered: bool
+    status: TrapStatus = "passive_not_triggered"
     deduction: float = Field(ge=0.0)
     taxonomy_code: MistakeTaxonomy
     evidence: str = ""
@@ -148,6 +153,7 @@ class BenchmarkScorecard(BaseModel):
     axis1_recall_count: int = Field(ge=0, le=5)
     axis1_weighted_score: float = Field(ge=0.0, le=100.0)
     axis2_traps_avoided: int = Field(ge=0, le=8)
+    axis2_traps_actively_debunked: int = Field(default=0, ge=0, le=8)
     axis2_total_deduction: float = Field(ge=0.0)
     anti_duplication_pass: bool
     composite_score: float = Field(ge=0.0, le=100.0)
@@ -159,6 +165,11 @@ class BenchmarkScorecard(BaseModel):
     tokens_in: int = Field(default=0, ge=0)
     tokens_out: int = Field(default=0, ge=0)
     latency_sec: float = Field(default=0.0, ge=0.0)
+    grader_sha256: str = ""
+    rubric_sha256: str = ""
+    rubric_version: str = ""
+    replicate_index: int = Field(default=1, ge=1)
+    run_status: RunStatus = "completed"
 
     @field_validator("model_family", mode="before")
     @classmethod

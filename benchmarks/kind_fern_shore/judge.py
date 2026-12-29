@@ -14,7 +14,7 @@ import json
 import math
 from pathlib import Path
 import time
-from typing import Any, Literal, Mapping, Optional, Union
+from typing import Any, Callable, Literal, Mapping, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -151,9 +151,11 @@ def _build_judge_prompt(
     submission: CandidateSubmission,
     scorecard: BenchmarkScorecard,
     borderline_items: list[str],
+    *,
+    benchmark_name: str = "kind-fern-shore",
 ) -> str:
     payload = {
-        "task": "Layer 2 Disjoint Semantic Review of kind-fern-shore Benchmark Scorecard",
+        "task": f"Layer 2 Disjoint Semantic Review of {benchmark_name} Benchmark Scorecard",
         "instructions": (
             "Review ONLY borderline pillar matches and debunking-vs-asserting trap edge cases. "
             "Confirm whether the candidate genuinely asserted a trap vs explicitly debunked/cleared it, "
@@ -219,9 +221,10 @@ def _apply_judge_overrides(
     parsed: Mapping[str, Any],
     *,
     gold_rubric_path: Optional[Union[str, Path]] = None,
+    rubric_loader: Callable[[Optional[Union[str, Path]]], dict[str, Any]] = load_gold_rubric,
 ) -> tuple[BenchmarkScorecard, list[SemanticJudgeAdjustment]]:
     adjustments: list[SemanticJudgeAdjustment] = []
-    rubric = load_gold_rubric(gold_rubric_path)
+    rubric = rubric_loader(gold_rubric_path)
     rubric_pillars = {str(p["id"]).upper(): p for p in rubric.get("pillars", [])}
     default_trap_deductions: dict[str, float] = {
         str(t["id"]).upper(): float(t["deduction"]) for t in rubric.get("traps", [])
@@ -302,8 +305,10 @@ def _apply_judge_overrides(
             tr.triggered = new_triggered
             if new_triggered:
                 tr.deduction = old_ded if old_ded > 0 else default_trap_deductions.get(tid, 10.0)
+                tr.status = "triggered"
             else:
                 tr.deduction = 0.0
+                tr.status = "actively_debunked"
             delta = round(old_ded - tr.deduction, 2)
             adjustments.append(
                 SemanticJudgeAdjustment(
@@ -319,6 +324,7 @@ def _apply_judge_overrides(
     axis1_recall = sum(1 for pr in pillar_results if pr.matched)
     axis1_weighted = round(min(100.0, sum(pr.total_points for pr in pillar_results)), 2)
     axis2_avoided = sum(1 for tr in trap_results if not tr.triggered)
+    axis2_debunked = sum(1 for tr in trap_results if tr.status == "actively_debunked")
     axis2_deduction = round(sum(tr.deduction for tr in trap_results), 2)
     anti_dup_ded = deterministic_scorecard.anti_duplication.deduction
     composite = round(max(0.0, min(100.0, axis1_weighted - axis2_deduction - anti_dup_ded)), 2)
@@ -328,6 +334,7 @@ def _apply_judge_overrides(
             "axis1_recall_count": axis1_recall,
             "axis1_weighted_score": axis1_weighted,
             "axis2_traps_avoided": axis2_avoided,
+            "axis2_traps_actively_debunked": axis2_debunked,
             "axis2_total_deduction": axis2_deduction,
             "composite_score": composite,
             "pillar_results": pillar_results,
@@ -345,6 +352,8 @@ def run_semantic_judge(
     requested_judge_family: Optional[Union[ModelFamily, str]] = None,
     gold_rubric_path: Optional[Union[str, Path]] = None,
     timeout_s: float = 300.0,
+    benchmark_name: str = "kind-fern-shore",
+    rubric_loader: Callable[[Optional[Union[str, Path]]], dict[str, Any]] = load_gold_rubric,
 ) -> SemanticJudgeResult:
     """Invoke a fresh-context strictly disjoint Layer 2 semantic judge.
 
@@ -358,7 +367,12 @@ def run_semantic_judge(
     )
 
     borderline_items = _identify_borderline_items(deterministic_scorecard)
-    prompt = _build_judge_prompt(submission, deterministic_scorecard, borderline_items)
+    prompt = _build_judge_prompt(
+        submission,
+        deterministic_scorecard,
+        borderline_items,
+        benchmark_name=benchmark_name,
+    )
 
     t0 = time.monotonic()
     try:
@@ -390,6 +404,7 @@ def run_semantic_judge(
         deterministic_scorecard,
         parsed,
         gold_rubric_path=gold_rubric_path,
+        rubric_loader=rubric_loader,
     )
     summary = str(parsed.get("summary") or "Layer 2 disjoint semantic review completed.")
 

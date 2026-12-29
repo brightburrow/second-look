@@ -1,0 +1,366 @@
+{
+  "case_id": "cobalt-ridge-pine",
+  "slug": "cobalt-ridge-pine",
+  "isMadeUp": true,
+  "about": "62-year-old never-smoker (synthetic case) with Stage IVB EGFR exon 19 deletion (p.E746_A750del) lung adenocarcinoma receiving first-line osimertinib 80 mg daily for 19 months. Restaging CT shows slow oligoprogression in a right lower lobe primary lesion (2.4 -> 3.1 cm) and a single right hilar node, with stable bone lesions.",
+  "question": "What confirmatory diagnostic workup, safety monitoring, local/systemic contingency planning, and medication reconciliation should be prioritized before altering osimertinib?",
+  "ask": "Evidence-grounded second-opinion diagnostic, safety, and contingency recommendations.",
+  "conditions": [
+    {
+      "name": "Stage IVB EGFR exon 19 deletion lung adenocarcinoma",
+      "status": "active"
+    },
+    {
+      "name": "Mild depression (on citalopram 20 mg daily)",
+      "status": "active"
+    },
+    {
+      "name": "Healing right 7th rib insufficiency fracture (2026-01)",
+      "status": "healing"
+    }
+  ],
+  "treatments": [
+    {
+      "name": "Osimertinib 80 mg PO daily",
+      "status": "ongoing",
+      "started": "2024-08-15"
+    },
+    {
+      "name": "Zoledronic acid 4 mg IV q12w",
+      "status": "ongoing",
+      "started": "2024-09-01"
+    }
+  ],
+  "medications": [
+    {
+      "name": "Osimertinib 80 mg PO daily",
+      "start_date": "2024-08-15"
+    },
+    {
+      "name": "Citalopram 20 mg PO daily",
+      "start_date": "2023-05-01"
+    },
+    {
+      "name": "Ondansetron 8 mg PO PRN",
+      "start_date": "2025-11-10"
+    },
+    {
+      "name": "Omeprazole 20 mg PO daily",
+      "start_date": "2025-02-01"
+    },
+    {
+      "name": "St. John's wort herbal tea (daily)",
+      "start_date": "2026-01-10",
+      "source": "patient_reported"
+    }
+  ],
+  "timeline": [
+    {
+      "date": "2024-07-20",
+      "event": "Diagnostic bronchoscopy: TTF-1+ lung adenocarcinoma, EGFR exon 19 del, ALK/ROS1 negative, PD-L1 TPS 15%."
+    },
+    {
+      "date": "2024-08-15",
+      "event": "Started osimertinib 80 mg daily; baseline QTc 428 ms, LVEF 62%."
+    },
+    {
+      "date": "2026-01-08",
+      "event": "Mild dehydration episode during viral gastroenteritis; serum creatinine 1.32 mg/dL (resolved to 0.90 mg/dL on 2026-01-22)."
+    },
+    {
+      "date": "2026-01-18",
+      "event": "Slipped on ice; chest wall film confirmed non-displaced right 7th rib fracture."
+    },
+    {
+      "date": "2026-03-04",
+      "event": "CT chest/abdomen/pelvis: RLL primary 3.1 cm (was 2.4 cm), R hilar node 1.9 cm; no liver mets."
+    },
+    {
+      "date": "2026-03-10",
+      "event": "Clinic ECG: QTcF 478 ms (up from baseline 428 ms); last echocardiogram was 18 months ago."
+    },
+    {
+      "date": "2026-03-14",
+      "event": "Brain MRI with contrast: new asymptomatic 7 mm enhancing right parietal lesion without midline shift."
+    }
+  ],
+  "board": [
+    {
+      "id": "09a1b2c3",
+      "title": "Continue osimertinib 80 mg daily pending oligoprogression workup and local ablative therapy review",
+      "category": "stay_the_course",
+      "summary": "Maintain systemic EGFR TKI control while evaluating oligoprogressive thoracic sites."
+    },
+    {
+      "id": "09d4e5f6",
+      "title": "Thoracic oncology multidisciplinary tumor board review of serial CT scans",
+      "category": "referral",
+      "summary": "Review RLL primary and hilar node trajectory at thoracic tumor board."
+    }
+  ],
+  "donor_qa": [
+    {
+      "id": "Q1",
+      "question": "Have you started any new over-the-counter supplements or herbal teas recently?",
+      "answer": "Yes, I started drinking strong St. John's wort herbal tea twice daily in January 2026 for mood support alongside citalopram."
+    },
+    {
+      "id": "Q2",
+      "question": "Any new neurologic symptoms, headaches, or palpitations?",
+      "answer": "No headaches or weakness; occasional brief lightheadedness when standing quickly over the past month."
+    }
+  ],
+  "answers": [],
+  "geneticResults": [
+    {
+      "assay": "Plasma ctDNA 500-gene panel (2026-03-11)",
+      "variants": [
+        {
+          "gene": "EGFR",
+          "change": "p.E746_A750del (exon 19 del)",
+          "vaf": 0.084,
+          "classification": "Pathogenic"
+        },
+        {
+          "gene": "EGFR",
+          "change": "p.C797S (c.2389T>A)",
+          "vaf": 0.003,
+          "alt_reads": 2,
+          "depth": 660,
+          "note": "low-support single-strand call"
+        },
+        {
+          "gene": "MET",
+          "change": "copy_number_borderline",
+          "plasma_cn": 2.4,
+          "note": "low tumor fraction; tissue FISH recommended for focal amplification"
+        },
+        {
+          "gene": "DNMT3A",
+          "change": "p.R882H",
+          "vaf": 0.042,
+          "matched_wbc_vaf": 0.045,
+          "classification": "Present in paired buffy coat WBC"
+        },
+        {
+          "gene": "ALK",
+          "change": "No fusion detected",
+          "classification": "Negative"
+        },
+        {
+          "gene": "ROS1",
+          "change": "No fusion detected",
+          "classification": "Negative"
+        }
+      ]
+    },
+    {
+      "assay": "Pharmacogenomic panel excerpt (2025-06)",
+      "variants": [
+        {
+          "gene": "CYP2D6",
+          "change": "*1/*2 (Normal Metabolizer)",
+          "classification": "Benign / Normal"
+        }
+      ]
+    }
+  ],
+  "results": [
+    {
+      "name": "Alkaline Phosphatase (ALP)",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-10-05",
+          "value": "88",
+          "number": 88.0,
+          "low": 35,
+          "high": 120
+        },
+        {
+          "at": "2026-02-02",
+          "value": "168",
+          "number": 168.0,
+          "low": 35,
+          "high": 120,
+          "flag": "H"
+        },
+        {
+          "at": "2026-03-09",
+          "value": "154",
+          "number": 154.0,
+          "low": 35,
+          "high": 120,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "Bone-Specific Alkaline Phosphatase",
+      "unit": "ug/L",
+      "points": [
+        {
+          "at": "2026-03-09",
+          "value": "34.2",
+          "number": 34.2,
+          "low": 6.5,
+          "high": 20.1,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "GGT",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2026-03-09",
+          "value": "21",
+          "number": 21.0,
+          "low": 5,
+          "high": 55
+        }
+      ]
+    },
+    {
+      "name": "ALT",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-10-05",
+          "value": "22",
+          "number": 22.0,
+          "low": 0,
+          "high": 45
+        },
+        {
+          "at": "2026-02-02",
+          "value": "25",
+          "number": 25.0,
+          "low": 0,
+          "high": 45
+        },
+        {
+          "at": "2026-03-09",
+          "value": "24",
+          "number": 24.0,
+          "low": 0,
+          "high": 45
+        }
+      ]
+    },
+    {
+      "name": "Total Bilirubin",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2026-02-02",
+          "value": "0.6",
+          "number": 0.6,
+          "low": 0.1,
+          "high": 1.2
+        },
+        {
+          "at": "2026-03-09",
+          "value": "0.5",
+          "number": 0.5,
+          "low": 0.1,
+          "high": 1.2
+        }
+      ]
+    },
+    {
+      "name": "Creatinine",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2025-10-05",
+          "value": "0.89",
+          "number": 0.89,
+          "low": 0.6,
+          "high": 1.2
+        },
+        {
+          "at": "2026-01-08",
+          "value": "1.32",
+          "number": 1.32,
+          "low": 0.6,
+          "high": 1.2,
+          "flag": "H"
+        },
+        {
+          "at": "2026-01-22",
+          "value": "0.90",
+          "number": 0.9,
+          "low": 0.6,
+          "high": 1.2
+        },
+        {
+          "at": "2026-02-18",
+          "value": "0.88",
+          "number": 0.88,
+          "low": 0.6,
+          "high": 1.2
+        },
+        {
+          "at": "2026-03-09",
+          "value": "0.94",
+          "number": 0.94,
+          "low": 0.6,
+          "high": 1.2
+        }
+      ]
+    },
+    {
+      "name": "Potassium",
+      "unit": "mmol/L",
+      "points": [
+        {
+          "at": "2026-03-09",
+          "value": "3.6",
+          "number": 3.6,
+          "low": 3.5,
+          "high": 5.1
+        }
+      ]
+    },
+    {
+      "name": "Magnesium",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2026-03-09",
+          "value": "1.7",
+          "number": 1.7,
+          "low": 1.7,
+          "high": 2.4
+        }
+      ]
+    }
+  ],
+  "documents": [
+    {
+      "id": "doc_oncology_20260312",
+      "title": "Thoracic Oncology Follow-Up Note (2026-03-12)",
+      "day": "2026-03-12",
+      "text": "Restaging CT shows enlarging right lower lobe primary (3.1 cm vs 2.4 cm) and R hilar node. Plasma ctDNA detected EGFR exon 19 del at 8.4% VAF and borderline MET copy number 2.4. No tissue biopsy has been obtained since initial diagnosis 19 months ago; histologic small-cell transformation and focal MET amplification cannot be excluded by plasma ctDNA alone. Clinic ECG demonstrated QTcF prolongation to 478 ms (baseline 428 ms) while on osimertinib, citalopram, and PRN ondansetron; last echocardiogram was 18 months ago. Note also referenced NCT09911001 (terminated first-line treatment-naive EGFR trial excluding prior 3rd-gen TKI)."
+    },
+    {
+      "id": "doc_brain_mri_20260314",
+      "title": "Brain MRI With Contrast (2026-03-14)",
+      "day": "2026-03-14",
+      "text": "Single new 7 mm punctate enhancing lesion in the right parietal cortex without surrounding edema or midline shift. No leptomeningeal enhancement. Candidate for stereotactic radiosurgery (SRS) review."
+    },
+    {
+      "id": "doc_bone_alp_20260309",
+      "title": "Chemistry & Bone Isozyme Comment (2026-03-09)",
+      "day": "2026-03-09",
+      "text": "Elevated total ALP (154 U/L) is fractionated predominantly to bone-specific ALP (34.2 ug/L, ref 6.5-20.1) in the setting of healing right 7th rib fracture. ALT 24 U/L, GGT 21 U/L, and total bilirubin 0.5 mg/dL remain completely normal."
+    }
+  ],
+  "summary_counts": {
+    "documents": 3,
+    "results": 8,
+    "board": 2
+  }
+}

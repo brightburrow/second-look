@@ -185,15 +185,50 @@ def _int_or_zero(val: Any) -> int:
 
 
 def _extract_usage_from_event(event: Mapping[str, Any]) -> Optional[TokenUsage]:
-    raw_usage = event.get("usage")
+    raw_usage: Optional[Mapping[str, Any]] = None
+    for key in ("usage", "token_usage", "tokens", "stats", "metrics"):
+        cand = event.get(key)
+        if isinstance(cand, Mapping):
+            raw_usage = cand
+            break
+    if raw_usage is None:
+        for container_key in ("message", "data", "result", "meta", "payload", "response"):
+            sub = event.get(container_key)
+            if isinstance(sub, Mapping):
+                for key in ("usage", "token_usage", "tokens", "stats", "metrics"):
+                    cand = sub.get(key)
+                    if isinstance(cand, Mapping):
+                        raw_usage = cand
+                        break
+            if raw_usage is not None:
+                break
     if not isinstance(raw_usage, Mapping):
         return None
-    inp = _int_or_zero(raw_usage.get("input_tokens", raw_usage.get("prompt_tokens")))
-    out = _int_or_zero(raw_usage.get("output_tokens", raw_usage.get("completion_tokens")))
+    inp = _int_or_zero(
+        raw_usage.get(
+            "input_tokens",
+            raw_usage.get("prompt_tokens", raw_usage.get("input", raw_usage.get("input_other"))),
+        )
+    )
+    out = _int_or_zero(
+        raw_usage.get(
+            "output_tokens",
+            raw_usage.get("completion_tokens", raw_usage.get("output")),
+        )
+    )
     think = _int_or_zero(raw_usage.get("thinking_tokens", raw_usage.get("reasoning_tokens")))
-    cache = _int_or_zero(raw_usage.get("cache_read_tokens", raw_usage.get("cached_tokens")))
-    raw_total = raw_usage.get("total_tokens")
+    cache = _int_or_zero(
+        raw_usage.get(
+            "cache_read_tokens",
+            raw_usage.get("cached_tokens", raw_usage.get("input_cache_read")),
+        )
+    )
+    if inp == 0 and cache > 0:
+        inp = cache
+    raw_total = raw_usage.get("total_tokens", raw_usage.get("total"))
     total = _int_or_zero(raw_total) if raw_total is not None else (inp + (out if out > 0 else think))
+    if inp == 0 and out == 0 and think == 0 and total == 0:
+        return None
     return TokenUsage(
         input_tokens=inp,
         output_tokens=out,

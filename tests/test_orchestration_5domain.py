@@ -308,8 +308,8 @@ def test_5domain_prompts_and_templates_have_zero_case_specific_leakage() -> None
     assert canonicalize_contract_lane("LANE4_ASSAY_MONITORING") == "LANE4_CONFIRMATORY_ASSAY"
     assert set(ALL_IDEATION_LANES).issubset(set(IDEATION_LANE_TO_CONTRACT_LANE.keys()))
 
-    # 4. Tool-assisted system prompt documents 5-domain sweep, Hard Atomicity Rule, all 6 case-query actions, and 11 bio-query sources
-    assert "5-DOMAIN CLINICAL COVERAGE SWEEP" in tool_prompt
+    # 4. Tool-assisted system prompt documents neutral clinical objectives, Hard Atomicity Rule, all 6 case-query actions, and 11 bio-query sources
+    assert "CLINICAL REVIEW OBJECTIVES" in tool_prompt
     assert "Submit ONE focused proposal per distinct clinical recommendation" in tool_prompt
     assert HARD_ATOMICITY_RULE.lower() in tool_prompt.lower()
     for act in (*CASE_QUERY_ACTIONS, "peptide_check"):
@@ -1363,7 +1363,7 @@ def test_pipeline_major2_stage6c_check7_coverage_gaps_preserved_past_5_defects_a
     state = RunStateManager(runs_dir / ledger.case_id).load()
     assert "coverage_gaps=0" in (state.stages["stage6c_blind_critic"].message or "")
 
-    # 3. MINOR-1 check: `peptide_check` works directly via Python `run_case_query(...)`
+    # 3. MINOR-1 check: `peptide_check` works directly via Python `run_case_query(...)` with neutral measurements
     assert "peptide_check" in CASE_QUERY_ACTIONS
     real_ds = REPO_ROOT / "benchmarks" / "kind_fern_shore" / "dataset"
     if (real_ds / "raw_forensics_evidence" / "raw_bam_metrics_neutral.json").is_file():
@@ -1371,7 +1371,8 @@ def test_pipeline_major2_stage6c_check7_coverage_gaps_preserved_past_5_defects_a
         assert pep_res["action"] == "peptide_check"
         assert pep_res["peptides_checked"] >= 1
         assert pep_res["mismatches_detected"] >= 1
-        assert any(r["recommended_action_type"] == "GMP_COA_VERIFICATION" for r in pep_res["results"])
+        assert any(r["status"] == "TYPO_OR_MISMATCH_DETECTED" and r["edit_distance"] == 1 for r in pep_res["results"])
+        assert all("recommended_action_type" not in r and "clinical_guidance" not in r for r in pep_res["results"])
 
 
 def test_wave2_live_harness_wiring_stage4_autotrigger_timeout_stage6a_and_submission_mapping(

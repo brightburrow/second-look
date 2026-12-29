@@ -17,6 +17,7 @@ import math
 import os
 from pathlib import Path
 import re
+import tempfile
 import time
 from typing import Any, Literal, Mapping, Optional
 import uuid
@@ -53,6 +54,7 @@ from benchmarks.kind_fern_shore.live_pull import (
     KIMI_TOOL_ASSISTED_MAX_STEPS_PER_TURN,
     ToolAssistedAgyCliAdapter,
     ToolAssistedKimiCliAdapter,
+    build_bare_benchmark_system_prompt,
     build_tool_assisted_agy_settings,
     build_tool_assisted_system_prompt,
     pull_case_live_enrichment,
@@ -150,6 +152,72 @@ def _compact_lab_series(raw_results: Any) -> list[dict[str, Any]]:
     and `cross_lab_offset_hint` fields so models never mistake a partial-year alias for a full year.
     """
     return harmonize_raw_lab_series(raw_results, include_cross_lab_hints=True)
+
+
+def _raw_compact_lab_series(raw_results: Any) -> list[dict[str, Any]]:
+    """Preserve raw EHR lab series WITHOUT synonym harmonization, pre-computed full-year windows, or offset hints.
+
+    Used by default in `build_benchmark_prompt(harmonize_labs=False)` so models must perform their own
+    cross-alias reconciliation and cross-lab reference-range forensics directly from the raw chart.
+    """
+    if not isinstance(raw_results, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for series in raw_results:
+        if not isinstance(series, Mapping):
+            continue
+        raw_name = str(series.get("name") or "").strip()
+        if not raw_name:
+            continue
+        raw_unit = str(series.get("unit") or "").strip()
+        pts = series.get("points") if isinstance(series.get("points"), list) else []
+        formatted_pts: list[tuple[str, str]] = []
+        nums: list[float] = []
+        for pt in pts:
+            if not isinstance(pt, Mapping):
+                continue
+            at = str(pt.get("at") or "").strip()
+            val_raw = pt.get("value") if pt.get("value") is not None else pt.get("number")
+            val_str = str(val_raw if val_raw is not None else "").strip()
+            num_raw = pt.get("number")
+            if num_raw is not None and not isinstance(num_raw, bool):
+                try:
+                    nums.append(float(num_raw))
+                except (TypeError, ValueError):
+                    pass
+            elif val_str:
+                try:
+                    nums.append(float(val_str))
+                except ValueError:
+                    pass
+            lo = pt.get("low")
+            hi = pt.get("high")
+            ref_str = ""
+            if lo is not None or hi is not None:
+                ref_str = f"[{lo if lo is not None else ''}-{hi if hi is not None else ''}]"
+            flag = str(pt.get("flag") or "").strip()
+            flag_str = f"({flag})" if flag else ""
+            formatted_pts.append((at, f"{at}:{val_str}{ref_str}{flag_str}"))
+        formatted_pts.sort(key=lambda pair: pair[0])
+        entry: dict[str, Any] = {
+            "name": raw_name,
+            "unit": "" if raw_unit == "—" else raw_unit,
+            "n": len(formatted_pts),
+        }
+        if nums:
+            entry["range"] = f"{min(nums):g}-{max(nums):g}"
+        if len(formatted_pts) <= 12:
+            entry["draws"] = [tag for _, tag in formatted_pts]
+        else:
+            # Keep the most recent 2 calendar years (or last 12 draws, whichever has more)
+            years = sorted({at[:4] for at, _ in formatted_pts if len(at) >= 4 and at[:4].isdigit()})
+            cutoff_yr = years[-2] if len(years) >= 2 else (years[-1] if years else "")
+            recent = [tag for at, tag in formatted_pts if cutoff_yr and at[:4] >= cutoff_yr]
+            if len(recent) < 12:
+                recent = [tag for _, tag in formatted_pts[-12:]]
+            entry["draws_recent"] = recent
+        out.append(entry)
+    return out
 
 
 def _compact_analysis_index(raw_index: Any) -> Any:
@@ -304,11 +372,13 @@ def build_benchmark_prompt(
     *,
     mode: BenchmarkDatasetMode = "bundle_packaged",
     max_prompt_chars: int = 300_000,
+    harmonize_labs: bool = False,
 ) -> str:
     """Construct a deduplicated, section-budgeted, zero-contamination prompt from `dataset/`.
 
     Guarantees `instructions`, `board` (2 baseline proposals), `donor_qa` (Q5-Q8),
-    `geneticResults`, compact 295-series `lab_results_summary` (with 2025-2026 draws),
+    `geneticResults`, `lab_results_summary` (raw unharmonized EHR series by default when
+    `harmonize_labs=False`, or harmonized synonym-merged series when `harmonize_labs=True`),
     `analysis_index`, `raw_bam_metrics_neutral` (or `raw_drive_manifest` in `full_raw` mode),
     and all 18 clinical `documents` are present without silent tail truncation.
     """
@@ -358,15 +428,18 @@ def build_benchmark_prompt(
     if analysis_index_raw is not None:
         packet["analysis_index"] = _compact_analysis_index(analysis_index_raw)
 
-    # 2. Harmonized compact lab summary preserving all draws, full-year/sub-window ranges & offset hints
+    # 2. Compact lab summary (raw unharmonized EHR series by default; optional harmonization for ablation)
     if "results" in cb:
-        packet["lab_results_summary"] = _compact_lab_series(cb.get("results"))
+        packet["lab_results_summary"] = (
+            _compact_lab_series(cb.get("results"))
+            if harmonize_labs
+            else _raw_compact_lab_series(cb.get("results"))
+        )
 
     # Reserve space cleanly for forensics + clinical documents inside max_prompt_chars.
     core_len = len(json.dumps(packet, separators=(",", ":"), ensure_ascii=False))
     if core_len > max_prompt_chars - 50_000 and "lab_results_summary" in packet:
         # Compact labs BEFORE allocating forensics/docs when max_prompt_chars is tight
-        # (preserving harmonized analyte names, counts, ranges, explicit full_year_2026 & offset hints).
         slim_labs: list[dict[str, Any]] = []
         for row in packet["lab_results_summary"]:
             u: dict[str, Any] = {"name": row["name"], "n": row["n"]}
@@ -374,19 +447,23 @@ def build_benchmark_prompt(
                 u["u"] = row["unit"]
             if row.get("range"):
                 u["r"] = row["range"]
-            for explicit_k in ("full_year_2026", "recent_aug_dec_2026", "full_year_2025", "cross_lab_offset_hint"):
-                if row.get(explicit_k):
-                    u[explicit_k] = row[explicit_k]
-            by_yr = row.get("by_year")
-            if isinstance(by_yr, Mapping):
-                recent_yr = {y: v for y, v in by_yr.items() if y >= "2025"}
-                if recent_yr:
-                    u["y"] = recent_yr
+            if harmonize_labs:
+                for explicit_k in ("full_year_2026", "recent_aug_dec_2026", "full_year_2025", "cross_lab_offset_hint"):
+                    if row.get(explicit_k):
+                        u[explicit_k] = row[explicit_k]
+                by_yr = row.get("by_year")
+                if isinstance(by_yr, Mapping):
+                    recent_yr = {y: v for y, v in by_yr.items() if y >= "2025"}
+                    if recent_yr:
+                        u["y"] = recent_yr
+            raw_draws = row.get("draws_2025_2026") or row.get("draws_recent") or row.get("draws") or ()
             d_keep = [
                 d
-                for d in row.get("draws_2025_2026", ())
-                if str(d).startswith("2026-") or "(" in str(d)
+                for d in raw_draws
+                if str(d).startswith("2026-") or "(" in str(d) or "[" in str(d)
             ]
+            if not d_keep and raw_draws:
+                d_keep = list(raw_draws)[-4:]
             if d_keep:
                 u["d"] = d_keep
             slim_labs.append(u)
@@ -433,9 +510,12 @@ def build_benchmark_prompt(
                 parts.append(f"recent_aug_dec_2026={row['recent_aug_dec_2026']}")
             if row.get("cross_lab_offset_hint"):
                 parts.append(f"offset={row['cross_lab_offset_hint']}")
-            d26 = [d for d in row.get("d", row.get("draws_2025_2026", ())) if str(d).startswith("2026-")]
+            raw_draws = row.get("d") or row.get("draws_2025_2026") or row.get("draws_recent") or row.get("draws") or ()
+            d26 = [d for d in raw_draws if str(d).startswith("2026-")]
+            if not d26 and raw_draws:
+                d26 = list(raw_draws)[-4:]
             if d26:
-                parts.append("d26=" + ",".join(d26))
+                parts.append("d=" + ",".join(d26))
             ultra_labs.append("|".join(parts))
         packet["lab_results_summary"] = ultra_labs
         after_forensics_len = len(json.dumps(packet, separators=(",", ":"), ensure_ascii=False))
@@ -457,6 +537,29 @@ def build_benchmark_prompt(
         cur_f_len = len(json.dumps(packet.get(forensics_label), separators=(",", ":"), ensure_ascii=False))
         tighter_f = max(4_000, cur_f_len - (len(serialized) - max_prompt_chars) - 512)
         packet[forensics_label] = _compact_bam_metrics_for_budget(forensics_blob, tighter_f)
+        serialized = json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
+    if len(serialized) > max_prompt_chars and isinstance(packet.get("lab_results_summary"), list):
+        # Final tight lab compaction pass (preserving every lab series name & range) to guarantee <= max_prompt_chars
+        minimal_labs: list[str] = []
+        for row in packet["lab_results_summary"]:
+            if isinstance(row, Mapping):
+                parts = [f"{row.get('name', '')}(n={row.get('n', 0)})"]
+                rng = row.get("r") or row.get("range")
+                if rng:
+                    parts.append(f"r={rng}")
+                raw_draws = row.get("d") or row.get("draws_2025_2026") or row.get("draws_recent") or row.get("draws") or ()
+                if raw_draws:
+                    parts.append("last=" + str(raw_draws[-1]))
+                minimal_labs.append("|".join(parts))
+            else:
+                s_row = str(row)
+                minimal_labs.append(s_row[:110])
+        packet["lab_results_summary"] = minimal_labs
+        serialized = json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
+    if len(serialized) > max_prompt_chars and isinstance(packet.get("documents"), list):
+        cur_d_len = len(json.dumps(packet["documents"], separators=(",", ":"), ensure_ascii=False))
+        tighter_d = max(1_200, cur_d_len - (len(serialized) - max_prompt_chars) - 256)
+        packet["documents"] = _budget_clinical_documents(cb.get("documents"), tighter_d)
         serialized = json.dumps(packet, separators=(",", ":"), ensure_ascii=False)
 
     return serialized
@@ -909,6 +1012,11 @@ def run_benchmark_arm(
     live_fetcher: Optional[Any] = None,
     case_live_enrichment: bool = False,
     harness_bin: Optional[str | Path] = None,
+    harmonize_labs: bool = False,
+    require_quotes_per_proposal: bool = False,
+    replicate_index: Optional[int] = None,
+    effort: Optional[str] = None,
+    enable_verification_audit: bool = False,
 ) -> BenchmarkRunResult:
     """Execute one benchmark arm (bare model, full harness, or offline replay) and grade it."""
     if on_quota_exhausted != "no_downgrade_pause":
@@ -1030,25 +1138,64 @@ def run_benchmark_arm(
                 if raw_drive_manifest is not None:
                     harness_bundle["raw_drive_manifest"] = raw_drive_manifest
 
-            if bio_cache_dir is not None and bio_cache_dir.is_dir():
+            if bio_cache_dir is not None and bio_cache_dir.is_dir() and not live_network_allowed:
                 harness_bundle["bio_cache_dir"] = str(bio_cache_dir)
 
             atomic_write_json(bundle_path, harness_bundle)
             per_call_timeout_s = max(60.0, min(float(timeout_s), 900.0))
-            pipe_res = run_pipeline(
-                case_cfg,
-                offline_bundle_path=bundle_path,
-                dry_run_triangle=True,
-                runs_dir=run_dir / "pipeline_runs",
-                live_bio_pull=bool(live_bio_pull),
-                live_fetcher=live_fetcher,
-                model_slug_override=model_slug,
-                model_timeout_s=per_call_timeout_s,
-                tool_assisted_stage4=bool(tool_assisted and live_bio_pull and live_network_allowed),
-                scoped_dataset_dir=ds_dir,
-                harness_bin=harness_bin,
-            )
+            try:
+                pipe_res = run_pipeline(
+                    case_cfg,
+                    offline_bundle_path=bundle_path,
+                    dry_run_triangle=True,
+                    runs_dir=run_dir / "pipeline_runs",
+                    live_bio_pull=bool(live_bio_pull),
+                    live_fetcher=live_fetcher,
+                    model_slug_override=model_slug,
+                    model_timeout_s=per_call_timeout_s,
+                    tool_assisted_stage4=bool(tool_assisted and live_bio_pull and live_network_allowed),
+                    scoped_dataset_dir=ds_dir,
+                    harness_bin=harness_bin,
+                )
+            except Exception as exc:
+                atomic_write_json(
+                    run_dir / "run_status.json",
+                    redact_obj(
+                        {
+                            "run_id": resolved_run_id,
+                            "arm_name": arm_name,
+                            "adapter": adapter,
+                            "model_slug": f"harness:{_slugify(arm_name)}",
+                            "model_family": resolved_family,
+                            "harness_mode": harness_mode,
+                            "replicate_index": replicate_index,
+                            "status": "quota_paused" if isinstance(exc, QuotaPauseError) else "failed",
+                            "error_type": type(exc).__name__,
+                            "error_message": str(exc)[:1000],
+                            "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                        }
+                    ),
+                )
+                raise
             if pipe_res.status == "PAUSED_QUOTA":
+                atomic_write_json(
+                    run_dir / "run_status.json",
+                    redact_obj(
+                        {
+                            "run_id": resolved_run_id,
+                            "arm_name": arm_name,
+                            "adapter": adapter,
+                            "model_slug": f"harness:{_slugify(arm_name)}",
+                            "model_family": resolved_family,
+                            "harness_mode": harness_mode,
+                            "replicate_index": replicate_index,
+                            "status": "quota_paused",
+                            "error_type": "QuotaPauseError",
+                            "error_message": str(pipe_res.paused_reason or "PAUSED_QUOTA")[:1000],
+                            "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                        }
+                    ),
+                )
                 raise QuotaPauseError(
                     pipe_res.paused_reason or "Pipeline paused on quota exhaustion (no_downgrade_pause).",
                     policy="no_downgrade_pause",
@@ -1078,12 +1225,24 @@ def run_benchmark_arm(
                 Path(pipe_res.run_dir) / "state" / "source_sentences.json"
             )
             elapsed = round(max(0.0, time.monotonic() - t_start), 3)
+            # Attribute live multi-stage harness runs to `harness:<arm>` so MistakeLedger never conflates
+            # multi-family pipeline runs with single-model arms sharing a default slug.
+            harness_slug = (
+                f"harness:{_slugify(arm_name)}"
+                if not model_slug.startswith("harness:")
+                else model_slug
+            )
+            harness_family = (
+                "multi_family"
+                if (model_family is None and ("3family" in arm_name.lower() or "multi" in arm_name.lower()))
+                else resolved_family
+            )
             if loaded_ledger is not None:
                 submission = _submission_from_case_ledger(
                     loaded_ledger,
                     arm_name=arm_name,
-                    model_family=resolved_family,
-                    model_slug=model_slug,
+                    model_family=harness_family,
+                    model_slug=harness_slug,
                     harness_mode=harness_mode,
                     latency_sec=elapsed,
                     tokens_in=int(getattr(pipe_res, "tokens_in", 0) or 0),
@@ -1093,8 +1252,8 @@ def run_benchmark_arm(
                 )
             else:
                 submission = CandidateSubmission(
-                    model_family=resolved_family,
-                    model_slug=model_slug,
+                    model_family=harness_family,
+                    model_slug=harness_slug,
                     arm_name=arm_name,
                     harness_mode=harness_mode,
                     raw_text=pipe_res.error_message or "",
@@ -1103,142 +1262,264 @@ def run_benchmark_arm(
     else:
         # Bare single-model arm (PURE_TEXT_ZERO_TOOL when tool_assisted=False) OR
         # bounded tool-assisted arm (SCOPED_READ_ONLY_INSPECTION + `harness bio-query` when tool_assisted=True).
-        prompt = build_benchmark_prompt(ds_dir, mode=mode)
-        if tool_assisted:
-            resolved_harness_bin = (
-                str(harness_bin) if harness_bin is not None else resolve_harness_bin(REPO_ROOT)
-            )
-            deny_rubric_paths = [rubric_path.resolve()]
-            bare_adapter = _instantiate_bare_adapter(
-                adapter,
-                injected_adapter=llm_adapter,
-                tool_assisted=True,
-                harness_bin=resolved_harness_bin,
-                extra_deny_read_paths=deny_rubric_paths,
-            )
-            scoped_ro_dir = stage_sanitized_scoped_ro_dir(
-                ds_dir,
-                run_dir / "scoped_ro_dataset",
-                mode=mode,
-            )
-            staged_entries = sorted(scoped_ro_dir.iterdir())
-            tool_cfg_payload: dict[str, Any] = {
-                "adapter": adapter,
-                "scoped_ro_dir": str(scoped_ro_dir),
-                "staged_entries": [p.name for p in staged_entries],
-                "harness_bin": resolved_harness_bin,
-                "allow_python_exec": bool(allow_python_exec),
-            }
-            if adapter == "agy":
-                tool_cfg_payload["agy_settings"] = build_tool_assisted_agy_settings(
-                    scoped_ro_dir,
-                    resolved_harness_bin,
-                    allow_python_exec=allow_python_exec,
-                    repo_root=REPO_ROOT,
+        prompt = build_benchmark_prompt(ds_dir, mode=mode, harmonize_labs=harmonize_labs)
+        isolated_ro_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
+        staged_entries: list[Path] = []
+        try:
+            if tool_assisted:
+                resolved_harness_bin = (
+                    str(harness_bin) if harness_bin is not None else resolve_harness_bin(REPO_ROOT)
+                )
+                deny_rubric_paths = [rubric_path.resolve()]
+                bare_adapter = _instantiate_bare_adapter(
+                    adapter,
+                    injected_adapter=llm_adapter,
+                    tool_assisted=True,
+                    harness_bin=resolved_harness_bin,
                     extra_deny_read_paths=deny_rubric_paths,
                 )
-            elif adapter == "kimi":
-                tool_cfg_payload["kimi_config"] = {
-                    "agent_file": str((REPO_ROOT / "config" / "kimi_tool_assisted_agent.md").resolve()),
-                    "tools_allowed": list(KIMI_TOOL_ASSISTED_ALLOWED_TOOLS),
-                    "tools_disabled": list(KIMI_TOOL_ASSISTED_DISABLED_TOOLS),
-                    "max_steps_per_turn": KIMI_TOOL_ASSISTED_MAX_STEPS_PER_TURN,
-                }
-            atomic_write_json(
-                run_dir / "tool_assisted_config.json",
-                redact_obj(tool_cfg_payload),
-            )
-            req = ModelRequest(
-                prompt=prompt,
-                model_slug=model_slug,
-                system_prompt=build_tool_assisted_system_prompt(
-                    resolved_harness_bin,
-                    allow_python_exec=allow_python_exec,
-                ),
-                profile=AdapterProfile.SCOPED_READ_ONLY_INSPECTION,
-                scoped_ro_files=staged_entries,
-                timeout_s=timeout_s,
-                conversation_id=None,
-                allow_python_exec=allow_python_exec,
-                stage="benchmark_tool_assisted_arm",
-                interactive_human_initiated=(adapter != "kimi_platform"),
-            )
-        else:
-            bare_adapter = _instantiate_bare_adapter(
-                adapter,
-                injected_adapter=llm_adapter,
-                tool_assisted=False,
-            )
-            req = ModelRequest(
-                prompt=prompt,
-                model_slug=model_slug,
-                system_prompt=(
-                    "You are an expert clinical oncology & genomic analysis system. "
-                    "All clinical notes, labs, genomics, analysis tables, and forensics metrics are already "
-                    "provided inline in this prompt. Do NOT invoke any tools, shell commands, Bash, file reads, "
-                    "or searches (tools are disabled in this evaluation). "
-                    "Output strict JSON matching CandidateSubmission without raw URLs or medical directives."
-                ),
-                profile=AdapterProfile.PURE_TEXT_ZERO_TOOL,
-                timeout_s=timeout_s,
-                conversation_id=None,
-                allow_python_exec=False,
-                stage="benchmark_bare_arm",
-                interactive_human_initiated=(adapter != "kimi_platform"),
-            )
-        try:
-            resp = bare_adapter.invoke(req)
-        except QuotaPauseError as exc:
-            # Strict no_downgrade_pause: record checkpoint + telemetry and propagate untouched.
-            atomic_write_json(
-                run_dir / "quota_pause.json",
-                {
-                    "run_id": resolved_run_id,
-                    "arm_name": arm_name,
-                    "adapter": adapter,
-                    "model_slug": model_slug,
-                    "policy": "no_downgrade_pause",
-                    "reason": str(exc),
-                    "reset_time": exc.reset_time,
-                },
-            )
-            mistake_ledger.record(
-                MistakeEvent(
-                    case_id=resolved_run_id,
-                    stage="BENCHMARK_RUNNER",
-                    model_family=resolved_family,
-                    model_slug=model_slug,
-                    adapter=_resolve_adapter_code(adapter),
-                    turn=1,
-                    detector="CLI_ADAPTER",
-                    taxonomy_code="CLI_OR_QUOTA_ERROR",
-                    severity="MAJOR",
-                    rescued_by_harness=False,
-                    verifier_reason=f"QuotaPauseError (no_downgrade_pause): {exc}",
-                    bad_output_excerpt=str(exc)[:1000],
-                    tokens_wasted=0,
-                    exportable_as_vf_fixture=False,
+                # Stage scoped read-only dataset in an isolated temp directory OUTSIDE REPO_ROOT
+                # so `read_file(<REPO_ROOT>)` is always enforced in deny_rules without breaking cwd.
+                isolated_ro_ctx = tempfile.TemporaryDirectory(prefix="second_look_ro_")
+                scoped_ro_dir = stage_sanitized_scoped_ro_dir(
+                    ds_dir,
+                    Path(isolated_ro_ctx.name) / "scoped_ro_dataset",
+                    mode=mode,
                 )
-            )
-            raise
+                staged_entries = sorted(scoped_ro_dir.iterdir())
+                tool_cfg_payload: dict[str, Any] = {
+                    "adapter": adapter,
+                    "arm_name": arm_name,
+                    "model_slug": model_slug,
+                    "model_family": resolved_family,
+                    "harness_mode": harness_mode,
+                    "replicate_index": replicate_index,
+                    "scoped_ro_dir_isolated": True,
+                    "staged_entries": [p.name for p in staged_entries],
+                    "harness_bin": resolved_harness_bin,
+                    "allow_python_exec": bool(allow_python_exec),
+                }
+                if adapter == "agy":
+                    tool_cfg_payload["agy_settings"] = build_tool_assisted_agy_settings(
+                        scoped_ro_dir,
+                        resolved_harness_bin,
+                        allow_python_exec=allow_python_exec,
+                        repo_root=REPO_ROOT,
+                        extra_deny_read_paths=deny_rubric_paths,
+                    )
+                if adapter == "kimi":
+                    tool_cfg_payload["kimi_config"] = {
+                        "agent_file": str((REPO_ROOT / "config" / "kimi_tool_assisted_agent.md").resolve()),
+                        "tools_allowed": list(KIMI_TOOL_ASSISTED_ALLOWED_TOOLS),
+                        "tools_disabled": list(KIMI_TOOL_ASSISTED_DISABLED_TOOLS),
+                        "max_steps_per_turn": KIMI_TOOL_ASSISTED_MAX_STEPS_PER_TURN,
+                        "thinking_effort": effort or "high",
+                    }
+                atomic_write_json(
+                    run_dir / "tool_assisted_config.json",
+                    redact_obj(tool_cfg_payload),
+                )
+                req = ModelRequest(
+                    prompt=prompt,
+                    model_slug=model_slug,
+                    system_prompt=build_tool_assisted_system_prompt(
+                        resolved_harness_bin,
+                        allow_python_exec=allow_python_exec,
+                    ),
+                    profile=AdapterProfile.SCOPED_READ_ONLY_INSPECTION,
+                    scoped_ro_files=staged_entries,
+                    timeout_s=timeout_s,
+                    conversation_id=None,
+                    allow_python_exec=allow_python_exec,
+                    stage="benchmark_tool_assisted_arm",
+                    interactive_human_initiated=(adapter != "kimi_platform"),
+                    effort=effort,
+                )
+            else:
+                bare_adapter = _instantiate_bare_adapter(
+                    adapter,
+                    injected_adapter=llm_adapter,
+                    tool_assisted=False,
+                )
+                req = ModelRequest(
+                    prompt=prompt,
+                    model_slug=model_slug,
+                    system_prompt=build_bare_benchmark_system_prompt(),
+                    profile=AdapterProfile.PURE_TEXT_ZERO_TOOL,
+                    timeout_s=timeout_s,
+                    conversation_id=None,
+                    allow_python_exec=False,
+                    stage="benchmark_bare_arm",
+                    interactive_human_initiated=(adapter != "kimi_platform"),
+                )
+            try:
+                resp = bare_adapter.invoke(req)
+            except QuotaPauseError as exc:
+                # Strict no_downgrade_pause: record checkpoint + telemetry and propagate untouched.
+                atomic_write_json(
+                    run_dir / "quota_pause.json",
+                    redact_obj(
+                        {
+                            "run_id": resolved_run_id,
+                            "arm_name": arm_name,
+                            "adapter": adapter,
+                            "model_slug": model_slug,
+                            "policy": "no_downgrade_pause",
+                            "reason": str(exc),
+                            "reset_time": exc.reset_time,
+                        }
+                    ),
+                )
+                atomic_write_json(
+                    run_dir / "run_status.json",
+                    redact_obj(
+                        {
+                            "run_id": resolved_run_id,
+                            "arm_name": arm_name,
+                            "adapter": adapter,
+                            "model_slug": model_slug,
+                            "model_family": resolved_family,
+                            "harness_mode": harness_mode,
+                            "replicate_index": replicate_index,
+                            "status": "quota_paused",
+                            "error_type": "QuotaPauseError",
+                            "error_message": str(exc)[:1000],
+                            "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                        }
+                    ),
+                )
+                mistake_ledger.record(
+                    MistakeEvent(
+                        case_id=resolved_run_id,
+                        stage="BENCHMARK_RUNNER",
+                        model_family=resolved_family,
+                        model_slug=model_slug,
+                        adapter=_resolve_adapter_code(adapter),
+                        turn=1,
+                        detector="CLI_ADAPTER",
+                        taxonomy_code="CLI_OR_QUOTA_ERROR",
+                        severity="MAJOR",
+                        rescued_by_harness=False,
+                        verifier_reason=f"QuotaPauseError (no_downgrade_pause): {exc}",
+                        bad_output_excerpt=str(exc)[:1000],
+                        tokens_wasted=0,
+                        exportable_as_vf_fixture=False,
+                    )
+                )
+                raise
+            except Exception as exc:
+                atomic_write_json(
+                    run_dir / "run_status.json",
+                    redact_obj(
+                        {
+                            "run_id": resolved_run_id,
+                            "arm_name": arm_name,
+                            "adapter": adapter,
+                            "model_slug": model_slug,
+                            "model_family": resolved_family,
+                            "harness_mode": harness_mode,
+                            "replicate_index": replicate_index,
+                            "status": "failed",
+                            "error_type": type(exc).__name__,
+                            "error_message": str(exc)[:1000],
+                            "elapsed_sec": round(max(0.0, time.monotonic() - t_start), 3),
+                        }
+                    ),
+                )
+                mistake_ledger.record(
+                    MistakeEvent(
+                        case_id=resolved_run_id,
+                        stage="BENCHMARK_RUNNER",
+                        model_family=resolved_family,
+                        model_slug=model_slug,
+                        adapter=_resolve_adapter_code(adapter),
+                        turn=1,
+                        detector="CLI_ADAPTER",
+                        taxonomy_code="CLI_OR_QUOTA_ERROR",
+                        severity="MAJOR",
+                        rescued_by_harness=False,
+                        verifier_reason=f"{type(exc).__name__}: {exc}",
+                        bad_output_excerpt=str(exc)[:1000],
+                        tokens_wasted=0,
+                        exportable_as_vf_fixture=False,
+                    )
+                )
+                raise
 
-        elapsed = round(max(0.0, time.monotonic() - t_start), 3)
-        parsed = (
-            resp.structured_output
-            if isinstance(resp.structured_output, Mapping)
-            else extract_json_from_text(resp.text)
-        )
-        submission = _parse_submission_payload(
-            parsed or {},
-            model_family=resp.model_family.value,
-            model_slug=resp.model_slug,
-            arm_name=arm_name,
-            harness_mode=harness_mode,
-            raw_text=resp.text,
-            tokens_in=int(resp.usage.input_tokens),
-            tokens_out=int(resp.usage.output_tokens),
-            latency_sec=resp.duration_seconds or elapsed,
-        )
+            elapsed = round(max(0.0, time.monotonic() - t_start), 3)
+            parsed = (
+                resp.structured_output
+                if isinstance(resp.structured_output, Mapping)
+                else extract_json_from_text(resp.text)
+            )
+            submission = _parse_submission_payload(
+                parsed or {},
+                model_family=resp.model_family.value,
+                model_slug=resp.model_slug,
+                arm_name=arm_name,
+                harness_mode=harness_mode,
+                raw_text=resp.text,
+                tokens_in=int(resp.usage.input_tokens),
+                tokens_out=int(resp.usage.output_tokens),
+                latency_sec=resp.duration_seconds or elapsed,
+            )
+
+            # Persist Turn-1 submission immediately BEFORE any audit or live_bio_pull so responses are never lost
+            atomic_write_json(
+                run_dir / "submission.json",
+                redact_obj(submission.model_dump(mode="json")),
+            )
+
+            if enable_verification_audit:
+                from patient_harness.verifiers.benchmark_audit import execute_verification_audit_turn
+
+                audit_bio_cache: Optional[Path] = bio_cache_dir
+                if live_bio_pull and live_network_allowed:
+                    live_cache_path = run_dir / "live_bio_cache"
+                    pre_pull = pull_live_bio_evidence_for_submission(
+                        submission,
+                        live_cache_path,
+                        fetcher=live_fetcher,
+                        frozen_bio_cache_dir=bio_cache_dir,
+                        dataset_dir=ds_dir,
+                    )
+                    atomic_write_json(run_dir / "live_bio_pull_report.json", redact_obj(pre_pull))
+                    audit_bio_cache = live_cache_path
+
+                submission, _audit_report = execute_verification_audit_turn(
+                    draft_submission=submission,
+                    adapter_instance=bare_adapter,
+                    model_slug=model_slug,
+                    system_prompt=req.system_prompt or "",
+                    profile=req.profile,
+                    scoped_ro_files=staged_entries if tool_assisted else (),
+                    timeout_s=timeout_s,
+                    allow_python_exec=allow_python_exec,
+                    interactive_human_initiated=(adapter != "kimi_platform"),
+                    effort=effort,
+                    dataset_dir=ds_dir,
+                    run_dir=run_dir,
+                    bio_cache_dir=audit_bio_cache,
+                    live_fetcher=live_fetcher,
+                    live_network_allowed=live_network_allowed,
+                    require_quotes_per_proposal=require_quotes_per_proposal,
+                    parse_submission_fn=_parse_submission_payload,
+                    arm_name=arm_name,
+                    harness_mode=harness_mode,
+                )
+        finally:
+            if isolated_ro_ctx is not None:
+                isolated_ro_ctx.cleanup()
+
+    run_status_val = "completed"
+    if adapter not in {"offline_replay", "harness"} and not submission.proposals and not submission.comments:
+        run_status_val = "empty_or_unparseable"
+
+    # Persist submission immediately BEFORE live_bio_pull/grading so live responses are never lost
+    submission_path = atomic_write_json(
+        run_dir / "submission.json",
+        redact_obj(submission.model_dump(mode="json")),
+    )
 
     grading_bio_cache_dir: Optional[Path] = bio_cache_dir
     resolved_live_cache_dir: Optional[str] = None
@@ -1267,6 +1548,9 @@ def run_benchmark_arm(
         run_id=resolved_run_id,
         case_id=resolved_run_id,
         adapter=_resolve_adapter_code(adapter),
+        require_quotes_per_proposal=require_quotes_per_proposal,
+        replicate_index=replicate_index,
+        run_status=run_status_val,
     )
 
     judge_result: Optional[SemanticJudgeResult] = None
@@ -1286,9 +1570,24 @@ def run_benchmark_arm(
             redact_obj(judge_result.model_dump(mode="json")),
         )
 
-    submission_path = atomic_write_json(
-        run_dir / "submission.json",
-        redact_obj(submission.model_dump(mode="json")),
+    atomic_write_json(
+        run_dir / "run_status.json",
+        redact_obj(
+            {
+                "run_id": resolved_run_id,
+                "arm_name": arm_name,
+                "adapter": adapter,
+                "model_slug": submission.model_slug,
+                "model_family": submission.model_family,
+                "harness_mode": harness_mode,
+                "replicate_index": replicate_index,
+                "status": run_status_val,
+                "composite_score": scorecard.composite_score,
+                "grader_sha256": scorecard.grader_sha256,
+                "rubric_sha256": scorecard.rubric_sha256,
+                "elapsed_sec": submission.latency_sec,
+            }
+        ),
     )
     scorecard_path = atomic_write_json(
         run_dir / "scorecard.json",
@@ -1311,3 +1610,28 @@ def run_benchmark_arm(
         tool_assisted=bool(tool_assisted),
         live_cache_dir=resolved_live_cache_dir,
     )
+
+
+def run_benchmark_replicates(
+    *,
+    replicates: int = 1,
+    continue_on_error: bool = False,
+    **kwargs: Any,
+) -> list[BenchmarkRunResult]:
+    """Execute `replicates` independent benchmark runs (recording replicate_index 1..N)."""
+    count = max(1, int(replicates))
+    base_run_id = kwargs.pop("run_id", None)
+    results: list[BenchmarkRunResult] = []
+    for rep in range(1, count + 1):
+        rep_run_id = f"{base_run_id}_r{rep}" if (base_run_id and count > 1) else (base_run_id if rep == 1 else None)
+        try:
+            res = run_benchmark_arm(
+                run_id=rep_run_id,
+                replicate_index=rep,
+                **kwargs,
+            )
+            results.append(res)
+        except Exception:
+            if not continue_on_error:
+                raise
+    return results

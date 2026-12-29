@@ -23,6 +23,15 @@ from pydantic import BaseModel, Field
 import yaml
 
 from patient_harness.core.io_utils import compute_md5, compute_sha256, verify_checksum
+from patient_harness.ingest.pdf_ocr import (
+    DEFAULT_OCR_DPI,
+    DEFAULT_OCR_MAX_PAGES,
+    DEFAULT_OCR_TIMEOUT_S,
+    OcrBackend,
+    OcrEngine,
+    PdfOcrResult,
+    run_pdf_ocr,
+)
 from patient_harness.schemas.contracts import CoverageManifest
 
 DEFAULT_SPARSE_PDF_CHARS_PER_PAGE: float = 50.0
@@ -158,8 +167,17 @@ def extract_pdf_with_density(
     pdf_path: Path | str,
     *,
     min_chars_per_page: Optional[float] = None,
+    enable_ocr: bool = False,
+    ocr_backend: Optional[OcrBackend] = None,
+    ocr_dpi: int = DEFAULT_OCR_DPI,
+    ocr_max_pages: int = DEFAULT_OCR_MAX_PAGES,
+    ocr_timeout_s: float = DEFAULT_OCR_TIMEOUT_S,
 ) -> tuple[str, int, float, bool]:
     """Extract PDF text using PyMuPDF and flag sparse/scanned PDFs (`chars_per_page < threshold`).
+
+    When ``enable_ocr=True`` and embedded text density is below ``min_chars_per_page``,
+    automatically invokes Stage 1B ``run_pdf_ocr`` (using ``ocr_backend`` or local
+    ``tesseract``) and upgrades the returned text/density if OCR recovers more text.
 
     Returns `(text, page_count, chars_per_page, ocr_fallback_required)`.
     """
@@ -184,6 +202,20 @@ def extract_pdf_with_density(
     non_ws_chars = len("".join(full_text.split()))
     chars_per_page = (non_ws_chars / page_count) if page_count > 0 else 0.0
     ocr_required = page_count == 0 or chars_per_page < threshold
+
+    if ocr_required and enable_ocr and page_count > 0:
+        ocr_res = run_pdf_ocr(
+            path,
+            dpi=ocr_dpi,
+            max_pages=ocr_max_pages,
+            ocr_backend=ocr_backend,
+            timeout_s=ocr_timeout_s,
+        )
+        if ocr_res.ocr_applied and ocr_res.chars_per_page_after_ocr > chars_per_page:
+            full_text = ocr_res.extracted_text
+            chars_per_page = ocr_res.chars_per_page_after_ocr
+            ocr_required = page_count == 0 or chars_per_page < threshold
+
     return full_text, page_count, round(chars_per_page, 2), ocr_required
 
 
@@ -198,6 +230,9 @@ class ExtractedClinicalDocument(BaseModel):
     char_count: int = Field(default=0, ge=0)
     chars_per_page: float = Field(default=0.0, ge=0.0)
     ocr_fallback_required: bool = False
+    ocr_applied: bool = False
+    ocr_engine: Optional[OcrEngine] = None
+    ocr_warnings: list[str] = Field(default_factory=list)
     sha256: str = ""
     md5: str = ""
     checksum_status: Literal["PASS", "FAIL", "UNCHECKED"] = "UNCHECKED"
@@ -212,6 +247,9 @@ class ClinicalFolderIngestionResult(BaseModel):
     root_dir: str
     documents: list[ExtractedClinicalDocument] = Field(default_factory=list)
     ocr_fallback_files: list[str] = Field(default_factory=list)
+    ocr_applied_files: list[str] = Field(default_factory=list)
+    ocr_results: dict[str, PdfOcrResult] = Field(default_factory=dict)
+    ocr_warnings: list[str] = Field(default_factory=list)
     excluded_junk_files: list[str] = Field(default_factory=list)
     checksum_failures: list[str] = Field(default_factory=list)
     coverage_manifest: CoverageManifest
@@ -263,11 +301,22 @@ def ingest_clinical_folder(
     recursive: bool = True,
     extra_exclude_names: Sequence[str] = (),
     captured_at_utc: Optional[datetime] = None,
+    enable_ocr: bool = False,
+    ocr_backend: Optional[OcrBackend] = None,
+    ocr_dpi: int = DEFAULT_OCR_DPI,
+    ocr_max_pages: int = DEFAULT_OCR_MAX_PAGES,
+    ocr_timeout_s: float = DEFAULT_OCR_TIMEOUT_S,
 ) -> ClinicalFolderIngestionResult:
     """Ingest a local patient case folder into structured documents + `CoverageManifest`."""
     root = Path(folder_path)
     if not root.is_dir():
         raise FileNotFoundError(f"Clinical case folder not found: {root}")
+
+    sparse_threshold = (
+        float(min_chars_per_page)
+        if min_chars_per_page is not None
+        else load_sparse_pdf_threshold()
+    )
 
     extra_excl = {name.lower() for name in extra_exclude_names}
     excluded_junk: list[str] = []
@@ -308,6 +357,9 @@ def ingest_clinical_folder(
 
     documents: list[ExtractedClinicalDocument] = []
     ocr_fallback_files: list[str] = []
+    ocr_applied_files: list[str] = []
+    ocr_results: dict[str, PdfOcrResult] = {}
+    ocr_warnings: list[str] = []
     checksum_failures: list[str] = []
     raw_archives_md5_verified: dict[str, Literal["PASS", "FAIL", "UNCHECKED"]] = {}
     fallback_mappings: dict[str, str] = {}
@@ -341,10 +393,46 @@ def ingest_clinical_folder(
         try:
             if suffix == ".pdf":
                 text, page_count, cpp, ocr_req = extract_pdf_with_density(
-                    fpath, min_chars_per_page=min_chars_per_page
+                    fpath, min_chars_per_page=sparse_threshold, enable_ocr=False
                 )
                 modalities_seen.add("clinical_pdf")
-                if ocr_req:
+                doc_ocr_applied = False
+                doc_ocr_engine: Optional[OcrEngine] = None
+                doc_ocr_warnings: list[str] = []
+                if ocr_req and enable_ocr:
+                    ocr_res = run_pdf_ocr(
+                        fpath,
+                        dpi=ocr_dpi,
+                        max_pages=ocr_max_pages,
+                        ocr_backend=ocr_backend,
+                        timeout_s=ocr_timeout_s,
+                    )
+                    ocr_results[rel] = ocr_res
+                    doc_ocr_engine = ocr_res.ocr_engine
+                    doc_ocr_warnings = list(ocr_res.warnings)
+                    for warning in ocr_res.warnings:
+                        ocr_warnings.append(f"{rel}: {warning}")
+                    if ocr_res.ocr_applied and ocr_res.chars_per_page_after_ocr > cpp:
+                        text = ocr_res.extracted_text
+                        cpp = ocr_res.chars_per_page_after_ocr
+                        doc_ocr_applied = True
+                        ocr_applied_files.append(rel)
+                        ocr_req = page_count == 0 or cpp < sparse_threshold
+                        if not ocr_req:
+                            fallback_mappings[rel] = (
+                                f"ocr_applied:{ocr_res.ocr_engine}:chars_per_page={cpp}"
+                            )
+                        else:
+                            ocr_fallback_files.append(rel)
+                            fallback_mappings[rel] = (
+                                f"ocr_applied_still_sparse:{ocr_res.ocr_engine}:chars_per_page={cpp}"
+                            )
+                    else:
+                        ocr_fallback_files.append(rel)
+                        fallback_mappings[rel] = (
+                            f"ocr_fallback_{ocr_res.ocr_engine}:chars_per_page={cpp}"
+                        )
+                elif ocr_req:
                     ocr_fallback_files.append(rel)
                     fallback_mappings[rel] = f"ocr_fallback_required:chars_per_page={cpp}"
                 documents.append(
@@ -357,6 +445,9 @@ def ingest_clinical_folder(
                         char_count=len("".join(text.split())),
                         chars_per_page=cpp,
                         ocr_fallback_required=ocr_req,
+                        ocr_applied=doc_ocr_applied,
+                        ocr_engine=doc_ocr_engine,
+                        ocr_warnings=doc_ocr_warnings,
                         sha256=file_sha,
                         md5=file_md5,
                         checksum_status=chk_status,
@@ -473,6 +564,9 @@ def ingest_clinical_folder(
         root_dir=str(root),
         documents=documents,
         ocr_fallback_files=ocr_fallback_files,
+        ocr_applied_files=ocr_applied_files,
+        ocr_results=ocr_results,
+        ocr_warnings=ocr_warnings,
         excluded_junk_files=excluded_junk,
         checksum_failures=checksum_failures,
         coverage_manifest=manifest,

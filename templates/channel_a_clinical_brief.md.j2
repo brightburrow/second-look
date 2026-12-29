@@ -22,7 +22,7 @@
 ## Primary Clinical Risk & Lead Caveat
 
 {% if lead_caveat %}
-- **Lead Clinical Caveat:** {{ lead_caveat }}
+- **Lead Clinical Caveat:** {{ lead_caveat | clean_clinician }}
 {% endif %}
 - **Age / Bracket:** {{ ledger.patient_safety_profile.age_years_or_bracket }}
 - **Pregnancy / Lactation Status:** {{ ledger.patient_safety_profile.pregnancy_or_lactation_status }}
@@ -60,11 +60,11 @@
 ### {{ loop.index }}. {{ hyp.title }} (`{{ hyp.hypothesis_id }}`)
 
 - **Lane:** `{{ hyp.lane }}` | **Epistemic Tier:** `{{ hyp.epistemic_tier.value }}` | **Access Tier:** `{{ hyp.access_tier.value }}` | **Evidence Stratum:** `{{ hyp.evidence_stratum.value }}`
-- **Model Convergence:** `{{ hyp.consensus_status }}` ({{ hyp.proposing_model_families | map(attribute='value') | join(', ') }})
-- **Clinical Summary:** {{ hyp.summary }}
-- **Key Caveat:** {{ hyp.caveat_number_one }}
+- **Model Convergence:** {{ hyp.consensus_status | pretty_label }} ({{ hyp.proposing_model_families | map(attribute='value') | join(', ') }})
+- **Clinical Summary:** {{ hyp.summary | clean_clinician }}
+- **Key Caveat:** {{ hyp.caveat_number_one | clean_clinician }}
 {% if hyp.day1_falsification %}
-- **Confirmatory / Falsification Check:** {{ hyp.day1_falsification.assay_or_test }} (sample: `{{ hyp.day1_falsification.sample_source }}`; turnaround {{ hyp.day1_falsification.turnaround_days }} days; stop rule: {{ hyp.day1_falsification.numeric_kill_switch }})
+- **Confirmatory / Falsification Check:** {{ hyp.day1_falsification.assay_or_test | clean_clinician }} (sample: `{{ hyp.day1_falsification.sample_source }}`; turnaround {{ hyp.day1_falsification.turnaround_days }} days; stop rule: {{ hyp.day1_falsification.numeric_kill_switch | clean_clinician }})
 {% endif %}
 {% for sr in hyp.sentence_refs %}
 {% if sr.hydrated_verbatim %}
@@ -110,13 +110,13 @@ No immediate clinical-action changes were surfaced beyond standard-of-care revie
 ## Longitudinal Laboratory Audit & Analytical Offset Check
 
 {% for lab in ledger.lab_audits %}
-### {{ lab.canonical_name }} ({{ lab.unit_canonical }}) — {{ lab.merged_series_count }} merged series
+### {{ lab.canonical_name | pretty_label }} ({{ lab.unit_canonical }}) — {{ lab.merged_series_count }} merged series
 
 {% for year, stats in lab.by_year | dictsort %}
-- **Full-year {{ year }} {{ lab.canonical_name }}:** {{ clean_num(stats.min_val) }}–{{ clean_num(stats.max_val) }} {{ lab.unit_canonical }} (n={{ stats.count }}; all normal: {{ 'Yes' if stats.all_normal else 'No' }})
+- **Full-year {{ year }} {{ lab.canonical_name | pretty_label }}:** {{ clean_num(stats.min_val) }}–{{ clean_num(stats.max_val) }} {{ lab.unit_canonical }} (n={{ stats.count }}; all normal: {{ 'Yes' if stats.all_normal else 'No' }})
 {% endfor %}
 {% for sw_key, stats in lab.sub_windows | dictsort %}
-- **Sub-window {{ sw_key }} {{ lab.canonical_name }}:** {{ clean_num(stats.min_val) }}–{{ clean_num(stats.max_val) }} {{ lab.unit_canonical }} (n={{ stats.count }}; all normal: {{ 'Yes' if stats.all_normal else 'No' }})
+- **Sub-window {{ sw_key | pretty_label }} {{ lab.canonical_name | pretty_label }}:** {{ clean_num(stats.min_val) }}–{{ clean_num(stats.max_val) }} {{ lab.unit_canonical }} (n={{ stats.count }}; all normal: {{ 'Yes' if stats.all_normal else 'No' }})
 {% endfor %}
 {% if lab.suspected_analytical_lab_offset %}
 - **Analytical Lab Offset Flagged:** Cross-laboratory assay oscillation detected.
@@ -161,7 +161,7 @@ No immediate clinical-action changes were surfaced beyond standard-of-care revie
 - **{{ var.gene }} {{ var.hgvs_c }}{% if var.hgvs_p %} ({{ var.hgvs_p }}){% endif %} — `{{ var.verdict }}`:** Caller filter `{{ var.caller_filter }}`{% if var.clingen_expert_override %}; ClinGen Expert Panel override ({{ var.clinvar_sig or 'Benign' }}){% endif %}{% if var.gnomad_dataset %}; {{ var.gnomad_dataset }}{% if var.gnomad_hom_count is not none %} (homozygotes: {{ var.gnomad_hom_count }}){% endif %}{% endif %}.
 {% endfor %}
 {% for row in channel_a_ruled_out %}
-- **{{ row.get('candidate') or row.get('item') or row.get('finding') or 'Cleared item' }}:** {{ row.get('reason') or row.get('verdict') or 'Cleared on clinical/forensic audit.' }}
+- **{{ row.get('candidate') or row.get('entity_name') or row.get('target_entity') or row.get('entity') or row.get('item') or row.get('finding') or 'Ruled-out item' }}:** {{ (row.get('reason') or row.get('rationale') or row.get('verdict') or 'Ruled out on clinical/forensic audit.') | clean_ruled_out }}
 {% endfor %}
 {% else %}
 - No clinical false-alarm clearances recorded in this brief.
@@ -172,12 +172,12 @@ No immediate clinical-action changes were surfaced beyond standard-of-care revie
 ## Coverage Manifest Summary
 
 - **Documents Extracted:** {{ ledger.coverage_manifest.docs_extracted }} of {{ ledger.coverage_manifest.docs_total }} (OCR fallback: {{ ledger.coverage_manifest.docs_ocr_fallback }})
-- **Tables Downloaded:** {{ ledger.coverage_manifest.tables_downloaded }} of {{ ledger.coverage_manifest.tables_total }}{% if ledger.coverage_manifest.tables_413_capped %} (Size-capped tables routed to raw fallback: {{ ledger.coverage_manifest.tables_413_capped | join(', ') }}){% endif %}
+- **Tables Downloaded:** {{ ledger.coverage_manifest.tables_downloaded }} of {{ ledger.coverage_manifest.tables_total }}{% if ledger.coverage_manifest.tables_413_capped %} (Size-capped tables routed to raw fallback: {{ ledger.coverage_manifest.tables_413_capped | join(', ') }}){% endif %}{{ '\n' }}
 {% if ledger.coverage_manifest.modalities_present %}
-- **Modalities Present:** {{ ledger.coverage_manifest.modalities_present | join(', ') }}
+- **Modalities Present:** {{ ledger.coverage_manifest.modalities_present | map('pretty_label') | join(', ') }}
 {% endif %}
 {% if ledger.coverage_manifest.modalities_absent %}
-- **Modalities Absent:** {{ ledger.coverage_manifest.modalities_absent | join(', ') }}
+- **Modalities Absent:** {{ ledger.coverage_manifest.modalities_absent | map('pretty_label') | join(', ') }}
 {% endif %}
 {% if ledger.coverage_manifest.unread_items %}
 - **Unread / Pending Items:** {{ ledger.coverage_manifest.unread_items | join(', ') }}

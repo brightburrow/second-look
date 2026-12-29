@@ -199,19 +199,70 @@ def summarize_ctgov_study(
     )
 
     arm_texts: list[str] = list(interventions)
+    arm_labels: list[str] = []
     for arm in (arms_mod.get("armGroups") or []) if isinstance(arms_mod, Mapping) else []:
         if isinstance(arm, Mapping):
-            arm_texts.append(str(arm.get("label") or ""))
+            lbl = str(arm.get("label") or "").strip()
+            if lbl:
+                arm_labels.append(_truncate_str(lbl, 90))
+            arm_texts.append(lbl)
             arm_texts.append(str(arm.get("description") or ""))
     brief_raw = str((desc_mod.get("briefSummary") if isinstance(desc_mod, Mapping) else "") or "")
     arm_blob = " ".join([*arm_texts, title, brief_raw[:400]])
     concurrent_alkylator = bool(_CONCURRENT_ALKYLATOR_RE.search(arm_blob))
+
+    # Universal oncology disease-setting & status flags parsed strictly from CT.gov v2 fields
+    is_actively_recruiting = overall_status in {
+        "RECRUITING",
+        "ENROLLING_BY_INVITATION",
+        "NOT_YET_RECRUITING",
+    }
+    status_alert: Optional[str] = (
+        f"CLOSED_OR_INACTIVE ({overall_status})"
+        if overall_status in {"TERMINATED", "WITHDRAWN", "SUSPENDED", "COMPLETED", "NO_LONGER_AVAILABLE"}
+        else None
+    )
+    inc_blob = " ".join(inclusions)
+    exc_blob = " ".join(exclusions)
+    setting_blob = " ".join([title, brief_raw[:500], " ".join(arm_labels), inc_blob[:2000]])
+    disease_setting_flags: list[str] = []
+    if re.search(r"\b(?:neoadjuvant|upfront[\s-]?resectable|pre[\s-]?operative)\b", setting_blob, re.IGNORECASE):
+        disease_setting_flags.append("neoadjuvant_or_resectable")
+    if re.search(r"\b(?:adjuvant|post[\s-]?resection|curative[\s-]?intent\s+resect\w*|resected\s+(?:stage|disease|tumor|cancer))\b", setting_blob, re.IGNORECASE):
+        disease_setting_flags.append("adjuvant_or_resected")
+    if re.search(
+        r"\b(?:first[\s-]?line|1l[\s-]?only|treatment[\s-]?naive|no\s+prior\s+(?:systemic\s+)?(?:therap\w*|treatment\w*)\s+for\s+(?:unresectable|metastatic|advanced))\b",
+        f"{setting_blob} {exc_blob[:1500]}",
+        re.IGNORECASE,
+    ):
+        disease_setting_flags.append("first_line_or_treatment_naive_cohort")
+    if re.search(r"\b(?:metastatic|unresectable|locally\s+advanced|recurrent|stage\s+iv)\b", setting_blob, re.IGNORECASE):
+        disease_setting_flags.append("metastatic_or_unresectable")
+    if requires_prior_rt:
+        disease_setting_flags.append("requires_prior_radiotherapy")
+    if requires_prior_chemo:
+        disease_setting_flags.append("requires_prior_systemic_therapy")
+
+    _KEY_EXCL_RE = re.compile(
+        r"\b(?:prior\s+(?:systemic|therap\w*|treatment|radiation|radiotherap\w*|chemotherap\w*|immunotherap\w*|parp|tki|inhibitor|vaccine|investigational)|"
+        r"no\s+prior|treatment[\s-]?naive|resectable|adjuvant|neoadjuvant|metastatic|"
+        r"dpd|dpyd|ugt1a1|g6pd|qtc|lvef|brain\s+metastas\w*|cns\s+metastas\w*|leptomeningeal|autoimmune|interstitial\s+lung|ild|pneumonitis)\b",
+        re.IGNORECASE,
+    )
+    key_exclusion_highlights: list[str] = []
+    for bullet in exclusions:
+        b_clean = " ".join(str(bullet).split()).strip()
+        if b_clean and _KEY_EXCL_RE.search(b_clean):
+            key_exclusion_highlights.append(_truncate_str(b_clean, 140))
+            if len(key_exclusion_highlights) >= 6:
+                break
 
     acronym = str(ident.get("acronym") or study.get("acronym") or "").strip()
     card_dict: dict[str, Any] = {
         "nct_id": nct_id,
         "title": _truncate_str(title, 220),
         "overall_status": overall_status,
+        "is_actively_recruiting": is_actively_recruiting,
         "phase": phase,
         "interventions": interventions[:12],
         "requires_prior_rt": bool(requires_prior_rt),
@@ -223,6 +274,14 @@ def summarize_ctgov_study(
         "countries": countries[:20],
         "brief_summary": _truncate_str(brief_raw, min(400, max(0, int(brief_summary_max_chars)))),
     }
+    if status_alert:
+        card_dict["status_alert"] = status_alert
+    if disease_setting_flags:
+        card_dict["disease_setting_flags"] = disease_setting_flags
+    if arm_labels:
+        card_dict["arm_labels"] = arm_labels[:6]
+    if key_exclusion_highlights:
+        card_dict["key_exclusion_highlights"] = key_exclusion_highlights
     if acronym:
         card_dict["acronym"] = acronym
     return card_dict
@@ -402,6 +461,11 @@ def compact_response_payload(
                         "nct_id",
                         "title",
                         "overall_status",
+                        "is_actively_recruiting",
+                        "status_alert",
+                        "disease_setting_flags",
+                        "arm_labels",
+                        "key_exclusion_highlights",
                         "phase",
                         "interventions",
                         "requires_prior_rt",
@@ -444,6 +508,10 @@ def compact_response_payload(
                     out["brief_summary"] = _truncate_str(str(out.get("brief_summary") or ""), bcap)
                     if _utf8_json_len(out) <= target_bytes:
                         break
+            if _utf8_json_len(out) > target_bytes and "key_exclusion_highlights" in out:
+                out["key_exclusion_highlights"] = list(out["key_exclusion_highlights"])[:3]
+            if _utf8_json_len(out) > target_bytes and "arm_labels" in out:
+                out["arm_labels"] = list(out["arm_labels"])[:3]
             if _utf8_json_len(out) > target_bytes:
                 out["interventions"] = list(out.get("interventions") or [])[:5]
                 out["countries"] = list(out.get("countries") or [])[:8]
@@ -456,13 +524,30 @@ def compact_response_payload(
                 if _utf8_json_len(full_cand) <= target_bytes:
                     return full_cand
 
-                # Fit as much of eligibility_criteria as possible inside target_bytes (~2,600-3,000 chars at 4 KB).
+                # When eligibility_criteria exceeds target_bytes, preserve BOTH the head (Inclusion Criteria)
+                # AND the Exclusion Criteria section so models never lose exclusion gates on compact calls.
+                excl_match = re.search(r"\bexclusion\s+criteria\b", cleaned_elig, re.IGNORECASE)
+                excl_pos = excl_match.start() if excl_match else -1
+
+                def _slice_elig(total_chars: int) -> str:
+                    if total_chars >= len(cleaned_elig):
+                        return cleaned_elig
+                    if excl_pos > 0 and excl_pos > int(total_chars * 0.55):
+                        sep = " ... [EXCLUSION SECTION] "
+                        avail = max(40, total_chars - len(sep))
+                        head_cap = int(avail * 0.58)
+                        tail_cap = max(20, avail - head_cap)
+                        head_part = cleaned_elig[:head_cap].rstrip()
+                        tail_part = _truncate_str(cleaned_elig[excl_pos:], tail_cap)
+                        return f"{head_part}{sep}{tail_part}"
+                    return _truncate_str(cleaned_elig, total_chars)
+
                 lo, hi = 0, len(cleaned_elig)
                 best_cand: Optional[dict[str, Any]] = None
                 while lo <= hi:
                     mid = (lo + hi) // 2
                     cand = dict(out)
-                    cand["eligibility_criteria"] = _truncate_str(cleaned_elig, mid)
+                    cand["eligibility_criteria"] = _slice_elig(mid)
                     cand["eligibility_criteria_truncated"] = True
                     if _utf8_json_len(cand) <= target_bytes:
                         best_cand = cand

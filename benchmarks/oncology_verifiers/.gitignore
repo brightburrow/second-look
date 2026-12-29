@@ -7,3 +7,5 @@ build/
 *.egg-info/
 outputs/
 .DS_Store
+src/oncology_verifiers/data/kind_fern_shore_tasks.json
+src/oncology_verifiers/data/amber_cove_cedar_tasks.json

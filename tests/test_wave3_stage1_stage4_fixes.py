@@ -295,10 +295,11 @@ def test_bug1_sentence_index_stores_raw_verbatim_donor_qa_timeline_and_peptide_q
     tl_dates = _build_clinical_timeline_dates_for_sids(ctx, [1, 2])
     assert tl_dates == {"S1": "2024-09-10", "S2": "2026-08-04"}
 
-    # peptide_qa_* MUST NOT have synthetic "Peptide alignment QA for ...:" wrapper prefixes
+    # peptide_qa_* MUST NOT have synthetic "Peptide alignment QA for ...:" wrapper prefixes or prescriptive CoA text
     pep_recs = ctx.sentence_index.get_records("peptide_qa_target_11")
-    assert len(pep_recs) >= 2
+    assert len(pep_recs) >= 1
     assert all(not r.text.startswith("Peptide alignment QA for ") for r in pep_recs)
+    assert all("GMP Certificate of Analysis" not in r.text for r in pep_recs)
 
     # Non-contiguous or multi-record SentenceRef hydration MUST split into individual verbatim refs
     split_qa = _hydrate_proposal_sentence_refs(
@@ -357,7 +358,7 @@ def test_bug1_submission_from_case_ledger_exports_exact_verbatim_quotes_passing_
         ctx.sentence_index.hydrate_ref("donor_qa_7", [2]),
         ctx.sentence_index.hydrate_ref("donor_qa_8", [2]),
         ctx.sentence_index.hydrate_ref("clinical_timeline", [1, 2]),
-        ctx.sentence_index.hydrate_ref("peptide_qa_idh1_11", [1, 2]),
+        ctx.sentence_index.hydrate_ref("peptide_qa_idh1_11", [1]),
     ]
     hyp = FrontierHypothesis(
         hypothesis_id="HYP_VERBATIM_TEST",

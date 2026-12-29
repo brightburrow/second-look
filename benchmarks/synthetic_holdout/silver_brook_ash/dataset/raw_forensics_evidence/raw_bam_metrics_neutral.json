@@ -1,0 +1,26 @@
+{
+  "case_id": "silver-brook-ash",
+  "isMadeUp": true,
+  "loci": {
+    "PIK3CA_H1047R": {
+      "chrom": "chr3",
+      "pos": 179234297,
+      "vaf": 0.22,
+      "alt_reads": 144,
+      "depth": 655
+    },
+    "ERBB2_cn": {
+      "chrom": "chr17",
+      "mean_copy_number": 2.1,
+      "fish_ratio": 1.1,
+      "single_exon_gc_outlier": "exon17"
+    },
+    "TP53_R248Q": {
+      "chrom": "chr17",
+      "pos": 7674220,
+      "plasma_vaf": 0.028,
+      "matched_wbc_vaf": 0.031,
+      "tumor_vaf": 0.0
+    }
+  }
+}

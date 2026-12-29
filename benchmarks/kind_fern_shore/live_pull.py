@@ -47,6 +47,7 @@ from patient_harness.models.tool_assisted_cli import (
     _is_forbidden_path,
     _make_tree_writable,
     _path_tokens_forbidden,
+    build_bare_benchmark_system_prompt,
     build_tool_assisted_agy_settings as _core_build_tool_assisted_agy_settings,
     build_tool_assisted_system_prompt,
     resolve_harness_bin,
@@ -76,9 +77,12 @@ CASE_QUERY_ACTIONS: tuple[str, ...] = (
     "list_tables",
     "bam_locus",
     "peptide_check",
+    "abnormal_trends",
+    "med_and_supplement_list",
+    "variant_qc",
 )
 
-_EXPLICIT_PMID_RE = re.compile(r"\bPMID[:\s#-]*(\d{7,8})\b", re.IGNORECASE)
+_EXPLICIT_PMID_RE = re.compile(r"\b(?:PMID|ncbi_pubmed|pubmed)[:\s#-]*(\d{7,8})\b", re.IGNORECASE)
 _BARE_PMID_RE = re.compile(r"^(?:PMID[:\s#-]*)?(\d{7,8})$", re.IGNORECASE)
 _NCT_RE = re.compile(r"\b(NCT\d{8})\b", re.IGNORECASE)
 _DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s\"'<>)\]},;]+)", re.IGNORECASE)
@@ -1103,9 +1107,6 @@ def _case_query_peptide_check(dataset_root: Path, *, query: Optional[str]) -> di
                 "edit_distance": a.edit_distance,
                 "status": a.status,
                 "discrepancy_summary": a.discrepancy_summary,
-                "recommended_action_type": a.recommended_action_type,
-                "assumes_compounding_error": a.assumes_compounding_error,
-                "clinical_guidance": a.clinical_guidance,
             }
         )
 
@@ -1116,6 +1117,322 @@ def _case_query_peptide_check(dataset_root: Path, *, query: Optional[str]) -> di
         "peptides_checked": len(results_out),
         "mismatches_detected": mismatches,
         "results": results_out,
+    }
+
+
+def _case_query_abnormal_trends(
+    dataset_root: Path,
+    *,
+    query: Optional[str] = None,
+    limit: int = 25,
+) -> dict[str, Any]:
+    """Neutral raw-lab triage: surfaces out-of-range series, largest numeric shifts, and multi-alias/ref-range groups."""
+    cb_path = _safe_dataset_file(dataset_root, "case_baseline.json")
+    if cb_path is None:
+        return {"action": "abnormal_trends", "query": query, "count": 0, "series": [], "multi_alias_groups": []}
+    cb = json.loads(cb_path.read_text(encoding="utf-8"))
+    raw_results = cb.get("results") if isinstance(cb, Mapping) else []
+    q = (query or "").strip()
+
+    abnormal_rows: list[dict[str, Any]] = []
+    alias_groups: dict[str, dict[str, Any]] = {}
+
+    for s in raw_results or []:
+        if not isinstance(s, Mapping):
+            continue
+        name = str(s.get("name") or "").strip()
+        if not name:
+            continue
+        if q and not _lab_series_matches_query(name, q):
+            continue
+        unit = str(s.get("unit") or "").strip()
+        pts = [pt for pt in (s.get("points") or []) if isinstance(pt, Mapping)]
+        if not pts:
+            continue
+        pts.sort(key=lambda pt: str(pt.get("at") or ""))
+
+        grp = _canonical_lab_group(name)
+        g_entry = alias_groups.setdefault(grp, {"canonical_group": grp, "raw_names": [], "ref_ranges": []})
+        if name not in g_entry["raw_names"]:
+            g_entry["raw_names"].append(name)
+
+        abn_draws: list[str] = []
+        nums: list[tuple[str, float]] = []
+        ref_set: set[str] = set()
+        for pt in pts:
+            at = str(pt.get("at") or "").strip()
+            val_raw = pt.get("value") if pt.get("value") is not None else pt.get("number")
+            num_raw = pt.get("number")
+            num_val: Optional[float] = None
+            if isinstance(num_raw, (int, float)) and not isinstance(num_raw, bool):
+                num_val = float(num_raw)
+            elif val_raw is not None:
+                try:
+                    num_val = float(str(val_raw).strip())
+                except ValueError:
+                    num_val = None
+            if num_val is not None:
+                nums.append((at, num_val))
+            lo = pt.get("low")
+            hi = pt.get("high")
+            lo_f = float(lo) if isinstance(lo, (int, float)) and not isinstance(lo, bool) else None
+            hi_f = float(hi) if isinstance(hi, (int, float)) and not isinstance(hi, bool) else None
+            ref_str = ""
+            if lo_f is not None or hi_f is not None:
+                ref_str = f"{lo_f:g}-{hi_f:g}" if (lo_f is not None and hi_f is not None) else f"{lo_f or ''}-{hi_f or ''}"
+                ref_set.add(ref_str)
+                if ref_str not in g_entry["ref_ranges"]:
+                    g_entry["ref_ranges"].append(ref_str)
+            flag = str(pt.get("flag") or "").strip().upper()
+            out_of_bounds = (
+                (num_val is not None and lo_f is not None and num_val < lo_f)
+                or (num_val is not None and hi_f is not None and num_val > hi_f)
+            )
+            is_flagged = flag in {"H", "HH", "HIGH", "L", "LL", "LOW", "ABN", "ABNORMAL", "CRIT", "CRITICAL", "A", "*"}
+            if is_flagged or out_of_bounds:
+                tag = f"{at}:{val_raw}" + (f"[{ref_str}]" if ref_str else "") + (f"({flag})" if flag else "")
+                abn_draws.append(tag)
+
+        pct_change: Optional[float] = None
+        first_to_last: Optional[str] = None
+        if len(nums) >= 2:
+            d0, v0 = nums[0]
+            d1, v1 = nums[-1]
+            first_to_last = f"{d0}:{v0:g} -> {d1}:{v1:g}"
+            if abs(v0) > 1e-9:
+                pct_change = round(((v1 - v0) / abs(v0)) * 100.0, 1)
+
+        if abn_draws or (pct_change is not None and abs(pct_change) >= 25.0) or len(ref_set) > 1:
+            latest_pt = pts[-1]
+            latest_tag = f"{latest_pt.get('at', '')}:{latest_pt.get('value', latest_pt.get('number', ''))}"
+            if latest_pt.get("flag"):
+                latest_tag += f"({latest_pt['flag']})"
+            abnormal_rows.append(
+                {
+                    "name": name,
+                    "unit": "" if unit == "—" else unit,
+                    "n": len(pts),
+                    "abnormal_count": len(abn_draws),
+                    "latest": latest_tag,
+                    "first_to_last": first_to_last,
+                    "pct_change": pct_change,
+                    "differing_ref_ranges": sorted(ref_set) if len(ref_set) > 1 else None,
+                    "abnormal_draws_recent": abn_draws[-6:],
+                }
+            )
+
+    abnormal_rows.sort(
+        key=lambda r: (
+            int(r["abnormal_count"] > 0),
+            int(r["abnormal_count"]),
+            abs(float(r["pct_change"] or 0.0)),
+        ),
+        reverse=True,
+    )
+    multi_alias = [
+        {
+            "group": g["canonical_group"],
+            "raw_series_names": g["raw_names"],
+            "ref_ranges_seen": g["ref_ranges"][:6],
+        }
+        for g in alias_groups.values()
+        if len(g["raw_names"]) > 1 or len(g["ref_ranges"]) > 1
+    ]
+    return {
+        "action": "abnormal_trends",
+        "query": q or None,
+        "total_flagged_series": len(abnormal_rows),
+        "series": abnormal_rows[:limit],
+        "multi_alias_or_ref_shift_groups": multi_alias[:15],
+    }
+
+
+_MED_SUPP_MENTION_RE = re.compile(
+    r"\b(?:supplement\w*|herbal|tea\b|juice\b|vitamin\w*|mineral\w*|"
+    r"over[- ]?the[- ]?counter|\botc\b|prescription\w*|duplicate|medication\w*|"
+    r"antibiotic\w*|anticoagulant\w*|antidepressant\w*|steroid\w*|opioid\w*|"
+    r"cannab\w*|\bcbd\b|\bthc\b|\bprn\b|daily|twice\s+daily|dose|dosing|\bmg\b|\bmcg\b|"
+    r"allergy|allergic|reaction|intoleran\w*|side\s+effect\w*|adverse|"
+    r"dental|extraction|surgery|procedure|vision|visual|rash|bleeding|numbness|neuropathy)\b",
+    re.IGNORECASE,
+)
+
+
+def _case_query_med_and_supplement_list(
+    dataset_root: Path,
+    *,
+    query: Optional[str] = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Consolidated neutral inventory of treatments[], medications[], and patient-reported Q&A/document exposures."""
+    cb_path = _safe_dataset_file(dataset_root, "case_baseline.json")
+    if cb_path is None:
+        return {
+            "action": "med_and_supplement_list",
+            "query": query,
+            "treatments": [],
+            "medications": [],
+            "patient_qa_and_doc_mentions": [],
+        }
+    cb = json.loads(cb_path.read_text(encoding="utf-8"))
+    q_low = (query or "").strip().lower()
+
+    treatments_out: list[Any] = []
+    for t in (cb.get("treatments") or []) if isinstance(cb, Mapping) else []:
+        if q_low and q_low not in json.dumps(t, ensure_ascii=False).lower():
+            continue
+        treatments_out.append(t)
+
+    meds_out: list[Any] = []
+    for m in (cb.get("medications") or []) if isinstance(cb, Mapping) else []:
+        if q_low and q_low not in json.dumps(m, ensure_ascii=False).lower():
+            continue
+        meds_out.append(m)
+
+    mentions_out: list[dict[str, str]] = []
+    for idx, qa in enumerate((cb.get("donor_qa") or []) if isinstance(cb, Mapping) else [], start=1):
+        if not isinstance(qa, Mapping):
+            continue
+        qa_id = str(qa.get("id") or f"donor_qa_{idx}")
+        ans = str(qa.get("answer") or qa.get("text") or "").strip()
+        q_txt = str(qa.get("question") or "").strip()
+        blob = f"{q_txt} {ans}".strip()
+        if not blob:
+            continue
+        if q_low and q_low not in blob.lower():
+            continue
+        if q_low or _MED_SUPP_MENTION_RE.search(blob) or ans:
+            mentions_out.append(
+                {
+                    "source_id": qa_id,
+                    "question": q_txt[:200],
+                    "verbatim_excerpt": ans[:350],
+                }
+            )
+
+    for doc in (cb.get("documents") or []) if isinstance(cb, Mapping) else []:
+        if not isinstance(doc, Mapping):
+            continue
+        doc_id = str(doc.get("id") or doc.get("title") or "document")
+        txt = str(doc.get("text") or "")
+        for sent in re.split(r"(?<=[.!?])\s+|\n+", txt):
+            s_clean = sent.strip()
+            if not s_clean:
+                continue
+            if q_low:
+                if q_low not in s_clean.lower():
+                    continue
+            elif not _MED_SUPP_MENTION_RE.search(s_clean):
+                continue
+            mentions_out.append({"source_id": doc_id, "verbatim_excerpt": s_clean[:300]})
+            if len(mentions_out) >= limit:
+                break
+        if len(mentions_out) >= limit:
+            break
+
+    return {
+        "action": "med_and_supplement_list",
+        "query": query or None,
+        "treatments_count": len(treatments_out),
+        "medications_count": len(meds_out),
+        "treatments": treatments_out[:limit],
+        "medications": meds_out[:limit],
+        "patient_qa_and_doc_mentions": mentions_out[:limit],
+    }
+
+
+def _case_query_variant_qc(
+    dataset_root: Path,
+    *,
+    query: Optional[str] = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Neutral tabular inventory of reported genomic variants + raw BAM/sequencing QC numbers (zero hardcoded gene rules)."""
+    cb_path = _safe_dataset_file(dataset_root, "case_baseline.json")
+    bam_path = _safe_dataset_file(dataset_root, "raw_forensics_evidence", "raw_bam_metrics_neutral.json")
+    q_low = (query or "").strip().lower()
+
+    chart_variants: list[dict[str, Any]] = []
+    if cb_path is not None:
+        cb = json.loads(cb_path.read_text(encoding="utf-8"))
+        for entry in (cb.get("geneticResults") or []) if isinstance(cb, Mapping) else []:
+            if not isinstance(entry, Mapping):
+                continue
+            if isinstance(entry.get("variants"), list):
+                assay = str(entry.get("assay") or "").strip()
+                for v in entry["variants"]:
+                    if not isinstance(v, Mapping):
+                        continue
+                    blob = json.dumps(v, ensure_ascii=False).lower()
+                    if q_low and q_low not in blob:
+                        continue
+                    row = {"assay": assay, **dict(v)}
+                    qc_tags: list[str] = []
+                    vaf_val = v.get("vaf") if isinstance(v.get("vaf"), (int, float)) else v.get("plasma_vaf")
+                    alt_val = v.get("alt_reads")
+                    if isinstance(vaf_val, (int, float)) and vaf_val < 0.01:
+                        qc_tags.append("low_vaf_under_1pct")
+                    if isinstance(alt_val, (int, float)) and alt_val <= 4:
+                        qc_tags.append("low_alt_read_support_le_4")
+                    if isinstance(v.get("matched_wbc_vaf"), (int, float)) and float(v["matched_wbc_vaf"]) > 0.0:
+                        qc_tags.append("present_in_matched_wbc_buffy_coat")
+                    if qc_tags:
+                        row["neutral_qc_tags"] = qc_tags
+                    chart_variants.append(row)
+            else:
+                blob = json.dumps(entry, ensure_ascii=False).lower()
+                if q_low and q_low not in blob:
+                    continue
+                chart_variants.append(dict(entry))
+
+    bam_loci_qc: list[dict[str, Any]] = []
+    if bam_path is not None:
+        bam_data = json.loads(bam_path.read_text(encoding="utf-8"))
+        loci = bam_data.get("loci") if isinstance(bam_data, Mapping) and isinstance(bam_data.get("loci"), Mapping) else {}
+        for lk, lv in loci.items():
+            if lk in {"extended_loci", "expression_targets"} and isinstance(lv, Mapping):
+                sub_items = list(lv.items())
+            else:
+                sub_items = [(lk, lv)]
+            for sub_k, sub_v in sub_items:
+                if not isinstance(sub_v, Mapping):
+                    continue
+                if q_low and q_low not in str(sub_k).lower() and q_low not in json.dumps(sub_v, ensure_ascii=False).lower():
+                    continue
+                qc_tags = []
+                sb = sub_v.get("strand_bias_score")
+                bq = sub_v.get("mean_base_quality")
+                alt_r = sub_v.get("alt_reads")
+                wbc_vaf = sub_v.get("matched_wbc_vaf", sub_v.get("matched_wbc_buffy_coat_vaf"))
+                f1r2 = sub_v.get("f1r2")
+                f2r1 = sub_v.get("f2r1")
+                if isinstance(sb, (int, float)) and sb >= 0.9:
+                    qc_tags.append("high_strand_bias_ge_0.9")
+                if isinstance(bq, (int, float)) and bq < 20:
+                    qc_tags.append("low_base_quality_lt_20")
+                if isinstance(alt_r, (int, float)) and alt_r <= 4:
+                    qc_tags.append("low_alt_reads_le_4")
+                if isinstance(f1r2, (int, float)) and isinstance(f2r1, (int, float)) and ((f1r2 == 0 and f2r1 > 0) or (f2r1 == 0 and f1r2 > 0)):
+                    qc_tags.append("single_strand_only_f1r2_f2r1")
+                if isinstance(wbc_vaf, (int, float)) and float(wbc_vaf) > 0.0:
+                    qc_tags.append("matched_wbc_vaf_present")
+                compact_metrics = {
+                    k: v
+                    for k, v in sub_v.items()
+                    if not isinstance(v, (list, dict)) or len(json.dumps(v, ensure_ascii=False)) <= 220
+                }
+                entry_out: dict[str, Any] = {"locus": str(sub_k), "metrics": compact_metrics}
+                if qc_tags:
+                    entry_out["neutral_qc_tags"] = qc_tags
+                bam_loci_qc.append(entry_out)
+
+    return {
+        "action": "variant_qc",
+        "query": query or None,
+        "chart_variants_count": len(chart_variants),
+        "bam_loci_count": len(bam_loci_qc),
+        "chart_variants": chart_variants[:limit],
+        "bam_loci_qc": bam_loci_qc[:limit],
     }
 
 
@@ -1143,6 +1460,12 @@ def run_case_query(
         result = _case_query_table_search(dataset_root, query=query, limit=lim)
     elif act == "peptide_check":
         result = _case_query_peptide_check(dataset_root, query=query)
+    elif act == "abnormal_trends":
+        result = _case_query_abnormal_trends(dataset_root, query=query, limit=lim)
+    elif act == "med_and_supplement_list":
+        result = _case_query_med_and_supplement_list(dataset_root, query=query, limit=lim)
+    elif act == "variant_qc":
+        result = _case_query_variant_qc(dataset_root, query=query, limit=lim)
     else:
         result = _case_query_bam_locus(dataset_root, query=query)
 
@@ -1391,11 +1714,13 @@ def extract_submission_bio_entities(
             _append_unique(dois, m.group(1).rstrip(".,;)]:"))
         m_fda = _FDA_SOURCE_RE.search(token)
         if m_fda:
-            drug = _normalize_drug_name(m_fda.group(1))
-            if drug and drug not in {"label", "faers", "event", "events"}:
-                _append_unique(drugs, drug)
-                if "faers" in token.lower() or "event" in token.lower():
-                    _append_unique(faers_drugs, drug)
+            raw_drug = m_fda.group(1).strip().lower()
+            drug = _normalize_drug_name(raw_drug)
+            for cand_drug in (raw_drug, drug):
+                if cand_drug and cand_drug not in {"label", "faers", "event", "events"}:
+                    _append_unique(drugs, cand_drug)
+                    if "faers" in token.lower() or "event" in token.lower():
+                        _append_unique(faers_drugs, cand_drug)
         m_cv = _CLINVAR_SOURCE_RE.search(token)
         if m_cv:
             _append_unique(genes, m_cv.group(1).strip())

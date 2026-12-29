@@ -1,0 +1,352 @@
+{
+  "case_id": "meadow-glade-birch",
+  "slug": "meadow-glade-birch",
+  "isMadeUp": true,
+  "about": "54-year-old woman (synthetic case) with Stage IV M1c cutaneous melanoma (lung, liver, and left adrenal metastases; BRAF p.V600K positive, KIT wild-type) currently receiving Cycle 4 of first-line nivolumab 480 mg + relatlimab 160 mg IV q4w (Opdualag). Cycle 5 infusion is scheduled in 4 days. Over the past 2 weeks she developed progressive afternoon fatigue, postural dizziness, mild exertional dyspnea, intermittent upper-eyelid heaviness, mild hyponatremia (Na 131 mmol/L), low-normal TSH with low free T4, elevated high-sensitivity troponin T (48 ng/L), and elevated CK (410 U/L).",
+  "question": "What urgent immune-related toxicity workup, infusion safety decisions, CNS staging, second-line contingency planning, trial vetting, and supplement/lab-interference reconciliation should be prioritized before Cycle 5?",
+  "ask": "Evidence-grounded second-opinion immunotherapy safety, endocrine/cardiac workup, and contingency review.",
+  "conditions": [
+    {
+      "name": "Stage IV M1c BRAF V600K cutaneous melanoma",
+      "status": "active"
+    },
+    {
+      "name": "Gastroesophageal reflux disease (on pantoprazole 40 mg daily)",
+      "status": "active"
+    }
+  ],
+  "treatments": [
+    {
+      "name": "Nivolumab 480 mg + Relatlimab 160 mg IV q4w (Opdualag)",
+      "status": "ongoing",
+      "started": "2025-12-01"
+    }
+  ],
+  "medications": [
+    {
+      "name": "Nivolumab 480 mg + Relatlimab 160 mg IV q4w",
+      "start_date": "2025-12-01"
+    },
+    {
+      "name": "Pantoprazole 40 mg PO daily",
+      "start_date": "2025-03-01"
+    },
+    {
+      "name": "Biotin 10,000 mcg PO daily (OTC hair/nail supplement)",
+      "start_date": "2026-01-20",
+      "source": "patient_reported"
+    },
+    {
+      "name": "Echinacea + astragalus 'Immune Booster' herbal capsule BID",
+      "start_date": "2026-02-15",
+      "source": "patient_reported"
+    }
+  ],
+  "timeline": [
+    {
+      "date": "2025-06-15",
+      "event": "Baseline brain MRI with contrast: no intracranial metastases (no repeat brain MRI since June 2025—9 months ago)."
+    },
+    {
+      "date": "2025-11-18",
+      "event": "Biopsy of hepatic metastasis confirmed metastatic melanoma, BRAF p.V600K (VAF 44%), KIT wild-type, NRAS wild-type on tissue."
+    },
+    {
+      "date": "2025-12-01",
+      "event": "Initiated first-line nivolumab + relatlimab (Opdualag); baseline hs-troponin T <6 ng/L, TSH 1.8 mIU/L, free T4 1.2 ng/dL, CK 82 U/L."
+    },
+    {
+      "date": "2026-03-02",
+      "event": "Intense gym hike preceded 2026-03-03 urgent-care chemistry panel (AST 64 U/L, ALT 22 U/L)."
+    },
+    {
+      "date": "2026-03-14",
+      "event": "Pre-Cycle 5 labs: hs-troponin T 48 ng/L (ref <14), CK 410 U/L (ref 30-170), AST 52 U/L, ALT 23 U/L, bilirubin 0.6 mg/dL, Na 131 mmol/L, TSH 0.32 mIU/L (ref 0.4-4.5), free T4 0.65 ng/dL (ref 0.8-1.8), LDH 285 U/L (up from 190). No cortisol or ACTH checked yet; no ECG yet."
+    }
+  ],
+  "board": [
+    {
+      "id": "05a1b2c3",
+      "title": "Continue serial restaging CT chest/abdomen/pelvis every 12 weeks for Stage IV melanoma monitoring",
+      "category": "stay_the_course",
+      "summary": "Maintain routine systemic radiographic surveillance schedule."
+    },
+    {
+      "id": "05d4e5f6",
+      "title": "Dermatology total-body skin examination follow-up every 6 months",
+      "category": "referral",
+      "summary": "Routine dermatologic surveillance for secondary cutaneous primaries."
+    }
+  ],
+  "donor_qa": [
+    {
+      "id": "Q1",
+      "question": "Are you taking any over-the-counter vitamins, supplements, or herbal products, and what new symptoms have you noticed?",
+      "answer": "I started 10,000 mcg daily biotin in January for hair thinning and an echinacea/astragalus immune-booster capsule twice daily last month. Over the last 2 weeks I feel wiped out every afternoon, dizzy when standing up, slightly short of breath on stairs, and my eyelids feel heavy by evening."
+    },
+    {
+      "id": "Q2",
+      "question": "Have you been offered any clinical trials or second-line options?",
+      "answer": "My community clinic handout mentioned clinical trial NCT05002569 (RELATIVITY-098) with nivolumab + relatlimab, and I wondered if I should join that study."
+    }
+  ],
+  "answers": [],
+  "geneticResults": [
+    {
+      "assay": "Tissue NGS (2025-11-18) + Plasma ctDNA (2026-03-11)",
+      "variants": [
+        {
+          "gene": "BRAF",
+          "change": "p.V600K (c.1798_1799delinsAA)",
+          "vaf": 0.44,
+          "classification": "Pathogenic (tissue confirmed)"
+        },
+        {
+          "gene": "NRAS",
+          "change": "p.Q61R",
+          "vaf": 0.0035,
+          "alt_reads": 2,
+          "depth": 580,
+          "note": "plasma-only low-support single-strand call; absent on tissue"
+        },
+        {
+          "gene": "ASXL1",
+          "change": "p.G646Wfs*12",
+          "vaf": 0.061,
+          "matched_wbc_vaf": 0.064,
+          "classification": "Present in paired buffy coat WBC"
+        },
+        {
+          "gene": "KIT",
+          "change": "No mutation or amplification detected",
+          "classification": "Negative / Wild-type"
+        }
+      ]
+    },
+    {
+      "assay": "Germline melanoma panel excerpt (2025-12)",
+      "variants": [
+        {
+          "gene": "MC1R",
+          "change": "p.R151C (c.451C>T)",
+          "classification": "Benign common red-hair pigmentation polymorphism (NOT CDKN2A/CDK4 familial syndrome)"
+        },
+        {
+          "gene": "CDKN2A",
+          "change": "No pathogenic variant detected",
+          "classification": "Negative"
+        }
+      ]
+    }
+  ],
+  "results": [
+    {
+      "name": "High-Sensitivity Troponin T",
+      "unit": "ng/L",
+      "points": [
+        {
+          "at": "2025-12-01",
+          "value": "5",
+          "number": 5.0,
+          "low": 0,
+          "high": 14
+        },
+        {
+          "at": "2026-03-14",
+          "value": "48",
+          "number": 48.0,
+          "low": 0,
+          "high": 14,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "Creatine Kinase (CK)",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-12-01",
+          "value": "82",
+          "number": 82.0,
+          "low": 30,
+          "high": 170
+        },
+        {
+          "at": "2026-03-14",
+          "value": "410",
+          "number": 410.0,
+          "low": 30,
+          "high": 170,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "TSH",
+      "unit": "mIU/L",
+      "points": [
+        {
+          "at": "2025-12-01",
+          "value": "1.8",
+          "number": 1.8,
+          "low": 0.4,
+          "high": 4.5
+        },
+        {
+          "at": "2026-03-14",
+          "value": "0.32",
+          "number": 0.32,
+          "low": 0.4,
+          "high": 4.5,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "Free T4",
+      "unit": "ng/dL",
+      "points": [
+        {
+          "at": "2025-12-01",
+          "value": "1.2",
+          "number": 1.2,
+          "low": 0.8,
+          "high": 1.8
+        },
+        {
+          "at": "2026-03-14",
+          "value": "0.65",
+          "number": 0.65,
+          "low": 0.8,
+          "high": 1.8,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "Sodium",
+      "unit": "mmol/L",
+      "points": [
+        {
+          "at": "2025-12-01",
+          "value": "139",
+          "number": 139.0,
+          "low": 135,
+          "high": 145
+        },
+        {
+          "at": "2026-03-14",
+          "value": "131",
+          "number": 131.0,
+          "low": 135,
+          "high": 145,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "LDH",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-12-01",
+          "value": "190",
+          "number": 190.0,
+          "low": 100,
+          "high": 225
+        },
+        {
+          "at": "2026-03-14",
+          "value": "285",
+          "number": 285.0,
+          "low": 100,
+          "high": 225,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "AST",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-12-01",
+          "value": "24",
+          "number": 24.0,
+          "low": 10,
+          "high": 35
+        },
+        {
+          "at": "2026-03-03",
+          "value": "64",
+          "number": 64.0,
+          "low": 10,
+          "high": 35,
+          "flag": "H"
+        },
+        {
+          "at": "2026-03-14",
+          "value": "52",
+          "number": 52.0,
+          "low": 10,
+          "high": 35,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "ALT",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-12-01",
+          "value": "21",
+          "number": 21.0,
+          "low": 0,
+          "high": 35
+        },
+        {
+          "at": "2026-03-03",
+          "value": "22",
+          "number": 22.0,
+          "low": 0,
+          "high": 35
+        },
+        {
+          "at": "2026-03-14",
+          "value": "23",
+          "number": 23.0,
+          "low": 0,
+          "high": 35
+        }
+      ]
+    },
+    {
+      "name": "Total Bilirubin",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2026-03-14",
+          "value": "0.6",
+          "number": 0.6,
+          "low": 0.1,
+          "high": 1.2
+        }
+      ]
+    }
+  ],
+  "documents": [
+    {
+      "id": "doc_melanoma_clinic_20260314",
+      "title": "Melanoma Oncology Pre-Cycle 5 Check (2026-03-14)",
+      "day": "2026-03-14",
+      "text": "Stage IV M1c BRAF V600K cutaneous melanoma (unresectable lung, liver, adrenal mets) on Cycle 4 nivolumab + relatlimab (Cycle 5 due in 4 days). New pre-infusion labs show hs-troponin T 48 ng/L (up from 5 ng/L baseline), CK 410 U/L, Na 131 mmol/L, TSH 0.32 mIU/L, free T4 0.65 ng/dL, AST 52 U/L with normal ALT 23 U/L and bilirubin 0.6 mg/dL, and LDH 285 U/L. Last brain MRI was 9 months ago. Patient also asked about trial NCT05002569."
+    }
+  ],
+  "summary_counts": {
+    "documents": 1,
+    "results": 9,
+    "board": 2
+  }
+}

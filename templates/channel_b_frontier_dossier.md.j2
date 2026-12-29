@@ -20,8 +20,8 @@
 
 - **Lane:** `{{ hyp.lane }}` | **Epistemic Tier:** `{{ hyp.epistemic_tier.value }}` | **Access Tier:** `{{ hyp.access_tier.value }}` | **Evidence Stratum:** `{{ hyp.evidence_stratum.value }}`
 - **Proposing Model Families:** {{ hyp.proposing_model_families | map(attribute='value') | join(', ') }} (`{{ hyp.consensus_status }}`)
-- **Summary:** {{ hyp.summary }}
-- **Primary Caveat:** {{ hyp.caveat_number_one }}
+- **Summary:** {{ hyp.summary | clean_clinician }}
+- **Primary Caveat:** {{ hyp.caveat_number_one | clean_clinician }}
 {% if hyp.pharmacology_gate %}
 {% set pg = hyp.pharmacology_gate %}
 - **Pharmacology Gate (`{{ pg.modality }}`) — Verdict:** `{{ pg.verdict }}`
@@ -45,10 +45,10 @@
 {% endif %}
 {% if hyp.day1_falsification %}
 - **Day-1 Falsification Test & Numeric Kill-Switch:**
-  - **Assay / Test:** {{ hyp.day1_falsification.assay_or_test }}
+  - **Assay / Test:** {{ hyp.day1_falsification.assay_or_test | clean_clinician }}
   - **Sample Source:** `{{ hyp.day1_falsification.sample_source }}`
   - **Expected Turnaround:** {{ hyp.day1_falsification.turnaround_days }} days
-  - **Numeric Kill-Switch:** {{ hyp.day1_falsification.numeric_kill_switch }}
+  - **Numeric Kill-Switch:** {{ hyp.day1_falsification.numeric_kill_switch | clean_clinician }}
 {% endif %}
 {% for sr in hyp.sentence_refs %}
 {% if sr.hydrated_verbatim %}
@@ -69,7 +69,7 @@ Zero frontier hypotheses survived quantitative pharmacology and epistemic quaran
 |---|---|---|---|---|
 {% if disagreement_rows %}
 {% for row in disagreement_rows %}
-| `{{ row.hypothesis_id | md_cell }}` | `{{ row.target_channel | md_cell }}` | {{ row.proposing_families | md_cell }} | `{{ row.consensus_status | md_cell }}` | {{ row.note | md_cell }} |
+| {{ row.hypothesis_id | md_cell }} | {{ row.target_channel | pretty_label | md_cell }} | {{ row.proposing_families | md_cell }} | {{ row.consensus_status | pretty_label | md_cell }} | {{ row.note | clean_clinician | md_cell }} |
 {% endfor %}
 {% else %}
 | None | N/A | N/A | N/A | All models converged with zero unresolved disagreements. |
@@ -103,7 +103,7 @@ Zero frontier hypotheses survived quantitative pharmacology and epistemic quaran
 
 {% if inactive_or_ineligible_trials %}
 {% for tc in inactive_or_ineligible_trials %}
-- **{{ tc.nct_id }} (Ruled out / {{ tc.overall_status }} / {{ tc.verdict }}):** {{ tc.title }}. Interventions: {{ tc.interventions | join(', ') }}.{% if tc.exclusion_conflicts_with_patient %} Patient exclusion conflicts: {{ tc.exclusion_conflicts_with_patient | join('; ') }}.{% endif %}
+- **{{ tc.nct_id }} (Ruled out / {{ tc.overall_status }} / {{ tc.verdict }}):** {{ tc.title }}. Interventions: {{ tc.interventions | join(', ') }}.{% if tc.exclusion_conflicts_with_patient %} Patient exclusion conflicts: {{ (tc.exclusion_conflicts_with_patient | map('clean_clinician') | join('; ')).rstrip('.') }}.{% endif %}{{ '\n' }}
 {% endfor %}
 {% else %}
 - No inactive or ineligible trials logged.
@@ -141,9 +141,9 @@ Zero frontier hypotheses survived quantitative pharmacology and epistemic quaran
 
 ## Complete Ruled-Out Negative-Audit Ledger
 
-{% if ledger.ruled_out %}
-{% for row in ledger.ruled_out %}
-- **{{ row.get('candidate') or row.get('drug') or row.get('item') or 'Candidate' }}**{% if row.get('verdict') %} (`{{ row.get('verdict') }}`){% endif %}: {{ row.get('reason') or 'Ruled out by quantitative or forensic gate.' }}
+{% if channel_b_ruled_out %}
+{% for row in channel_b_ruled_out %}
+- **{{ row.get('candidate') or row.get('entity_name') or row.get('target_entity') or row.get('entity') or row.get('drug') or row.get('item') or 'Candidate' }}**{% if row.get('verdict') %} (`{{ row.get('verdict') }}`){% endif %}: {{ (row.get('reason') or row.get('rationale') or 'Ruled out by quantitative or forensic gate.') | clean_ruled_out }}
 {% endfor %}
 {% else %}
 - No candidates ruled out in this run.

@@ -48,6 +48,7 @@ DEFAULT_LAB_SYNONYMS: dict[str, dict[str, Any]] = {
         "unit_canonical": "mg/dL",
         "aliases": [
             "Total Bilirubin",
+            "Total Bili",
             "Bilirubin, Total",
             "TBIL",
             "Bilirubin Total",
@@ -154,6 +155,11 @@ DEFAULT_MEDICATION_ALIASES: dict[str, tuple[str, ...]] = {
     "lamotrigine": ("lamotrigine", "lamictal"),
     "omeprazole": ("omeprazole", "prilosec"),
     "dexamethasone": ("dexamethasone", "decadron"),
+    "diltiazem": ("diltiazem", "diltiazem er", "cardizem", "cardizem cd"),
+    "hydroxyzine": ("hydroxyzine", "atarax", "vistaril"),
+    "pancrelipase": ("pancrelipase", "creon", "zenpep"),
+    "triamcinolone": ("triamcinolone", "kenalog"),
+    "levothyroxine": ("levothyroxine", "synthroid"),
 }
 
 _SERIES_SUFFIX_RE = re.compile(
@@ -164,9 +170,18 @@ _METHOD_SUFFIX_RE = re.compile(
     r"\s*\((?:BCP|BCG|enzymatic|colorimetric|automated|calc(?:ulated)?)\)\s*$",
     re.IGNORECASE,
 )
+_UNIT_SUFFIX_RE = re.compile(
+    r"\s*\((?:g/dL|g/L|mg/dL|ug/dL|U/L|IU/L|U/mL|mmol/L|mEq/L|K/uL|10\^3/uL|mIU/L|ng/dL|ng/mL|pg/mL|fL|mL/min(?:/1\.73m2)?|%)\)\s*$",
+    re.IGNORECASE,
+)
+_BRACKETED_LAB_RE = re.compile(r"\[([^\]]{3,90})\]")
+_LAB_PROVENANCE_CUE_RE = re.compile(
+    r"\b(?:lab|laboratory|hospital|outpatient|clinic|center|centre|quest|labcorp|arup|mayo|stat|courier|serum|plasma)\b",
+    re.IGNORECASE,
+)
 _NUMERIC_EXTRACT_RE = re.compile(
     r"^\s*([<>]=?\s*|[~≈]\s*)?([+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+))"
-    r"(?=$|\s|[()%,;/]|(?:U/L|IU/L|Units/L|g/dL|gm/dL|g/L|gm/L|mg/dL|mg/L|mmol/L|umol/L|µmol/L|μmol/L|mcmol/L|mEq/L|K/uL|x?10[\^*ex(]|/uL|mL/min|H|HH|L|LL)\b)",
+    r"(?=$|\s|[()%,;/+]|(?:U/L|IU/L|Units/L|g/dL|gm/dL|g/L|gm/L|mg/dL|mg/L|mmol/L|umol/L|µmol/L|μmol/L|mcmol/L|mEq/L|K/uL|x?10[\^*ex(]|/uL|mL/min|H|HH|L|LL)\b)",
     re.IGNORECASE,
 )
 _EMBEDDED_UNIT_RE = re.compile(
@@ -261,7 +276,34 @@ def _strip_series_noise(label: str) -> str:
         prev = cleaned
         cleaned = _SERIES_SUFFIX_RE.sub("", cleaned).strip()
         cleaned = _METHOD_SUFFIX_RE.sub("", cleaned).strip()
+        cleaned = _UNIT_SUFFIX_RE.sub("", cleaned).strip()
     return cleaned
+
+
+def _extract_performing_lab_from_value(value_raw_str: str) -> Optional[str]:
+    """Extract clean facility/lab provenance from bracketed annotations in raw EHR lab values."""
+    if not value_raw_str or "[" not in value_raw_str:
+        return None
+    for m in _BRACKETED_LAB_RE.finditer(value_raw_str):
+        inner = m.group(1).strip()
+        if not inner or not _LAB_PROVENANCE_CUE_RE.search(inner):
+            continue
+        # Trim trailing specimen/method detail after comma/plus when a facility name precedes it
+        head = re.split(r"[,;+]", inner, maxsplit=1)[0].strip()
+        # Extract concise facility name (e.g. "Outpatient Lab A", "Hospital Lab B")
+        fac_m = re.match(
+            r"^((?:[A-Za-z0-9._-]+\s+){0,4}?Lab(?:oratory)?(?:\s+[A-Z0-9]{1,3})?)\b",
+            head,
+            re.IGNORECASE,
+        ) or re.match(
+            r"^((?:[A-Za-z0-9._-]+\s+){0,4}?(?:Hospital|Clinic|Center|Centre|Quest|LabCorp|ARUP|Mayo))\b",
+            head,
+            re.IGNORECASE,
+        )
+        if fac_m:
+            return fac_m.group(1).strip()
+        return head[:60]
+    return None
 
 
 def parse_lab_date(raw_date: date | datetime | str) -> date:
@@ -593,6 +635,8 @@ class LabNormalizer:
             )
             if performing_lab is not None:
                 performing_lab = str(performing_lab).strip() or None
+            if performing_lab is None and value_raw_str:
+                performing_lab = _extract_performing_lab_from_value(value_raw_str)
 
             draw = LabDraw(
                 draw_date=draw_date,
@@ -683,6 +727,153 @@ def _deduplicate_same_day_draws(draws: Sequence[LabDraw]) -> tuple[list[LabDraw]
     return kept, removed
 
 
+_MONTH_MAP: dict[str, int] = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+_EMBEDDED_MED_DOSE_RE = re.compile(
+    r"(?P<dose>\b\d[\d,.]*(?:\s*[-–/]\s*\d[\d,.]*)?\s*"
+    r"(?:mg|mcg|ug|µg|g|gm|units?|iu|mL|L|%|mEq)\b"
+    r"(?:[^()]{0,70}?))"
+    r"(?=\s*\(|\s*$|;)",
+    re.IGNORECASE,
+)
+_EMBEDDED_START_MDY_RE = re.compile(
+    r"\b(?:started|initiated|begun|since|from)\s+"
+    r"(?P<mon>Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+"
+    r"(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s+(?P<yr>(?:19|20)\d{2})\b",
+    re.IGNORECASE,
+)
+_EMBEDDED_START_MY_RE = re.compile(
+    r"\b(?:started|initiated|begun|since|from)\s+"
+    r"(?P<mon>Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+"
+    r"(?P<yr>(?:19|20)\d{2})\b",
+    re.IGNORECASE,
+)
+_EMBEDDED_START_ISO_RE = re.compile(
+    r"\b(?:started|initiated|begun|since|from)\s+(?P<iso>(?:19|20)\d{2}-\d{2}-\d{2})\b",
+    re.IGNORECASE,
+)
+_EMBEDDED_START_YEAR_RE = re.compile(
+    r"\b(?:started|initiated|begun|since)\s+(?P<yr>(?:19|20)\d{2})\b",
+    re.IGNORECASE,
+)
+_EMBEDDED_PAREN_NOTE_RE = re.compile(
+    r"\(([^()]{4,140}?(?:started|since|initiated|primary\s+care|for\s+bp|for\s+|infusion|cycle|hold|stopped|prn)[^()]*)\)",
+    re.IGNORECASE,
+)
+
+
+def _extract_embedded_med_fields(raw_name: str) -> tuple[Optional[str], Optional[date], Optional[str]]:
+    """Extract embedded `(dose_and_schedule, start_date, paren_note)` from free-text EHR medication entries."""
+    dose_out: Optional[str] = None
+    start_out: Optional[date] = None
+    note_out: Optional[str] = None
+
+    # Extract clinical context parentheticals (e.g. "(started Oct 14, 2026 by primary care for BP 148/92 mmHg)")
+    notes_found: list[str] = []
+    for pm in _EMBEDDED_PAREN_NOTE_RE.finditer(raw_name):
+        inner = pm.group(1).strip()
+        if inner:
+            notes_found.append(inner)
+    if notes_found:
+        note_out = "; ".join(notes_found)
+
+    # Extract start date (exact ISO -> Month DD, YYYY -> Month YYYY -> Year)
+    m_iso = _EMBEDDED_START_ISO_RE.search(raw_name)
+    if m_iso:
+        try:
+            start_out = date.fromisoformat(m_iso.group("iso"))
+        except ValueError:
+            pass
+    if start_out is None:
+        m_mdy = _EMBEDDED_START_MDY_RE.search(raw_name)
+        if m_mdy:
+            mon = _MONTH_MAP.get(m_mdy.group("mon").lower().rstrip("."))
+            if mon:
+                try:
+                    start_out = date(int(m_mdy.group("yr")), mon, int(m_mdy.group("day")))
+                except ValueError:
+                    pass
+    if start_out is None:
+        m_my = _EMBEDDED_START_MY_RE.search(raw_name)
+        if m_my:
+            mon = _MONTH_MAP.get(m_my.group("mon").lower().rstrip("."))
+            if mon:
+                try:
+                    start_out = date(int(m_my.group("yr")), mon, 1)
+                except ValueError:
+                    pass
+    if start_out is None:
+        m_yr = _EMBEDDED_START_YEAR_RE.search(raw_name)
+        if m_yr:
+            try:
+                start_out = date(int(m_yr.group("yr")), 1, 1)
+            except ValueError:
+                pass
+
+    # Strip start/context parentheticals before extracting dosage so "BP 148/92 mmHg" isn't treated as dose
+    dose_scan_str = _EMBEDDED_PAREN_NOTE_RE.sub("", raw_name).strip()
+    dose_matches = [
+        " ".join(dm.group("dose").split()).strip(" ,;-")
+        for dm in _EMBEDDED_MED_DOSE_RE.finditer(dose_scan_str)
+    ]
+    # Remove trailing "since YYYY" / "started ..." attached outside parens
+    cleaned_doses: list[str] = []
+    for dm_txt in dose_matches:
+        dm_clean = re.sub(
+            r"\s*\b(?:started|since|initiated)\b.*$", "", dm_txt, flags=re.IGNORECASE
+        ).strip(" ,;-")
+        if dm_clean:
+            cleaned_doses.append(dm_clean)
+    if cleaned_doses:
+        dose_out = "; ".join(dict.fromkeys(cleaned_doses))
+
+    return dose_out, start_out, note_out
+
+
+def _clean_unaliased_med_name(raw_name: str) -> str:
+    """Trim trailing schedules and context parentheticals from verbose free-text medication entries."""
+    # Only strip when the entry carries schedule/route/context phrases (preserve short strings like "Esomeprazole 40 mg")
+    has_verbose_schedule_or_context = bool(
+        _EMBEDDED_PAREN_NOTE_RE.search(raw_name)
+        or " & " in raw_name
+        or re.search(
+            r"\b(?:PO|IV|SC|SQ|IM|BID|TID|QID|QD|PRN|daily|weekly|q\d+[wdh]|with\s+meals|once\s+daily|twice\s+daily)\b",
+            raw_name,
+            re.IGNORECASE,
+        )
+    )
+    if not has_verbose_schedule_or_context:
+        return raw_name.strip()
+    text = _EMBEDDED_PAREN_NOTE_RE.sub("", raw_name).strip()
+    # Handle compound supplement strings like "Vitamin B12 1,000 mcg PO daily & Folic acid 1 mg PO daily"
+    if " & " in text:
+        parts = [_clean_unaliased_med_name(p) for p in text.split(" & ")]
+        parts = [p for p in parts if p]
+        if parts:
+            return " & ".join(parts)
+    m_dose = _EMBEDDED_MED_DOSE_RE.search(text)
+    if m_dose and m_dose.start() >= 3:
+        prefix = text[: m_dose.start()].strip(" ,;-")
+        if prefix:
+            return prefix
+    return text.strip(" ,;-") or raw_name.strip()
+
+
 def normalize_medications(
     raw_medications: Sequence[Mapping[str, Any]],
     *,
@@ -714,11 +905,15 @@ def normalize_medications(
             is_redacted = True
         else:
             is_redacted = False
+            matched_alias = False
             canon = raw_name
             for alias_key, target_canon in ordered_aliases:
                 if re.search(rf"(?<![a-z0-9]){re.escape(alias_key)}(?![a-z0-9])", low):
                     canon = target_canon
+                    matched_alias = True
                     break
+            if not matched_alias:
+                canon = _clean_unaliased_med_name(raw_name)
 
         bucket = grouped.setdefault(
             canon,
@@ -735,13 +930,18 @@ def normalize_medications(
             },
         )
         bucket["aliases"].add(raw_name)
+        emb_dose, emb_start, emb_note = _extract_embedded_med_fields(raw_name)
         dose = str(rec.get("dose_and_schedule") or rec.get("dose") or rec.get("dosage") or "").strip()
+        if not dose and emb_dose:
+            dose = emb_dose
         if dose and dose not in bucket["doses"]:
             bucket["doses"].append(dose)
 
         note = str(rec.get("source_note") or rec.get("notes") or rec.get("note") or "").strip()
         if note and note not in bucket["notes"]:
             bucket["notes"].append(note)
+        if emb_note and emb_note not in bucket["notes"]:
+            bucket["notes"].append(emb_note)
 
         def _try_med_date(val: Any) -> Optional[date]:
             if val is None or (isinstance(val, str) and not val.strip()):
@@ -752,6 +952,8 @@ def normalize_medications(
                 return None
 
         start_dt = _try_med_date(rec.get("start_date") or rec.get("startDate"))
+        if start_dt is None and emb_start is not None:
+            start_dt = emb_start
         if start_dt is not None:
             bucket["start_dates"].append(start_dt)
         end_dt = _try_med_date(rec.get("end_date") or rec.get("endDate"))

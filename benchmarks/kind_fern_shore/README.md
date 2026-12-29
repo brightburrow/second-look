@@ -42,10 +42,13 @@ For an immediately runnable, 100% synthetic (~200 KB) public demo dataset with z
 
 ### Security & Anti-Contamination Guarantees
 
-- **Zero rubric exposure:** `gold_rubric.json` is never placed in `dataset/`, never staged into `scoped_ro_dir`, explicitly denied in `agy` `permissions.deny`, and rejected by `second-look case-query` (which enforces strict confinement inside `--dataset` and refuses `..`, escaping symlinks, `*rubric*`, and `.env*`).
-- **Zero web-answer contamination:** Unrestricted `web_search` / `read_url` / `WebSearch` / `FetchURL` and arbitrary `command(python3)` remain disabled by default so evaluated models can never scrape hosted answers or read held-out files.
-- **Zero credential exposure:** API keys live strictly in the user's `chmod 0600` credential vault (`~/.config/second-look/credentials.env` or `~/.env`), accessed internally by `CredentialStore` / `LiveBioEvidenceFetcher` / `second-look bio-query`. Subprocess environments passed to `agy` and `kimi` are allowlist-scrubbed — zero API keys ever appear in model subprocess environments, logs, or cache keys.
+- **Fail-closed external rubrics & zero public answer keys:** `gold_rubric.json` is excluded from git (`.gitignore`) and `load_gold_rubric()` fails closed (`FileNotFoundError`) if absent — no full rubric answers are hardcoded in tracked `grader.py`.
+- **Isolated read-only sandbox (`scoped_ro_dir` outside repo root):** Evaluated tool-assisted models run in an ephemeral temporary `scoped_ro_dataset` directory (`0o444`) staged outside the repository root with `bio_cache/` excluded (models must use live `second-look bio-query` rather than reading pre-curated caches). `agy` `permissions.deny` blocks the repository root, `*rubric*.json`, `grader.py`, `*tasks*.json`, and `bio_cache`; `ToolAssistedKimiCliAdapter` enforces strict argument-level auditing on `Read`/`Grep`/`Glob` paths and `Bash` commands.
+- **Neutral prompts & raw EHR labs by default:** Bare and tool-assisted arms share identical neutral clinical review guidance (`BENCHMARK_SHARED_CLINICAL_GUIDANCE`), `case-query --action peptide_check` emits strictly neutral sequence measurements (no prescriptive recommendations), and `build_benchmark_prompt()` defaults to `harmonize_labs=False` (raw EHR lab series; pass `--harmonize-labs` only for explicit ablations).
+- **Zero web-answer contamination & zero credential exposure:** Unrestricted web browsing and arbitrary Python execution remain disabled by default; API keys live strictly in the user's `chmod 0600` credential vault and are scrubbed from model subprocess environments.
+- **Replicate variance, completion rates & provenance:** Use `--replicates N` (recommended `N >= 3`) for mean ± SD reporting. `report.py` tracks failed/aborted runs in `Completion Rate`, separates *Actively Debunked* vs *Passively Avoided* traps, and pins `grader_sha256` / `rubric_sha256` (warning on version drift).
 - **No silent model downgrading:** `on_quota_exhausted="no_downgrade_pause"` is strictly enforced across every arm.
+- **Rubric validation caveat:** The rubric is author-constructed and has not yet undergone independent multi-oncologist validation.
 
 ---
 

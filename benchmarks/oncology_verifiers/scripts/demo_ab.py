@@ -42,6 +42,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+from oncology_verifiers.prompts import opaque_task_code
 from oncology_verifiers.taskset import load_reference_replies
 from summarize_traces import aggregate_arm, parse_traces_jsonl, render_markdown, sanitize_payload
 
@@ -52,7 +53,10 @@ MAX_BODY_BYTES = 8 * 1024 * 1024
 _ID_COUNTER = itertools.count(1)
 _ID_LOCK = threading.Lock()
 
-TASK_HEADER_RE = re.compile(r"^ONCOLOGY (?:PILLAR|BASELINE|TRAP) TASK ([a-z0-9_]+)\b", re.M)
+TASK_HEADER_RE = re.compile(
+    r"^(?:ONCOLOGY CLINICAL VERIFICATION (CASE-[A-F0-9]{8})|ONCOLOGY (?:PILLAR|BASELINE|TRAP) TASK ([a-z0-9_]+))\b",
+    re.M,
+)
 
 def _load_all_reference_replies() -> dict[str, str]:
     merged: dict[str, str] = {}
@@ -62,6 +66,9 @@ def _load_all_reference_replies() -> dict[str, str]:
 
 
 GOLD_REFERENCE_REPLIES: dict[str, str] = _load_all_reference_replies()
+OPAQUE_CODE_TO_TASK_ID: dict[str, str] = {
+    opaque_task_code(tid): tid for tid in GOLD_REFERENCE_REPLIES
+}
 
 # Four mechanical verifier-catchable turn-1 faults + one unmasked semantic trap failure
 TURN1_FAULTS: dict[str, str] = {
@@ -180,7 +187,12 @@ def _extract_task_id(messages: list[dict[str, Any]]) -> str:
         if isinstance(msg, dict) and msg.get("role") == "user":
             m = TASK_HEADER_RE.search(_content_text(msg.get("content")))
             if m:
-                return m.group(1)
+                opaque = m.group(1)
+                if opaque:
+                    if opaque in OPAQUE_CODE_TO_TASK_ID:
+                        return OPAQUE_CODE_TO_TASK_ID[opaque]
+                    raise KeyError(f"unknown opaque task code {opaque!r}")
+                return m.group(2)
     raise ValueError("Could not locate oncology task header in user messages")
 
 
@@ -210,9 +222,21 @@ class _ReplayHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         self._send_json(code, {"error": {"message": message, "type": "invalid_request_error"}})
 
+    def _model_ids(self) -> list[str]:
+        return [MODEL_ID]
+
+    def _resolve_reply(self, messages: list[dict[str, Any]]) -> str:
+        return _reply_for_messages(messages)
+
     def do_GET(self) -> None:
         if urlsplit(self.path).path.rstrip("/").endswith("/models"):
-            self._send_json(200, {"object": "list", "data": [{"id": MODEL_ID, "object": "model"}]})
+            self._send_json(
+                200,
+                {
+                    "object": "list",
+                    "data": [{"id": mid, "object": "model"} for mid in self._model_ids()],
+                },
+            )
             return
         self._send_json(404, {"error": "not found"})
 
@@ -244,7 +268,7 @@ class _ReplayHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "`messages` must be a non-empty list")
             return
         try:
-            reply = _reply_for_messages(messages)
+            reply = self._resolve_reply(messages)
         except (KeyError, ValueError) as err:
             self._send_error_json(400, str(err))
             return

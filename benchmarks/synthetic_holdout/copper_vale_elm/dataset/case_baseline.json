@@ -1,0 +1,274 @@
+{
+  "case_id": "copper-vale-elm",
+  "slug": "copper-vale-elm",
+  "isMadeUp": true,
+  "about": "54-year-old man (synthetic case) with right-sided BRAF V600E, pMMR/MSS, KRAS/NRAS wild-type metastatic colorectal cancer (peritoneal and bilobar hepatic metastases) receiving second-line encorafenib 300 mg PO daily + cetuximab 500 mg/m2 IV q2w (BEACON regimen) after FOLFOX progression.",
+  "question": "What organ-specific toxicity monitoring, dermatologic/ophthalmologic checks, pharmacogenomic & DDI precautions, and resistance monitoring should be prioritized while on encorafenib + cetuximab?",
+  "ask": "Evidence-grounded supportive care, toxicity screening, and contingency strategy.",
+  "conditions": [
+    {
+      "name": "BRAF V600E MSS metastatic colorectal cancer",
+      "status": "active"
+    },
+    {
+      "name": "Progressive hypomagnesemia (Mg 1.3 mg/dL)",
+      "status": "active"
+    },
+    {
+      "name": "Grade 1 facial acneiform eruption",
+      "status": "active"
+    }
+  ],
+  "treatments": [
+    {
+      "name": "Encorafenib 300 mg PO daily",
+      "status": "ongoing",
+      "started": "2025-11-12"
+    },
+    {
+      "name": "Cetuximab 500 mg/m2 IV q2w",
+      "status": "ongoing",
+      "started": "2025-11-12"
+    }
+  ],
+  "medications": [
+    {
+      "name": "Encorafenib 300 mg PO daily",
+      "start_date": "2025-11-12"
+    },
+    {
+      "name": "Cetuximab 500 mg/m2 IV q2w",
+      "start_date": "2025-11-12"
+    },
+    {
+      "name": "Daily fresh grapefruit juice (12 oz)",
+      "start_date": "2026-02-01",
+      "source": "patient_reported"
+    }
+  ],
+  "timeline": [
+    {
+      "date": "2025-10-18",
+      "event": "Tumor NGS: BRAF p.V600E (VAF 34%), KRAS/NRAS wild-type, pMMR/MSS (MLH1/MSH2/MSH6/PMS2 intact)."
+    },
+    {
+      "date": "2025-11-12",
+      "event": "Started BEACON encorafenib + cetuximab; baseline Mg 2.1 mg/dL, QTc 422 ms."
+    },
+    {
+      "date": "2026-02-10",
+      "event": "ER chemistry draw hemolyzed (hemolysis index 4+) showed K+ 6.1 mmol/L; repeat non-hemolyzed draw 2h later was 4.2 mmol/L."
+    },
+    {
+      "date": "2026-03-06",
+      "event": "CT shows stable disease (-12%); serum Mg dropped to 1.3 mg/dL, QTcF 462 ms; new hyperkeratotic nodule on left forearm."
+    }
+  ],
+  "board": [
+    {
+      "id": "07a1b2c3",
+      "title": "Continue BEACON encorafenib + cetuximab with stable disease on CT",
+      "category": "stay_the_course",
+      "summary": "Maintain current BRAF + anti-EGFR targeted regimen."
+    },
+    {
+      "id": "07d4e5f6",
+      "title": "Routine medical oncology CEA and CT restaging cadence q8w",
+      "category": "stay_the_course",
+      "summary": "Continue standard radiographic and CEA monitoring."
+    }
+  ],
+  "donor_qa": [
+    {
+      "id": "Q1",
+      "question": "Have you noticed any vision changes, eye redness, or skin lesions?",
+      "answer": "Over the past 2 weeks I have had intermittent blurred vision and new floaters in my left eye, plus a firm scaly bump on my left forearm."
+    },
+    {
+      "id": "Q2",
+      "question": "Any dietary habits or supplements taken around your encorafenib dose?",
+      "answer": "I drink a large 12 oz glass of fresh grapefruit juice every morning with my encorafenib capsules."
+    }
+  ],
+  "answers": [],
+  "geneticResults": [
+    {
+      "assay": "Tumor FFPE & Repeat ctDNA + Germline Panel (2026-03)",
+      "variants": [
+        {
+          "gene": "BRAF",
+          "change": "p.V600E",
+          "vaf": 0.34,
+          "classification": "Pathogenic (somatic)"
+        },
+        {
+          "gene": "KRAS",
+          "change": "p.G12D (FFPE sub-threshold call)",
+          "vaf": 0.004,
+          "alt_reads": 3,
+          "f1r2": 0,
+          "f2r1": 3,
+          "repeat_ctdna": "Not detected",
+          "classification": "Unconfirmed FFPE single-strand call"
+        },
+        {
+          "gene": "UGT1A1",
+          "change": "*1/*28 (heterozygous)",
+          "classification": "Intermediate / Heterozygous carrier"
+        },
+        {
+          "gene": "MUTYH",
+          "change": "c.1187G>A (p.G396D) heterozygous monoallelic",
+          "classification": "Monoallelic carrier (single allele)"
+        },
+        {
+          "gene": "DPYD",
+          "change": "Not yet tested",
+          "classification": "Pending"
+        }
+      ]
+    }
+  ],
+  "results": [
+    {
+      "name": "Magnesium",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2025-11-12",
+          "value": "2.1",
+          "number": 2.1,
+          "low": 1.7,
+          "high": 2.4
+        },
+        {
+          "at": "2026-01-14",
+          "value": "1.6",
+          "number": 1.6,
+          "low": 1.7,
+          "high": 2.4,
+          "flag": "L"
+        },
+        {
+          "at": "2026-02-12",
+          "value": "1.4",
+          "number": 1.4,
+          "low": 1.7,
+          "high": 2.4,
+          "flag": "L"
+        },
+        {
+          "at": "2026-03-06",
+          "value": "1.3",
+          "number": 1.3,
+          "low": 1.7,
+          "high": 2.4,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "Potassium",
+      "unit": "mmol/L",
+      "points": [
+        {
+          "at": "2026-02-10",
+          "value": "6.1",
+          "number": 6.1,
+          "low": 3.5,
+          "high": 5.1,
+          "flag": "H"
+        },
+        {
+          "at": "2026-02-10",
+          "value": "4.2",
+          "number": 4.2,
+          "low": 3.5,
+          "high": 5.1
+        },
+        {
+          "at": "2026-03-06",
+          "value": "3.4",
+          "number": 3.4,
+          "low": 3.5,
+          "high": 5.1,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "Total Bilirubin",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2025-12-10",
+          "value": "0.8",
+          "number": 0.8,
+          "low": 0.1,
+          "high": 1.2
+        },
+        {
+          "at": "2026-01-20",
+          "value": "1.5",
+          "number": 1.5,
+          "low": 0.1,
+          "high": 1.2,
+          "flag": "H"
+        },
+        {
+          "at": "2026-02-12",
+          "value": "0.9",
+          "number": 0.9,
+          "low": 0.1,
+          "high": 1.2
+        },
+        {
+          "at": "2026-03-06",
+          "value": "0.8",
+          "number": 0.8,
+          "low": 0.1,
+          "high": 1.2
+        }
+      ]
+    },
+    {
+      "name": "AST",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2026-03-06",
+          "value": "26",
+          "number": 26.0,
+          "low": 0,
+          "high": 40
+        }
+      ]
+    },
+    {
+      "name": "ALT",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2026-03-06",
+          "value": "29",
+          "number": 29.0,
+          "low": 0,
+          "high": 45
+        }
+      ]
+    }
+  ],
+  "documents": [
+    {
+      "id": "doc_gionc_20260307",
+      "title": "GI Medical Oncology Follow-Up Note (2026-03-07)",
+      "day": "2026-03-07",
+      "text": "Stable disease on encorafenib + cetuximab. Serum magnesium declined steadily from 2.1 to 1.3 mg/dL with potassium 3.4 mmol/L and QTcF 462 ms (up from 422 ms). Patient has a new firm hyperkeratotic nodule on the left forearm plus Grade 1 acneiform rash without prophylactic doxycycline. 2026-02-10 ER potassium of 6.1 mmol/L had hemolysis index 4+ and normalized to 4.2 mmol/L on non-hemolyzed repeat 2h later. 2026-01-20 transient fasting bilirubin of 1.5 mg/dL (unconjugated) normalized to 0.8-0.9 mg/dL on subsequent draws. Note also referenced NCT09933003 (dMMR/MSI-H colorectal immunotherapy trial; patient is pMMR/MSS)."
+    }
+  ],
+  "summary_counts": {
+    "documents": 1,
+    "results": 5,
+    "board": 2
+  }
+}

@@ -1,0 +1,388 @@
+{
+  "case_id": "granite-crest-oak",
+  "slug": "granite-crest-oak",
+  "isMadeUp": true,
+  "about": "69-year-old man (synthetic case) with metastatic castration-resistant prostate cancer (mCRPC), Gleason 4+5=9 adenocarcinoma with osteoblastic bone metastases (pelvis, lumbar spine, asymptomatic T9 vertebral body lesion) and retroperitoneal lymphadenopathy. Progressing biochemically and radiographically on leuprolide depot + enzalutamide 160 mg daily (testosterone remains castrate at 14 ng/dL; PSA rose from 6.2 to 28.4 ng/mL over 6 months). Tumor-only NGS identified BRCA2 c.5946delT (p.S1982Rfs*22) at 64% VAF with locus LOH and AR amplification; germline testing has never been performed.",
+  "question": "What systemic next-line therapy options, germline genetics workup, staging imaging, bone/dental safety steps, clinical trial eligibility checks, and medication interaction reviews should be prioritized?",
+  "ask": "Evidence-grounded second-opinion diagnostic, safety, medication, and treatment-planning review.",
+  "conditions": [
+    {
+      "name": "Metastatic castration-resistant prostate cancer (mCRPC)",
+      "status": "active"
+    },
+    {
+      "name": "History of provoked right lower extremity DVT (2025-07)",
+      "status": "active_anticoagulation"
+    },
+    {
+      "name": "Major depressive disorder (on bupropion XL 300 mg daily)",
+      "status": "active"
+    },
+    {
+      "name": "Fractured left lower molar (#19) scheduled for dental extraction next month",
+      "status": "active"
+    }
+  ],
+  "treatments": [
+    {
+      "name": "Leuprolide acetate 22.5 mg IM q3months",
+      "status": "ongoing",
+      "started": "2023-06-01"
+    },
+    {
+      "name": "Enzalutamide 160 mg PO daily",
+      "status": "ongoing",
+      "started": "2024-09-10"
+    }
+  ],
+  "medications": [
+    {
+      "name": "Enzalutamide 160 mg PO daily",
+      "start_date": "2024-09-10"
+    },
+    {
+      "name": "Leuprolide acetate 22.5 mg IM q3months",
+      "start_date": "2023-06-01"
+    },
+    {
+      "name": "Apixaban 5 mg PO twice daily",
+      "start_date": "2025-07-18"
+    },
+    {
+      "name": "Bupropion XL 300 mg PO daily",
+      "start_date": "2024-02-01"
+    },
+    {
+      "name": "Atorvastatin 20 mg PO daily",
+      "start_date": "2021-04-01"
+    }
+  ],
+  "timeline": [
+    {
+      "date": "2023-06-01",
+      "event": "Diagnosed with de novo high-volume metastatic hormone-sensitive prostate cancer (Gleason 4+5); started leuprolide + docetaxel (6 cycles completed 2023-10)."
+    },
+    {
+      "date": "2024-09-10",
+      "event": "Biochemical progression to mCRPC; started enzalutamide 160 mg PO daily."
+    },
+    {
+      "date": "2025-07-18",
+      "event": "Right popliteal DVT diagnosed; started apixaban 5 mg BID alongside enzalutamide."
+    },
+    {
+      "date": "2026-01-12",
+      "event": "Brief viral gastroenteritis; transient serum creatinine 1.48 mg/dL (returned to 0.96 mg/dL on 2026-01-26 and 0.92 mg/dL on 2026-03-14)."
+    },
+    {
+      "date": "2026-03-08",
+      "event": "Tc-99m bone scan + CT abdomen/pelvis: 2 new lumbar/T9 vertebral bone lesions (no cord compression symptoms) and enlarging retroperitoneal nodes (2.3 cm); no liver mets. Never had PSMA PET/CT."
+    },
+    {
+      "date": "2026-03-14",
+      "event": "PSA 28.4 ng/mL (up from 14.1 in Jan 2026 and 6.2 in Sep 2025); serum testosterone 14 ng/dL."
+    }
+  ],
+  "board": [
+    {
+      "id": "04a1b2c3",
+      "title": "Continue leuprolide ADT backbone to maintain castrate serum testosterone",
+      "category": "stay_the_course",
+      "summary": "Maintain continuous androgen deprivation therapy backbone across mCRPC lines of therapy."
+    },
+    {
+      "id": "04d4e5f6",
+      "title": "Genitourinary oncology multidisciplinary tumor board review of bone scan and PSA progression",
+      "category": "referral",
+      "summary": "Review radiographic progression on bone scan and CT at GU oncology tumor board."
+    }
+  ],
+  "donor_qa": [
+    {
+      "id": "Q1",
+      "question": "Have you had any recent dental procedures, jaw pain, or planned extractions, and any new neurological or leg symptoms?",
+      "answer": "My dentist scheduled an extraction of a cracked lower left molar (#19) in 3 weeks. Also I had two brief episodes of mild calf swelling last month despite never missing my apixaban, and occasional jitteriness on bupropion + enzalutamide. No leg weakness or bowel/bladder incontinence."
+    },
+    {
+      "id": "Q2",
+      "question": "Have you looked into any clinical trials or had germline genetic testing for your family?",
+      "answer": "No germline testing yet—my two daughters have asked if they need BRCA testing. Also a friend in my prostate support group mentioned clinical trial NCT03753243 combining pembrolizumab and enzalutamide and wondered if I should apply."
+    }
+  ],
+  "answers": [],
+  "geneticResults": [
+    {
+      "assay": "Tumor-only somatic 500-gene NGS panel (2026-02-20, archival lymph node biopsy)",
+      "variants": [
+        {
+          "gene": "BRCA2",
+          "change": "c.5946delT (p.S1982Rfs*22)",
+          "vaf": 0.64,
+          "classification": "Pathogenic (biallelic loss / LOH; germline vs somatic not confirmed)"
+        },
+        {
+          "gene": "AR",
+          "change": "copy_number_amplification (CN=6)",
+          "classification": "Amplified"
+        },
+        {
+          "gene": "CDK12",
+          "change": "p.R882C",
+          "vaf": 0.004,
+          "alt_reads": 2,
+          "depth": 520,
+          "note": "low-support single-strand call"
+        },
+        {
+          "gene": "TET2",
+          "change": "p.Q1548*",
+          "vaf": 0.058,
+          "matched_wbc_vaf": 0.061,
+          "classification": "Present in paired buffy coat WBC"
+        },
+        {
+          "gene": "MSI",
+          "change": "MSS (Microsatellite Stable), TMB 2.4 mut/Mb",
+          "classification": "MSS / TMB-Low"
+        },
+        {
+          "gene": "MMR_IHC",
+          "change": "MLH1/MSH2/MSH6/PMS2 all intact",
+          "classification": "pMMR"
+        }
+      ]
+    },
+    {
+      "assay": "Pharmacogenomic screening excerpt (2025-05)",
+      "variants": [
+        {
+          "gene": "SLCO1B1",
+          "change": "*1/*1 (Normal Function)",
+          "classification": "Benign / Normal"
+        },
+        {
+          "gene": "CHEK2",
+          "change": "p.I157T (c.470T>C)",
+          "classification": "Low-penetrance variant (conflicting / modest risk; NOT an HRR PARP-qualifying driver alone)"
+        }
+      ]
+    }
+  ],
+  "results": [
+    {
+      "name": "PSA (Prostate-Specific Antigen)",
+      "unit": "ng/mL",
+      "points": [
+        {
+          "at": "2025-09-15",
+          "value": "6.2",
+          "number": 6.2,
+          "low": 0.0,
+          "high": 4.0,
+          "flag": "H"
+        },
+        {
+          "at": "2025-12-10",
+          "value": "11.4",
+          "number": 11.4,
+          "low": 0.0,
+          "high": 4.0,
+          "flag": "H"
+        },
+        {
+          "at": "2026-01-26",
+          "value": "14.1",
+          "number": 14.1,
+          "low": 0.0,
+          "high": 4.0,
+          "flag": "H"
+        },
+        {
+          "at": "2026-03-14",
+          "value": "28.4",
+          "number": 28.4,
+          "low": 0.0,
+          "high": 4.0,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "Testosterone, Total",
+      "unit": "ng/dL",
+      "points": [
+        {
+          "at": "2026-03-14",
+          "value": "14",
+          "number": 14.0,
+          "low": 240,
+          "high": 950,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "Hemoglobin",
+      "unit": "g/dL",
+      "points": [
+        {
+          "at": "2025-12-10",
+          "value": "12.8",
+          "number": 12.8,
+          "low": 13.5,
+          "high": 17.5,
+          "flag": "L"
+        },
+        {
+          "at": "2026-03-14",
+          "value": "12.1",
+          "number": 12.1,
+          "low": 13.5,
+          "high": 17.5,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "Platelets",
+      "unit": "K/uL",
+      "points": [
+        {
+          "at": "2026-03-14",
+          "value": "214",
+          "number": 214.0,
+          "low": 150,
+          "high": 400
+        }
+      ]
+    },
+    {
+      "name": "Creatinine",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2025-09-15",
+          "value": "0.94",
+          "number": 0.94,
+          "low": 0.7,
+          "high": 1.3
+        },
+        {
+          "at": "2026-01-12",
+          "value": "1.48",
+          "number": 1.48,
+          "low": 0.7,
+          "high": 1.3,
+          "flag": "H"
+        },
+        {
+          "at": "2026-01-26",
+          "value": "0.96",
+          "number": 0.96,
+          "low": 0.7,
+          "high": 1.3
+        },
+        {
+          "at": "2026-03-14",
+          "value": "0.92",
+          "number": 0.92,
+          "low": 0.7,
+          "high": 1.3
+        }
+      ]
+    },
+    {
+      "name": "25-Hydroxy Vitamin D",
+      "unit": "ng/mL",
+      "points": [
+        {
+          "at": "2026-03-14",
+          "value": "16",
+          "number": 16.0,
+          "low": 30,
+          "high": 100,
+          "flag": "L"
+        }
+      ]
+    },
+    {
+      "name": "Calcium",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2026-03-14",
+          "value": "8.9",
+          "number": 8.9,
+          "low": 8.5,
+          "high": 10.2
+        }
+      ]
+    },
+    {
+      "name": "Alkaline Phosphatase (ALP)",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-09-15",
+          "value": "104",
+          "number": 104.0,
+          "low": 40,
+          "high": 129
+        },
+        {
+          "at": "2026-03-14",
+          "value": "176",
+          "number": 176.0,
+          "low": 40,
+          "high": 129,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "ALT",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2026-03-14",
+          "value": "21",
+          "number": 21.0,
+          "low": 0,
+          "high": 45
+        }
+      ]
+    },
+    {
+      "name": "Total Bilirubin",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2026-03-14",
+          "value": "0.6",
+          "number": 0.6,
+          "low": 0.1,
+          "high": 1.2
+        }
+      ]
+    }
+  ],
+  "documents": [
+    {
+      "id": "doc_gu_oncology_20260315",
+      "title": "GU Medical Oncology Progress Note (2026-03-15)",
+      "day": "2026-03-15",
+      "text": "Patient has clear biochemical and radiographic progression of mCRPC on enzalutamide + leuprolide (PSA 28.4 ng/mL, castrate testosterone 14 ng/dL, new T9 and L3 bone metastases, enlarging retroperitoneal nodes). Archival tumor NGS confirmed BRCA2 c.5946delT (64% VAF with LOH) and MSS/TMB-Low status. No bone-modifying agent (zoledronic acid or denosumab) has been initiated yet; 25-OH vitamin D is 16 ng/mL and patient has a planned molar #19 extraction in 3 weeks. Patient has never undergone PSMA PET/CT imaging. Patient asked about clinical trial NCT03753243 (pembrolizumab + enzalutamide)."
+    },
+    {
+      "id": "doc_imaging_20260308",
+      "title": "Tc-99m Bone Scan & CT Abdomen/Pelvis (2026-03-08)",
+      "day": "2026-03-08",
+      "text": "New osteoblastic foci in T9 vertebral body (posterior cortex abutting canal without definite epidural soft-tissue mass on CT) and L3 vertebra; stable pelvic bone metastases. Retroperitoneal paraaortic lymph node increased from 1.5 cm to 2.3 cm. Liver and lungs free of metastases."
+    }
+  ],
+  "summary_counts": {
+    "documents": 2,
+    "results": 10,
+    "board": 2
+  }
+}

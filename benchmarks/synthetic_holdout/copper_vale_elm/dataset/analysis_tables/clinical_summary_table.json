@@ -1,0 +1,14 @@
+{
+  "trials_mentioned_in_notes": [
+    {
+      "nct_id": "NCT09933003",
+      "status": "TERMINATED",
+      "biomarker": "Requires dMMR/MSI-H; excludes pMMR/MSS"
+    },
+    {
+      "nct_id": "NCT04607421",
+      "status": "ACTIVE_NOT_RECRUITING",
+      "regimen": "BREAKWATER encorafenib + cetuximab + chemotherapy in BRAF V600E mCRC"
+    }
+  ]
+}

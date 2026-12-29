@@ -33,7 +33,10 @@ from patient_harness.models.base import (
     TokenUsage,
 )
 
-from benchmarks.kind_fern_shore.grader import grade_submission
+from benchmarks.kind_fern_shore.grader import (
+    DEFAULT_RUBRIC_PATH as _KFS_RUBRIC,
+    grade_submission,
+)
 from benchmarks.kind_fern_shore.live_pull import (
     CASE_QUERY_ACTIONS,
     KIMI_TOOL_ASSISTED_ALLOWED_TOOLS,
@@ -56,6 +59,11 @@ from benchmarks.kind_fern_shore.schemas import (
     CandidateQuote,
     CandidateSubmission,
     CandidateTreatmentVote,
+)
+
+_SKIP_NO_KFS_RUBRIC = pytest.mark.skipif(
+    not _KFS_RUBRIC.exists(),
+    reason="Local held-out KFS gold_rubric.json not present in public clone",
 )
 
 
@@ -209,6 +217,7 @@ def _create_mock_dataset(root: Path, *, include_decoy_rubric: bool = False) -> P
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_pull_live_bio_evidence_verifies_new_pmid_nct_doi_without_false_trap_h(tmp_path: Path) -> None:
     ds = _create_mock_dataset(tmp_path)
     frozen_cache = ds / "bio_cache"
@@ -659,6 +668,7 @@ def test_tool_assisted_agy_adapter_scrubs_all_api_keys_from_subprocess_env(tmp_p
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_runner_tool_assisted_vs_bare_prompt_and_live_bio_pull(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -746,18 +756,18 @@ def test_runner_tool_assisted_vs_bare_prompt_and_live_bio_pull(
     assert "Do NOT invoke any tools" not in req_tools.system_prompt
     assert req_tools.scoped_ro_files
 
-    scoped_ro_dir = out_dir / "runs" / "run_tools_live" / "scoped_ro_dataset"
-    assert scoped_ro_dir.is_dir()
-    staged_names = {p.name for p in scoped_ro_dir.rglob("*")}
-    assert "case_baseline.json" in staged_names
-    assert "gold_rubric.json" not in staged_names
-    assert ".env" not in staged_names
-
     cfg_path = out_dir / "runs" / "run_tools_live" / "tool_assisted_config.json"
     assert cfg_path.is_file()
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    # scoped_ro_dataset is staged in an ephemeral isolated temp dir outside REPO_ROOT and cleaned up after invocation
+    assert cfg["scoped_ro_dir_isolated"] is True
+    staged_names = set(cfg["staged_entries"])
+    assert "case_baseline.json" in staged_names
+    assert "gold_rubric.json" not in staged_names
+    assert "bio_cache" not in staged_names
+    assert ".env" not in staged_names
     assert cfg["agy_settings"]["toolPermission"] == "request-review"
-    assert f"read_file({scoped_ro_dir.resolve()})" in cfg["agy_settings"]["permissions"]["allow"]
+    assert any(r.startswith("read_file(") and "scoped_ro_dataset" in r for r in cfg["agy_settings"]["permissions"]["allow"])
     assert "command(/opt/pfh/.venv/bin/harness bio-query)" in cfg["agy_settings"]["permissions"]["allow"]
     assert "write_file(*)" in cfg["agy_settings"]["permissions"]["deny"]
     assert "read_url(*)" in cfg["agy_settings"]["permissions"]["deny"]
@@ -805,6 +815,7 @@ def test_runner_tool_assisted_vs_bare_prompt_and_live_bio_pull(
         )
 
 
+@_SKIP_NO_KFS_RUBRIC
 @pytest.mark.skipif(
     not (DEFAULT_DATASET_DIR / "bio_cache" / "pubmed" / "pubmed_abstracts.json").is_file(),
     reason="Local gitignored benchmarks/kind_fern_shore/dataset/ not present",
@@ -870,6 +881,7 @@ def test_real_dataset_frozen_and_live_cache_merge_preserves_clinical_and_live_qu
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_real_live_bio_evidence_fetcher_and_cli_flags_offline(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1181,6 +1193,7 @@ def test_harness_case_query_actions_and_strict_path_safety(
         assert real_tables["count"] >= 46
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_tool_assisted_kimi_adapter_and_system_prompt_invariants(tmp_path: Path) -> None:
     # 1. Verify system prompt documents all 11 bio-query sources + case-query + anti-bundling rule
     sys_prompt = build_tool_assisted_system_prompt("/opt/pfh/.venv/bin/harness")

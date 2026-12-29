@@ -1,0 +1,14 @@
+{
+  "trials_mentioned_in_notes": [
+    {
+      "nct_id": "NCT09922002",
+      "status": "TERMINATED",
+      "subtype": "Triple-negative breast cancer (ER-/PR-/HER2-) only; excludes ER+"
+    },
+    {
+      "nct_id": "NCT03734029",
+      "status": "ACTIVE_NOT_RECRUITING",
+      "regimen": "DESTINY-Breast04 T-DXd in HER2-low metastatic breast cancer"
+    }
+  ]
+}

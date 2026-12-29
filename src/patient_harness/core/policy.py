@@ -113,27 +113,54 @@ def validate_human_approved_token(
 
 def assert_triangle_publish_allowed(
     policy_mode: str | CasePolicyMode,
+    publish_triangle: bool | None = None,
+    human_approved_token: str | None = None,
     *,
     dry_run: bool = True,
-    human_approved_token: str | None = None,
     expected_token: str | None = None,
     phase1_dry_run_only: bool = True,
+    allow_phase2_live: bool = False,
+    preflight_passed: bool | None = None,
+    critic_verdict: str | None = None,
 ) -> None:
-    """Enforce Stage 7D publishing guardrails across PRIVATE_CASE and OPEN_BOARD_CASE."""
+    """Enforce Stage 7D publishing guardrails across PRIVATE_CASE and OPEN_BOARD_CASE.
+
+    Backwards-compatible with Phase 1 MVP (`dry_run=...`, `phase1_dry_run_only=...`) and
+    supports Phase 2 human-gated live publishing (`publish_triangle=True`, `allow_phase2_live=True`,
+    verified `human_approved_token`, plus optional `preflight_passed=True` and `critic_verdict == 'PASS'`).
+    `PRIVATE_CASE` and missing/invalid approval tokens raise `PolicyViolationError` (`PermissionError`)
+    unconditionally.
+    """
     mode = parse_policy_mode(policy_mode)
     if mode == CasePolicyMode.PRIVATE_CASE:
         raise PolicyViolationError(
             "Stage 7D Triangle publishing is hard-disabled in PRIVATE_CASE mode"
         )
-    if dry_run:
+
+    is_live_request = bool(publish_triangle) if publish_triangle is not None else (not dry_run)
+    if not is_live_request:
         return
-    if phase1_dry_run_only:
+
+    phase2_unlocked = bool(allow_phase2_live) or (not phase1_dry_run_only)
+    if not phase2_unlocked:
         raise PolicyViolationError(
-            "Phase 1 MVP enforces Stage 7D dry-run-only mode; live POST publishing is disabled until Phase 2 v1"
+            "Phase 1 MVP enforces Stage 7D dry-run-only mode; live POST publishing requires "
+            "allow_phase2_live=True (or phase1_dry_run_only=False) in Phase 2 v1"
         )
+
     if not validate_human_approved_token(human_approved_token, expected_token=expected_token):
         raise PolicyViolationError(
             "Live Stage 7D Triangle POST publishing requires a valid --human-approved-token (>=16 chars)"
+        )
+
+    if preflight_passed is not None and not preflight_passed:
+        raise PolicyViolationError(
+            "Live Stage 7D Triangle POST publishing requires preflight_passed=True"
+        )
+
+    if critic_verdict is not None and str(critic_verdict).strip().upper() != "PASS":
+        raise PolicyViolationError(
+            f"Live Stage 7D Triangle POST publishing requires critic_verdict == 'PASS', got {critic_verdict!r}"
         )
 
 

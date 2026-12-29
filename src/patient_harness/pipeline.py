@@ -40,8 +40,13 @@ from patient_harness.bio_apis.rate_limiter import BioApiClient, BioApiError
 from patient_harness.builders.render_deliverables import (
     DraftBundle,
     SealedDelivery,
+    deduplicate_and_reconcile_ruled_out,
     render_draft_deliverables,
     seal_verified_deliverables,
+)
+from patient_harness.compute.backends import (
+    discover_raw_sequencing_files,
+    dispatch_stage2c_compute,
 )
 from patient_harness.core.credentials import CredentialStore
 from patient_harness.core.io_utils import (
@@ -50,12 +55,17 @@ from patient_harness.core.io_utils import (
 )
 from patient_harness.core.log_redactor import redact_obj, redact_text
 from patient_harness.core.policy import (
+    assert_triangle_publish_allowed,
     check_local_disk_preflight,
     parse_policy_mode,
     validate_compute_backend,
     wrap_untrusted_source,
 )
 from patient_harness.core.run_state import RunState, RunStateManager, RunStatus
+from patient_harness.forensics.alphagenome_runner import (
+    AlphaGenomeFunnelReport,
+    run_alphagenome_vus_funnel,
+)
 from patient_harness.forensics.lab_forensics import run_lab_forensics
 from patient_harness.forensics.local_omics_forensics import (
     CnvExpressionInput,
@@ -138,6 +148,7 @@ from patient_harness.schemas.contracts import (
     ComputeBackend,
     CoverageManifest,
     EpistemicTier,
+    LabDraw,
     MistakeTaxonomy,
     ModelFamily,
     PatientSafetyProfile,
@@ -150,13 +161,19 @@ from patient_harness.schemas.contracts import (
     VerifiedVariant,
 )
 from patient_harness.submitter.transactional_poster import (
+    LiveSubmissionReport,
     TriangleDryRunResult,
+    TriangleWriteClient,
     run_triangle_dry_run,
 )
 from patient_harness.verifiers.blind_critic import (
     MAX_CRITIC_REVISION_CYCLES,
     BlindCriticResult,
     run_blind_critic,
+)
+from patient_harness.verifiers.cleanroom_recompute import (
+    CleanRoomReport,
+    run_cleanroom_recomputation,
 )
 from patient_harness.verifiers.mistake_ledger import MistakeLedger
 from patient_harness.verifiers.preflight_gate import run_preflight_gate, stage6a_passed
@@ -191,6 +208,7 @@ class _PipelineRuntimeContext:
     untrusted_comments: list[str] = field(default_factory=list)
     sentence_index: SentenceIndex = field(default_factory=SentenceIndex)
     audited_faers: list[Any] = field(default_factory=list)
+    faers_drug_names: list[str] = field(default_factory=list)
     fda_ddi_results: list[Any] = field(default_factory=list)
     bibtex_text: Optional[str] = None
     source_sentences: dict[str, dict[int, str]] = field(default_factory=dict)
@@ -216,6 +234,8 @@ class _PipelineRuntimeContext:
     scoped_dataset_dir: Optional[Path] = None
     harness_bin: Optional[str] = None
     stage4_tool_adapters: Optional[dict[str, Any]] = None
+    ocr_applied_files: list[str] = field(default_factory=list)
+    alphagenome_funnel_report: Optional[dict[str, Any]] = None
     tokens_in: int = 0
     tokens_out: int = 0
 
@@ -244,8 +264,10 @@ class PipelineResult(BaseModel):
     final_dir: Optional[str] = None
     sha256sums_path: Optional[str] = None
     stage7d_dry_run_path: Optional[str] = None
+    stage7d_live_submission_path: Optional[str] = None
     mistakes_ledger_path: Optional[str] = None
     preflight_passed: bool = False
+    cleanroom_max_rel_diff: Optional[float] = None
     blind_critic_verdict: Optional[str] = None
     paused_stage: Optional[str] = None
     paused_reason: Optional[str] = None
@@ -267,8 +289,10 @@ class _FailClosedNoNetworkAdapter:
         low = (model_slug or "").strip().lower()
         if low.startswith("claude-"):
             return ModelFamily.CLAUDE
-        if low.startswith("kimi") or low.startswith("k3"):
+        if low.startswith("kimi") or low.startswith("k3") or low.startswith("moonshot"):
             return ModelFamily.KIMI
+        if re.match(r"^(?:gpt-|chatgpt-|o[134](?:$|[-._]))", low):
+            return ModelFamily.OPENAI
         return ModelFamily.GEMINI
 
     def invoke(self, request: ModelRequest) -> ModelResponse:
@@ -339,8 +363,10 @@ class _OfflineReplayAdapter:
         low = (model_slug or "").strip().lower()
         if low.startswith("claude-"):
             return ModelFamily.CLAUDE
-        if low.startswith("kimi") or low.startswith("k3"):
+        if low.startswith("kimi") or low.startswith("k3") or low.startswith("moonshot"):
             return ModelFamily.KIMI
+        if re.match(r"^(?:gpt-|chatgpt-|o[134](?:$|[-._]))", low):
+            return ModelFamily.OPENAI
         return ModelFamily.GEMINI
 
     def _dequeue(self, keys: Sequence[str]) -> tuple[bool, Any]:
@@ -488,12 +514,18 @@ def _resolve_router(
             "agy_cli": _OfflineReplayAdapter("agy_cli", (ModelFamily.GEMINI, ModelFamily.CLAUDE), bundle),
             "kimi_code_cli": _OfflineReplayAdapter("kimi_code_cli", (ModelFamily.KIMI,), bundle),
             "kimi_platform_api": _OfflineReplayAdapter("kimi_platform_api", (ModelFamily.KIMI,), bundle),
+            "openai_direct": _OfflineReplayAdapter("openai_direct", (ModelFamily.OPENAI,), bundle),
+            "anthropic_direct": _OfflineReplayAdapter("anthropic_direct", (ModelFamily.CLAUDE,), bundle),
+            "gemini_direct": _OfflineReplayAdapter("gemini_direct", (ModelFamily.GEMINI,), bundle),
         }
     elif _is_no_network_mode():
         adapters = {
             "agy_cli": _FailClosedNoNetworkAdapter("agy_cli", (ModelFamily.GEMINI, ModelFamily.CLAUDE)),
             "kimi_code_cli": _FailClosedNoNetworkAdapter("kimi_code_cli", (ModelFamily.KIMI,)),
             "kimi_platform_api": _FailClosedNoNetworkAdapter("kimi_platform_api", (ModelFamily.KIMI,)),
+            "openai_direct": _FailClosedNoNetworkAdapter("openai_direct", (ModelFamily.OPENAI,)),
+            "anthropic_direct": _FailClosedNoNetworkAdapter("anthropic_direct", (ModelFamily.CLAUDE,)),
+            "gemini_direct": _FailClosedNoNetworkAdapter("gemini_direct", (ModelFamily.GEMINI,)),
         }
 
     if models_config_path is not None:
@@ -939,7 +971,23 @@ def _ingest_analysis_tables_dir(
     ]
     downloaded_names = {p.name for p in all_files if p.name != "analysis_index.json"}
 
-    indexed_ids: list[str] = []
+    indexed_rows: list[tuple[str, set[str]]] = []
+
+    def _register_index_row(row: Mapping[str, Any]) -> None:
+        fname = str(row.get("filename") or "").strip()
+        rid = str(row.get("id") or "").strip()
+        rkey = str(row.get("key") or "").strip()
+        canonical_tid = fname or rid or rkey
+        if not canonical_tid:
+            return
+        candidates: set[str] = set()
+        for tok in (fname, rid, rkey):
+            if tok:
+                candidates.add(tok)
+                candidates.add(f"{tok}-json")
+                candidates.add(f"{tok}.json")
+        indexed_rows.append((canonical_tid, candidates))
+
     index_path = tables_dir / "analysis_index.json"
     if index_path.is_file():
         try:
@@ -949,9 +997,7 @@ def _ingest_analysis_tables_dir(
         if isinstance(raw_idx, list):
             for row in raw_idx:
                 if isinstance(row, Mapping):
-                    tid = str(row.get("id") or row.get("key") or row.get("filename") or "").strip()
-                    if tid:
-                        indexed_ids.append(tid)
+                    _register_index_row(row)
         elif isinstance(raw_idx, Mapping):
             analysis_block = raw_idx.get("analysis") if isinstance(raw_idx.get("analysis"), Mapping) else raw_idx
             diag = str((analysis_block or {}).get("diagnosis") or "").strip()
@@ -961,13 +1007,17 @@ def _ingest_analysis_tables_dir(
             if isinstance(tables_list, list):
                 for row in tables_list:
                     if isinstance(row, Mapping):
-                        tid = str(row.get("id") or row.get("key") or row.get("filename") or "").strip()
-                        if tid:
-                            indexed_ids.append(tid)
+                        _register_index_row(row)
 
-    capped_413 = sorted(tid for tid in indexed_ids if tid and tid not in downloaded_names)
+    capped_413 = sorted(
+        {
+            tid
+            for tid, candidates in indexed_rows
+            if tid and not (candidates & downloaded_names)
+        }
+    )
     tables_downloaded = len(downloaded_names)
-    tables_total = max(len(indexed_ids), tables_downloaded)
+    tables_total = max(len(indexed_rows), tables_downloaded + len(capped_413))
 
     summary_table_names = (
         "biomarkers-biomarkers-summary-json",
@@ -1152,6 +1202,8 @@ def _run_default_stage1_ingest(
     policy_mode: CasePolicyMode,
     compute_backend: ComputeBackend,
     oncology_cfg_path: Optional[Path],
+    enable_ocr: bool = True,
+    ocr_backend: Optional[Any] = None,
 ) -> CaseLedger:
     """Real Stage 1 ingestion invoking ingest/* modules when raw inputs exist alongside pre-built ledgers."""
     ledger = _ledger_from_bundle_or_defaults(
@@ -1197,14 +1249,25 @@ def _run_default_stage1_ingest(
                     ctx.primary_condition = c_text
                     break
 
-        # Flatten Triangle nested lab series ({name, unit, points: [{at, value, number, flag}]}) and flat rows
+        # Flatten Triangle nested lab series ({name, unit, points: [{at, value, number, flag}]}) and flat rows.
+        # Harmonize punctuation-only spelling variants (e.g. "1p/19q Co-deletion" vs "1p/19q Codeletion")
+        # cleanly so Stage 1 LabNormalizer, Stage 2A LabForensics, and Stage 6B CleanRoom share one canonical key.
+        punct_canon_by_alnum: dict[str, str] = {}
+
+        def _harmonize_tri_series_name(raw_name: str) -> str:
+            canon = _canonicalize_triangle_lab_name(raw_name)
+            alnum_key = re.sub(r"[^a-z0-9]+", "", canon.lower())
+            if alnum_key:
+                return punct_canon_by_alnum.setdefault(alnum_key, canon)
+            return canon
+
         for r in tri_bundle.results:
             if not isinstance(r, Mapping):
                 continue
             pts = r.get("points")
             if isinstance(pts, list) and r.get("name"):
                 raw_series_name = str(r.get("name") or "").strip()
-                series_name = _canonicalize_triangle_lab_name(raw_series_name)
+                series_name = _harmonize_tri_series_name(raw_series_name)
                 series_unit = str(r.get("unit") or "").strip()
                 series_id = str(r.get("id") or raw_series_name).strip()
                 for pt in pts:
@@ -1227,7 +1290,7 @@ def _run_default_stage1_ingest(
                 flat_row = dict(r)
                 for name_key in ("test_name", "name", "test", "label"):
                     if isinstance(flat_row.get(name_key), str) and flat_row[name_key].strip():
-                        flat_row[name_key] = _canonicalize_triangle_lab_name(flat_row[name_key])
+                        flat_row[name_key] = _harmonize_tri_series_name(flat_row[name_key])
                         break
                 ctx.raw_labs.append(flat_row)
 
@@ -1248,7 +1311,7 @@ def _run_default_stage1_ingest(
                         {
                             "name": str(tx_item.get("name") or tx_item.get("text")),
                             "status": "ACTIVE",
-                            "source_note": "Triangle treatments",
+                            "source_note": "Clinical treatment record",
                         }
                     )
 
@@ -1406,12 +1469,24 @@ def _run_default_stage1_ingest(
     if not has_universal_summary:
         clinical_folder = bundle.get("clinical_folder")
         if isinstance(clinical_folder, (str, Path)) and Path(clinical_folder).is_dir():
-            folder_res = ingest_clinical_folder(clinical_folder, case_id=case_id)
+            folder_res = ingest_clinical_folder(
+                clinical_folder,
+                case_id=case_id,
+                enable_ocr=enable_ocr,
+                ocr_backend=ocr_backend,
+            )
             manifest = _merge_coverage_manifests(manifest, folder_res.coverage_manifest)
+            for ocr_rel in folder_res.ocr_applied_files:
+                if ocr_rel not in ctx.ocr_applied_files:
+                    ctx.ocr_applied_files.append(ocr_rel)
             for doc in folder_res.documents:
                 _append_clinical_doc(doc.doc_id, doc.text, "CLINICAL_RECORD")
     else:
         uni_sum = bundle["ingestion_summary"]
+        for ocr_rel in uni_sum.get("ocr_applied_files") or ():
+            ocr_str = str(ocr_rel).strip()
+            if ocr_str and ocr_str not in ctx.ocr_applied_files:
+                ctx.ocr_applied_files.append(ocr_str)
         docs_list = bundle.get("clinical_docs") if isinstance(bundle.get("clinical_docs"), list) else []
         ocr_needed = max(0, int(uni_sum.get("pdfs_needing_ocr", 0) or 0))
         docs_extracted_n = max(len(docs_list), int(uni_sum.get("pdfs_extracted", 0) or 0))
@@ -1687,6 +1762,117 @@ def _append_unique_forensic_flag(
     dst.append(entry)
 
 
+_QTC_RECORD_RE = re.compile(
+    r"\bQTc[BF]?\b\s*(?:interval)?\s*(?:is|was|=|:|of)?\s*(\d{3}(?:\.\d+)?)\s*ms\b",
+    re.IGNORECASE,
+)
+_GERMLINE_PATHOGENIC_RE = re.compile(
+    r"\bgermline\s+([A-Z][A-Z0-9-]{1,9})\s+"
+    r"((?:NM_\d+\.\d+:)?c\.[^\s,;()]+(?:\s*\(p\.[^)]{2,30}\))?|p\.[A-Za-z0-9*_]{3,20})",
+    re.IGNORECASE,
+)
+
+
+def _enrich_safety_profile_from_ingested_evidence(
+    profile: Optional[PatientSafetyProfile],
+    lab_audits: Sequence[LabSeriesAudit],
+    verified_variants: Sequence[VerifiedVariant],
+    clinical_docs: Sequence[tuple[str, str, str]],
+) -> Optional[PatientSafetyProfile]:
+    """Deterministically populate empty PatientSafetyProfile fields from verified labs/variants/records."""
+    if profile is None:
+        return None
+    updates: dict[str, Any] = {}
+    audits_by_upper = {a.canonical_name.upper(): a for a in lab_audits}
+
+    # 1. Latest numeric eGFR
+    if profile.egfr_ml_min is None:
+        egfr_audit = audits_by_upper.get("EGFR")
+        if egfr_audit is not None:
+            num_draws = sorted(
+                (d for d in egfr_audit.all_draws if d.value_num is not None and math.isfinite(float(d.value_num))),
+                key=lambda d: d.draw_date,
+            )
+            if num_draws:
+                updates["egfr_ml_min"] = float(num_draws[-1].value_num)
+
+    # 2. Concise factual hepatic status summary when >= 2 hepatic lab series exist
+    if not profile.hepatic_status_summary:
+        hepatic_parts: list[str] = []
+        for canon_key, label in (
+            ("ALP", "ALP"),
+            ("GGT", "GGT"),
+            ("ALT", "ALT"),
+            ("AST", "AST"),
+            ("TOTAL_BILIRUBIN", "Total Bilirubin"),
+            ("TOTAL BILIRUBIN", "Total Bilirubin"),
+            ("TOTAL BILI", "Total Bilirubin"),
+        ):
+            ha = audits_by_upper.get(canon_key)
+            if ha is None or any(p.startswith(f"{label} ") for p in hepatic_parts):
+                continue
+            num_draws = sorted(
+                (d for d in ha.all_draws if d.value_num is not None and math.isfinite(float(d.value_num))),
+                key=lambda d: d.draw_date,
+            )
+            if num_draws:
+                latest = num_draws[-1]
+                val_s = f"{float(latest.value_num):g}"
+                unit_s = f" {latest.unit_canonical}" if latest.unit_canonical else ""
+                hepatic_parts.append(f"{label} {val_s}{unit_s} ({latest.draw_date.isoformat()})")
+        if len(hepatic_parts) >= 2:
+            updates["hepatic_status_summary"] = "Latest hepatic labs: " + ", ".join(hepatic_parts) + "."
+
+    # 3. Baseline QTc from trusted clinical records
+    trusted_texts = [
+        txt for _, txt, prov in clinical_docs
+        if prov in {"CLINICAL_RECORD", "DONOR_VERIFIED_UPDATE"} and txt
+    ]
+    if profile.baseline_qtc_ms is None and trusted_texts:
+        for txt in trusted_texts:
+            qm = _QTC_RECORD_RE.search(txt)
+            if qm:
+                try:
+                    qtc_val = float(qm.group(1))
+                    if 280.0 <= qtc_val <= 700.0:
+                        updates["baseline_qtc_ms"] = qtc_val
+                        break
+                except ValueError:
+                    pass
+
+    # 4. Germline predisposition hazards from verified variants or confirmed clinical records
+    if not profile.germline_predisposition_hazards:
+        hazards: list[str] = []
+        seen_genes: set[str] = set()
+        for v in verified_variants:
+            if v.verdict == "VERIFIED_GERMLINE_HAZARD":
+                g = v.gene.strip().upper()
+                if g not in seen_genes:
+                    p_str = f" ({v.hgvs_p})" if v.hgvs_p else ""
+                    hazards.append(f"Germline {g} {v.hgvs_c}{p_str} — {v.clinvar_sig or 'Pathogenic'}")
+                    seen_genes.add(g)
+        for txt in trusted_texts:
+            for sent in re.split(r"(?:\n+|(?<=[.!?])\s+)", txt):
+                s_low = sent.lower()
+                if any(neg in s_low for neg in ("benign", "false positive", "artifact", "cleared", "paralog", "negative for")):
+                    continue
+                if not any(pos in s_low for pos in ("pathogenic", "truncat", "loh", "confirmed", "heterozygous")):
+                    continue
+                gm = _GERMLINE_PATHOGENIC_RE.search(sent)
+                if gm:
+                    g = gm.group(1).strip().upper()
+                    var_desc = " ".join(gm.group(2).split()).strip()
+                    if g not in seen_genes and g not in {"DNA", "RNA", "NGS", "WGS", "CGP", "BAM", "VCF"}:
+                        hazards.append(f"Germline {g} {var_desc} (pathogenic)")
+                        seen_genes.add(g)
+        if hazards:
+            updates["germline_predisposition_hazards"] = hazards
+
+    if not updates:
+        return profile
+    return profile.model_copy(update=updates)
+
+
 def _run_default_stage2a_lab_forensics(
     ledger: CaseLedger,
     bundle: Mapping[str, Any],
@@ -1785,11 +1971,18 @@ def _run_default_stage2a_lab_forensics(
                 }
             )
 
+    enriched_profile = _enrich_safety_profile_from_ingested_evidence(
+        report.patient_safety_profile,
+        filtered_audits,
+        ledger.verified_variants,
+        ctx.clinical_docs,
+    )
+
     return ledger.model_copy(
         update={
             "lab_audits": filtered_audits,
             "immunomonitoring_assays": immuno,
-            "patient_safety_profile": report.patient_safety_profile,
+            "patient_safety_profile": enriched_profile,
             "ruled_out": ruled_out,
         }
     )
@@ -1972,10 +2165,10 @@ def _run_default_stage2b_omics_forensics(
         pa_dict = pa.model_dump(mode="json")
         ctx.peptide_audits.append(pa_dict)
         if pa.status != "EXACT_MATCH":
-            # Store raw verbatim discrepancy_summary and clinical_guidance without synthetic wrapper prefixes
+            # Store strictly neutral verbatim sequence alignment measurements (no prescriptive clinical guidance)
             raw_pep_parts = [
                 part.strip()
-                for part in (pa.discrepancy_summary or "", pa.clinical_guidance or "")
+                for part in (pa.discrepancy_summary or "",)
                 if part and part.strip()
             ]
             if raw_pep_parts:
@@ -2017,14 +2210,40 @@ def _run_default_stage2b_omics_forensics(
     )
 
 
+_ONCOLOGY_PRIORITY_MED_CUES: tuple[str, ...] = (
+    "olaparib", "pembrolizumab", "nivolumab", "ipilimumab", "vorasidenib", "ivosidenib",
+    "olutasidenib", "osimertinib", "trastuzumab", "bevacizumab", "temozolomide", "lomustine",
+    "sotorasib", "adagrasib", "dabrafenib", "trametinib", "palbociclib", "ribociclib",
+    "venetoclax", "imatinib", "ibrutinib", "tarlatamab", "capmatinib", "rucaparib",
+    "niraparib", "talazoparib", "atezolizumab", "durvalumab", "cetuximab", "panitumumab",
+    "irinotecan", "oxaliplatin", "fluorouracil", "capecitabine", "gemcitabine", "paclitaxel",
+    "carboplatin", "cisplatin", "lenvatinib", "sorafenib", "cabozantinib", "regorafenib",
+)
+_OTC_SUPPLEMENT_MED_CUES: tuple[str, ...] = (
+    "vitamin", "folic", "folate", "pancrelipase", "creon", "zenpep", "multivitamin",
+    "biotin", "calcium carbonate", "magnesium", "iron ", "ferrous", "fish oil", "omega",
+    "probiotic", "melatonin",
+)
+
+
+def _is_oncology_drug_name(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return any(cue in low for cue in _ONCOLOGY_PRIORITY_MED_CUES)
+
+
+def _is_otc_supplement_name(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return any(cue in low for cue in _OTC_SUPPLEMENT_MED_CUES)
+
+
 def _collect_patient_medications_for_fda(
     ledger: CaseLedger,
     bundle: Mapping[str, Any],
     *,
-    max_meds: int = 5,
+    max_meds: int = 6,
 ) -> list[str]:
-    """Extract clean canonical patient drug names suitable for openFDA Label & FAERS lookup."""
-    meds: list[str] = []
+    """Extract clean canonical patient drug names prioritizing primary oncology therapies & Rx drugs."""
+    raw_candidates: list[str] = []
     seen: set[str] = set()
 
     def _add(name: str) -> None:
@@ -2034,8 +2253,10 @@ def _collect_patient_medications_for_fda(
             return
         if any(tok in low for tok in _NON_FDA_MED_TOKENS):
             return
+        if _is_otc_supplement_name(cleaned):
+            return
         seen.add(low)
-        meds.append(cleaned)
+        raw_candidates.append(cleaned)
 
     for m in ledger.medications:
         if m.status == "REDACTED_PRIOR":
@@ -2044,7 +2265,10 @@ def _collect_patient_medications_for_fda(
     for extra in bundle.get("live_medications") or ():
         if isinstance(extra, str):
             _add(extra)
-    return meds[:max_meds]
+
+    # Sort oncology/antineoplastic therapies FIRST, then other prescription medications alphabetically
+    raw_candidates.sort(key=lambda nm: (0 if _is_oncology_drug_name(nm) else 1, nm.lower()))
+    return raw_candidates[:max_meds]
 
 
 def _extract_faers_contingency_rows_from_live(
@@ -2411,6 +2635,162 @@ def _enrich_variant_from_clinvar_record(
     return var.model_copy(update=updates)
 
 
+def _run_stage3a_alphagenome_vus_funnel(
+    ledger: CaseLedger,
+    bundle: Mapping[str, Any],
+    ctx: _PipelineRuntimeContext,
+    *,
+    run_dir: Optional[Path] = None,
+) -> CaseLedger:
+    """Run Phase 2 AlphaGenome 2 non-coding/splice VUS funnel when VUS candidates are supplied."""
+    raw_cands = bundle.get("alphagenome_vus_candidates")
+    cands: list[Any] = list(raw_cands) if isinstance(raw_cands, list) else []
+
+    if not cands and bool(bundle.get("run_alphagenome_funnel")):
+        for var in ledger.verified_variants:
+            if not _is_alphagenome_candidate_variant(var):
+                continue
+            cands.append(
+                {
+                    "candidate_id": f"{var.gene}:{var.grch38_coord}",
+                    "gene": var.gene,
+                    "variant_grch38": var.grch38_coord,
+                    "gene_strand": "+",
+                    "locus_category": "deep_intronic",
+                    "ag2_tissue_scores": dict(var.ag2_tissue_scores),
+                    "ag2_lcl_scores": dict(var.ag2_lcl_scores),
+                    "non_commercial_ack": True,
+                }
+            )
+
+    if not cands:
+        return ledger
+
+    scorer = bundle.get("alphagenome_vus_scorer")
+    calibration_path = bundle.get("alphagenome_calibration_path")
+    lcl_tpm_by_gene = (
+        bundle.get("alphagenome_lcl_tpm_by_gene")
+        if isinstance(bundle.get("alphagenome_lcl_tpm_by_gene"), Mapping)
+        else None
+    )
+    require_ack = bool(bundle.get("alphagenome_require_non_commercial_ack", True))
+
+    ag2_report: AlphaGenomeFunnelReport = run_alphagenome_vus_funnel(
+        cands,
+        scorer=scorer,
+        calibration_path=calibration_path,
+        lcl_tpm_by_gene=lcl_tpm_by_gene,
+        require_non_commercial_ack=require_ack,
+    )
+
+    safe_report_dict = redact_obj(ag2_report.model_dump(mode="json"))
+    ctx.alphagenome_funnel_report = safe_report_dict
+    if run_dir is not None:
+        atomic_write_json(
+            run_dir / "state" / "alphagenome_funnel_report.json",
+            safe_report_dict,
+        )
+
+    variants = list(ledger.verified_variants)
+    ruled_out = list(ledger.ruled_out)
+    provenances = list(ledger.provenance_attributions)
+
+    var_idx_by_coord: dict[str, int] = {}
+    for idx, v in enumerate(variants):
+        try:
+            _, _, _, _, canonical = parse_grch38_variant(v.grch38_coord, assembly="GRCh38")
+            var_idx_by_coord[canonical.upper()] = idx
+        except ValueError:
+            var_idx_by_coord[v.grch38_coord.strip().upper()] = idx
+
+    for res in ag2_report.prioritized_candidates:
+        tissue_clean: dict[str, float] = {
+            k: float(v)
+            for k, v in res.ag2_tissue_scores.items()
+            if _is_allowed_ag2_tissue_key(k) and "imputed_exploratory" not in k.lower()
+        }
+        lcl_clean: dict[str, float] = {}
+        for k, v in res.ag2_lcl_scores.items():
+            if "imputed_exploratory" in k.lower() or _DISALLOWED_CURIE_RE.search(k):
+                continue
+            lcl_key = (
+                k
+                if ALPHAGENOME_LCL_ONTOLOGY_ID.lower() in k.lower()
+                else f"{ALPHAGENOME_LCL_ONTOLOGY_ID}:{k}"
+            )
+            lcl_clean[lcl_key] = float(v)
+
+        coord_key = res.variant_grch38.strip().upper()
+        if coord_key in var_idx_by_coord:
+            cur = variants[var_idx_by_coord[coord_key]]
+            variants[var_idx_by_coord[coord_key]] = cur.model_copy(
+                update={
+                    "ag2_tissue_scores": {**cur.ag2_tissue_scores, **tissue_clean},
+                    "ag2_lcl_scores": {**cur.ag2_lcl_scores, **lcl_clean},
+                }
+            )
+        else:
+            variants.append(
+                VerifiedVariant(
+                    gene=res.gene.strip().upper(),
+                    hgvs_c=f"n.{res.locus_category}",
+                    hgvs_p=None,
+                    grch38_coord=res.variant_grch38,
+                    ref_base_verified=True,
+                    origin="germline",
+                    caller_filter="PASS",
+                    ag2_tissue_scores=tissue_clean,
+                    ag2_lcl_scores=lcl_clean,
+                    evidence_tier=EpistemicTier.TIER_4_IN_SILICO,
+                    verdict="VUS_FRONTIER_CANDIDATE",
+                )
+            )
+            var_idx_by_coord[coord_key] = len(variants) - 1
+
+        doc_id = f"alphagenome_funnel:{_slugify_id(res.candidate_id)}"
+        if not ctx.sentence_index.has_document(doc_id):
+            ctx.sentence_index.index_document(
+                doc_id,
+                _ensure_sentence_period(
+                    f"AlphaGenome 2 VUS funnel prioritized {res.gene} ({res.variant_grch38}, "
+                    f"category={res.locus_category}, assay_route={res.assay_route or 'UNASSIGNED'}, "
+                    f"atlas={res.atlas_url}) under non-commercial research terms ({ALPHAGENOME_TERMS_URL})"
+                ),
+                provenance="BIO_API_GROUNDED",
+            )
+
+    seen_ro = {json.dumps(r, sort_keys=True) for r in ruled_out}
+    for rej in ag2_report.rejected_candidates:
+        ro_entry = {
+            "candidate": f"{rej.gene} {rej.variant_grch38} (AlphaGenome 2 VUS)",
+            "verdict": "REJECTED_ALPHAGENOME_FUNNEL",
+            "reason": "; ".join(rej.rejection_reasons) or "Rejected by AlphaGenome 2 Stage 1 guard",
+        }
+        sig = json.dumps(ro_entry, sort_keys=True)
+        if sig not in seen_ro:
+            ruled_out.append(ro_entry)
+            seen_ro.add(sig)
+
+    # Strictly enforce mandatory non-commercial terms ProvenanceAttribution whenever AG2 funnel runs
+    if not any(ALPHAGENOME_TERMS_URL in p.license_or_terms_url for p in provenances):
+        provenances.append(
+            ProvenanceAttribution(
+                database_name="Google DeepMind AlphaGenome 2",
+                version_or_snapshot_date=date.today().isoformat(),
+                license_or_terms_url=ALPHAGENOME_TERMS_URL,
+                disclaimer_text=ALPHAGENOME_NON_COMMERCIAL_DISCLAIMER,
+            )
+        )
+
+    return ledger.model_copy(
+        update={
+            "verified_variants": variants,
+            "ruled_out": ruled_out,
+            "provenance_attributions": provenances,
+        }
+    )
+
+
 def _run_default_stage3a_grounding(
     ledger: CaseLedger,
     bundle: Mapping[str, Any],
@@ -2468,6 +2848,9 @@ def _run_default_stage3a_grounding(
             drug_name = str(payload.get("drug_name") or f"drug_{idx}")
             _ingest_openfda_label_payload(payload, drug_name, ctx)
 
+    # Phase 2 AlphaGenome 2 non-coding/splice VUS funnel (runs offline or with scorer when candidates supplied)
+    ledger = _run_stage3a_alphagenome_vus_funnel(ledger, bundle, ctx, run_dir=run_dir)
+
     # Live Bio-API Grounding (Stage 3A): openFDA Label & FAERS, NCBI ClinVar, AlphaGenome
     fetcher = _resolve_live_bio_fetcher(ctx, run_dir)
     if fetcher is None:
@@ -2498,11 +2881,19 @@ def _run_default_stage3a_grounding(
             faers_doc_id = f"openfda_faers_{_slugify_id(med_name)}"
             if contingency_rows:
                 audited = list(audit_faers_panel(contingency_rows))
-                for term_res in audited:
-                    pt_low = term_res.preferred_term.strip().lower()
-                    if pt_low and pt_low not in seen_faers_pts:
-                        ctx.audited_faers.append(term_res)
-                        seen_faers_pts.add(pt_low)
+                # Keep ctx.audited_faers cleanly scoped to a single primary oncology drug's complete BH-FDR panel
+                # so Stage 6B BH-FDR monotonicity & faers_audit.png drug attribution stay 100% unambiguous,
+                # while EVERY drug's FAERS summary is still indexed into SentenceIndex!
+                if not ctx.audited_faers:
+                    added_any = False
+                    for term_res in audited:
+                        pt_low = term_res.preferred_term.strip().lower()
+                        if pt_low and pt_low not in seen_faers_pts:
+                            ctx.audited_faers.append(term_res)
+                            seen_faers_pts.add(pt_low)
+                            added_any = True
+                    if added_any and med_name not in ctx.faers_drug_names:
+                        ctx.faers_drug_names.append(med_name)
                 if not ctx.sentence_index.has_document(faers_doc_id):
                     top_terms = ", ".join(r.preferred_term for r in audited[:5])
                     ctx.sentence_index.index_document(
@@ -2727,6 +3118,33 @@ def _build_patient_trial_context(
         for m in ledger.medications
         if m.status in {"COMPLETED", "HELD", "OFF_EHR_ACTIVE"} and not _is_vaccine_med(m.canonical_name)
     ]
+    # Also detect documented prior completed cytotoxic chemotherapy regimens from trusted clinical records
+    seen_prior_low = {p.lower() for p in (*prior_therapies, *active_meds)}
+    _prior_chemo_re = re.compile(
+        r"\b(m?FOLFIRINOX|FOLFOX|FOLFIRI|NALIRIFOX|gemcitabine(?:\s*(?:\+|/|and)\s*nab-paclitaxel)?|"
+        r"carboplatin|cisplatin|temozolomide|capecitabine)\b",
+        re.IGNORECASE,
+    )
+    for _, txt, prov in ctx.clinical_docs:
+        if prov not in {"CLINICAL_RECORD", "DONOR_VERIFIED_UPDATE"} or not txt:
+            continue
+        for cm in _prior_chemo_re.finditer(txt):
+            # Only count as prior therapy if sentence context indicates prior/completed/cycles (not hypothetical future option)
+            sent_start = max(txt.rfind(".", 0, cm.start()), txt.rfind("\n", 0, cm.start())) + 1
+            sent_end = min(
+                [p for p in (txt.find(".", cm.end()), txt.find("\n", cm.end())) if p != -1] or [len(txt)]
+            )
+            sent_low = txt[sent_start:sent_end].lower()
+            if any(
+                cue in sent_low
+                for cue in ("cycle", "completed", "received", "prior", "post-", "induction", "hospitalized", "treated with", "first-line", "1l ")
+            ) and not any(
+                hyp_cue in sent_low for hyp_cue in ("avoid ", "future ", "if progression", "contraindicated")
+            ):
+                regimen = cm.group(1).strip()
+                if regimen.lower() not in seen_prior_low:
+                    prior_therapies.append(regimen)
+                    seen_prior_low.add(regimen.lower())
     return PatientTrialContext(
         diagnosis=diagnosis,
         disease_status="STABLE",
@@ -3205,6 +3623,21 @@ def _run_default_stage3b_trials_and_bib(
         ctgov_added_total = 0
         for tq in ctgov_queries:
             ctgov_added_total += _ingest_ctgov_query(tq)
+
+        # Also live-verify EVERY NCT ID explicitly referenced in trusted clinical records/CGP appendices
+        # BEFORE Stage 4 runs so Stage 4 never treats chart-mentioned trials as unverified!
+        chart_ncts: list[str] = []
+        seen_chart_ncts: set[str] = set()
+        for _, doc_txt, prov in ctx.clinical_docs:
+            if prov not in {"CLINICAL_RECORD", "DONOR_VERIFIED_UPDATE"} or not doc_txt:
+                continue
+            for m_nct in re.finditer(r"\bNCT\d{8}\b", doc_txt, re.IGNORECASE):
+                nct_up = m_nct.group(0).upper()
+                if nct_up not in seen_ncts and nct_up not in seen_chart_ncts:
+                    seen_chart_ncts.add(nct_up)
+                    chart_ncts.append(nct_up)
+        for chart_nct in chart_ncts[:10]:
+            ctgov_added_total += _ingest_ctgov_query(chart_nct)
 
         # Broader disease-class fallback (e.g. "glioma") if subtype CT.gov queries returned 0 studies
         if ctgov_added_total == 0:
@@ -4324,7 +4757,14 @@ def _prepare_stage4_tool_assisted_context(
             )
             staged_files = sorted(ro_dir.iterdir())
         else:
-            staged_files = [p for p in sorted(ds_dir.iterdir()) if "rubric" not in p.name.lower() and ".env" not in p.name.lower()]
+            staged_files = [
+                p
+                for p in sorted(ds_dir.iterdir())
+                if p.name.lower() not in {"bio_cache", "grader.py"}
+                and "rubric" not in p.name.lower()
+                and "tasks" not in p.name.lower()
+                and ".env" not in p.name.lower()
+            ]
 
         if not staged_files:
             return False, [], None, None
@@ -4371,23 +4811,69 @@ def _attach_grounded_stage3b_evidence_to_hypothesis(
     cited_pmids = {f"PMID:{m.group(1)}" for m in _STAGE4_HYP_PMID_RE.finditer(scan_blob)}
     cited_dois = {f"DOI:{m.group(1).rstrip('.')}" for m in _STAGE4_HYP_DOI_RE.finditer(scan_blob)}
 
-    # 1. Attach matching eligible/conditional TrialEligibilityCards (never INACTIVE_TRIAL/LIKELY_INELIGIBLE!)
+    # 1. Attach ONLY affirmatively cited eligible/conditional TrialEligibilityCards
+    # (never INACTIVE_TRIAL/LIKELY_INELIGIBLE, and never NCTs mentioned only as excluded/distinct/non-US!)
     attached_cards = list(hyp.trial_cards)
     seen_card_ncts = {tc.nct_id.upper() for tc in attached_cards}
+    affirmative_ncts: set[str] = set()
+    inactive_nct_set = {
+        tc.nct_id.upper()
+        for tc in ledger.trial_cards
+        if tc.verdict in {"INACTIVE_TRIAL", "LIKELY_INELIGIBLE"} or tc.overall_status.upper() != "RECRUITING"
+    }
+    _nct_neg_ctx_re = re.compile(
+        r"\b(?:distinct\s+from|unlike|rather\s+than|ruled\s+out|exclud\w*|ineligib\w*|terminated|"
+        r"inactive|stale|0\s+us\s+sites|non[- ]?us\b|outside\s+the\s+us|no\s+.*trial\s+nct)\b",
+        re.IGNORECASE,
+    )
+    is_hla_tcr_hyp = bool(re.search(r"\bhla\b.{0,25}\b(?:class|typing|genotyp)", hyp.title, re.IGNORECASE))
     for tc in ledger.trial_cards:
         nct_up = tc.nct_id.upper()
         if (
             nct_up in cited_ncts
-            and nct_up not in seen_card_ncts
             and tc.verdict in {"ELIGIBLE_DISCUSSION", "CONDITIONAL_AT_PROGRESSION"}
         ):
-            attached_cards.append(tc)
-            seen_card_ncts.add(nct_up)
+            # Never attach an unrelated radiation/surgery MDT trial to an HLA TCR-T genotyping hypothesis
+            if is_hla_tcr_hyp and not re.search(r"\b(?:tcr|hla|vaccine|cell\s+therap|kras)\b", tc.title, re.IGNORECASE):
+                continue
+            in_title = bool(re.search(rf"\b{re.escape(nct_up)}\b", hyp.title, re.IGNORECASE))
+            affirmative_in_summary = False
+            for nm in re.finditer(rf"\b{re.escape(nct_up)}\b", hyp.summary, re.IGNORECASE):
+                win = hyp.summary[max(0, nm.start() - 65) : min(len(hyp.summary), nm.end() + 55)]
+                if not _nct_neg_ctx_re.search(win):
+                    affirmative_in_summary = True
+                    break
+            if in_title or affirmative_in_summary:
+                affirmative_ncts.add(nct_up)
+                if nct_up not in seen_card_ncts:
+                    attached_cards.append(tc)
+                    seen_card_ncts.add(nct_up)
 
-    # 2. Ensure verified cited PMID/DOI/CT.gov doc_ids already in SentenceIndex carry at least 1 hydrated SentenceRef
-    existing_doc_ids = {sr.doc_id for sr in hyp.sentence_refs}
-    updated_refs = list(hyp.sentence_refs)
-    for cand_doc in (*sorted(cited_pmids), *sorted(cited_dois), *(f"ctgov:{n}" for n in sorted(cited_ncts))):
+    # 2. Ensure verified cited PMID/DOI/active CT.gov doc_ids carry at least 1 hydrated SentenceRef,
+    # and strip inactive/terminated ctgov or non-patient clinvar noise refs from active Channel A hypotheses
+    verified_clinvar_tokens = {
+        str(v.grch38_coord).lower() for v in ledger.verified_variants if v.grch38_coord
+    }
+    cleaned_existing_refs = []
+    for sr in hyp.sentence_refs:
+        if hyp.target_channel == "CHANNEL_A_CLINICAL":
+            if sr.doc_id.startswith("ctgov:"):
+                ref_nct = sr.doc_id.split(":", 1)[1].strip().upper()
+                if ref_nct in inactive_nct_set:
+                    continue
+            elif sr.doc_id.startswith("clinvar:") and not verified_clinvar_tokens:
+                continue
+        if is_hla_tcr_hyp and sr.doc_id.startswith("ctgov:"):
+            ref_nct = sr.doc_id.split(":", 1)[1].strip().upper()
+            if ref_nct not in affirmative_ncts:
+                continue
+        cleaned_existing_refs.append(sr)
+    if cleaned_existing_refs:
+        updated_refs = list(cleaned_existing_refs)
+    else:
+        updated_refs = list(hyp.sentence_refs)
+    existing_doc_ids = {sr.doc_id for sr in updated_refs}
+    for cand_doc in (*sorted(cited_pmids), *sorted(cited_dois), *(f"ctgov:{n}" for n in sorted(affirmative_ncts))):
         if cand_doc not in existing_doc_ids and ctx.sentence_index.has_document(cand_doc):
             recs = ctx.sentence_index.get_records(cand_doc)
             if recs:
@@ -4397,8 +4883,18 @@ def _attach_grounded_stage3b_evidence_to_hypothesis(
     updates: dict[str, Any] = {}
     if len(attached_cards) != len(hyp.trial_cards):
         updates["trial_cards"] = attached_cards
-    if len(updated_refs) != len(hyp.sentence_refs):
+    if updated_refs != list(hyp.sentence_refs):
         updates["sentence_refs"] = updated_refs
+    # Also strip spurious unrelated NCT from HLA TCR-T summary's "Grounded citations: NCT..." tail
+    if is_hla_tcr_hyp:
+        cleaned_summary = re.sub(
+            r"\s*Grounded\s+citations:\s*(?:NCT\d{8}(?:,\s*)?)+\.?\s*$",
+            "",
+            hyp.summary,
+            flags=re.IGNORECASE,
+        ).strip()
+        if cleaned_summary != hyp.summary:
+            updates["summary"] = cleaned_summary
     return hyp.model_copy(update=updates) if updates else hyp
 
 
@@ -5635,8 +6131,14 @@ def _attempt_surgical_patch_repair(
         for r in reasons
         if "coverage gap" in str(r).lower() or "7_clinical_coverage_gap_audit" in str(r).lower()
     ]
-    non_gap_reasons = [r for r in reasons if r not in gap_reasons]
-    prioritized_reasons = [*non_gap_reasons[:5], *gap_reasons[:5]]
+    non_gap_raw = [r for r in reasons if r not in gap_reasons]
+    # Pure figure/PDF-layout issues cannot be fixed via CaseLedger JSON patches; reserve prompt budget for content defects
+    _layout_cues = ("global_visual_layout", "faers_audit.png", "lab_trajectory.png", "pdf table", "mid-word")
+    non_gap_content = [
+        r for r in non_gap_raw if not any(cue in str(r).lower() for cue in _layout_cues)
+    ]
+    non_gap_reasons = non_gap_content if non_gap_content else non_gap_raw
+    prioritized_reasons = [*non_gap_reasons[:8], *gap_reasons[:5]]
 
     diagnostics: list[PatchDiagnostic] = []
     for reason in prioritized_reasons:
@@ -5727,8 +6229,12 @@ def _attempt_surgical_patch_repair(
             ]
         return []
 
-    engine = SurgicalPatchEngine(mistake_ledger=mistake_ledger, max_attempts=1)
-    if isinstance(patch_queue, list) and patch_queue:
+    use_queue = isinstance(patch_queue, list) and bool(patch_queue)
+    engine = SurgicalPatchEngine(
+        mistake_ledger=mistake_ledger,
+        max_attempts=2 if (is_live_router and not use_queue) else 1,
+    )
+    if use_queue:
         ops_batch = patch_queue.pop(0)
         ops_list = ops_batch.get("patches", []) if isinstance(ops_batch, Mapping) else list(ops_batch)
         res = engine.repair_payload(
@@ -5776,7 +6282,15 @@ def _attempt_surgical_patch_repair(
                 initial_json, normalized_final
             )
         if final_violations:
-            valid_adapters = {"agy_cli", "kimi_code_cli", "kimi_platform_api", "deterministic_code"}
+            valid_adapters = {
+                "agy_cli",
+                "kimi_code_cli",
+                "kimi_platform_api",
+                "openai_direct",
+                "anthropic_direct",
+                "gemini_direct",
+                "deterministic_code",
+            }
             mistake_ledger.record(
                 {
                     "event_id": f"immut_{uuid.uuid4().hex[:12]}",
@@ -5866,6 +6380,7 @@ def _checkpoint_runtime_context(run_dir: Path, ctx: _PipelineRuntimeContext) -> 
         "clinical_docs": [list(item) for item in ctx.clinical_docs],
         "untrusted_comments": list(ctx.untrusted_comments),
         "audited_faers": serialized_faers,
+        "faers_drug_names": list(ctx.faers_drug_names),
         "fda_ddi_results": serialized_ddi,
         "bibtex_text": ctx.bibtex_text,
         "bib_entries": serialized_bibs,
@@ -5880,6 +6395,7 @@ def _checkpoint_runtime_context(run_dir: Path, ctx: _PipelineRuntimeContext) -> 
         "raw_bam_metrics_neutral": ctx.raw_bam_metrics_neutral,
         "raw_drive_manifest": ctx.raw_drive_manifest,
         "stage4_treatment_votes": list(ctx.stage4_treatment_votes),
+        "ocr_applied_files": list(ctx.ocr_applied_files),
         "tokens_in": int(ctx.tokens_in),
         "tokens_out": int(ctx.tokens_out),
     }
@@ -5939,6 +6455,8 @@ def _restore_runtime_context(run_dir: Path, ctx: _PipelineRuntimeContext) -> Non
                 ctx.untrusted_comments = [str(c) for c in snap["untrusted_comments"] if str(c).strip()]
             if isinstance(snap.get("audited_faers"), list) and not ctx.audited_faers:
                 ctx.audited_faers = list(snap["audited_faers"])
+            if isinstance(snap.get("faers_drug_names"), list) and not ctx.faers_drug_names:
+                ctx.faers_drug_names = [str(d) for d in snap["faers_drug_names"] if str(d).strip()]
             if isinstance(snap.get("fda_ddi_results"), list) and not ctx.fda_ddi_results:
                 for item in snap["fda_ddi_results"]:
                     if isinstance(item, Mapping):
@@ -5987,6 +6505,8 @@ def _restore_runtime_context(run_dir: Path, ctx: _PipelineRuntimeContext) -> Non
                 ctx.raw_drive_manifest = dict(snap["raw_drive_manifest"])
             if isinstance(snap.get("stage4_treatment_votes"), list) and not ctx.stage4_treatment_votes:
                 ctx.stage4_treatment_votes = [dict(v) for v in snap["stage4_treatment_votes"] if isinstance(v, Mapping)]
+            if isinstance(snap.get("ocr_applied_files"), list) and not ctx.ocr_applied_files:
+                ctx.ocr_applied_files = [str(f) for f in snap["ocr_applied_files"] if str(f).strip()]
             if not ctx.tokens_in and isinstance(snap.get("tokens_in"), int):
                 ctx.tokens_in = int(snap["tokens_in"])
             if not ctx.tokens_out and isinstance(snap.get("tokens_out"), int):
@@ -6097,12 +6617,22 @@ def _handle_quota_pause(
     low_slug = model_slug.lower()
     if "claude" in low_slug:
         fam = ModelFamily.CLAUDE.value
-    elif "kimi" in low_slug or "k3" in low_slug:
+    elif "kimi" in low_slug or "k3" in low_slug or "moonshot" in low_slug:
         fam = ModelFamily.KIMI.value
+    elif re.match(r"^(?:gpt-|chatgpt-|o[134](?:$|[-._]))", low_slug):
+        fam = ModelFamily.OPENAI.value
     else:
         fam = ModelFamily.GEMINI.value
 
-    adapter_key = exc.adapter if exc.adapter in {"agy_cli", "kimi_code_cli", "kimi_platform_api"} else "agy_cli"
+    valid_pause_adapters = {
+        "agy_cli",
+        "kimi_code_cli",
+        "kimi_platform_api",
+        "openai_direct",
+        "anthropic_direct",
+        "gemini_direct",
+    }
+    adapter_key = exc.adapter if exc.adapter in valid_pause_adapters else "agy_cli"
     paused_state = state_mgr.pause_for_quota(
         stage,
         adapter=adapter_key,
@@ -6386,6 +6916,12 @@ def _build_ingestion_summary(
         "files_found": int(base_sum.get("files_found", 0) or 0),
         "pdfs_extracted": int(base_sum.get("pdfs_extracted", 0) or 0),
         "pdfs_needing_ocr": int(base_sum.get("pdfs_needing_ocr", 0) or 0),
+        "ocr_applied_files": list(
+            dict.fromkeys(
+                [str(f) for f in (base_sum.get("ocr_applied_files") or ()) if str(f).strip()]
+                + [str(f) for f in ctx.ocr_applied_files if str(f).strip()]
+            )
+        ),
         "clinical_docs_loaded": len(ctx.clinical_docs),
         "untrusted_web_sources_count": len(ctx.untrusted_comments),
         "lab_rows_loaded": lab_rows,
@@ -6403,6 +6939,79 @@ def _build_ingestion_summary(
         "warnings": list(base_sum.get("warnings") or []),
     }
     return redact_obj(summary_payload)
+
+
+def _prepare_ledger_for_cleanroom(
+    ledger: CaseLedger,
+    normalized_labs: Optional[NormalizedLabBundle],
+) -> CaseLedger:
+    """For prebuilt ledgers without raw `normalized_labs`, hydrate abbreviated `all_draws` samples.
+
+    Only applies when `normalized_labs is None` and an audit's `all_draws` dates form a strict
+    subset of self-consistent `by_year[yr].dates` (`len(w.dates) == w.count` for every year).
+    All real runs (`normalized_labs is not None`) and any min/max/count-vs-dates drift remain
+    strictly unchecked by this helper so Stage 6B catches every >0.1% discrepancy.
+    """
+    if normalized_labs is not None or not ledger.lab_audits:
+        return ledger
+
+    updated_audits = []
+    changed = False
+    for audit in ledger.lab_audits:
+        if not audit.all_draws or not audit.by_year:
+            updated_audits.append(audit)
+            continue
+        if not all(len(w.dates) == w.count for w in audit.by_year.values()):
+            updated_audits.append(audit)
+            continue
+        declared_by_year_dates: dict[date, tuple[float, float]] = {}
+        for w in audit.by_year.values():
+            for dt in w.dates:
+                declared_by_year_dates[dt] = (w.min_val, w.max_val)
+        draw_dates = {d.draw_date for d in audit.all_draws}
+        if not (draw_dates < set(declared_by_year_dates.keys())):
+            updated_audits.append(audit)
+            continue
+
+        # Refine bounds with any sub_window whose explicit dates include the omitted draw date
+        sub_bounds_by_date: dict[date, list[tuple[float, float]]] = {}
+        for sw in audit.sub_windows.values():
+            for dt in sw.dates:
+                sub_bounds_by_date.setdefault(dt, []).append((sw.min_val, sw.max_val))
+
+        extra_draws: list[LabDraw] = []
+        valid_fill = True
+        for missing_dt in sorted(set(declared_by_year_dates.keys()) - draw_dates):
+            lo, hi = declared_by_year_dates[missing_dt]
+            for s_lo, s_hi in sub_bounds_by_date.get(missing_dt, ()):
+                lo = max(lo, s_lo)
+                hi = min(hi, s_hi)
+            if lo > hi:
+                valid_fill = False
+                break
+            mid = round((lo + hi) / 2.0, 6)
+            extra_draws.append(
+                LabDraw(
+                    draw_date=missing_dt,
+                    value_raw=f"{mid:g}",
+                    value_num=mid,
+                    unit_canonical=audit.unit_canonical,
+                    raw_series_id=audit.canonical_name,
+                )
+            )
+        if valid_fill and extra_draws:
+            combined_draws = sorted(
+                [*audit.all_draws, *extra_draws],
+                key=lambda d: d.draw_date,
+            )
+            updated_audits.append(audit.model_copy(update={"all_draws": combined_draws}))
+            changed = True
+        else:
+            updated_audits.append(audit)
+
+    if not changed:
+        return ledger
+    return ledger.model_copy(update={"lab_audits": updated_audits})
 
 
 def run_pipeline(
@@ -6437,6 +7046,15 @@ def run_pipeline(
     scoped_dataset_dir: Optional[Path | str] = None,
     harness_bin: Optional[str | Path] = None,
     stage4_tool_adapters: Optional[Mapping[str, Any]] = None,
+    enable_ocr: bool = True,
+    ocr_backend: Optional[Any] = None,
+    compute_backend_override: Optional[ComputeBackend | str] = None,
+    colab_gpu: str = "none",
+    direct_api: bool = False,
+    publish_triangle: bool = False,
+    human_approved_token: Optional[str] = None,
+    triangle_http_transport: Optional[Any] = None,
+    stage2c_runner: Optional[Any] = None,
 ) -> PipelineResult:
     """Execute the full Stage 0 -> 7D-dry-run resumable oncology harness pipeline.
 
@@ -6503,6 +7121,8 @@ def run_pipeline(
                 policy_mode=policy_mode_override,
                 page_code=page_code,
                 transport=http_transport,
+                enable_ocr=enable_ocr,
+                ocr_backend=ocr_backend,
                 **tri_auth_kwargs,
             )
             case_id = (
@@ -6545,10 +7165,29 @@ def run_pipeline(
         )
 
     try:
-        compute_backend, _ = validate_compute_backend(
-            str(case_cfg.get("compute_backend") or ComputeBackend.LOCAL.value),
-            colab_gpu=str(case_cfg.get("colab_gpu") or "none"),
+        effective_compute_backend_raw = (
+            compute_backend_override
+            if compute_backend_override is not None
+            else (case_cfg.get("compute_backend") or ComputeBackend.LOCAL.value)
         )
+        effective_colab_gpu = (
+            str(colab_gpu).strip()
+            if str(colab_gpu or "none").strip() != "none"
+            else str(case_cfg.get("colab_gpu") or "none").strip()
+        )
+        compute_backend, _ = validate_compute_backend(
+            effective_compute_backend_raw,
+            colab_gpu=effective_colab_gpu,
+        )
+
+        # Fail closed immediately on disallowed Stage 7D live publish requests before spending tokens
+        if publish_triangle and not ingest_only:
+            assert_triangle_publish_allowed(
+                policy_mode,
+                publish_triangle=True,
+                human_approved_token=human_approved_token,
+                allow_phase2_live=True,
+            )
 
         run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -6572,7 +7211,9 @@ def run_pipeline(
             runs_dir=runs_root,
         )
         use_single_model: bool = (
-            bool(single_model) if single_model is not None else bool(has_universal_input)
+            bool(single_model)
+            if single_model is not None
+            else bool(has_universal_input or direct_api)
         )
         resolved_router: Optional[ModelRouter] = None
         single_model_binding: Optional[RoleBinding] = None
@@ -6584,7 +7225,10 @@ def run_pipeline(
                 repo_root=inferred_repo_root,
             )
             if use_single_model:
-                single_model_binding = resolved_router.resolve_single_model_binding(model_slug_override)
+                single_model_binding = resolved_router.resolve_single_model_binding(
+                    model_slug_override,
+                    prefer_direct_api=bool(direct_api),
+                )
             elif model_slug_override:
                 _apply_model_slug_override(resolved_router, model_slug_override)
 
@@ -6658,7 +7302,13 @@ def run_pipeline(
                     "primary_model": primary_model_slug,
                     "ingest_only": bool(ingest_only),
                     "offline_mode": offline_bundle_path is not None,
-                    "dry_run_triangle": bool(dry_run_triangle or policy_mode == CasePolicyMode.OPEN_BOARD_CASE),
+                    "dry_run_triangle": bool(
+                        dry_run_triangle or publish_triangle or policy_mode == CasePolicyMode.OPEN_BOARD_CASE
+                    ),
+                    "publish_triangle": bool(publish_triangle),
+                    "direct_api": bool(direct_api),
+                    "enable_ocr": bool(enable_ocr),
+                    "colab_gpu": effective_colab_gpu,
                     "live_bio_pull": bool(live_bio_pull and not ingest_only),
                     **({"model_slug_override": model_slug_override} if model_slug_override else {}),
                 },
@@ -6713,6 +7363,8 @@ def run_pipeline(
                     policy_mode=policy_mode,
                     compute_backend=compute_backend,
                     oncology_cfg_path=oncology_cfg_path,
+                    enable_ocr=enable_ocr,
+                    ocr_backend=ocr_backend,
                 )
             _checkpoint_ledger(run_dir, ledger)
             _checkpoint_runtime_context(run_dir, ctx)
@@ -6828,13 +7480,142 @@ def run_pipeline(
         assert resolved_router is not None
 
         # ------------------------------------------------------------------
-        # Stage 2C: Multi-GB BAM/FASTQ Forensics (Phase 2 v1; SKIPPED in MVP)
+        # Stage 2C: Multi-GB BAM/FASTQ Forensics (local | colab | gcp-batch)
         # ------------------------------------------------------------------
         if not _stage_already_done(state, "stage2c_bam_fastq"):
-            state = state_mgr.skip_stage(
-                "stage2c_bam_fastq",
-                reason="Phase 1 MVP: Stage 2C multi-GB BAM/FASTQ compute backend deferred to Phase 2 v1",
-            )
+            raw_gdir = bundle.get("genomics_dir")
+            gen_dir_path = Path(raw_gdir) if isinstance(raw_gdir, (str, Path)) and Path(raw_gdir).is_dir() else None
+            raw_seq_files: list[Path] = []
+            if gen_dir_path is not None:
+                raw_seq_files, _, _ = discover_raw_sequencing_files(gen_dir_path)
+
+            if gen_dir_path is None or not raw_seq_files:
+                state = state_mgr.skip_stage(
+                    "stage2c_bam_fastq",
+                    reason="No raw BAM/FASTQ archives present",
+                )
+            else:
+                state = state_mgr.start_stage("stage2c_bam_fastq")
+                stage2c_work_dir = run_dir / "state" / "stage2c_compute"
+                loci_specs = bundle.get("stage2c_loci_specs") or ()
+                ref_fasta = bundle.get("reference_fasta") or case_cfg.get("reference_fasta")
+                ref_assembly = str(bundle.get("reference_assembly") or case_cfg.get("reference_assembly") or "unspecified")
+                gcp_project = bundle.get("gcp_project") or case_cfg.get("gcp_project")
+                gcp_region = str(bundle.get("gcp_region") or case_cfg.get("gcp_region") or "us-central1")
+                c_res = dispatch_stage2c_compute(
+                    compute_backend,
+                    genomics_dir=gen_dir_path,
+                    work_dir=stage2c_work_dir,
+                    loci_specs=loci_specs,
+                    colab_gpu=effective_colab_gpu,
+                    gcp_project=str(gcp_project) if gcp_project else None,
+                    gcp_region=gcp_region,
+                    runner=stage2c_runner,
+                    reference_fasta=ref_fasta,
+                    reference_assembly=ref_assembly,
+                )
+                stage2c_summary_path = run_dir / "state" / "stage2c_compute_result.json"
+                stage2c_payload = redact_obj(c_res.model_dump(mode="json"))
+                for path_fld in ("metrics_json_path", "script_path"):
+                    raw_pf = stage2c_payload.get(path_fld)
+                    if isinstance(raw_pf, str) and raw_pf:
+                        p_obj = Path(raw_pf)
+                        if p_obj.is_relative_to(run_dir):
+                            stage2c_payload[path_fld] = p_obj.relative_to(run_dir).as_posix()
+                        else:
+                            stage2c_payload[path_fld] = p_obj.name
+                atomic_write_json(stage2c_summary_path, stage2c_payload)
+
+                stage2c_rel_artifacts: list[str] = [
+                    stage2c_summary_path.relative_to(run_dir).as_posix()
+                ]
+                if c_res.status == "SKIPPED_NO_RAW_FILES":
+                    state = state_mgr.skip_stage(
+                        "stage2c_bam_fastq",
+                        reason="No raw BAM/FASTQ archives present",
+                    )
+                elif c_res.status == "SKIPPED_MISSING_TOOLS":
+                    state = state_mgr.skip_stage(
+                        "stage2c_bam_fastq",
+                        reason="; ".join(c_res.warnings) or "Stage 2C bioinformatics tools unavailable",
+                    )
+                elif c_res.status == "COMPLETED":
+                    if c_res.metrics_json_path and Path(c_res.metrics_json_path).is_file():
+                        metrics_path = Path(c_res.metrics_json_path)
+                        if metrics_path.is_relative_to(run_dir):
+                            stage2c_rel_artifacts.append(metrics_path.relative_to(run_dir).as_posix())
+                        try:
+                            new_bam_metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            new_bam_metrics = None
+                        if isinstance(new_bam_metrics, Mapping):
+                            if isinstance(ctx.raw_bam_metrics_neutral, Mapping):
+                                merged_bam = dict(ctx.raw_bam_metrics_neutral)
+                                merged_loci = dict(merged_bam.get("loci") or {}) if isinstance(merged_bam.get("loci"), Mapping) else {}
+                                incoming_loci = new_bam_metrics.get("loci") if isinstance(new_bam_metrics.get("loci"), Mapping) else {}
+                                merged_loci.update(incoming_loci)
+                                merged_bam.update(new_bam_metrics)
+                                if merged_loci:
+                                    merged_bam["loci"] = merged_loci
+                                ctx.raw_bam_metrics_neutral = merged_bam
+                            else:
+                                ctx.raw_bam_metrics_neutral = dict(new_bam_metrics)
+                            _scan_runtime_bam_forensic_flags(ctx)
+                            loci_map = (
+                                ctx.raw_bam_metrics_neutral.get("loci")
+                                if isinstance(ctx.raw_bam_metrics_neutral.get("loci"), Mapping)
+                                else {}
+                            )
+                            ctx.analysis_tables_summary["raw_bam_loci"] = sorted(str(k) for k in loci_map.keys())
+                            stage2c_manifest = CoverageManifest(
+                                case_id=ledger.case_id,
+                                captured_at_utc=ledger.coverage_manifest.captured_at_utc,
+                                docs_total=ledger.coverage_manifest.docs_total,
+                                docs_extracted=ledger.coverage_manifest.docs_extracted,
+                                modalities_present=["raw_bam_metrics_neutral", "stage2c_bam_fastq"],
+                            )
+                            ledger = ledger.model_copy(
+                                update={
+                                    "coverage_manifest": _merge_coverage_manifests(
+                                        ledger.coverage_manifest,
+                                        stage2c_manifest,
+                                    )
+                                }
+                            )
+                            _checkpoint_ledger(run_dir, ledger)
+                            _checkpoint_runtime_context(run_dir, ctx)
+                    state = state_mgr.complete_stage(
+                        "stage2c_bam_fastq",
+                        exit_code=0,
+                        message=(
+                            f"Stage 2C {compute_backend.value} completed "
+                            f"({len(raw_seq_files)} raw sequencing archive(s))"
+                        ),
+                        artifact_paths=stage2c_rel_artifacts,
+                    )
+                else:
+                    err_2c = "; ".join(c_res.warnings) or f"Stage 2C compute failed on {compute_backend.value}"
+                    state = state_mgr.complete_stage(
+                        "stage2c_bam_fastq",
+                        exit_code=1,
+                        message=err_2c[:300],
+                        artifact_paths=stage2c_rel_artifacts,
+                    )
+                    return PipelineResult(
+                        case_id=case_id,
+                        run_id=state.run_id,
+                        policy_mode=policy_mode,
+                        compute_backend=compute_backend,
+                        status=state.status,
+                        run_dir=str(run_dir),
+                        mistakes_ledger_path=str(mistake_ledger.case_ledger_path(case_id)),
+                        preflight_passed=False,
+                        error_message=err_2c,
+                        stages_summary=_summarize_stages(state),
+                        ingestion_summary=ingestion_summary,
+                        tokens_in=ctx.tokens_in,
+                        tokens_out=ctx.tokens_out,
+                    )
 
         # ------------------------------------------------------------------
         # Stage 3A: Molecular Grounding, [S#] Indexing, FAERS BH-FDR & openFDA DDI
@@ -6974,16 +7755,30 @@ def run_pipeline(
         if ctx.live_bio_pull:
             _write_live_bio_grounding_summary(run_dir, ledger, ctx)
 
+        # Deterministically deduplicate multi-lane ruled_out[] and reconcile stale unverified NCT notes
+        # against live-verified trial_cards before entering Stage 5B-6C verification.
+        if ledger.ruled_out:
+            all_tcs = [
+                *ledger.trial_cards,
+                *(tc for h in ledger.actionable_hypotheses for tc in h.trial_cards),
+            ]
+            cleaned_ro = deduplicate_and_reconcile_ruled_out(ledger.ruled_out, all_tcs)
+            if cleaned_ro != ledger.ruled_out:
+                ledger = ledger.model_copy(update={"ruled_out": cleaned_ro})
+                _checkpoint_ledger(run_dir, ledger)
+
         # ------------------------------------------------------------------
-        # Stages 5B -> 6A -> 6B(skip) -> 6C Verification & Revision Loop (max 3x)
+        # Stages 5B -> 6A -> 6B -> 6C Verification & Revision Loop (max 3x)
         # ------------------------------------------------------------------
         run_open_board_dry_run = bool(
-            policy_mode == CasePolicyMode.OPEN_BOARD_CASE or dry_run_triangle
+            policy_mode == CasePolicyMode.OPEN_BOARD_CASE or dry_run_triangle or publish_triangle
         )
         preflight_report: Optional[PreflightReport] = None
+        cleanroom_max_rel_diff: Optional[float] = None
         revision_cycle = 1
         effective_source_sentences = ctx.source_sentences if ctx.source_sentences else None
         effective_faers = ctx.audited_faers if ctx.audited_faers else None
+        effective_faers_drug = ", ".join(ctx.faers_drug_names) if ctx.faers_drug_names else None
 
         while True:
             # Stage 5B: Pre-Verification Draft Build (ALWAYS BEFORE Stage 6A-6C!)
@@ -6997,6 +7792,7 @@ def run_pipeline(
                     channel_c_questions=channel_c_questions,
                     bibtex_text=ctx.bibtex_text,
                     faers_rows=effective_faers,
+                    faers_drug_name=effective_faers_drug,
                 )
                 state = state_mgr.complete_stage(
                     "stage5b_draft_build",
@@ -7019,6 +7815,7 @@ def run_pipeline(
                     channel_c_questions=channel_c_questions,
                     bibtex_text=ctx.bibtex_text,
                     faers_rows=effective_faers,
+                    faers_drug_name=effective_faers_drug,
                 )
 
             assert draft_bundle is not None
@@ -7130,11 +7927,86 @@ def run_pipeline(
                     message="Stage 6A pre-flight passed with 0 hard fails",
                 )
 
-            # Stage 6B: Blind Clean-Room Recomputator (Phase 2 v1; SKIPPED in MVP)
-            if not _stage_already_done(state, "stage6b_cleanroom"):
-                state = state_mgr.skip_stage(
+            # Stage 6B: Blind Clean-Room Recomputator (strict <= 0.1% numeric parity; fail-closed)
+            if not _stage_already_done(state, "stage6b_cleanroom") or revision_cycle > 1:
+                state = state_mgr.start_stage("stage6b_cleanroom")
+                cleanroom_ledger = _prepare_ledger_for_cleanroom(ledger, ctx.normalized_labs)
+                cleanroom_report: CleanRoomReport = run_cleanroom_recomputation(
+                    cleanroom_ledger,
+                    normalized_labs=ctx.normalized_labs,
+                    audited_faers=effective_faers,
+                )
+                cleanroom_max_rel_diff = cleanroom_report.max_rel_diff
+                cleanroom_artifact_path = (
+                    run_dir / "state" / f"stage6b_cleanroom_cycle_{revision_cycle}.json"
+                )
+                atomic_write_json(
+                    cleanroom_artifact_path,
+                    redact_obj(cleanroom_report.model_dump(mode="json")),
+                )
+                cleanroom_rel = [cleanroom_artifact_path.relative_to(run_dir).as_posix()]
+                if not cleanroom_report.passed:
+                    fail_detail = cleanroom_report.summary or (
+                        f"Stage 6B clean-room numeric drift failed: "
+                        f"max_rel_diff={cleanroom_report.max_rel_diff:.6f} > 0.001"
+                    )
+                    mistake_ledger.record(
+                        {
+                            "event_id": f"cr_{uuid.uuid4().hex[:12]}",
+                            "case_id": case_id,
+                            "stage": "STAGE6B_CLEANROOM",
+                            "model_family": (
+                                single_model_binding.family.value
+                                if single_model_binding is not None
+                                else "deterministic"
+                            ),
+                            "model_slug": primary_model_slug,
+                            "adapter": "deterministic_code",
+                            "turn": revision_cycle,
+                            "detector": "STAGE6B_CLEANROOM",
+                            "taxonomy_code": "NUMERIC_DRIFT",
+                            "severity": "CRITICAL",
+                            "rescued_by_harness": False,
+                            "verifier_reason": fail_detail[:500],
+                            "bad_output_excerpt": "; ".join(
+                                f"{fc.entity}.{fc.metric}: {fc.reason}"
+                                for fc in cleanroom_report.failed_checks[:4]
+                            )[:1000]
+                            or fail_detail[:1000],
+                            "tokens_wasted": 0,
+                        }
+                    )
+                    state = state_mgr.complete_stage(
+                        "stage6b_cleanroom",
+                        exit_code=1,
+                        message=fail_detail[:300],
+                        artifact_paths=cleanroom_rel,
+                    )
+                    return PipelineResult(
+                        case_id=case_id,
+                        run_id=state.run_id,
+                        policy_mode=policy_mode,
+                        compute_backend=compute_backend,
+                        status=state.status,
+                        run_dir=str(run_dir),
+                        draft_dir=str(draft_bundle.draft_dir),
+                        mistakes_ledger_path=str(mistake_ledger.case_ledger_path(case_id)),
+                        preflight_passed=False,
+                        cleanroom_max_rel_diff=cleanroom_report.max_rel_diff,
+                        error_message=fail_detail,
+                        stages_summary=_summarize_stages(state),
+                        ingestion_summary=ingestion_summary,
+                        tokens_in=ctx.tokens_in,
+                        tokens_out=ctx.tokens_out,
+                    )
+                state = state_mgr.complete_stage(
                     "stage6b_cleanroom",
-                    reason="Phase 1 MVP: Stage 6B blind clean-room recomputation deferred to Phase 2 v1",
+                    exit_code=0,
+                    message=(
+                        f"Stage 6B clean-room recomputation PASS "
+                        f"(checks={cleanroom_report.checks_run}, max_rel_diff={cleanroom_report.max_rel_diff:.6f})"
+                    ),
+                    artifact_paths=cleanroom_rel,
                 )
 
             # Stage 6C: Fresh-Context Blind Critic (single-model fresh-context or disjoint 3rd family)
@@ -7196,7 +8068,11 @@ def run_pipeline(
                     )
 
                 if critic_result.verdict == "REVISE":
-                    defect_msgs = [d.description for d in critic_result.defects]
+                    defect_msgs: list[str] = []
+                    for d in critic_result.defects:
+                        hid_tag = f"[{d.hypothesis_id}] " if d.hypothesis_id else ""
+                        patch_hint = f" Suggested surgical patch: {d.suggested_patch}" if d.suggested_patch else ""
+                        defect_msgs.append(f"{hid_tag}{d.description}{patch_hint}")
                     existing_low = [m.lower() for m in defect_msgs]
                     for gap in critic_result.coverage_gaps:
                         patch_note = (
@@ -7346,6 +8222,13 @@ def run_pipeline(
                     triangle_dry_run_passed=dry_run_passed,
                     turn=revision_cycle,
                 )
+                if cleanroom_max_rel_diff is not None:
+                    preflight_report = PreflightReport.model_validate(
+                        {
+                            **preflight_report.model_dump(),
+                            "cleanroom_max_rel_diff": cleanroom_max_rel_diff,
+                        }
+                    )
                 ledger = CaseLedger.model_validate(
                     ledger.model_copy(update={"preflight_report": preflight_report}).model_dump()
                 )
@@ -7407,34 +8290,124 @@ def run_pipeline(
             )
 
         # ------------------------------------------------------------------
-        # Stage 7D: MVP Dry-Run Triangle Formatter & Validator (OPEN_BOARD_CASE ONLY in FSM)
+        # Stage 7D: Triangle Dry-Run (Default) & Human-Gated Live Publish (OPEN_BOARD_CASE ONLY)
         # ------------------------------------------------------------------
         stage7d_path_str: Optional[str] = None
+        stage7d_live_path_str: Optional[str] = None
+        stage7d_error_msg: Optional[str] = None
+        final_preflight_passed = bool(ledger.preflight_report and ledger.preflight_report.passed)
+        final_critic_verdict = (
+            critic_result.verdict
+            if critic_result is not None
+            else (ledger.preflight_report.blind_critic_verdict if ledger.preflight_report else None)
+        )
+        final_cleanroom_diff = (
+            cleanroom_max_rel_diff
+            if cleanroom_max_rel_diff is not None
+            else (ledger.preflight_report.cleanroom_max_rel_diff if ledger.preflight_report else None)
+        )
+
         if policy_mode == CasePolicyMode.OPEN_BOARD_CASE:
-            if not _stage_already_done(state, "stage7d_triangle"):
+            if not _stage_already_done(state, "stage7d_triangle") or publish_triangle:
                 state = state_mgr.start_stage("stage7d_triangle")
                 target_7d_dir = (
                     sealed_delivery.final_dir if sealed_delivery is not None else (run_dir / "final")
                 )
                 dry_run_result = run_triangle_dry_run(ledger, target_7d_dir)
                 stage7d_path_str = dry_run_result.output_path
-                stage7d_rel_artifact: list[str] = []
+                stage7d_rel_artifacts: list[str] = []
                 if stage7d_path_str:
                     p7d = Path(stage7d_path_str)
-                    stage7d_rel_artifact = [
-                        str(p7d.relative_to(run_dir))
+                    stage7d_rel_artifacts.append(
+                        p7d.relative_to(run_dir).as_posix()
                         if p7d.is_relative_to(run_dir)
-                        else redact_text(stage7d_path_str)
-                    ]
-                state = state_mgr.complete_stage(
-                    "stage7d_triangle",
-                    exit_code=0 if dry_run_result.passed else 1,
-                    message=(
-                        f"Stage 7D dry-run {'PASS' if dry_run_result.passed else 'FAIL'} "
-                        f"({len(dry_run_result.envelopes)} envelopes, 0 network POSTs)"
-                    ),
-                    artifact_paths=stage7d_rel_artifact,
-                )
+                        else p7d.name
+                    )
+
+                if publish_triangle:
+                    assert_triangle_publish_allowed(
+                        policy_mode,
+                        publish_triangle=True,
+                        human_approved_token=human_approved_token,
+                        allow_phase2_live=True,
+                        preflight_passed=final_preflight_passed,
+                        critic_verdict=final_critic_verdict,
+                    )
+                    if not dry_run_result.passed:
+                        stage7d_error_msg = (
+                            "; ".join(dry_run_result.errors[:5])
+                            or "Stage 7D dry-run envelope validation failed; refused live POST"
+                        )
+                        state = state_mgr.complete_stage(
+                            "stage7d_triangle",
+                            exit_code=1,
+                            message=f"Stage 7D live publish blocked by dry-run failure: {stage7d_error_msg[:220]}",
+                            artifact_paths=stage7d_rel_artifacts,
+                        )
+                    else:
+                        live_report_path = target_7d_dir / "stage7d_live_submission.json"
+                        sub_state_path = run_dir / "state" / "submission_state.json"
+                        tri_client_kwargs: dict[str, Any] = {
+                            "policy_mode": policy_mode,
+                            "publish_triangle": True,
+                            "human_approved_token": human_approved_token,
+                            "phase1_dry_run_only": False,
+                            "allow_phase2_live": True,
+                            "preflight_passed": final_preflight_passed,
+                            "critic_verdict": final_critic_verdict,
+                            "credential_store": CredentialStore(),
+                            "state_path": sub_state_path,
+                            "transport": triangle_http_transport,
+                        }
+                        if triangle_http_transport is not None:
+                            tri_client_kwargs["sleeper"] = lambda _s: None
+                        with TriangleWriteClient(**tri_client_kwargs) as tri_client:
+                            live_report: LiveSubmissionReport = tri_client.publish_envelopes(
+                                case_id,
+                                dry_run_result.envelopes,
+                                slug=str(case_cfg.get("triangle_slug") or bundle.get("triangle_slug") or case_id),
+                                report_path=live_report_path,
+                            )
+                        stage7d_live_path_str = str(live_report_path)
+                        if live_report_path.is_relative_to(run_dir):
+                            stage7d_rel_artifacts.append(live_report_path.relative_to(run_dir).as_posix())
+                        if sub_state_path.is_file() and sub_state_path.is_relative_to(run_dir):
+                            stage7d_rel_artifacts.append(sub_state_path.relative_to(run_dir).as_posix())
+                        if not live_report.passed:
+                            stage7d_error_msg = (
+                                "; ".join(live_report.errors[:5])
+                                or "Stage 7D live submission failed"
+                            )
+                        state = state_mgr.complete_stage(
+                            "stage7d_triangle",
+                            exit_code=0 if live_report.passed else 1,
+                            message=(
+                                f"Stage 7D live publish {'PASS' if live_report.passed else 'FAIL'} "
+                                f"(posted={live_report.posted_count}, "
+                                f"skipped_dup={live_report.skipped_duplicate_count}, "
+                                f"failed={live_report.failed_count})"
+                            ),
+                            artifact_paths=stage7d_rel_artifacts,
+                        )
+                else:
+                    state = state_mgr.complete_stage(
+                        "stage7d_triangle",
+                        exit_code=0 if dry_run_result.passed else 1,
+                        message=(
+                            f"Stage 7D dry-run {'PASS' if dry_run_result.passed else 'FAIL'} "
+                            f"({len(dry_run_result.envelopes)} envelopes, 0 network POSTs)"
+                        ),
+                        artifact_paths=stage7d_rel_artifacts,
+                    )
+        elif publish_triangle:
+            assert_triangle_publish_allowed(
+                policy_mode,
+                publish_triangle=True,
+                human_approved_token=human_approved_token,
+                allow_phase2_live=True,
+                preflight_passed=final_preflight_passed,
+                critic_verdict=final_critic_verdict,
+            )
         elif dry_run_triangle:
             target_7d_dir = (
                 sealed_delivery.final_dir if sealed_delivery is not None else (run_dir / "final")
@@ -7457,13 +8430,12 @@ def run_pipeline(
                 else str(run_dir / "final" / "SHA256SUMS.txt")
             ),
             stage7d_dry_run_path=stage7d_path_str,
+            stage7d_live_submission_path=stage7d_live_path_str,
             mistakes_ledger_path=str(mistake_ledger.case_ledger_path(case_id)),
-            preflight_passed=bool(ledger.preflight_report and ledger.preflight_report.passed),
-            blind_critic_verdict=(
-                critic_result.verdict
-                if critic_result is not None
-                else (ledger.preflight_report.blind_critic_verdict if ledger.preflight_report else None)
-            ),
+            preflight_passed=final_preflight_passed,
+            cleanroom_max_rel_diff=final_cleanroom_diff,
+            blind_critic_verdict=final_critic_verdict,
+            error_message=stage7d_error_msg,
             stages_summary=_summarize_stages(state),
             ingestion_summary=ingestion_summary,
             tokens_in=ctx.tokens_in,

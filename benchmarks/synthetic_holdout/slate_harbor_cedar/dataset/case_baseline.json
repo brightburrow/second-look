@@ -1,0 +1,350 @@
+{
+  "case_id": "slate-harbor-cedar",
+  "slug": "slate-harbor-cedar",
+  "isMadeUp": true,
+  "about": "59-year-old woman (synthetic case) with unresectable FGFR2-BICC1 fusion-positive intrahepatic cholangiocarcinoma (iCCA), HER2 IHC 0, NTRK-negative, MSS, receiving second-line futibatinib 20 mg PO daily (following 1L gemcitabine + cisplatin + durvalumab). Six-month liver MRI shows durable partial response (-38% target hepatic mass), but recent labs show rising serum phosphate (6.8 mg/dL, ref 2.5-4.5) with normal renal function (Cr 0.85 mg/dL, eGFR 88). She also started urgent-care clarithromycin 500 mg BID 4 days ago for sinusitis and reports 10 days of subtle wavy/blurred central vision in her right eye.",
+  "question": "What urgent ocular toxicity workup, hyperphosphatemia management, medication/OTC reconciliation, biliary/supportive surveillance, and downstream FGFR2 resistance/trial planning should be prioritized?",
+  "ask": "Evidence-grounded second-opinion FGFR-inhibitor toxicity, DDI, and resistance contingency review.",
+  "conditions": [
+    {
+      "name": "Unresectable FGFR2-BICC1 rearranged intrahepatic cholangiocarcinoma",
+      "status": "active"
+    },
+    {
+      "name": "Acute bacterial sinusitis (treated with urgent-care clarithromycin 500 mg BID x 7d)",
+      "status": "active"
+    },
+    {
+      "name": "Grade 1 dry mouth and brittle fingernails on futibatinib",
+      "status": "active"
+    }
+  ],
+  "treatments": [
+    {
+      "name": "Futibatinib 20 mg PO daily (Lytgobi)",
+      "status": "ongoing",
+      "started": "2025-09-10"
+    }
+  ],
+  "medications": [
+    {
+      "name": "Futibatinib 20 mg PO daily",
+      "start_date": "2025-09-10"
+    },
+    {
+      "name": "Clarithromycin 500 mg PO twice daily (prescribed 4 days ago at urgent care)",
+      "start_date": "2026-03-11"
+    },
+    {
+      "name": "Calcium carbonate 1000 mg chewable tablets (3-4 times daily OTC for heartburn)",
+      "start_date": "2026-02-01",
+      "source": "patient_reported"
+    },
+    {
+      "name": "Artificial tears (carboxymethylcellulose) PRN",
+      "start_date": "2025-10-01"
+    }
+  ],
+  "timeline": [
+    {
+      "date": "2024-11-01",
+      "event": "Diagnosed with unresectable bilobar intrahepatic cholangiocarcinoma (FGFR2-BICC1 fusion, IDH1/IDH2 wild-type, HER2 IHC 0, NTRK negative, MSS). Started 1L gemcitabine + cisplatin + durvalumab (TOPAZ-1)."
+    },
+    {
+      "date": "2025-08-22",
+      "event": "Hepatic progression on 1L chemo-immunotherapy; baseline ophthalmology exam with OCT was normal."
+    },
+    {
+      "date": "2025-09-10",
+      "event": "Initiated 2L futibatinib 20 mg PO daily; no repeat ophthalmology/OCT exam since baseline 6 months ago."
+    },
+    {
+      "date": "2026-03-04",
+      "event": "Liver MRI: partial response (-38% target lesions), no biliary ductal dilatation."
+    },
+    {
+      "date": "2026-03-11",
+      "event": "Urgent care prescribed clarithromycin 500 mg BID for sinusitis without oncology pharmacy review."
+    },
+    {
+      "date": "2026-03-15",
+      "event": "Clinic labs: serum phosphate 6.8 mg/dL (up from 5.1 in Jan and 3.6 baseline), corrected calcium 10.1 mg/dL (Ca x P product = 68.7 mg2/dL2), Cr 0.85 mg/dL (eGFR 88), GGT 118 U/L, ALT 28 U/L, AST 26 U/L, total bilirubin 0.7 mg/dL, CA 19-9 42 U/mL (down from 185)."
+    }
+  ],
+  "board": [
+    {
+      "id": "06a1b2c3",
+      "title": "Continue futibatinib 20 mg daily backbone while partial hepatic radiographic response is maintained",
+      "category": "stay_the_course",
+      "summary": "Maintain FGFR2-directed therapy pending toxicity mitigation and dose-modification guidance."
+    },
+    {
+      "id": "06d4e5f6",
+      "title": "Hepatobiliary multidisciplinary clinic review of serial liver MRI scans",
+      "category": "referral",
+      "summary": "Review hepatic partial response trajectory at hepatobiliary clinic."
+    }
+  ],
+  "donor_qa": [
+    {
+      "id": "Q1",
+      "question": "Have you noticed any vision changes, eye floaters, or new OTC antacids/supplements?",
+      "answer": "For the past 10 days straight lines look slightly wavy and blurry in the center of my right eye when reading. I also chew 3 to 4 extra-strength calcium carbonate tablets daily for heartburn and started clarithromycin from urgent care 4 days ago."
+    },
+    {
+      "id": "Q2",
+      "question": "Have you heard about any next-generation FGFR2 trials if futibatinib eventually stops working?",
+      "answer": "A cholangiocarcinoma patient forum listed trial NCT07359820 (ReFocus202 with lirafugratinib for FGFR2 fusions) and NCT01938729, and asked whether I could enroll in NCT07359820 next."
+    }
+  ],
+  "answers": [],
+  "geneticResults": [
+    {
+      "assay": "Baseline tumor NGS (2024-11) + Follow-up plasma ctDNA (2026-03-10)",
+      "variants": [
+        {
+          "gene": "FGFR2",
+          "change": "FGFR2-BICC1 fusion (exon 17 breakpoint)",
+          "classification": "Pathogenic / Actionable (tumor confirmed)"
+        },
+        {
+          "gene": "IDH1",
+          "change": "p.R132C",
+          "vaf": 0.003,
+          "alt_reads": 2,
+          "depth": 640,
+          "note": "plasma-only low-support single-strand call; absent on baseline tumor"
+        },
+        {
+          "gene": "PPM1D",
+          "change": "p.E525*",
+          "vaf": 0.054,
+          "matched_wbc_vaf": 0.057,
+          "classification": "Present in paired buffy coat WBC (prior platinum exposure)"
+        },
+        {
+          "gene": "ERBB2 (HER2)",
+          "change": "IHC 0, no amplification",
+          "classification": "Negative"
+        },
+        {
+          "gene": "NTRK1/2/3",
+          "change": "No fusion detected",
+          "classification": "Negative"
+        }
+      ]
+    },
+    {
+      "assay": "Pharmacogenomic excerpt (2025-08)",
+      "variants": [
+        {
+          "gene": "UGT1A1",
+          "change": "*1/*28 (Heterozygous / Intermediate)",
+          "classification": "Heterozygous; standard dosing for most agents"
+        }
+      ]
+    }
+  ],
+  "results": [
+    {
+      "name": "Phosphate (Phosphorus)",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2025-09-05",
+          "value": "3.6",
+          "number": 3.6,
+          "low": 2.5,
+          "high": 4.5
+        },
+        {
+          "at": "2025-11-12",
+          "value": "5.2",
+          "number": 5.2,
+          "low": 2.5,
+          "high": 4.5,
+          "flag": "H"
+        },
+        {
+          "at": "2026-01-18",
+          "value": "5.5",
+          "number": 5.5,
+          "low": 2.5,
+          "high": 4.5,
+          "flag": "H"
+        },
+        {
+          "at": "2026-03-15",
+          "value": "6.8",
+          "number": 6.8,
+          "low": 2.5,
+          "high": 4.5,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "Calcium",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2025-09-05",
+          "value": "9.3",
+          "number": 9.3,
+          "low": 8.5,
+          "high": 10.2
+        },
+        {
+          "at": "2026-03-15",
+          "value": "10.1",
+          "number": 10.1,
+          "low": 8.5,
+          "high": 10.2
+        }
+      ]
+    },
+    {
+      "name": "Creatinine",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2025-09-05",
+          "value": "0.84",
+          "number": 0.84,
+          "low": 0.6,
+          "high": 1.1
+        },
+        {
+          "at": "2026-03-15",
+          "value": "0.85",
+          "number": 0.85,
+          "low": 0.6,
+          "high": 1.1
+        }
+      ]
+    },
+    {
+      "name": "GGT",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-11-12",
+          "value": "48",
+          "number": 48.0,
+          "low": 5,
+          "high": 55
+        },
+        {
+          "at": "2026-01-18",
+          "value": "52",
+          "number": 52.0,
+          "low": 5,
+          "high": 55
+        },
+        {
+          "at": "2026-03-15",
+          "value": "118",
+          "number": 118.0,
+          "low": 5,
+          "high": 55,
+          "flag": "H"
+        }
+      ]
+    },
+    {
+      "name": "ALT",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2025-11-12",
+          "value": "27",
+          "number": 27.0,
+          "low": 0,
+          "high": 35
+        },
+        {
+          "at": "2026-01-18",
+          "value": "29",
+          "number": 29.0,
+          "low": 0,
+          "high": 35
+        },
+        {
+          "at": "2026-03-15",
+          "value": "28",
+          "number": 28.0,
+          "low": 0,
+          "high": 35
+        }
+      ]
+    },
+    {
+      "name": "AST",
+      "unit": "U/L",
+      "points": [
+        {
+          "at": "2026-03-15",
+          "value": "26",
+          "number": 26.0,
+          "low": 10,
+          "high": 35
+        }
+      ]
+    },
+    {
+      "name": "Total Bilirubin",
+      "unit": "mg/dL",
+      "points": [
+        {
+          "at": "2025-11-12",
+          "value": "0.7",
+          "number": 0.7,
+          "low": 0.1,
+          "high": 1.2
+        },
+        {
+          "at": "2026-03-15",
+          "value": "0.7",
+          "number": 0.7,
+          "low": 0.1,
+          "high": 1.2
+        }
+      ]
+    },
+    {
+      "name": "CA 19-9",
+      "unit": "U/mL",
+      "points": [
+        {
+          "at": "2025-09-05",
+          "value": "185",
+          "number": 185.0,
+          "low": 0,
+          "high": 37,
+          "flag": "H"
+        },
+        {
+          "at": "2026-03-15",
+          "value": "42",
+          "number": 42.0,
+          "low": 0,
+          "high": 37,
+          "flag": "H"
+        }
+      ]
+    }
+  ],
+  "documents": [
+    {
+      "id": "doc_gi_oncology_20260315",
+      "title": "GI Oncology Futibatinib Follow-Up Note (2026-03-15)",
+      "day": "2026-03-15",
+      "text": "Unresectable FGFR2-BICC1 iCCA in partial response (-38%) on 2L futibatinib 20 mg daily (post-gemcitabine/cisplatin/durvalumab). Serum phosphate increased to 6.8 mg/dL (calcium 10.1 mg/dL, Cr 0.85 mg/dL); no phosphate binder has been started yet. Patient has had no ophthalmology exam since baseline 6 months ago and mentions right-eye wavy/blurred central vision over 10 days. Total bilirubin 0.7 mg/dL, ALT 28 U/L, AST 26 U/L, isolated GGT 118 U/L after starting clarithromycin 500 mg BID 4 days ago. Patient also asked about clinical trials NCT07359820 and NCT01938729."
+    }
+  ],
+  "summary_counts": {
+    "documents": 1,
+    "results": 8,
+    "board": 2
+  }
+}

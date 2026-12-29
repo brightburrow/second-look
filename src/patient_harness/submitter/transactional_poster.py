@@ -1,16 +1,26 @@
-"""Stage 7D MVP Dry-Run Triangle Agent Door Formatter, Validator & Phase 2 Write Client Stub."""
+"""Stage 7D Triangle Agent Door Dry-Run Validator & Phase 2 Human-Gated Live Write Client."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
-from typing import Any, Mapping, Optional
+import time
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from patient_harness.core.credentials import CredentialStore
 from patient_harness.core.io_utils import atomic_write_json
+from patient_harness.core.log_redactor import (
+    redact_obj,
+    redact_text,
+    register_runtime_secret,
+)
 from patient_harness.core.policy import (
     PolicyViolationError,
     assert_triangle_publish_allowed,
@@ -29,6 +39,13 @@ from patient_harness.verifiers.preflight_gate import (
     _is_negated_or_safe_directive_context,
     validate_triangle_payload,
 )
+
+DEFAULT_TRIANGLE_AGENT_DOOR_BASE_URL = "https://www.trianglehealth.com/api/research/v1/agent-door"
+MIN_TRIANGLE_POST_INTERVAL_SEC = 1.1
+
+
+class NetworkBlockedError(RuntimeError):
+    """Raised when `NO_NETWORK=1` blocks a live Triangle Agent Door HTTP request."""
 
 # Exact verified Triangle Agent Door POST endpoints (note singular `/vote`, never `/votes`!)
 VERIFIED_TRIANGLE_ENDPOINTS: tuple[str, ...] = (
@@ -423,14 +440,167 @@ def run_triangle_dry_run(
     return result
 
 
-class TriangleWriteClient:
-    """Phase 2 v1 reserved Triangle Agent Door write client stub.
+def compute_submission_client_key(endpoint: str, payload: Mapping[str, Any]) -> str:
+    """Compute a deterministic SHA-256 idempotency key from normalized endpoint + canonical JSON payload."""
+    norm_endpoint = " ".join(endpoint.strip().split())
+    canonical_payload = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    raw = f"{norm_endpoint}|{canonical_payload}".encode("utf-8")
+    return f"pfh_tx_{hashlib.sha256(raw).hexdigest()[:24]}"
 
-    Hard-fails unless ALL of the following hold:
-      1. `policy_mode == CasePolicyMode.OPEN_BOARD_CASE` (never `PRIVATE_CASE`)
-      2. `publish_enabled is True`
-      3. `phase1_dry_run_only is False`
-      4. Valid `--human-approved-token` verified via constant-time HMAC check
+
+def _parse_endpoint_path(endpoint: str) -> tuple[str, str]:
+    """Validate a Triangle Agent Door endpoint and return `(method, path)`."""
+    endpoint_errs = validate_triangle_endpoint(endpoint)
+    if endpoint_errs:
+        raise ValueError("; ".join(endpoint_errs))
+    parts = " ".join(endpoint.strip().split()).split(maxsplit=1)
+    return parts[0].upper(), parts[1]
+
+
+def _extract_receipt_info(body: Any, http_status: int) -> tuple[Optional[str], bool]:
+    """Extract receipt identifier and verify acknowledgement from a Triangle Agent Door POST response."""
+    if not (200 <= http_status < 300):
+        return None, False
+    if not isinstance(body, Mapping):
+        return None, False
+
+    def _find_id(mapping: Mapping[str, Any]) -> Optional[str]:
+        for key in (
+            "receiptId",
+            "receipt_id",
+            "proposalId",
+            "proposal_id",
+            "commentId",
+            "comment_id",
+            "questionId",
+            "question_id",
+            "voteId",
+            "vote_id",
+            "id",
+        ):
+            val = mapping.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        return None
+
+    receipt_id = _find_id(body)
+    if receipt_id is None:
+        for nested_key in ("data", "proposal", "comment", "question", "vote", "receipt", "result"):
+            nested = body.get(nested_key)
+            if isinstance(nested, Mapping):
+                receipt_id = _find_id(nested)
+                if receipt_id is not None:
+                    break
+
+    status_str = str(body.get("status") or "").strip().lower()
+    explicit_ok = body.get("ok") is True or body.get("success") is True or status_str in {
+        "ok",
+        "created",
+        "accepted",
+        "recorded",
+        "confirmed",
+        "success",
+    }
+    verified = bool(receipt_id) or explicit_ok
+    return receipt_id, verified
+
+
+def _extract_at_check(body: Any) -> Optional[int]:
+    """Extract integer `atCheck` counter from a `GET /cases/{caseId}` or `GET /pages/{slug}` response."""
+    if not isinstance(body, Mapping):
+        return None
+    for candidate in (
+        body,
+        body.get("case") if isinstance(body.get("case"), Mapping) else None,
+        body.get("page") if isinstance(body.get("page"), Mapping) else None,
+        body.get("data") if isinstance(body.get("data"), Mapping) else None,
+    ):
+        if not isinstance(candidate, Mapping):
+            continue
+        for key in ("atCheck", "at_check"):
+            val = candidate.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+            if isinstance(val, str) and val.strip().isdigit():
+                return int(val.strip())
+    return None
+
+
+class AtCheckPollResult(BaseModel):
+    """Result of polling `GET /cases/{caseId}` or `GET /pages/{slug}` until `atCheck == 0`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    endpoint: str
+    converged: bool
+    final_at_check: Optional[int] = None
+    polls_executed: int = Field(ge=0)
+    observed_values: list[int] = Field(default_factory=list)
+
+
+class SubmissionItemResult(BaseModel):
+    """Per-envelope transactional publishing receipt and idempotency record."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    finding_id: str
+    client_key: str
+    endpoint: str
+    status: Literal["CONFIRMED", "SKIPPED_ALREADY_CONFIRMED", "FAILED"]
+    http_status: Optional[int] = None
+    receipt_id: Optional[str] = None
+    receipt_verified: bool = False
+    duplicate_prevented: bool = False
+    network_post_executed: bool = False
+    error: Optional[str] = None
+
+
+class LiveSubmissionReport(BaseModel):
+    """Aggregated Phase 2 Stage 7D human-gated live Triangle Agent Door submission report."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: str = "2.0.0"
+    case_id: str
+    policy_mode: CasePolicyMode
+    me_verified: bool
+    me_identity: dict[str, Any] = Field(default_factory=dict)
+    total_envelopes: int = Field(ge=0)
+    posted_count: int = Field(ge=0)
+    skipped_duplicate_count: int = Field(ge=0)
+    failed_count: int = Field(ge=0)
+    network_posts_executed: int = Field(ge=0)
+    at_check_poll: Optional[AtCheckPollResult] = None
+    receipts_all_verified: bool
+    passed: bool
+    items: list[SubmissionItemResult] = Field(default_factory=list)
+    state_path: Optional[str] = None
+    report_path: Optional[str] = None
+    errors: list[str] = Field(default_factory=list)
+    completed_at_utc: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class TriangleWriteClient:
+    """Stage 7D human-gated live Triangle Agent Door write client (Phase 2).
+
+    Backwards-compatible with Phase 1 MVP stub checks (`publish_enabled=True`,
+    `phase1_dry_run_only=False` without Phase 2 live flags raises `NotImplementedError`).
+
+    Phase 2 live publishing hard-fails with `PolicyViolationError` (`PermissionError`) unless
+    ALL of the following hold:
+      1. `policy_mode == CasePolicyMode.OPEN_BOARD_CASE` (NEVER `PRIVATE_CASE`)
+      2. `publish_triangle is True` (or `publish_enabled is True` with `allow_phase2_live=True`)
+      3. Valid `human_approved_token` verified via constant-time HMAC check
+      4. `preflight_passed is True`
+      5. `critic_verdict == "PASS"`
+      6. `NO_NETWORK=1` is NOT active (unless an injectable `httpx.BaseTransport` is provided)
     """
 
     def __init__(
@@ -438,43 +608,596 @@ class TriangleWriteClient:
         *,
         policy_mode: CasePolicyMode | str,
         publish_enabled: bool = False,
+        publish_triangle: Optional[bool] = None,
         human_approved_token: Optional[str] = None,
         expected_token: Optional[str] = None,
         phase1_dry_run_only: bool = True,
+        allow_phase2_live: Optional[bool] = None,
+        preflight_passed: Optional[bool] = None,
+        critic_verdict: Optional[str] = None,
+        base_url: str = DEFAULT_TRIANGLE_AGENT_DOOR_BASE_URL,
+        api_key: Optional[str] = None,
+        credential_store: Optional[CredentialStore] = None,
+        state_path: Optional[Path | str] = None,
+        min_interval_sec: float = MIN_TRIANGLE_POST_INTERVAL_SEC,
+        poll_interval_sec: float = MIN_TRIANGLE_POST_INTERVAL_SEC,
+        max_polls: int = 20,
+        timeout: float = 30.0,
+        transport: Optional[httpx.BaseTransport] = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
         self.policy_mode = parse_policy_mode(policy_mode)
-        self.publish_enabled = bool(publish_enabled)
+        effective_publish = (
+            bool(publish_triangle) if publish_triangle is not None else bool(publish_enabled)
+        )
+        self.publish_enabled = effective_publish
+        self.publish_triangle = effective_publish
         self.phase1_dry_run_only = bool(phase1_dry_run_only)
+
+        # Distinguish Phase 2 live invocation from legacy Phase 1 stub test invocation
+        requested_phase2 = any(
+            [
+                allow_phase2_live is not None,
+                publish_triangle is not None,
+                preflight_passed is not None,
+                critic_verdict is not None,
+                transport is not None,
+                state_path is not None,
+            ]
+        )
 
         if self.policy_mode != CasePolicyMode.OPEN_BOARD_CASE:
             raise PolicyViolationError(
                 "TriangleWriteClient is permanently forbidden under PRIVATE_CASE policy."
             )
-        if not self.publish_enabled:
+        if not effective_publish:
             raise PolicyViolationError(
-                "TriangleWriteClient requires publish_enabled=True (default is dry-run only)."
+                "TriangleWriteClient requires publish_triangle=True / publish_enabled=True (default is dry-run only)."
             )
-        assert_triangle_publish_allowed(
-            self.policy_mode,
-            dry_run=False,
-            human_approved_token=human_approved_token,
-            expected_token=expected_token,
-            phase1_dry_run_only=self.phase1_dry_run_only,
-        )
+
+        if requested_phase2:
+            if allow_phase2_live is False:
+                raise PolicyViolationError(
+                    "TriangleWriteClient Phase 2 live publishing explicitly disabled (allow_phase2_live=False)."
+                )
+            if preflight_passed is not True:
+                raise PolicyViolationError(
+                    "TriangleWriteClient live publish requires preflight_passed=True."
+                )
+            if critic_verdict is None or str(critic_verdict).strip().upper() != "PASS":
+                raise PolicyViolationError(
+                    f"TriangleWriteClient live publish requires critic_verdict == 'PASS', got {critic_verdict!r}."
+                )
+            assert_triangle_publish_allowed(
+                self.policy_mode,
+                publish_triangle=True,
+                human_approved_token=human_approved_token,
+                expected_token=expected_token,
+                phase1_dry_run_only=False,
+                allow_phase2_live=True,
+                preflight_passed=preflight_passed,
+                critic_verdict=critic_verdict,
+            )
+            self.phase2_live_enabled = True
+        else:
+            assert_triangle_publish_allowed(
+                self.policy_mode,
+                dry_run=False,
+                human_approved_token=human_approved_token,
+                expected_token=expected_token,
+                phase1_dry_run_only=self.phase1_dry_run_only,
+            )
+            self.phase2_live_enabled = False
+
         if not validate_human_approved_token(human_approved_token, expected_token=expected_token):
             raise PolicyViolationError(
                 "TriangleWriteClient requires a verified --human-approved-token."
             )
 
-    def post(self, endpoint: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Validate endpoint & payload; live POST transport is reserved strictly for Phase 2 v1."""
-        endpoint_errs = validate_triangle_endpoint(endpoint)
-        if endpoint_errs:
-            raise ValueError("; ".join(endpoint_errs))
+        min_iv = float(min_interval_sec)
+        if min_iv < MIN_TRIANGLE_POST_INTERVAL_SEC:
+            raise ValueError(
+                f"TriangleWriteClient min_interval_sec must be >= {MIN_TRIANGLE_POST_INTERVAL_SEC}s, got {min_iv}s"
+            )
+        self.min_interval_sec = min_iv
+        self.poll_interval_sec = max(0.0, float(poll_interval_sec))
+        self.max_polls = max(1, int(max_polls))
+        self.base_url = base_url.rstrip("/")
+        self._has_custom_transport = transport is not None
+        if not self._has_custom_transport and not self.base_url.lower().startswith("https://"):
+            raise ValueError(
+                f"Live Triangle Agent Door base_url must use https://, got {self.base_url!r}"
+            )
+
+        self.state_path: Optional[Path] = Path(state_path) if state_path is not None else None
+        self._memory_state: Optional[dict[str, Any]] = None
+        self._clock = clock
+        self._sleeper = sleeper
+        self._last_post_monotonic: Optional[float] = None
+        self.pacing_sleeps_sec: list[float] = []
+        self.network_posts_executed: int = 0
+
+        resolved_api_key = api_key
+        if resolved_api_key is None and credential_store is not None:
+            resolved_api_key = credential_store.get_key("TRIANGLE_API_KEY")
+        if resolved_api_key:
+            register_runtime_secret(resolved_api_key)
+
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": "second-look/2.0.0 (stage7d-human-gated)",
+        }
+        if resolved_api_key:
+            headers["Authorization"] = f"Bearer {resolved_api_key}"
+
+        self._client: Optional[httpx.Client] = None
+        if self.phase2_live_enabled:
+            self._client = httpx.Client(
+                headers=headers,
+                timeout=float(timeout),
+                transport=transport,
+                follow_redirects=False,
+            )
+
+    def __enter__(self) -> "TriangleWriteClient":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+
+    def _resolve_url(self, path: str) -> str:
+        return f"{self.base_url}/{path.lstrip('/')}"
+
+    def _enforce_network_policy(self, method: str, path: str) -> None:
+        if not self._has_custom_transport and os.environ.get("NO_NETWORK", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }:
+            raise NetworkBlockedError(
+                f"NO_NETWORK=1 active: refusing live Triangle HTTP {method} to {path!r}"
+            )
+
+    def _pace_post(self) -> None:
+        now = self._clock()
+        if self._last_post_monotonic is not None:
+            elapsed = now - self._last_post_monotonic
+            remaining = self.min_interval_sec - elapsed
+            if remaining > 0.0:
+                self._sleeper(remaining)
+                self.pacing_sleeps_sec.append(remaining)
+                now = max(self._clock(), now + remaining)
+        self._last_post_monotonic = now
+
+    def _load_state(self, case_id: Optional[str] = None) -> dict[str, Any]:
+        if self.state_path is not None and self.state_path.is_file():
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("entries"), dict):
+                return raw
+        if self.state_path is None and self._memory_state is not None:
+            return self._memory_state
+        fresh: dict[str, Any] = {
+            "schema_version": "2.0.0",
+            "case_id": case_id or "",
+            "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "entries": {},
+        }
+        if self.state_path is None:
+            self._memory_state = fresh
+        return fresh
+
+    def _save_state(self, state: Mapping[str, Any]) -> None:
+        safe_state = redact_obj(dict(state))
+        safe_state["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
+        if self.state_path is None:
+            self._memory_state = safe_state
+            return
+        atomic_write_json(self.state_path, safe_state)
+
+    def _send_http(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Optional[Mapping[str, Any]] = None,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> httpx.Response:
+        if not self.phase2_live_enabled or self._client is None:
+            raise NotImplementedError(
+                "Live Triangle Agent Door transport is reserved for Phase 2 v1; "
+                "enable allow_phase2_live=True with preflight_passed=True and critic_verdict='PASS'."
+            )
+        self._enforce_network_policy(method, path)
+        url = self._resolve_url(path)
+        return self._client.request(
+            method.upper(),
+            url,
+            json=dict(json_body) if json_body is not None else None,
+            headers=dict(headers) if headers else None,
+        )
+
+    def verify_me(self) -> dict[str, Any]:
+        """Verify live Triangle Agent Door authentication via `GET /me`."""
+        resp = self._send_http("GET", "/me")
+        if not (200 <= resp.status_code < 300):
+            raise RuntimeError(
+                f"Triangle GET /me authentication verification failed (HTTP {resp.status_code}): "
+                f"{redact_text(resp.text[:240])}"
+            )
+        parsed = resp.json()
+        if not isinstance(parsed, Mapping):
+            raise RuntimeError("Triangle GET /me returned non-object JSON payload")
+        has_identity = bool(
+            parsed.get("authenticated") is True
+            or any(
+                str(parsed.get(k) or "").strip()
+                for k in ("id", "userId", "user_id", "agentId", "agent_id", "username", "handle", "name")
+            )
+        )
+        if not has_identity:
+            raise RuntimeError("Triangle GET /me response missing verified agent/user identity")
+        return redact_obj(dict(parsed))
+
+    def poll_at_check(
+        self,
+        case_id: str,
+        *,
+        slug: Optional[str] = None,
+        poll_interval_sec: Optional[float] = None,
+        max_polls: Optional[int] = None,
+    ) -> AtCheckPollResult:
+        """Poll `GET /cases/{caseId}` (or `GET /pages/{slug}`) until `atCheck == 0`."""
+        clean_slug = (slug or "").strip()
+        clean_case = case_id.strip()
+        if not clean_slug and not clean_case:
+            raise ValueError("poll_at_check requires a non-empty case_id or slug")
+        for seg in (clean_slug, clean_case):
+            if seg and ("/" in seg or "\\" in seg or seg in {".", ".."} or ".." in seg):
+                raise ValueError(f"Unsafe path segment rejected in poll_at_check: {seg!r}")
+
+        poll_path = f"/pages/{clean_slug}" if clean_slug else f"/cases/{clean_case}"
+        interval = self.poll_interval_sec if poll_interval_sec is None else max(0.0, float(poll_interval_sec))
+        limit = self.max_polls if max_polls is None else max(1, int(max_polls))
+
+        observed: list[int] = []
+        last_val: Optional[int] = None
+        for attempt in range(1, limit + 1):
+            resp = self._send_http("GET", poll_path)
+            if not (200 <= resp.status_code < 300):
+                raise RuntimeError(
+                    f"Triangle GET {poll_path} failed during atCheck polling "
+                    f"(HTTP {resp.status_code}): {redact_text(resp.text[:240])}"
+                )
+            body = resp.json()
+            at_val = _extract_at_check(body)
+            if at_val is not None:
+                observed.append(at_val)
+                last_val = at_val
+                if at_val == 0:
+                    return AtCheckPollResult(
+                        endpoint=f"GET {poll_path}",
+                        converged=True,
+                        final_at_check=0,
+                        polls_executed=attempt,
+                        observed_values=observed,
+                    )
+            if attempt < limit and interval > 0.0:
+                self._sleeper(interval)
+
+        return AtCheckPollResult(
+            endpoint=f"GET {poll_path}",
+            converged=(last_val == 0),
+            final_at_check=last_val,
+            polls_executed=limit,
+            observed_values=observed,
+        )
+
+    def post_transactional(
+        self,
+        endpoint: str,
+        payload: Mapping[str, Any],
+        *,
+        finding_id: str = "manual",
+        case_id: Optional[str] = None,
+        verbatim_quotes: Sequence[str] = (),
+    ) -> SubmissionItemResult:
+        """Execute an idempotent, paced, atomic-state-backed live POST to a verified Triangle endpoint."""
+        if not self.phase2_live_enabled:
+            # Preserve exact Phase 1 MVP stub behavior when constructed without Phase 2 live flags
+            endpoint_errs = validate_triangle_endpoint(endpoint)
+            if endpoint_errs:
+                raise ValueError("; ".join(endpoint_errs))
+            payload_errs = validate_triangle_payload(payload)
+            if payload_errs:
+                raise ValueError("; ".join(payload_errs))
+            raise NotImplementedError(
+                "Live Triangle Agent Door POST transport is reserved for Phase 2 v1; "
+                "Phase 1 MVP supports Stage 7D dry-run validation only."
+            )
+
+        method, path = _parse_endpoint_path(endpoint)
         payload_errs = validate_triangle_payload(payload)
+        if _has_forbidden_board_directive(payload):
+            payload_errs.append("TRIANGLE_DIRECTIVE_OR_SECOND_PERSON_FORBIDDEN")
+        for quote in verbatim_quotes:
+            for q_err in validate_single_sentence_quote(quote):
+                payload_errs.append(f"TRIANGLE_QUOTE_INVALID:{q_err}")
         if payload_errs:
             raise ValueError("; ".join(payload_errs))
-        raise NotImplementedError(
-            "Live Triangle Agent Door POST transport is reserved for Phase 2 v1; "
-            "Phase 1 MVP supports Stage 7D dry-run validation only."
+
+        norm_endpoint = f"{method} {path}"
+        client_key = compute_submission_client_key(norm_endpoint, payload)
+        state = self._load_state(case_id=case_id)
+        entries = state.setdefault("entries", {})
+        existing = entries.get(client_key)
+
+        # Idempotent dedup: skip already-CONFIRMED keys with ZERO duplicate POSTs!
+        if isinstance(existing, Mapping) and existing.get("status") == "CONFIRMED":
+            return SubmissionItemResult(
+                finding_id=finding_id,
+                client_key=client_key,
+                endpoint=norm_endpoint,
+                status="SKIPPED_ALREADY_CONFIRMED",
+                http_status=existing.get("http_status"),
+                receipt_id=existing.get("receipt_id"),
+                receipt_verified=bool(existing.get("receipt_verified", True)),
+                duplicate_prevented=True,
+                network_post_executed=False,
+            )
+
+        # Enforce NO_NETWORK before mutating state or touching sockets
+        self._enforce_network_policy("POST", path)
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        prev_attempts = int(existing.get("attempts", 0)) if isinstance(existing, Mapping) else 0
+        entries[client_key] = {
+            "client_key": client_key,
+            "finding_id": finding_id,
+            "endpoint": norm_endpoint,
+            "status": "PENDING",
+            "created_at_utc": (
+                str(existing.get("created_at_utc"))
+                if isinstance(existing, Mapping) and existing.get("created_at_utc")
+                else now_iso
+            ),
+            "updated_at_utc": now_iso,
+            "http_status": None,
+            "receipt_id": None,
+            "receipt_verified": False,
+            "attempts": prev_attempts + 1,
+            "error": None,
+        }
+        # Atomic PENDING write strictly BEFORE issuing POST!
+        self._save_state(state)
+
+        self._pace_post()
+        try:
+            resp = self._send_http(
+                "POST",
+                path,
+                json_body=payload,
+                headers={"Idempotency-Key": client_key},
+            )
+            self.network_posts_executed += 1
+        except Exception as exc:
+            err_msg = redact_text(str(exc))
+            entries[client_key]["status"] = "FAILED"
+            entries[client_key]["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
+            entries[client_key]["error"] = err_msg
+            self._save_state(state)
+            raise
+
+        body: Any = None
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+
+        receipt_id, receipt_verified = _extract_receipt_info(body, resp.status_code)
+        if 200 <= resp.status_code < 300 and receipt_verified:
+            entries[client_key]["status"] = "CONFIRMED"
+            entries[client_key]["http_status"] = resp.status_code
+            entries[client_key]["receipt_id"] = receipt_id
+            entries[client_key]["receipt_verified"] = True
+            entries[client_key]["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
+            entries[client_key]["error"] = None
+            self._save_state(state)
+            return SubmissionItemResult(
+                finding_id=finding_id,
+                client_key=client_key,
+                endpoint=norm_endpoint,
+                status="CONFIRMED",
+                http_status=resp.status_code,
+                receipt_id=receipt_id,
+                receipt_verified=True,
+                duplicate_prevented=False,
+                network_post_executed=True,
+            )
+
+        err_detail = (
+            f"HTTP {resp.status_code}: {redact_text(resp.text[:240])}"
+            if not (200 <= resp.status_code < 300)
+            else "HTTP 2xx response missing verifiable Triangle receipt payload"
         )
+        entries[client_key]["status"] = "FAILED"
+        entries[client_key]["http_status"] = resp.status_code
+        entries[client_key]["receipt_id"] = receipt_id
+        entries[client_key]["receipt_verified"] = False
+        entries[client_key]["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
+        entries[client_key]["error"] = err_detail
+        self._save_state(state)
+        return SubmissionItemResult(
+            finding_id=finding_id,
+            client_key=client_key,
+            endpoint=norm_endpoint,
+            status="FAILED",
+            http_status=resp.status_code,
+            receipt_id=receipt_id,
+            receipt_verified=False,
+            duplicate_prevented=False,
+            network_post_executed=True,
+            error=err_detail,
+        )
+
+    def post(
+        self,
+        endpoint: str,
+        payload: Mapping[str, Any],
+        *,
+        finding_id: str = "manual",
+        case_id: Optional[str] = None,
+        verbatim_quotes: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Validate endpoint & payload and execute transactional live POST (or Phase 1 stub raise)."""
+        item = self.post_transactional(
+            endpoint,
+            payload,
+            finding_id=finding_id,
+            case_id=case_id,
+            verbatim_quotes=verbatim_quotes,
+        )
+        return item.model_dump(mode="json")
+
+    def publish_envelopes(
+        self,
+        case_id: str,
+        envelopes: Sequence[TriangleDryRunEnvelope | Mapping[str, Any]],
+        *,
+        slug: Optional[str] = None,
+        report_path: Optional[Path | str] = None,
+        verify_me_first: bool = True,
+        poll_at_check_after: bool = True,
+    ) -> LiveSubmissionReport:
+        """End-to-end human-gated Stage 7D live publisher: `GET /me` -> idempotent `POST`s -> `atCheck == 0`."""
+        if not self.phase2_live_enabled:
+            raise NotImplementedError(
+                "Live Triangle Agent Door publishing is reserved for Phase 2 v1; "
+                "enable allow_phase2_live=True with preflight_passed=True and critic_verdict='PASS'."
+            )
+
+        errors: list[str] = []
+        me_identity: dict[str, Any] = {}
+        me_verified = False
+
+        if verify_me_first:
+            me_identity = self.verify_me()
+            me_verified = True
+
+        items: list[SubmissionItemResult] = []
+        for idx, raw_env in enumerate(envelopes):
+            if isinstance(raw_env, TriangleDryRunEnvelope):
+                finding_id = raw_env.finding_id
+                endpoint = raw_env.endpoint
+                payload: Mapping[str, Any] = raw_env.payload
+                quotes: Sequence[str] = raw_env.verbatim_quotes
+            else:
+                finding_id = str(raw_env.get("finding_id") or f"env_{idx}")
+                endpoint = str(raw_env.get("endpoint") or "")
+                payload = dict(raw_env.get("payload") or {})
+                quotes = [str(q) for q in (raw_env.get("verbatim_quotes") or [])]
+
+            try:
+                item = self.post_transactional(
+                    endpoint,
+                    payload,
+                    finding_id=finding_id,
+                    case_id=case_id,
+                    verbatim_quotes=quotes,
+                )
+            except ValueError as exc:
+                safe_err = redact_text(str(exc))
+                item = SubmissionItemResult(
+                    finding_id=finding_id,
+                    client_key=compute_submission_client_key(endpoint, payload),
+                    endpoint=endpoint,
+                    status="FAILED",
+                    receipt_verified=False,
+                    duplicate_prevented=False,
+                    network_post_executed=False,
+                    error=safe_err,
+                )
+            items.append(item)
+            if item.status == "FAILED" and item.error:
+                errors.append(f"{finding_id}:{item.error}")
+
+        at_check_result: Optional[AtCheckPollResult] = None
+        if poll_at_check_after:
+            at_check_result = self.poll_at_check(case_id, slug=slug)
+            if not at_check_result.converged:
+                errors.append(
+                    f"AT_CHECK_NOT_CONVERGED:final_at_check={at_check_result.final_at_check}"
+                )
+
+        posted_count = sum(1 for it in items if it.status == "CONFIRMED")
+        skipped_count = sum(1 for it in items if it.status == "SKIPPED_ALREADY_CONFIRMED")
+        failed_count = sum(1 for it in items if it.status == "FAILED")
+        posts_executed = sum(1 for it in items if it.network_post_executed)
+        receipts_all_verified = all(
+            it.receipt_verified for it in items if it.status != "FAILED"
+        ) and failed_count == 0
+
+        passed = (
+            (me_verified or not verify_me_first)
+            and failed_count == 0
+            and receipts_all_verified
+            and (at_check_result is None or at_check_result.converged)
+            and len(errors) == 0
+        )
+
+        report = LiveSubmissionReport(
+            case_id=case_id,
+            policy_mode=self.policy_mode,
+            me_verified=me_verified,
+            me_identity=me_identity,
+            total_envelopes=len(items),
+            posted_count=posted_count,
+            skipped_duplicate_count=skipped_count,
+            failed_count=failed_count,
+            network_posts_executed=posts_executed,
+            at_check_poll=at_check_result,
+            receipts_all_verified=receipts_all_verified,
+            passed=passed,
+            items=items,
+            state_path=str(self.state_path) if self.state_path is not None else None,
+            report_path=str(report_path) if report_path is not None else None,
+            errors=errors,
+        )
+
+        if report_path is not None:
+            r_path = Path(report_path)
+            r_path.parent.mkdir(parents=True, exist_ok=True)
+            safe_report = redact_obj(
+                report.model_copy(
+                    update={
+                        "state_path": self.state_path.name if self.state_path is not None else None,
+                        "report_path": r_path.name,
+                    }
+                ).model_dump(mode="json")
+            )
+            atomic_write_json(r_path, safe_report)
+
+        return report
+
+
+__all__ = [
+    "DEFAULT_TRIANGLE_AGENT_DOOR_BASE_URL",
+    "MIN_TRIANGLE_POST_INTERVAL_SEC",
+    "VERIFIED_TRIANGLE_ENDPOINTS",
+    "AtCheckPollResult",
+    "LiveSubmissionReport",
+    "NetworkBlockedError",
+    "SubmissionItemResult",
+    "TriangleDryRunEnvelope",
+    "TriangleDryRunResult",
+    "TriangleWriteClient",
+    "compute_submission_client_key",
+    "run_triangle_dry_run",
+    "validate_single_sentence_quote",
+    "validate_triangle_endpoint",
+]

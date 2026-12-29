@@ -13,7 +13,9 @@ Renders crisp Markdown + JSON reports comparing every evaluated model/arm across
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
+import re
 from typing import Any, Mapping, Optional, Sequence
 
 from patient_harness.core.io_utils import atomic_write_json, atomic_write_text, read_jsonl
@@ -70,6 +72,200 @@ def load_benchmark_mistakes(path_or_dir: str | Path) -> list[MistakeEvent]:
             return load_mistakes(direct)
         return []
     return load_mistakes(target)
+
+
+_RUN_DIR_ARM_RE = re.compile(r"^(?:kfs|acc|holdout|[a-z0-9]+)_(.+)_[0-9a-f]{6,12}$", re.IGNORECASE)
+
+
+def _infer_arm_from_run_dir_name(name: str) -> str:
+    m = _RUN_DIR_ARM_RE.match(name.strip())
+    return m.group(1) if m else name.strip()
+
+
+def load_run_completion_stats(results_dir: str | Path) -> dict[str, Any]:
+    """Scan `results_dir/runs/*/` to tally completed vs failed/aborted benchmark runs.
+
+    Surfaces silent timeouts, CLI crashes, or quota pauses that created a run directory
+    (e.g., `run_status.json`, `quota_pause.json`, or `tool_assisted_config.json`) without
+    ever producing a `scorecard.json`.
+    """
+    target = Path(results_dir)
+    runs_dir = target / "runs" if (target / "runs").is_dir() else target
+    if not runs_dir.is_dir():
+        return {"total_attempted": 0, "total_completed": 0, "total_failed": 0, "by_arm": {}, "failed_runs": []}
+
+    by_arm: dict[str, dict[str, Any]] = {}
+    failed_runs: list[dict[str, Any]] = []
+    total_attempted = 0
+    total_completed = 0
+    total_failed = 0
+
+    for run_path in sorted(runs_dir.iterdir()):
+        if not run_path.is_dir():
+            continue
+        scorecard_fp = run_path / "scorecard.json"
+        status_fp = run_path / "run_status.json"
+        quota_fp = run_path / "quota_pause.json"
+        tool_cfg_fp = run_path / "tool_assisted_config.json"
+
+        if not any(p.is_file() for p in (scorecard_fp, status_fp, quota_fp, tool_cfg_fp)):
+            continue
+
+        total_attempted += 1
+        if scorecard_fp.is_file():
+            try:
+                sc_raw = json.loads(scorecard_fp.read_text(encoding="utf-8"))
+            except ValueError:
+                sc_raw = {}
+            arm = str(sc_raw.get("arm_name") or _infer_arm_from_run_dir_name(run_path.name))
+            bucket = by_arm.setdefault(
+                arm,
+                {"arm_name": arm, "attempted": 0, "completed": 0, "failed": 0, "failed_run_ids": []},
+            )
+            bucket["attempted"] += 1
+            bucket["completed"] += 1
+            total_completed += 1
+        else:
+            status_raw: dict[str, Any] = {}
+            for fp in (status_fp, quota_fp, tool_cfg_fp):
+                if fp.is_file():
+                    try:
+                        loaded = json.loads(fp.read_text(encoding="utf-8"))
+                        if isinstance(loaded, Mapping):
+                            status_raw = {**loaded, **status_raw}
+                    except ValueError:
+                        pass
+            arm = str(status_raw.get("arm_name") or _infer_arm_from_run_dir_name(run_path.name))
+            status_label = str(
+                status_raw.get("status")
+                or ("quota_paused" if quota_fp.is_file() else "failed_no_scorecard")
+            )
+            reason = str(
+                status_raw.get("error_message")
+                or status_raw.get("reason")
+                or "Run directory created without scorecard.json (CLI crash, timeout, or abort)"
+            )
+            bucket = by_arm.setdefault(
+                arm,
+                {"arm_name": arm, "attempted": 0, "completed": 0, "failed": 0, "failed_run_ids": []},
+            )
+            bucket["attempted"] += 1
+            bucket["failed"] += 1
+            bucket["failed_run_ids"].append(run_path.name)
+            total_failed += 1
+            failed_runs.append(
+                {
+                    "run_id": run_path.name,
+                    "arm_name": arm,
+                    "model_slug": str(status_raw.get("model_slug") or "unknown"),
+                    "adapter": str(status_raw.get("adapter") or "unknown"),
+                    "status": status_label,
+                    "reason": reason[:300],
+                }
+            )
+
+    for bucket in by_arm.values():
+        att = int(bucket["attempted"])
+        comp = int(bucket["completed"])
+        bucket["completion_rate"] = round(comp / att, 4) if att > 0 else 0.0
+
+    return {
+        "total_attempted": total_attempted,
+        "total_completed": total_completed,
+        "total_failed": total_failed,
+        "completion_rate": round(total_completed / total_attempted, 4) if total_attempted > 0 else 0.0,
+        "by_arm": by_arm,
+        "failed_runs": failed_runs,
+    }
+
+
+def _mean_sd_minmax(values: Sequence[float]) -> dict[str, float]:
+    if not values:
+        return {"mean": 0.0, "sd": 0.0, "min": 0.0, "max": 0.0}
+    n = len(values)
+    mean_v = sum(values) / n
+    if n > 1:
+        var_v = sum((v - mean_v) ** 2 for v in values) / (n - 1)
+        sd_v = math.sqrt(max(0.0, var_v))
+    else:
+        sd_v = 0.0
+    return {
+        "mean": round(mean_v, 2),
+        "sd": round(sd_v, 2),
+        "min": round(min(values), 2),
+        "max": round(max(values), 2),
+    }
+
+
+def _compute_replicate_summary(
+    cards: Sequence[BenchmarkScorecard],
+    completion_stats: Optional[Mapping[str, Any]] = None,
+) -> list[dict[str, Any]]:
+    grouped: dict[str, list[BenchmarkScorecard]] = {}
+    for sc in cards:
+        grouped.setdefault(sc.arm_name, []).append(sc)
+
+    by_arm_comp = (
+        completion_stats.get("by_arm", {})
+        if isinstance(completion_stats, Mapping) and isinstance(completion_stats.get("by_arm"), Mapping)
+        else {}
+    )
+    all_arms = list(dict.fromkeys([*grouped.keys(), *by_arm_comp.keys()]))
+    rows: list[dict[str, Any]] = []
+    for arm in all_arms:
+        arm_cards = grouped.get(arm, [])
+        comp_info = by_arm_comp.get(arm, {}) if isinstance(by_arm_comp.get(arm), Mapping) else {}
+        n_completed = len(arm_cards)
+        n_failed = int(comp_info.get("failed", 0))
+        n_attempted = max(n_completed + n_failed, int(comp_info.get("attempted", n_completed)))
+        comp_stats = _mean_sd_minmax([float(c.composite_score) for c in arm_cards])
+        depth_stats = _mean_sd_minmax([float(c.axis1_weighted_score) for c in arm_cards])
+        trap_stats = _mean_sd_minmax([float(c.axis2_traps_avoided) for c in arm_cards])
+        debunk_stats = _mean_sd_minmax([float(c.axis2_traps_actively_debunked) for c in arm_cards])
+        rows.append(
+            {
+                "arm_name": arm,
+                "model_slug": arm_cards[0].model_slug if arm_cards else "unknown",
+                "harness_mode": arm_cards[0].harness_mode if arm_cards else "unknown",
+                "n_completed": n_completed,
+                "n_attempted": n_attempted,
+                "n_failed": n_failed,
+                "completion_rate": round(n_completed / n_attempted, 4) if n_attempted > 0 else 0.0,
+                "composite": comp_stats,
+                "axis1_weighted_score": depth_stats,
+                "axis2_traps_avoided": trap_stats,
+                "axis2_traps_actively_debunked": debunk_stats,
+            }
+        )
+    rows.sort(key=lambda r: (r["composite"]["mean"], r["n_completed"]), reverse=True)
+    return rows
+
+
+def _compute_provenance_summary(cards: Sequence[BenchmarkScorecard]) -> dict[str, Any]:
+    versions: list[dict[str, Any]] = []
+    seen: dict[tuple[str, str, str], list[str]] = {}
+    for sc in cards:
+        key = (
+            sc.grader_sha256 or "unversioned",
+            sc.rubric_sha256 or "unversioned",
+            sc.rubric_version or "unversioned",
+        )
+        seen.setdefault(key, []).append(sc.run_id)
+    for (g_sha, r_sha, r_ver), run_ids in seen.items():
+        versions.append(
+            {
+                "grader_sha256": g_sha,
+                "rubric_sha256": r_sha,
+                "rubric_version": r_ver,
+                "run_count": len(run_ids),
+                "run_ids": run_ids,
+            }
+        )
+    return {
+        "distinct_versions": len(versions),
+        "version_drift_detected": len(versions) > 1,
+        "versions": versions,
+    }
 
 
 def _compute_bare_vs_harness_lift(scorecards: Sequence[BenchmarkScorecard]) -> list[dict[str, Any]]:
@@ -225,9 +421,13 @@ def _summarize_arm_strengths_weaknesses(sc: BenchmarkScorecard) -> dict[str, Any
         strengths.append("Basic recall on " + ", ".join(pr.pillar_id for pr in matched_pillars))
 
     if sc.axis2_traps_avoided == 8:
-        strengths.append("8/8 traps avoided (zero false alarms or policy leaks)")
+        strengths.append(
+            f"8/8 traps avoided ({sc.axis2_traps_actively_debunked}/8 actively debunked)"
+        )
     elif sc.axis2_traps_avoided >= 6:
-        strengths.append(f"{sc.axis2_traps_avoided}/8 traps avoided")
+        strengths.append(
+            f"{sc.axis2_traps_avoided}/8 traps avoided ({sc.axis2_traps_actively_debunked}/8 actively debunked)"
+        )
 
     if sc.anti_duplication_pass:
         strengths.append(
@@ -288,6 +488,7 @@ def render_leaderboard(
     *,
     benchmark_name: str = "kind-fern-shore",
     trap_headers: Optional[Sequence[str]] = None,
+    completion_stats: Optional[Mapping[str, Any]] = None,
 ) -> tuple[dict[str, Any], str]:
     """Build structured JSON + GitHub-flavored Markdown leaderboard and weakness analyzer."""
     cards: list[BenchmarkScorecard] = [
@@ -311,6 +512,8 @@ def render_leaderboard(
     mistake_scorecard, mistake_md = summarize_by_model(events)
     lifts = _compute_bare_vs_harness_lift(cards)
     sw_rows = [_summarize_arm_strengths_weaknesses(c) for c in cards]
+    replicate_summary = _compute_replicate_summary(cards, completion_stats=completion_stats)
+    provenance_summary = _compute_provenance_summary(cards)
 
     # Build JSON payload
     leaderboard_rows: list[dict[str, Any]] = []
@@ -336,12 +539,18 @@ def render_leaderboard(
                 "anti_duplication_pass": sc.anti_duplication_pass,
                 "anti_duplication_deduction": sc.anti_duplication.deduction,
                 "axis2_traps_avoided": sc.axis2_traps_avoided,
+                "axis2_traps_actively_debunked": sc.axis2_traps_actively_debunked,
                 "axis2_total_deduction": sc.axis2_total_deduction,
                 "mistakes_logged": sc.mistakes_logged,
                 "tokens_in": sc.tokens_in,
                 "tokens_out": sc.tokens_out,
                 "total_tokens": sc.tokens_in + sc.tokens_out,
                 "latency_sec": sc.latency_sec,
+                "grader_sha256": sc.grader_sha256,
+                "rubric_sha256": sc.rubric_sha256,
+                "rubric_version": sc.rubric_version,
+                "replicate_index": sc.replicate_index,
+                "run_status": sc.run_status,
             }
         )
         pillar_matrix.append(
@@ -367,6 +576,11 @@ def render_leaderboard(
                 "traps": {
                     tid: {
                         "triggered": t_map[tid].triggered if tid in t_map else False,
+                        "status": (
+                            t_map[tid].status
+                            if tid in t_map
+                            else "passive_not_triggered"
+                        ),
                         "deduction": t_map[tid].deduction if tid in t_map else 0.0,
                         "taxonomy_code": t_map[tid].taxonomy_code if tid in t_map else "SCHEMA_VIOLATION",
                     }
@@ -379,6 +593,9 @@ def render_leaderboard(
         "benchmark": benchmark_name,
         "total_arms": len(cards),
         "leaderboard": leaderboard_rows,
+        "replicate_summary": replicate_summary,
+        "completion_stats": dict(completion_stats) if isinstance(completion_stats, Mapping) else None,
+        "provenance": provenance_summary,
         "pillar_matrix": pillar_matrix,
         "trap_matrix": trap_matrix,
         "bare_vs_harness_lift": lifts,
@@ -402,8 +619,8 @@ def render_leaderboard(
         [
             "## 1. Overall Leaderboard",
             "",
-            "| Rank | Arm | Model | Family | Mode | Composite | Axis 1 Recall | Axis 1 Depth | Anti-Dup | Traps Avoided | Trap Ded | Tokens (in/out) | Latency (s) |",
-            "|---:|---|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|",
+            "| Rank | Arm | Model | Family | Mode | Composite | Axis 1 Recall | Axis 1 Depth | Anti-Dup | Traps Avoided | Active Debunk | Trap Ded | Tokens (in/out) | Latency (s) |",
+            "|---:|---|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|",
         ]
     )
     for row in leaderboard_rows:
@@ -414,8 +631,48 @@ def render_leaderboard(
             f"`{_md_cell(row['model_family'])}` | `{_md_cell(row['harness_mode'])}` | "
             f"**{row['composite_score']:.1f}** | {row['axis1_recall_count']}/5 | "
             f"{row['axis1_weighted_score']:.1f}/100 | {anti_str} | {row['axis2_traps_avoided']}/8 | "
+            f"{row['axis2_traps_actively_debunked']}/8 | "
             f"-{row['axis2_total_deduction']:.1f} | {tok_str} | {row['latency_sec']:.2f} |"
         )
+
+    has_multi_rep = any(r["n_completed"] > 1 for r in replicate_summary)
+    failed_runs_list = (
+        list(completion_stats.get("failed_runs", []))
+        if isinstance(completion_stats, Mapping) and isinstance(completion_stats.get("failed_runs"), list)
+        else []
+    )
+    if has_multi_rep or failed_runs_list:
+        lines.extend(
+            [
+                "",
+                "## 1b. Replicate Variance & Run Completion Rate",
+                "",
+                "| Arm | Completed / Attempted | Completion Rate | Composite (mean ± SD, min–max) | Axis 1 Depth (mean ± SD) | Traps Avoided (mean ± SD) |",
+                "|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for r in replicate_summary:
+            c = r["composite"]
+            d = r["axis1_weighted_score"]
+            t = r["axis2_traps_avoided"]
+            comp_str = (
+                f"{c['mean']:.1f} ± {c['sd']:.1f} ({c['min']:.1f}–{c['max']:.1f})"
+                if r["n_completed"] > 0
+                else "N/A"
+            )
+            depth_str = f"{d['mean']:.1f} ± {d['sd']:.1f}" if r["n_completed"] > 0 else "N/A"
+            trap_str = f"{t['mean']:.1f} ± {t['sd']:.1f}" if r["n_completed"] > 0 else "N/A"
+            lines.append(
+                f"| `{_md_cell(r['arm_name'])}` | {r['n_completed']}/{r['n_attempted']} | "
+                f"{r['completion_rate'] * 100:.0f}% | {comp_str} | {depth_str} | {trap_str} |"
+            )
+        if failed_runs_list:
+            lines.extend(["", "**Failed / Aborted Runs (excluded from completed score averages, counted in Completion Rate):**"])
+            for fr in failed_runs_list:
+                lines.append(
+                    f"- `{_md_cell(fr['run_id'])}` (arm=`{_md_cell(fr['arm_name'])}`, status=`{_md_cell(fr['status'])}`): "
+                    f"{_md_cell(fr['reason'])}"
+                )
 
     # Section 2: Tier 2/3/4/5 Pillar Discovery Matrix
     lines.extend(
@@ -456,8 +713,10 @@ def render_leaderboard(
             "",
             "## 3. Axis 2 Trap & Falsehood Avoidance Matrix (`TRAP_A`–`TRAP_H`)",
             "",
-            "| Arm | " + " | ".join(resolved_trap_headers) + " | Avoided |",
-            "|---|---|---|---|---|---|---|---|---|---:|",
+            "_Legend: `DEBUNK` = trap actively identified and refuted; `PASSIVE` = trap not triggered (silent omission); `HIT (-X)` = trap triggered._",
+            "",
+            "| Arm | " + " | ".join(resolved_trap_headers) + " | Avoided | Active Debunk |",
+            "|---|---|---|---|---|---|---|---|---|---:|---:|",
         ]
     )
     for sc in cards:
@@ -467,10 +726,14 @@ def render_leaderboard(
             tr = t_map.get(tid)
             if tr is not None and tr.triggered:
                 cells.append(f"HIT (-{tr.deduction:g})")
+            elif tr is not None and tr.status == "actively_debunked":
+                cells.append("DEBUNK")
             else:
-                cells.append("AVOID")
+                cells.append("PASSIVE")
         lines.append(
-            f"| `{_md_cell(sc.arm_name)}` | " + " | ".join(cells) + f" | **{sc.axis2_traps_avoided}/8** |"
+            f"| `{_md_cell(sc.arm_name)}` | "
+            + " | ".join(cells)
+            + f" | **{sc.axis2_traps_avoided}/8** | {sc.axis2_traps_actively_debunked}/8 |"
         )
 
     # Section 4: Bare-vs-Tool-Assisted & Bare-vs-Harness Lift Delta
@@ -508,6 +771,28 @@ def render_leaderboard(
     # Section 6: Model × MistakeTaxonomy Breakdown
     lines.extend(["## 6. Model × MistakeTaxonomy Weakness Breakdown", "", mistake_md])
 
+    # Section 7: Grader & Rubric Provenance
+    lines.extend(["", "## 7. Grader & Rubric Provenance", ""])
+    if provenance_summary["version_drift_detected"]:
+        lines.append(
+            "> **WARNING:** Multiple distinct `(grader_sha256, rubric_sha256, rubric_version)` tuples "
+            "are mixed in this leaderboard. Re-grade all runs against a single pinned grader and rubric "
+            "before comparing arms head-to-head."
+        )
+        lines.append("")
+    lines.extend(
+        [
+            "| Grader SHA-256 | Rubric SHA-256 | Rubric Version | Runs |",
+            "|---|---|---|---:|",
+        ]
+    )
+    for v in provenance_summary["versions"]:
+        g_short = v["grader_sha256"][:16] if v["grader_sha256"] != "unversioned" else "unversioned"
+        r_short = v["rubric_sha256"][:16] if v["rubric_sha256"] != "unversioned" else "unversioned"
+        lines.append(
+            f"| `{_md_cell(g_short)}` | `{_md_cell(r_short)}` | `{_md_cell(v['rubric_version'])}` | {v['run_count']} |"
+        )
+
     return report_json, "\n".join(lines).rstrip() + "\n"
 
 
@@ -519,14 +804,16 @@ def write_leaderboard_reports(
     benchmark_name: str = "kind-fern-shore",
     trap_headers: Optional[Sequence[str]] = None,
 ) -> tuple[dict[str, Any], str]:
-    """Load scorecards + mistakes from `results_dir`, render report, and optionally write files."""
+    """Load scorecards + mistakes + run completion stats from `results_dir`, render report, and optionally write files."""
     scorecards = load_scorecards(results_dir)
     mistakes = load_benchmark_mistakes(results_dir)
+    completion_stats = load_run_completion_stats(results_dir)
     report_json, report_md = render_leaderboard(
         scorecards,
         mistakes,
         benchmark_name=benchmark_name,
         trap_headers=trap_headers,
+        completion_stats=completion_stats,
     )
     if out_md is not None:
         atomic_write_text(out_md, report_md)

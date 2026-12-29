@@ -978,8 +978,9 @@ def run_blind_critic(
         if actionable_gaps and CHECK_7_COVERAGE_GAP_AUDIT not in checklist_scores:
             checklist_scores[CHECK_7_COVERAGE_GAP_AUDIT] = "FAIL"
 
-        # Fail closed: never allow PASS when prompt injection, visual failure, CRITICAL defects,
-        # Check #7 gaps, or ANY checklist_scores FAIL exist
+        # Fail closed: never allow PASS when prompt injection, visual failure, CRITICAL/MAJOR defects,
+        # Check #7 CRITICAL/MAJOR coverage gaps, or ANY checklist_scores FAIL exist.
+        # Non-blocking MINOR observations when all 7/7 checklist items PASS do not coerce PASS -> ESCALATE_HUMAN.
         verdict = payload.verdict
         any_checklist_failed = any(v == "FAIL" for v in checklist_scores.values())
         check7_failed = (
@@ -991,8 +992,7 @@ def run_blind_critic(
             or not payload.visual_audit_passed
             or check7_failed
             or any_checklist_failed
-            or any(d.severity == "CRITICAL" for d in defects)
-            or (verdict == "PASS" and len(defects) > 0)
+            or any(d.severity in {"CRITICAL", "MAJOR"} for d in defects)
         )
         if has_blocking_defect and verdict == "PASS":
             verdict = "REVISE"

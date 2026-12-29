@@ -1,0 +1,32 @@
+{
+  "case_id": "slate-harbor-cedar",
+  "isMadeUp": true,
+  "loci": {
+    "FGFR2_BICC1_fusion": {
+      "chrom": "chr10",
+      "pos": 121483698,
+      "supporting_split_reads": 94,
+      "spanning_pairs": 62,
+      "in_frame": true
+    },
+    "IDH1_R132C": {
+      "chrom": "chr2",
+      "pos": 208248389,
+      "vaf": 0.003,
+      "alt_reads": 2,
+      "depth": 640,
+      "forward_alt_reads": 0,
+      "reverse_alt_reads": 2,
+      "strand_bias_score": 0.99,
+      "mean_base_quality": 14.0,
+      "read_position_end_distance_bp": 3
+    },
+    "PPM1D_E525X": {
+      "chrom": "chr17",
+      "pos": 60663180,
+      "plasma_vaf": 0.054,
+      "matched_wbc_buffy_coat_vaf": 0.057,
+      "tumor_biopsy_vaf": 0.0
+    }
+  }
+}

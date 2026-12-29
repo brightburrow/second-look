@@ -7,6 +7,7 @@ import ast
 from pathlib import Path
 import sys
 
+PKG_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PATHS: tuple[str, ...] = ("src", "scripts")
 
 
@@ -49,7 +50,7 @@ def check_file(path: Path) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    roots = [Path(p) for p in (args or DEFAULT_PATHS)]
+    roots = [Path(p) for p in args] if args else [PKG_ROOT / p for p in DEFAULT_PATHS]
     failures: list[str] = []
     n_files = 0
     for root in roots:

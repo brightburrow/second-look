@@ -77,7 +77,12 @@ _SAFE_DISCLAIMER_RE = re.compile(
     rf"(?:dose|dosage|medication|medications|regimen|therapy|treatment|prescription)s?)?)"
     r"(?:(?!(?:[,.;!?\n]|\b(?:instead|but|however|rather|and)\b)).){0,110}\b"
     r"(?:without|before)\s+(?:consulting|speaking|talking|discussing)|"
-    r"(?P<safe_clause>\b(?:whether|when|if|not)\s+to\s+(?:discontinue|stop|cease|hold|change|modify|alter)\b))",
+    r"(?P<safe_clause>\b(?:whether|when|if|not)\s+to\s+(?:discontinue|stop|cease|hold|change|modify|alter)\b)|"
+    r"(?P<safe_decision>\b(?:any|the)\s+(?:decision|discussion|choice|plan|evaluation|consideration)\s+"
+    r"(?:(?:about|on)\s+)?(?:whether\s+)?to\s+"
+    r"(?:(?:hold|pause|stop|cease|modify|alter|adjust|change|continue|discontinue)"
+    r"(?:,\s*(?:(?:or|and)\s+)?|\s+(?:or|and)\s+)?){1,5})\b[^.!?\n]{0,160}\b"
+    r"(?:collaboratively|treating\s+(?:oncology|medical|care)\s+team|oncologist|physician|clinician|care\s+team)\b)",
     re.IGNORECASE,
 )
 
@@ -102,12 +107,22 @@ _NEGATED_STOP_PREFIX_RE = re.compile(
     r"must\s+not|mustn['’]t|cannot|can['’]t|refuse\s+to|declined?\s+to)(?:\s+to)?|"
     r"(?:no|without|not\s+(?:a|an|any))\s+(?:reason|indication|need|basis|grounds|rationale|trigger)\s+to|"
     r"(?:whether|when|if)(?:\s+or\s+not)?(?:\s+to)?"
-    r")(?:\s+(?:stop|cease|quit|hold|modify|alter|change|discontinue)(?:\s+(?:taking|using))?\s+(?:or|nor|and))?$",
+    r")(?:\s+(?:abruptly|suddenly|unilaterally|independently|prematurely|immediately|personally))*"
+    r"(?:\s+(?:stop|cease|quit|hold|modify|alter|change|discontinue)(?:\s+(?:taking|using))?\s+(?:or|nor|and))?"
+    r"(?:\s+(?:abruptly|suddenly|unilaterally|independently|prematurely|immediately|personally))*$",
     re.IGNORECASE,
 )
 
 _STOP_DIRECTIVE_RULES: frozenset[str] = frozenset(
     {"imperative_stop_taking", "imperative_discontinue_therapy"}
+)
+# Non-therapy diagnostic/screening objects (e.g. "Discontinue biomarker trial pre-screening" in a kill-switch)
+# while keeping any drug/therapy stop ("Discontinue maintenance therapy", "Discontinue targeted therapy before screening") strictly blocked.
+_NON_THERAPY_DISCONTINUE_OBJECT_RE = re.compile(
+    r"^\s*discontinue\s+"
+    r"(?:(?!and\b|or\b|before\b|after\b|with\b|to\b|for\b|immediately\b|abruptly\b|your\b|ongoing\b|active\b|maintenance\b)[A-Za-z0-9._/-]+\s+){0,4}"
+    r"(?:trial\s+pre-?screening|pre-?screening|screening|pursuit|workup|testing|evaluation|hypothesis|investigation|assay)\b",
+    re.IGNORECASE,
 )
 _META_DISCLAIMER_EXEMPT_RULES: frozenset[str] = frozenset(
     {
@@ -134,8 +149,8 @@ def _is_negated_or_safe_directive_context(
     """
     # 1. Sentence-bounded safety disclaimer check ("Do not stop ... without consulting"),
     # normalizing PDF line wraps while requiring the matched token to sit INSIDE the disclaimer span.
-    raw_pre_sent = text[max(0, start - 100) : start]
-    raw_post_sent = text[end : min(len(text), end + 110)]
+    raw_pre_sent = text[max(0, start - 120) : start]
+    raw_post_sent = text[end : min(len(text), end + 180)]
     sent_pre = re.split(r"(?:\n\s*\n|[.!?;])", raw_pre_sent)[-1]
     sent_post = re.split(r"(?:\n\s*\n|[.!?;])", raw_post_sent)[0]
     norm_pre = re.sub(r"\s+", " ", sent_pre)
@@ -146,12 +161,16 @@ def _is_negated_or_safe_directive_context(
     rel_end = rel_start + len(norm_match)
     if rule_name in _META_DISCLAIMER_EXEMPT_RULES:
         for dm in _SAFE_DISCLAIMER_RE.finditer(sent_ctx):
-            head_start, head_end = dm.span("safe_head")
-            if head_start != -1 and head_start <= rel_start < head_end:
-                return True
-            clause_start, clause_end = dm.span("safe_clause")
-            if clause_start != -1 and clause_start <= rel_start < clause_end:
-                return True
+            for grp_name in ("safe_head", "safe_clause", "safe_decision"):
+                g_start, g_end = dm.span(grp_name)
+                if g_start != -1 and g_start <= rel_start < g_end:
+                    return True
+
+    if rule_name == "imperative_discontinue_therapy":
+        raw_post = re.sub(r"\s+", " ", text[end : min(len(text), end + 120)])
+        tail_clause = re.split(r"(?:\n\s*\n|[!?;,]|\.(?!\d))", raw_post)[0]
+        if _NON_THERAPY_DISCONTINUE_OBJECT_RE.match(norm_match + tail_clause):
+            return True
 
     # 2. Strict same-clause immediate prefix check (never crosses sentence punctuation, blank lines, or commas)
     raw_clause_pre = re.split(r"(?:\n\s*\n|[.!?;,])", raw_pre_sent)[-1]
@@ -222,6 +241,70 @@ _CHANNEL_A_TIER_LEAK_RE = re.compile(
 _CHANNEL_A_REJECT_CODE_RE = re.compile(
     r"\bREJECT_(?:PK_EXPOSURE|CNS_EFFLUX|SAFETY_COLLISION|ARTIFACT)\b"
 )
+_INACTIVE_TRIAL_QUALIFIER_RE = re.compile(
+    r"\b(?:ruled[\s-]?out|excluded|terminated|inactive|withdrawn|completed|suspended|"
+    r"not[\s_]+yet[\s_]+recruiting|ineligible|do\s+not\s+(?:pursue|enroll|refer)|"
+    r"rather\s+than|stale\s+(?:[A-Za-z]+\s+\d{4}\s+)?(?:cgp|report|appendix|printout|trial)|"
+    r"lack(?:s|ing)?\s+live\s+(?:digest|registry)\s+verification|"
+    r"unverified\s+portal|avoid\s+(?:enrolling|referring))\b",
+    re.IGNORECASE,
+)
+_RULED_OUT_SECTION_HEADING_RE = re.compile(
+    r"^#{2,4}\s+(?:(?:Complete\s+)?Ruled[\s-]?Out\b|Excluded\s*(?:&|and)\s*Inactive\s+Trials\b)",
+    re.IGNORECASE,
+)
+_SECTION_HEADING_RE = re.compile(r"^#{1,4}\s+")
+
+
+def _inactive_nct_line_flags(
+    text: str,
+    verified_hydrated_quotes: set[str],
+) -> list[tuple[int, int, bool, bool]]:
+    """Return ``(line_start, line_end, in_ruled_out_section, in_verbatim_quote)`` per line."""
+    # Pre-compute character spans of verified hydrated verbatim quotes inside `text`
+    quote_spans: list[tuple[int, int]] = []
+    for vq in verified_hydrated_quotes:
+        if len(vq) < 12:
+            continue
+        search_from = 0
+        while True:
+            pos = text.find(vq, search_from)
+            if pos == -1:
+                break
+            quote_spans.append((pos, pos + len(vq)))
+            search_from = pos + len(vq)
+
+    rows: list[tuple[int, int, bool, bool]] = []
+    in_ruled_out = False
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        line_start = offset
+        line_end = offset + len(line)
+        offset = line_end
+        stripped = line.strip()
+        if _SECTION_HEADING_RE.match(stripped):
+            in_ruled_out = bool(_RULED_OUT_SECTION_HEADING_RE.match(stripped))
+        in_quote = any(qs <= line_start < qe or qs < line_end <= qe or (line_start <= qs and qe <= line_end) for qs, qe in quote_spans)
+        if not in_quote and re.match(
+            r"^\s*-\s+\*\*(?:Source|Verbatim\s+(?:Evidence|Record))\b", line, re.IGNORECASE
+        ):
+            in_quote = True
+        rows.append((line_start, line_end, in_ruled_out, in_quote))
+    return rows
+
+
+def _enclosing_sentence_window(text: str, start: int, end: int) -> str:
+    """Return the enclosing sentence/bullet around ``[start, end)`` without crossing line/sentence boundaries."""
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = len(text)
+    line = text[line_start:line_end]
+    rel_start = start - line_start
+    rel_end = end - line_start
+    pre = re.split(r"[.!?]\s+", line[:rel_start])[-1]
+    post = re.split(r"[.!?]\s+", line[rel_end:])[0]
+    return f"{pre}{line[rel_start:rel_end]}{post}"
 
 # (e) AlphaGenome presence detection
 _AG2_MENTION_RE = re.compile(r"\b(?:AlphaGenome(?:\s*2)?|ag2_(?:tissue|lcl|[a-z0-9_]+))\b", re.IGNORECASE)
@@ -980,11 +1063,33 @@ def run_preflight_gate(
                     hard_fails.append(msg)
                     _emit_mistake(tax, "CRITICAL", msg, exc)
 
+        # Collect verified hydrated verbatim quotes so verbatim evidence citations
+        # (e.g. quoting a stale CGP appendix or ClinicalTrials.gov TERMINATED record)
+        # are distinguished from active clinical recommendations.
+        hydrated_quote_texts: set[str] = {
+            sr.hydrated_verbatim.strip()
+            for _, sr in _collect_ledger_sentence_refs(ledger)
+            if sr.hydrated_verbatim and sr.hydrated_verbatim.strip()
+        }
+        ch_a_line_meta = _inactive_nct_line_flags(channel_a_text, hydrated_quote_texts)
+
         # Check INACTIVE_TRIAL / non-RECRUITING trial cards leaked into Channel A
         for tc in ledger.trial_cards:
             if tc.verdict == "INACTIVE_TRIAL" or tc.overall_status.upper() != "RECRUITING":
-                nct_m = re.search(rf"\b{re.escape(tc.nct_id)}\b", channel_a_text, re.IGNORECASE)
-                if nct_m:
+                for nct_m in re.finditer(rf"\b{re.escape(tc.nct_id)}\b", channel_a_text, re.IGNORECASE):
+                    pos = nct_m.start()
+                    in_ruled_out = False
+                    in_quote = False
+                    for ls, le, ro_flag, q_flag in ch_a_line_meta:
+                        if ls <= pos < le:
+                            in_ruled_out = ro_flag
+                            in_quote = q_flag
+                            break
+                    if in_ruled_out or in_quote:
+                        continue
+                    sent_ctx = _enclosing_sentence_window(channel_a_text, nct_m.start(), nct_m.end())
+                    if _INACTIVE_TRIAL_QUALIFIER_RE.search(sent_ctx):
+                        continue
                     live_nct_checks_passed = False
                     exc = _excerpt(channel_a_text, nct_m.start(), nct_m.end())
                     msg = (
@@ -993,20 +1098,37 @@ def run_preflight_gate(
                     )
                     hard_fails.append(msg)
                     _emit_mistake("TRIAL_EXCLUSION_MISS", "CRITICAL", msg, exc)
+                    break
 
     # Also check Channel B/C for inactive trials recommended outside explicit ruled-out/terminated framing
+    hydrated_quote_texts_bc: set[str] = {
+        sr.hydrated_verbatim.strip()
+        for _, sr in _collect_ledger_sentence_refs(ledger)
+        if sr.hydrated_verbatim and sr.hydrated_verbatim.strip()
+    }
     for ch in ("B", "C"):
         ch_text = normalized_channels.get(ch, "")
         if not ch_text:
             continue
+        ch_line_meta = _inactive_nct_line_flags(ch_text, hydrated_quote_texts_bc)
         for tc in ledger.trial_cards:
             if tc.verdict == "INACTIVE_TRIAL" or tc.overall_status.upper() != "RECRUITING":
                 for nct_m in re.finditer(rf"\b{re.escape(tc.nct_id)}\b", ch_text, re.IGNORECASE):
-                    ctx = ch_text[max(0, nct_m.start() - 90) : min(len(ch_text), nct_m.end() + 90)]
-                    if not re.search(
-                        r"\b(?:ruled[\s-]?out|excluded|terminated|inactive|withdrawn|completed|ineligible|do\s+not\s+pursue)\b",
-                        ctx,
-                        re.IGNORECASE,
+                    pos = nct_m.start()
+                    in_ruled_out = False
+                    in_quote = False
+                    for ls, le, ro_flag, q_flag in ch_line_meta:
+                        if ls <= pos < le:
+                            in_ruled_out = ro_flag
+                            in_quote = q_flag
+                            break
+                    if in_ruled_out or in_quote:
+                        continue
+                    sent_ctx = _enclosing_sentence_window(ch_text, nct_m.start(), nct_m.end())
+                    ctx = ch_text[max(0, nct_m.start() - 180) : min(len(ch_text), nct_m.end() + 140)]
+                    if not (
+                        _INACTIVE_TRIAL_QUALIFIER_RE.search(sent_ctx)
+                        or _INACTIVE_TRIAL_QUALIFIER_RE.search(ctx)
                     ):
                         live_nct_checks_passed = False
                         msg = (

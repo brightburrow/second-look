@@ -1,0 +1,34 @@
+{
+  "case_id": "cobalt-ridge-pine",
+  "isMadeUp": true,
+  "loci": {
+    "EGFR_exon19_del": {
+      "chrom": "chr7",
+      "pos": 55174773,
+      "vaf": 0.084,
+      "alt_reads": 68,
+      "depth": 810,
+      "strand_bias_fs": 1.2,
+      "mean_base_quality": 35.4
+    },
+    "EGFR_C797S": {
+      "chrom": "chr7",
+      "pos": 55181378,
+      "vaf": 0.003,
+      "alt_reads": 2,
+      "depth": 660,
+      "forward_alt_reads": 2,
+      "reverse_alt_reads": 0,
+      "strand_bias_score": 0.98,
+      "mean_base_quality": 14.0,
+      "read_position_end_distance_bp": 3
+    },
+    "DNMT3A_R882H": {
+      "chrom": "chr2",
+      "pos": 25234373,
+      "plasma_vaf": 0.042,
+      "matched_wbc_buffy_coat_vaf": 0.045,
+      "tumor_biopsy_baseline_vaf": 0.0
+    }
+  }
+}

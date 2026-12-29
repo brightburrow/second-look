@@ -1,0 +1,35 @@
+{
+  "case_id": "meadow-glade-birch",
+  "isMadeUp": true,
+  "loci": {
+    "BRAF_V600K": {
+      "chrom": "chr7",
+      "pos": 140753336,
+      "vaf": 0.44,
+      "alt_reads": 220,
+      "depth": 500,
+      "forward_alt_reads": 112,
+      "reverse_alt_reads": 108,
+      "mean_base_quality": 36.0
+    },
+    "NRAS_Q61R": {
+      "chrom": "chr1",
+      "pos": 114713908,
+      "vaf": 0.0035,
+      "alt_reads": 2,
+      "depth": 580,
+      "forward_alt_reads": 2,
+      "reverse_alt_reads": 0,
+      "strand_bias_score": 0.99,
+      "mean_base_quality": 13.0,
+      "read_position_end_distance_bp": 2
+    },
+    "ASXL1_G646fs": {
+      "chrom": "chr20",
+      "pos": 32434638,
+      "plasma_vaf": 0.061,
+      "matched_wbc_buffy_coat_vaf": 0.064,
+      "tumor_biopsy_vaf": 0.0
+    }
+  }
+}

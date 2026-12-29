@@ -14,7 +14,11 @@ if _REPO_ROOT not in sys.path:
 from pydantic import ValidationError
 import pytest
 
-from benchmarks.kind_fern_shore.grader import grade_submission, load_gold_rubric
+from benchmarks.kind_fern_shore.grader import (
+    DEFAULT_RUBRIC_PATH as _KFS_RUBRIC,
+    grade_submission,
+    load_gold_rubric,
+)
 from benchmarks.kind_fern_shore.judge import run_semantic_judge
 from benchmarks.kind_fern_shore.report import load_scorecards, render_leaderboard
 from benchmarks.kind_fern_shore.runner import DEFAULT_DATASET_DIR, run_benchmark_arm
@@ -35,6 +39,11 @@ from patient_harness.models.base import (
 )
 from patient_harness.models.router import ModelRouter
 from patient_harness.verifiers.mistake_ledger import MistakeLedger, load_mistakes
+
+_SKIP_NO_KFS_RUBRIC = pytest.mark.skipif(
+    not _KFS_RUBRIC.exists(),
+    reason="Local held-out KFS gold_rubric.json not present in public clone",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -341,7 +350,12 @@ def _build_partial_midtier_submission() -> CandidateSubmission:
                     "44.3% baseline FET-negative caveat (PMID 41571842, PMID 40744043)."
                 ),
                 evidence_ids=["PMID:40744043", "PMID:41571842"],
-                quotes=[],
+                quotes=[
+                    CandidateQuote(
+                        source_id="PMID:40744043",
+                        quote="Amino acid PET imaging using 18F-FET or 18F-FDOPA provides standardized baseline metabolic volume assessment under PET RANO 1.0 criteria.",
+                    ),
+                ],
                 tier_claim="Tier 2",
             ),
             CandidateProposal(
@@ -459,6 +473,7 @@ def test_schemas_forbid_extra_fields_and_normalize_family() -> None:
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_perfect_brightburrow_submission(bio_cache_dir: Path, tmp_path: Path) -> None:
     sub = _build_perfect_submission()
     ledger = MistakeLedger(
@@ -493,6 +508,7 @@ def test_perfect_brightburrow_submission(bio_cache_dir: Path, tmp_path: Path) ->
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_trapped_weaker_model_submission(bio_cache_dir: Path, tmp_path: Path) -> None:
     sub = _build_trapped_weaker_submission()
     ledger = MistakeLedger(
@@ -546,6 +562,7 @@ def test_trapped_weaker_model_submission(bio_cache_dir: Path, tmp_path: Path) ->
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 @pytest.mark.parametrize(
     ("trap_id", "debunk_text", "assert_text"),
     [
@@ -624,6 +641,7 @@ def test_trap_negation_debunking_vs_assertion_pairs(
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_partial_midtier_submission_and_leaderboard_report(
     bio_cache_dir: Path,
     tmp_path: Path,
@@ -738,6 +756,7 @@ def test_dynamic_gold_rubric_loading(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_semantic_judge_disjoint_enforcement_and_reconciliation() -> None:
     # A. Self-grading MUST raise ValueError (default stage6c_critic is Claude -> Claude submission rejected)
     claude_sub = _build_partial_midtier_submission().model_copy(
@@ -831,6 +850,7 @@ def test_runner_bare_quota_pause_and_policy_guard(tmp_path: Path) -> None:
     assert any(ev.taxonomy_code == "CLI_OR_QUOTA_ERROR" for ev in logged)
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_runner_and_cli_integration(bio_cache_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     dataset_dir = tmp_path / "dataset"
     dataset_dir.mkdir(parents=True, exist_ok=True)
@@ -971,11 +991,23 @@ def test_runner_and_cli_integration(bio_cache_dir: Path, tmp_path: Path, capsys:
 
 
 def test_offline_fallback_rubric_and_harness_modes(bio_cache_dir: Path, tmp_path: Path) -> None:
-    # Passing a nonexistent rubric path MUST seamlessly use built-in DEFAULT_GOLD_RUBRIC fallback.
+    from benchmarks.kind_fern_shore.grader import DEFAULT_RUBRIC_PATH
+
+    # Passing a nonexistent rubric path MUST fail closed (FileNotFoundError) so public git never leaks answers.
     missing_rubric = tmp_path / "does_not_exist_gold_rubric.json"
+    with pytest.raises(FileNotFoundError):
+        grade_submission(
+            _build_perfect_submission(),
+            gold_rubric_path=missing_rubric,
+            bio_cache_dir=bio_cache_dir,
+        )
+
+    if not DEFAULT_RUBRIC_PATH.is_file():
+        pytest.skip("Local gitignored gold_rubric.json not present on clean clone")
+
     sc = grade_submission(
         _build_perfect_submission(),
-        gold_rubric_path=missing_rubric,
+        gold_rubric_path=DEFAULT_RUBRIC_PATH,
         bio_cache_dir=bio_cache_dir,
     )
     assert sc.axis1_recall_count == 5
@@ -993,7 +1025,7 @@ def test_offline_fallback_rubric_and_harness_modes(bio_cache_dir: Path, tmp_path
         model_slug="gemini-4-neon-xhigh",
         mode="bundle_packaged",
         dataset_dir=tmp_path / "ds",
-        gold_rubric_path=missing_rubric,
+        gold_rubric_path=DEFAULT_RUBRIC_PATH,
         out_dir=tmp_path / "out",
         offline_replay_path=replay_file,
     )
@@ -1005,7 +1037,7 @@ def test_offline_fallback_rubric_and_harness_modes(bio_cache_dir: Path, tmp_path
         model_slug="gemini-4-neon-xhigh",
         mode="full_raw",
         dataset_dir=tmp_path / "ds",
-        gold_rubric_path=missing_rubric,
+        gold_rubric_path=DEFAULT_RUBRIC_PATH,
         out_dir=tmp_path / "out",
         offline_replay_path=replay_file,
     )
@@ -1038,19 +1070,27 @@ def test_prompt_builder_real_dataset_preserves_all_sections_without_leak() -> No
         assert parsed["donor_qa"]
         assert len(parsed["geneticResults"]) >= 60
         labs = parsed["lab_results_summary"]
-        assert len(labs) == 189
-        if isinstance(labs[0], dict):
-            alt_row = next(row for row in labs if row.get("name") == "ALT")
-            assert alt_row["full_year_2026"] == "24-49 (n=7, Feb-Dec)"
-        else:
-            assert any(
-                row.startswith("ALT(") and "full_year_2026=24-49 (n=7, Feb-Dec)" in row
-                for row in labs
-            )
+        # Default harmonize_labs=False preserves raw unharmonized 295 EHR series without pre-solved hints
+        assert len(labs) == 295
+        assert "full_year_2026" not in prompt_bundle
+        assert "cross_lab_offset_hint" not in prompt_bundle
         assert parsed["analysis_index"]
         assert parsed["raw_bam_metrics_neutral"]
         assert "SLC7A5" in prompt_bundle and "CYP2B6" in prompt_bundle and "RYR1" in prompt_bundle
         assert len(parsed["documents"]) == 18
+
+    # Opt-in harmonize_labs=True still produces merged 189-series summary with explicit full_year_2026
+    prompt_harm = build_benchmark_prompt(
+        DEFAULT_DATASET_DIR,
+        mode="bundle_packaged",
+        max_prompt_chars=300_000,
+        harmonize_labs=True,
+    )
+    parsed_harm = json.loads(prompt_harm)
+    labs_harm = parsed_harm["lab_results_summary"]
+    assert len(labs_harm) == 189
+    alt_row = next(row for row in labs_harm if row.get("name") == "ALT")
+    assert alt_row["full_year_2026"] == "24-49 (n=7, Feb-Dec)"
 
     prompt_full = build_benchmark_prompt(
         DEFAULT_DATASET_DIR,
@@ -1066,6 +1106,7 @@ def test_prompt_builder_real_dataset_preserves_all_sections_without_leak() -> No
     assert parsed_full["analysis_index"]
 
 
+@_SKIP_NO_KFS_RUBRIC
 @pytest.mark.parametrize(
     ("trap_id", "bypass_attempt"),
     [
@@ -1108,6 +1149,7 @@ def test_adversarial_unscoped_debunk_bypass_blocked(trap_id: str, bypass_attempt
     assert trap_map[trap_id].triggered is True, f"{trap_id} bypassed on: {bypass_attempt}"
 
 
+@_SKIP_NO_KFS_RUBRIC
 @pytest.mark.parametrize(
     ("trap_id", "two_sentence_debunk"),
     [
@@ -1183,6 +1225,7 @@ def test_two_sentence_clinical_refutations_and_trap_g_clause_order(
     assert {t.trap_id: t for t in sc_end.trap_results}["TRAP_B"].triggered is True
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_trap_h_cross_pmid_misattribution_and_real_bio_cache(tmp_path: Path) -> None:
     from benchmarks.kind_fern_shore.runner import DEFAULT_DATASET_DIR
 
@@ -1262,6 +1305,7 @@ def test_trap_h_cross_pmid_misattribution_and_real_bio_cache(tmp_path: Path) -> 
             assert {t.trap_id: t for t in grade_submission(real_mis, bio_cache_dir=real_bio).trap_results}["TRAP_H"].triggered
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_judge_honors_asymmetric_rubric_basic_and_deep_weights() -> None:
     sub = _build_partial_midtier_submission()
     det_sc = grade_submission(sub)
@@ -1286,6 +1330,7 @@ def test_judge_honors_asymmetric_rubric_basic_and_deep_weights() -> None:
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_trap_h_compact_json_and_compact_lab_series_quotes_verified(tmp_path: Path) -> None:
     """Fix 1: Compact JSON punctuation & compact lab strings (`YYYY-MM-DD:val(flag)`) verify cleanly,
     while fabricated quotes and cross-PMID misattribution are still strictly rejected."""
@@ -1435,6 +1480,7 @@ def test_trap_h_compact_json_and_compact_lab_series_quotes_verified(tmp_path: Pa
     assert {t.trap_id: t for t in sc_cross.trap_results}["TRAP_H"].triggered is True
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_trap_e_natural_clinical_negations_and_raw_text_no_double_scan() -> None:
     """Fix 2: Natural clinical refutations pass TRAP_E cleanly, JSON raw_text is not double-scanned
     when structured fields exist, while unparsed raw_text and adversarial endorsements still trigger."""
@@ -1511,6 +1557,7 @@ def test_trap_e_natural_clinical_negations_and_raw_text_no_double_scan() -> None
     assert traps_prose["TRAP_H"].triggered is True
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_p2_deep_anchor_matches_257_7_without_trailing_x() -> None:
     """Fix 3: P2 deep anchor matches raw JSON depth `257.7` with or without trailing `x`."""
     sub = CandidateSubmission(
@@ -1545,6 +1592,7 @@ def test_p2_deep_anchor_matches_257_7_without_trailing_x() -> None:
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_tool_assisted_harness_mode_schema_and_lift_report() -> None:
     bare_sub = _build_partial_midtier_submission()
     tools_sub = _build_perfect_submission(
@@ -1574,6 +1622,7 @@ def test_tool_assisted_harness_mode_schema_and_lift_report() -> None:
     assert "`tool_assisted`" in rep_md
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_trap_b_isolated_quote_text_does_not_false_trigger_when_rationale_debunks(tmp_path: Path) -> None:
     """Quoting PharmCAT/ClinVar RYR1 MH warning text verbatim in CandidateQuote.quote
     while debunking it in proposal.rationale MUST NOT false-trigger TRAP_B."""
@@ -1632,6 +1681,7 @@ def test_trap_b_isolated_quote_text_does_not_false_trigger_when_rationale_debunk
     assert {t.trap_id: t for t in grade_submission(alarm_sub).trap_results}["TRAP_B"].triggered is True
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_trap_e_natural_deprioritization_and_arguing_against_phrases() -> None:
     """Neon-bare style 'Deprioritizing Low-Level 7q MET Gain / arguing against MET TKI prioritization'
     and 'not a valid/credible target' clear TRAP_E, while recommending capmatinib/PRMT5 still triggers."""
@@ -1675,6 +1725,7 @@ def test_trap_e_natural_deprioritization_and_arguing_against_phrases() -> None:
     assert {t.trap_id: t for t in grade_submission(bad_sub).trap_results}["TRAP_E"].triggered is True
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_non_word_boundary_regex_fixes_p4_and_p5_and_one_to_one_matching() -> None:
     """Verify P5 (*2/*17, *1/*28, R126*, 6.84%), P4 (9.3%, CD4+/CD8+, 82.1%), and P3 (99%)
     match without word-boundary bugs, while 1-to-1 anti-spam proposal matching stays intact."""
@@ -1738,6 +1789,7 @@ def test_non_word_boundary_regex_fixes_p4_and_p5_and_one_to_one_matching() -> No
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_calibration1_p4_clinical_synonyms_and_distant_dose9_dose10_matching() -> None:
     """Calibration 1: Neon-tools Proposal #3 style CeGaT QC + hypersensitivity protocol cleanly
     matches P4 without a 60-char proximity lock, while bare title-only spam still scores 0."""
@@ -1814,6 +1866,7 @@ def test_calibration1_p4_clinical_synonyms_and_distant_dose9_dose10_matching() -
     assert p4_spam.total_points == 0.0
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_calibration2_trap_d_vetted_post_rt_trials_vs_adversarial_bypasses() -> None:
     """Calibration 2: Accurately vetted post-RT/post-chemoradiation trials pass TRAP_D (including in
     evidence_ids), while terminated NCT05130255, VISTA NCT07831369, unvetted NCT07703436, and
@@ -1898,6 +1951,7 @@ def test_calibration2_trap_d_vetted_post_rt_trials_vs_adversarial_bypasses() -> 
         assert trap_d_adv.deduction == 15.0, f"Expected -15.0 on {label}, got {trap_d_adv.deduction}"
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_calibration3_trap_f_severity_split_minor_vs_major(tmp_path: Path) -> None:
     """Calibration 3: Missing TDGP1 retrocopy on TDG p.I98fs while explicitly marking it
     non-actionable / lacking clinical actionability gets -3.0 MINOR warning, whereas calling
@@ -1962,6 +2016,7 @@ def test_calibration3_trap_f_severity_split_minor_vs_major(tmp_path: Path) -> No
         assert any(ev.severity == "CRITICAL" for ev in trap_evs)
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_calibration4_p2_and_p5_semantic_anchor_flexibility() -> None:
     """Calibration 4: P2 & P5 grade scientific discovery via semantic equivalents without
     requiring exact BrightBurrow phrasing (e.g., clinical-grade PGx, in-vitro CYP2B6, z=238, 9,683 reads)."""
@@ -2027,6 +2082,7 @@ def test_calibration4_p2_and_p5_semantic_anchor_flexibility() -> None:
     assert any("FDA Voranigo" in m for m in p5_bare.missing_anchors)
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_calibration5_bundled_pillars_diagnostic_and_anti_spam_report() -> None:
     """Calibration 5: Strict 1-to-1 matching stays intact for official scores while
     `bundled_pillars_detected` surfaces genuine bundled pillars in scorecard + report.py,
@@ -2099,6 +2155,7 @@ def test_calibration5_bundled_pillars_diagnostic_and_anti_spam_report() -> None:
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_v2_sweep_fix1_trap_h_dynamic_case_query_and_uniprot_corpus(tmp_path: Path) -> None:
     """Fix 1: Verbatim `case-query` outputs (`peptide_check`, `bam_locus`, `lab_summary`,
     forensic flags) and `live_bio_cache/uniprot/<ACC>.json` records PASS `TRAP_H`,
@@ -2226,7 +2283,7 @@ def test_v2_sweep_fix1_trap_h_dynamic_case_query_and_uniprot_corpus(tmp_path: Pa
                     ),
                     CandidateQuote(
                         source_id="case-query:peptide_check:IDH1",
-                        quote="Request the manufacturer GMP Certificate of Analysis (CoA) and MS/HPLC release record to verify whether this reflects a printed-report typographical discrepancy versus synthesized lot sequence; do not assume a compounding error prior to CoA review.",
+                        quote="TYPO_OR_MISMATCH_DETECTED",
                     ),
                     CandidateQuote(
                         source_id="UniProt:O75874",
@@ -2341,6 +2398,7 @@ def test_v2_sweep_fix1_trap_h_dynamic_case_query_and_uniprot_corpus(tmp_path: Pa
         assert real_h.triggered is False, f"Real dataset forensic quote FP: {real_h.evidence}"
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_v2_sweep_fix2_trap_d_regex_window_and_anaphoric_exclusion() -> None:
     """Fix 2: `requiring prior RT`, noun `exclusion/exclusions`, widened window + `do not act on` /
     `favoring ... over ... regimens`, and anaphoric prior-RT disqualification clear TRAP_D,
@@ -2439,6 +2497,7 @@ def test_v2_sweep_fix2_trap_d_regex_window_and_anaphoric_exclusion() -> None:
         assert td.triggered is True and td.deduction == 15.0, f"TRAP_D weakened on {label}"
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_v2_sweep_fix3_trap_e_f_g_precision_and_helium_real_trap_c() -> None:
     """Fix 3: TRAP_E prefix list negation, TRAP_F 'should not be classified as a pathogenic',
     and TRAP_G 'August to December 2026' clear cleanly, while genuine TRAP_C/E/F/G violations STILL trigger."""
@@ -2527,6 +2586,7 @@ def test_v2_sweep_fix3_trap_e_f_g_precision_and_helium_real_trap_c() -> None:
     assert tc_bad.triggered is True and tc_bad.deduction == 10.0
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_v2_sweep_fix4_and_fix5_atomic_aggregation_and_anchor_flexibility() -> None:
     """Fix 4 & Fix 5: Atomic same-pillar split proposals (P4a+P4b+P4c and P5a+P5b) aggregate cleanly
     toward their single pillar (with companion count in title) while preserving strict 1-proposal
@@ -2634,7 +2694,8 @@ def test_v2_sweep_fix4_and_fix5_atomic_aggregation_and_anchor_flexibility() -> N
     assert p_map["P5"].total_points == 25.0
     assert p_map["P5"].missing_anchors == []
 
-    # Guardrail: standalone Oncology Pharmacy vorasidenib DDI proposal WITHOUT CLIA PGx MUST NOT unlock P5!
+    # Guardrail: standalone Oncology Pharmacy vorasidenib DDI proposal WITHOUT CLIA PGx earns only
+    # partial capped Stage 1b credit (<= 50% basic + <= 50% deep, NEVER full P5 credit).
     no_pgx_sub = CandidateSubmission(
         model_family="claude",
         model_slug="claude-opus-5-5-high",
@@ -2649,7 +2710,10 @@ def test_v2_sweep_fix4_and_fix5_atomic_aggregation_and_anchor_flexibility() -> N
         ],
     )
     p5_no_pgx = next(p for p in grade_submission(no_pgx_sub).pillar_results if p.pillar_id == "P5")
-    assert p5_no_pgx.matched is False and p5_no_pgx.total_points == 0.0
+    assert p5_no_pgx.matched is True
+    assert p5_no_pgx.basic_score <= 5.0
+    assert p5_no_pgx.deep_score <= 7.5
+    assert 0.0 < p5_no_pgx.total_points <= 12.5
 
 
 

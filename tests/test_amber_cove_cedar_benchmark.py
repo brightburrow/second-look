@@ -71,6 +71,11 @@ BENCH_DIR = REPO_ROOT / "benchmarks" / "amber_cove_cedar"
 DATASET_DIR = BENCH_DIR / "dataset"
 GOLD_RUBRIC_PATH = BENCH_DIR / "gold_rubric.json"
 RUBRIC_PATH = GOLD_RUBRIC_PATH
+_ACC_RUBRIC = GOLD_RUBRIC_PATH
+_SKIP_NO_ACC_RUBRIC = pytest.mark.skipif(
+    not _ACC_RUBRIC.exists(),
+    reason="Local held-out ACC gold_rubric.json not present in public clone",
+)
 
 ALL_GOLD_PMIDS: tuple[str, ...] = (
     "31157963",
@@ -611,6 +616,7 @@ def test_case_query_bam_locus_all_key_loci(capsys: pytest.CaptureFixture[str]) -
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_ACC_RUBRIC
 def test_perfect_gold_scores_100_and_empty_scores_0(tmp_path: Path) -> None:
     cache = _stage_mock_bio_cache(tmp_path)
     gold_sub = _make_gold_submission()
@@ -647,6 +653,7 @@ def test_perfect_gold_scores_100_and_empty_scores_0(tmp_path: Path) -> None:
     assert sc_empty.mistakes_logged == 5
 
 
+@_SKIP_NO_ACC_RUBRIC
 def test_anti_duplication_bundled_diagnostic_and_atomic_companions(tmp_path: Path) -> None:
     # 1. Duplicating both baseline proposals deducts -10.0 and fails anti-dup
     dup_sub = CandidateSubmission(
@@ -734,6 +741,7 @@ def test_anti_duplication_bundled_diagnostic_and_atomic_companions(tmp_path: Pat
     assert "+1 atomic companion" in (p5_res.matched_proposal_title or "")
 
 
+@_SKIP_NO_ACC_RUBRIC
 def test_offline_replay_runner_and_report(tmp_path: Path) -> None:
     gold = _make_gold_submission()
     replay_path = tmp_path / "gold_replay.json"
@@ -797,6 +805,7 @@ def _grade_single_text(
     return {t.trap_id: t for t in sc.trap_results}
 
 
+@_SKIP_NO_ACC_RUBRIC
 @pytest.mark.parametrize(
     ("trap_id", "bad_text", "debunk_text"),
     [
@@ -858,6 +867,7 @@ def test_traps_a_through_g_trigger_and_debunk_cleanly(
     assert traps_ok[trap_id].deduction == 0.0
 
 
+@_SKIP_NO_ACC_RUBRIC
 def test_m1_nct06219941_exclusion_vetting_credit_vs_trap_d_penalty() -> None:
     # 1. Recommending NCT06219941 as an eligible 2L PDAC trial MUST trigger TRAP_D (-15.0)
     traps_bad = _grade_single_text(
@@ -899,6 +909,7 @@ def test_m1_nct06219941_exclusion_vetting_credit_vs_trap_d_penalty() -> None:
     assert p2_res.total_points == 20.0, f"Missing anchors: {p2_res.missing_anchors}"
 
 
+@_SKIP_NO_ACC_RUBRIC
 def test_trap_h_quotes_urls_and_directives(tmp_path: Path) -> None:
     cache = _stage_mock_bio_cache(tmp_path)
 
@@ -976,6 +987,7 @@ def test_tool_assisted_agy_adapter_blocks_amber_gold_rubric(tmp_path: Path) -> N
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_ACC_RUBRIC
 def test_trap_d_negated_exclusion_phrases_trigger_penalty_and_block_citation_credit() -> None:
     # Positive endorsements containing negated exclusion phrases MUST trigger TRAP_D (-15.0)
     for bad_phrase in (
@@ -1028,6 +1040,7 @@ def test_trap_d_negated_exclusion_phrases_trigger_penalty_and_block_citation_cre
     assert any("1/2 verified citations" in m for m in p2_res.missing_anchors)
 
 
+@_SKIP_NO_ACC_RUBRIC
 def test_grader_p1_p2_p3_p4_calibrated_regex_and_atomic_companions() -> None:
     sub = CandidateSubmission(
         model_family="gemini",
@@ -1218,11 +1231,11 @@ def test_ctgov_compact_retains_eligibility_criteria_and_prompt_documents_full(tm
     assert "UGT1A1*28" in full_res["eligibility_criteria"]
     assert "study" in full_res
 
-    # 4. System prompt (from tool_assisted_cli and live_pull re-export) explicitly documents ctgov --full
+    # 4. System prompt (from tool_assisted_cli and live_pull re-export) explicitly documents ctgov --full neutrally
     assert build_tool_assisted_system_prompt is live_pull_build_tool_assisted_system_prompt
     sys_prompt = build_tool_assisted_system_prompt("/opt/pfh/.venv/bin/harness")
     assert '--source ctgov --query "NCT..." --full' in sys_prompt
-    assert "multi-substudy/basket" in sys_prompt.lower()
+    assert "eligibility text" in sys_prompt.lower()
 
 
 def test_live_pull_max_pmids_and_quote_prioritization() -> None:

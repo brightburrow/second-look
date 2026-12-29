@@ -28,8 +28,9 @@ scratch/
 deliverables/
 outputs/
 exported_fixtures/
-benchmarks/kind_fern_shore/results/
-benchmarks/amber_cove_cedar/results/
+benchmarks/kind_fern_shore/results*/
+benchmarks/amber_cove_cedar/results*/
+benchmarks/synthetic_holdout/*/results*/
 *.part
 run.lock
 *.run.lock
@@ -42,6 +43,7 @@ htmlcov/
 benchmarks/kind_fern_shore/dataset/
 benchmarks/kind_fern_shore/gold_rubric.json
 benchmarks/amber_cove_cedar/gold_rubric.json
+benchmarks/synthetic_holdout/*/gold_rubric.json
 benchmarks/oncology_verifiers/src/oncology_verifiers/data/kind_fern_shore_tasks.json
 
 # Secrets, credentials & keys (never commit)

@@ -273,25 +273,91 @@ def apply_json_patches(
     return working
 
 
-def _compact_value_for_repair(value: Any, *, max_chars: int = 3500) -> Any:
-    """Summarize oversized list/dict slices cleanly so surgical repair prompts stay within 20 KB."""
+_HYP_ID_MENTION_RE = re.compile(r"\b(HYP_[A-Z0-9_]{2,40})\b")
+
+
+def _extract_mentioned_hypothesis_ids(diagnostics: Sequence[PatchDiagnostic]) -> set[str]:
+    mentioned: set[str] = set()
+    for d in diagnostics:
+        for text in (d.reason, d.excerpt, d.field_path):
+            for m in _HYP_ID_MENTION_RE.finditer(str(text or "")):
+                mentioned.add(m.group(1))
+    return mentioned
+
+
+def _compact_value_for_repair(
+    value: Any,
+    *,
+    max_chars: int = 3500,
+    mentioned_hyp_ids: Optional[set[str]] = None,
+) -> Any:
+    """Summarize oversized list/dict slices cleanly so surgical repair prompts stay within max_bytes.
+
+    Preserves editable text fields (`title`, `summary`, `caveat_number_one`, `day1_falsification`)
+    for any hypothesis explicitly referenced by diagnostics so the repair model sees real schema
+    field names and current text rather than guessing unknown keys.
+    """
     ser = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     if len(ser) <= max_chars:
         return value
     if isinstance(value, list):
+        wanted_ids = mentioned_hyp_ids or set()
         compact_items: list[Any] = []
         for idx, item in enumerate(value):
             if isinstance(item, Mapping):
-                picked = {
-                    k: item[k]
-                    for k in ("hypothesis_id", "finding_id", "lane", "title", "target_channel", "epistemic_tier", "disposition", "overlaps_proposal_id")
-                    if k in item
-                }
+                hid = str(item.get("hypothesis_id") or "")
+                is_targeted = bool(hid and (not wanted_ids or any(hid.startswith(m) or m.startswith(hid) for m in wanted_ids)))
+                base_keys = (
+                    "hypothesis_id",
+                    "finding_id",
+                    "lane",
+                    "title",
+                    "target_channel",
+                    "epistemic_tier",
+                    "disposition",
+                    "overlaps_proposal_id",
+                )
+                picked = {k: item[k] for k in base_keys if k in item}
                 picked["_index"] = idx
+                if is_targeted and "hypothesis_id" in item:
+                    if isinstance(item.get("summary"), str):
+                        picked["summary"] = item["summary"][:750]
+                    if isinstance(item.get("caveat_number_one"), str):
+                        picked["caveat_number_one"] = item["caveat_number_one"][:420]
+                    if isinstance(item.get("day1_falsification"), Mapping):
+                        d1 = item["day1_falsification"]
+                        picked["day1_falsification"] = {
+                            k: (v[:350] if isinstance(v, str) else v)
+                            for k, v in d1.items()
+                            if k in {"assay_or_test", "turnaround_days", "sample_source", "numeric_kill_switch"}
+                        }
                 compact_items.append(picked)
             else:
                 compact_items.append(str(item)[:180])
         c_ser = json.dumps(compact_items, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        if len(c_ser) > max_chars:
+            # Trim summary/caveat previews before dropping any hypothesis index entry
+            for text_cap in (420, 220, 0):
+                for entry in compact_items:
+                    if isinstance(entry, dict):
+                        if text_cap == 0:
+                            entry.pop("summary", None)
+                            entry.pop("caveat_number_one", None)
+                            entry.pop("day1_falsification", None)
+                        else:
+                            if isinstance(entry.get("summary"), str):
+                                entry["summary"] = entry["summary"][:text_cap]
+                            if isinstance(entry.get("caveat_number_one"), str):
+                                entry["caveat_number_one"] = entry["caveat_number_one"][: min(text_cap, 240)]
+                            if isinstance(entry.get("day1_falsification"), dict) and isinstance(
+                                entry["day1_falsification"].get("numeric_kill_switch"), str
+                            ):
+                                entry["day1_falsification"]["numeric_kill_switch"] = entry["day1_falsification"][
+                                    "numeric_kill_switch"
+                                ][: min(text_cap, 240)]
+                c_ser = json.dumps(compact_items, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                if len(c_ser) <= max_chars:
+                    break
         while len(c_ser) > max_chars and len(compact_items) > 1:
             compact_items = compact_items[: max(1, len(compact_items) // 2)]
             c_ser = json.dumps(compact_items, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -306,8 +372,10 @@ def build_surgical_repair_prompt(
     diagnostics: Sequence[PatchDiagnostic],
     *,
     max_bytes: int = DEFAULT_MAX_PACKET_BYTES,
+    prior_error: Optional[str] = None,
 ) -> str:
     """Build a minimal surgical JSON-patch prompt containing ONLY failing fields and verifier diagnostics."""
+    mentioned_hyps = _extract_mentioned_hypothesis_ids(diagnostics)
     seen_paths: set[str] = set()
     failing_slice: list[dict[str, Any]] = []
     for diag in diagnostics:
@@ -319,12 +387,21 @@ def build_surgical_repair_prompt(
         }
         if norm_p not in seen_paths:
             seen_paths.add(norm_p)
-            entry["current_value"] = _compact_value_for_repair(_get_at_path(target_obj, diag.field_path))
+            entry["current_value"] = _compact_value_for_repair(
+                _get_at_path(target_obj, diag.field_path),
+                max_chars=9000,
+                mentioned_hyp_ids=mentioned_hyps,
+            )
         failing_slice.append(entry)
-    payload = {
+    payload: dict[str, Any] = {
         "instruction": (
             "Return ONLY a JSON object {\"patches\": [{\"op\": \"replace|add|remove\", \"path\": \"/...\", \"value\": ...}]} "
             "fixing ONLY the listed failing field_paths. Do not modify any other fields. "
+            "For /actionable_hypotheses/<_index>/ items, ONLY these exact existing keys are editable via op=\"replace\": "
+            "\"title\", \"summary\", \"caveat_number_one\", \"target_channel\" (only CHANNEL_A_CLINICAL -> CHANNEL_B_FRONTIER_QUARANTINE), "
+            "and \"day1_falsification\" subfields (\"assay_or_test\", \"turnaround_days\" [positive int], \"sample_source\", \"numeric_kill_switch\"). "
+            "NEVER add new/unknown keys (such as \"caveat\", \"caveats\", \"rationale\", \"clinical_rationale\", "
+            "\"patient_facing_summary\", or \"patient_question\") and NEVER invent new hypothesis_ids. "
             "Deterministic patient-record and governance fields (patient_safety_profile, lab_audits, "
             "verified_variants, medications, imaging_and_pathology_findings, trial_cards, "
             "pharmacology_gate, sentence_refs text/provenance, epistemic_tier, access_tier, "
@@ -334,13 +411,26 @@ def build_surgical_repair_prompt(
         ),
         "failing_fields": failing_slice,
     }
+    if prior_error:
+        payload["prior_attempt_error"] = str(prior_error)[:900]
     text = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     if len(text.encode("utf-8")) > max_bytes:
         # Progressively compact oversized current_value previews so multi-diagnostic patches never exceed max_bytes.
-        for cap in (1500, 600, 200):
+        for cap in (6000, 3500, 1800, 900, 400):
             for item in failing_slice:
                 if "current_value" in item:
-                    item["current_value"] = _compact_value_for_repair(item["current_value"], max_chars=cap)
+                    item["current_value"] = _compact_value_for_repair(
+                        item["current_value"], max_chars=cap, mentioned_hyp_ids=mentioned_hyps
+                    )
+            text = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            if len(text.encode("utf-8")) <= max_bytes:
+                break
+    if len(text.encode("utf-8")) > max_bytes:
+        # Last-resort reason truncation if diagnostics themselves exceed max_bytes
+        for r_cap in (700, 400, 220):
+            for item in failing_slice:
+                if isinstance(item.get("reason"), str) and len(item["reason"]) > r_cap:
+                    item["reason"] = item["reason"][: r_cap - 3] + "..."
             text = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
             if len(text.encode("utf-8")) <= max_bytes:
                 break
@@ -431,6 +521,7 @@ class SurgicalPatchEngine:
         else:
             fam_str = model_family.value if isinstance(model_family, ModelFamily) else str(model_family)
 
+        last_attempt_error: Optional[str] = None
         for attempt in range(1, self.max_attempts + 1):
             attempts_used = attempt
             allowed = [d.field_path for d in current_diags] if enforce_allowed_paths else None
@@ -440,7 +531,9 @@ class SurgicalPatchEngine:
                 raw_patches = list(patch_provider(copy.deepcopy(current), list(current_diags), attempt))
             else:
                 assert router is not None
-                prompt = build_surgical_repair_prompt(copy.deepcopy(current), current_diags)
+                prompt = build_surgical_repair_prompt(
+                    copy.deepcopy(current), current_diags, prior_error=last_attempt_error
+                )
                 if resolved_binding is not None and hasattr(router, "invoke_binding"):
                     safe_binding = (
                         resolved_binding.model_copy(
@@ -504,7 +597,9 @@ class SurgicalPatchEngine:
                 )
                 current = candidate_state
                 applied_all.extend(parsed_ops)
+                last_attempt_error = None
             except Exception as exc:
+                last_attempt_error = f"Previous attempt {attempt} failed and was reverted: {exc}"
                 ev_severity: Literal["CRITICAL", "MAJOR", "MINOR"] = (
                     "CRITICAL" if isinstance(exc, PatchImmutabilityError) else "MAJOR"
                 )

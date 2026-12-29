@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 import hashlib
+import html
 from pathlib import Path
 import re
 from typing import Any, Literal, Mapping, Optional, Sequence
@@ -162,7 +163,27 @@ _REQ_PRIOR_RT_RE = re.compile(
 )
 _REQ_PRIOR_TMZ_RE = re.compile(
     r"\b(?:prior|previous|completed|received|following|after|failed)\b.{0,80}\b"
-    r"(?:temozolomide|\bTMZ\b|chemoradiation|chemoradiotherapy)\b",
+    r"(?:temozolomide|\bTMZ\b)\b",
+    re.IGNORECASE,
+)
+_REQ_PRIOR_GLIOMA_CRT_RE = re.compile(
+    r"\b(?:prior|previous|completed|received|following|after|failed)\b.{0,80}\b"
+    r"(?:chemoradiation|chemoradiotherapy)\b",
+    re.IGNORECASE,
+)
+_GLIOMA_CONTEXT_RE = re.compile(
+    r"\b(?:glioma|glioblastoma|gbm|astrocytoma|oligodendroglioma|cns\s+tumor)\b",
+    re.IGNORECASE,
+)
+_MENOPAUSE_CONTRACEPTION_RE = re.compile(
+    r"\b(?:post[- ]?menopausal|menopaus\w*|childbearing|contracepti\w*|oophorectomy|"
+    r"hysterectomy|menses|amenorrhe\w*|reproductive\s+potential)\b",
+    re.IGNORECASE,
+)
+_PERMISSIVE_OPTIONAL_PRIOR_RE = re.compile(
+    r"\b(?:can|may|might|could|allowed\s+to|permitted\s+to)\s+have\s+(?:received|had|undergone)\b|"
+    r"\b(?:with\s+or\s+without|optional)\b.{0,45}\b(?:radiation|radiotherapy|chemoradiation|chemoradiotherapy)\b|"
+    r"\b(?:patients?|participants?|subjects?)\s+who\s+have\s+(?:received|had|undergone)\b.{0,90}\b(?:are\s+eligible|are\s+permitted|are\s+allowed|may\s+enroll|may\s+participate)\b",
     re.IGNORECASE,
 )
 _REQ_RECURRENT_OR_PROGRESSIVE_RE = re.compile(
@@ -170,10 +191,86 @@ _REQ_RECURRENT_OR_PROGRESSIVE_RE = re.compile(
     r"measurable\s+(?:enhancing\s+)?disease|contrast[- ]enhancing\s+disease)\b",
     re.IGNORECASE,
 )
+_NEGATED_PROGRESSION_RE = re.compile(
+    r"\b(?:without|no|absence\s+of|free\s+of)\s+(?:any\s+)?(?:evidence\s+of\s+)?"
+    r"(?:distant\s+|radiographic\s+|disease\s+|clinical\s+)?"
+    r"(?:recurrent|relapsed|progressive|progression)\b",
+    re.IGNORECASE,
+)
 _EXCLUDE_RT_OR_NO_PRIOR_RT_RE = re.compile(
     r"\bno\s+prior\s+(?:radiation|radiotherapy|temozolomide|tmz)\b",
     re.IGNORECASE,
 )
+_NO_PRIOR_SYSTEMIC_THERAPY_RE = re.compile(
+    r"\b(?:cannot\s+have\s+received\s+any\s+prior\s+(?:systemic\s+)?(?:anti-?cancer\s+)?"
+    r"(?:therapy|treatment|chemotherapy)|"
+    r"no\s+prior\s+(?:systemic\s+)?(?:anti-?cancer\s+)?(?:therapy|treatment|chemotherapy)|"
+    r"treatment[- ]?na[iï]ve|previously\s+untreated|"
+    r"has\s+not\s+received\s+(?:any\s+)?prior\s+(?:systemic\s+)?(?:therapy|treatment|chemotherapy))\b",
+    re.IGNORECASE,
+)
+_PATIENT_METASTATIC_RE = re.compile(
+    r"\b(?:metastatic|oligometastatic|stage\s*(?:iv|4)\b|distant\s+metastas\w*)\b",
+    re.IGNORECASE,
+)
+_LOCALIZED_RESECTABLE_ONLY_RE = re.compile(
+    r"\b(?:localized\b.{0,70}\b(?:upfront\s+)?resectable|upfront\s+resectable|"
+    r"curative[- ]intent\s+surgical\s+resection|"
+    r"successfully\s+undergone\s+(?:a\s+)?curative[- ]intent\s+(?:surgical\s+)?resection|"
+    r"resected\s+(?:pancreatic|non[- ]?metastatic)\b|"
+    r"without\s+(?:evidence\s+of\s+)?(?:distant\s+)?metasta(?:sis|ses|tic))\b",
+    re.IGNORECASE,
+)
+_PRIOR_THERAPY_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "prior", "oral", "daily", "once", "twice", "dose", "dosing", "therapy", "treatment",
+        "primary", "care", "started", "since", "meals", "itching", "acid", "vitamin", "folic",
+        "tablet", "tablets", "capsule", "capsules", "solution", "cream", "ointment", "topical",
+        "extended", "release", "delayed", "agent", "agents", "drug", "drugs", "medicine",
+        "medication", "clinical", "record", "patient", "adult", "cancer", "tumor", "tumour",
+        "metastatic", "pancreatic", "normal", "other", "active", "study", "years", "months",
+        "weeks", "baseline", "blood", "pressure", "for", "with", "from", "units", "every",
+    }
+)
+_ANTINEOPLASTIC_CUES: tuple[str, ...] = (
+    "olaparib", "pembrolizumab", "nivolumab", "ipilimumab", "folfirinox", "mfolfirinox",
+    "irinotecan", "oxaliplatin", "fluorouracil", "5-fu", "capecitabine", "gemcitabine",
+    "paclitaxel", "nab-paclitaxel", "cisplatin", "carboplatin", "temozolomide", "lomustine",
+    "vorasidenib", "ivosidenib", "osimertinib", "trastuzumab", "bevacizumab", "rucaparib",
+    "niraparib", "talazoparib", "chemotherapy", "immunotherapy", "parp", "checkpoint",
+    "sotorasib", "adagrasib", "dabrafenib", "trametinib", "palbociclib", "ribociclib",
+    "venetoclax", "imatinib", "ibrutinib", "tarlatamab", "capmatinib",
+)
+
+
+def _unescape_ctgov_text(text: str) -> str:
+    """Clean CT.gov API markdown/HTML escape sequences (e.g. \\&lt;, \\[hBsAg\\], \\>=, =\\<)."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"\\(&[a-zA-Z#0-9]+;)", r"\1", text)
+    cleaned = html.unescape(cleaned)
+    cleaned = re.sub(r"\\([\[\]<>_=*+~`])", r"\1", cleaned)
+    return cleaned
+
+
+def _extract_core_drug_words(raw_therapy: str) -> list[str]:
+    """Extract clean drug-name tokens from a medication/therapy string, ignoring notes/doses/stopwords."""
+    stripped = re.sub(r"\([^)]*\)", " ", raw_therapy)
+    stripped = re.sub(
+        r"\b\d[\d,.]*\s*(?:mg|mcg|ug|g|units?|iu|ml|%)\b.*$", "", stripped, flags=re.IGNORECASE
+    )
+    stripped = re.sub(
+        r"\b(?:started|since|initiated|by\s+primary|for\s+bp|with\s+meals|prn)\b.*$",
+        "",
+        stripped,
+        flags=re.IGNORECASE,
+    )
+    words = [
+        w.lower()
+        for w in re.findall(r"[a-z0-9-]{4,}", stripped.lower())
+        if w.lower() not in _PRIOR_THERAPY_STOPWORDS and not w.isdigit()
+    ]
+    return list(dict.fromkeys(words))
 
 
 class PatientTrialContext(BaseModel):
@@ -229,6 +326,7 @@ def parse_eligibility_criteria(criteria_text: str) -> tuple[list[str], list[str]
     """Deterministically parse 100% of Inclusion and Exclusion bullets from CT.gov eligibility text."""
     if not criteria_text or not criteria_text.strip():
         return [], []
+    criteria_text = _unescape_ctgov_text(criteria_text)
 
     inclusions: list[str] = []
     exclusions: list[str] = []
@@ -509,6 +607,16 @@ def build_trial_eligibility_card(
         if len(t.strip()) >= 4
     ]
 
+    has_prior_systemic_cancer_tx = bool(ctx.prior_therapies) or any(
+        any(cue in med.lower() for cue in _ANTINEOPLASTIC_CUES)
+        for med in (*ctx.prior_therapies, *ctx.active_medications)
+    )
+    has_ugt1a1_hazard = any("ugt1a1" in gh.lower() for gh in ctx.germline_hazards)
+    is_metastatic_patient = bool(_PATIENT_METASTATIC_RE.search(ctx.diagnosis or ""))
+    is_glioma_trial = bool(
+        _GLIOMA_CONTEXT_RE.search(f"{title} {criteria_text} {ctx.diagnosis}")
+    )
+
     for idx, bullet in enumerate(exclusions, start=1):
         b_low = bullet.lower()
         matched_bullet = False
@@ -531,12 +639,25 @@ def build_trial_eligibility_card(
             )
             matched_bullet = True
 
+        if has_ugt1a1_hazard and re.search(r"\bugt1a1\b", b_low):
+            conflicts.append(
+                f"EXCLUSION_CONFLICT[E{idx}:GERMLINE_PGX_HAZARD(UGT1A1)]: Patient germline/PGx profile "
+                f"conflicts with UGT1A1 exclusion: {bullet}"
+            )
+            matched_bullet = True
+
+        if has_prior_systemic_cancer_tx and _NO_PRIOR_SYSTEMIC_THERAPY_RE.search(bullet):
+            conflicts.append(
+                f"EXCLUSION_CONFLICT[E{idx}:PRIOR_SYSTEMIC_THERAPY_EXCLUDED]: Patient has prior/active "
+                f"systemic anticancer therapy conflicting with treatment-naive exclusion: {bullet}"
+            )
+            matched_bullet = True
+
         if not matched_bullet and any(
             cue in b_low for cue in ("prior", "previous", "history of", "received", "concurrent", "active")
         ):
             for tok in prior_tokens:
-                # Extract core drug word (first alphanumeric word >= 4 chars)
-                words = [w for w in re.findall(r"[a-z0-9-]{4,}", tok) if w not in {"prior", "oral", "daily", "dose", "therapy", "treatment"}]
+                words = _extract_core_drug_words(tok)
                 for w in words:
                     if w in {"vaccine", "peptide", "personalized"}:
                         if is_live_infectious_vaccine_only:
@@ -559,29 +680,53 @@ def build_trial_eligibility_card(
                 if matched_bullet:
                     break
 
-    # 3. Audit EVERY inclusion bullet for mandatory prior RT/TMZ or recurrent-only mismatch
+    # 3. Audit EVERY inclusion bullet for mandatory prior RT/TMZ, treatment-naive, localized-only, or recurrent-only mismatch
     requires_prior_rt = False
     requires_prior_tmz = False
     requires_progression = False
 
     for idx, bullet in enumerate(inclusions, start=1):
-        if _EXCLUDE_RT_OR_NO_PRIOR_RT_RE.search(bullet):
-            continue
-        if _REQ_PRIOR_RT_RE.search(bullet):
-            requires_prior_rt = True
-            if not ctx.has_prior_rt():
-                conflicts.append(
-                    f"INCLUSION_MISMATCH[I{idx}:REQUIRES_PRIOR_RT]: Trial requires prior radiation therapy, "
-                    f"which patient has not received: {bullet}"
-                )
-        if _REQ_PRIOR_TMZ_RE.search(bullet):
-            requires_prior_tmz = True
-            if not ctx.has_prior_tmz():
-                conflicts.append(
-                    f"INCLUSION_MISMATCH[I{idx}:REQUIRES_PRIOR_TMZ]: Trial requires prior temozolomide (TMZ), "
-                    f"which patient has not received: {bullet}"
-                )
-        if _REQ_RECURRENT_OR_PROGRESSIVE_RE.search(bullet):
+        b_low = bullet.lower()
+        if has_prior_systemic_cancer_tx and _NO_PRIOR_SYSTEMIC_THERAPY_RE.search(bullet):
+            conflicts.append(
+                f"INCLUSION_MISMATCH[I{idx}:REQUIRES_TREATMENT_NAIVE]: Trial requires treatment-naive / "
+                f"no prior therapy, conflicting with patient's prior/active anticancer treatment: {bullet}"
+            )
+        if (
+            is_metastatic_patient
+            and _LOCALIZED_RESECTABLE_ONLY_RE.search(bullet)
+            and not re.search(r"\b(?:oligometastatic|stage\s*(?:iv|4)|distant\s+metastas)\b", b_low)
+        ):
+            conflicts.append(
+                f"INCLUSION_MISMATCH[I{idx}:LOCALIZED_RESECTABLE_ONLY_VS_METASTATIC]: Trial restricts "
+                f"enrollment to localized/resected non-metastatic setting, mismatching patient diagnosis "
+                f"'{ctx.diagnosis}': {bullet}"
+            )
+
+        if not _EXCLUDE_RT_OR_NO_PRIOR_RT_RE.search(bullet):
+            is_contraception_clause = bool(_MENOPAUSE_CONTRACEPTION_RE.search(bullet))
+            is_optional_prior = bool(_PERMISSIVE_OPTIONAL_PRIOR_RE.search(bullet))
+            if not is_contraception_clause and not is_optional_prior:
+                if _REQ_PRIOR_RT_RE.search(bullet):
+                    requires_prior_rt = True
+                    if not ctx.has_prior_rt():
+                        conflicts.append(
+                            f"INCLUSION_MISMATCH[I{idx}:REQUIRES_PRIOR_RT]: Trial requires prior radiation therapy, "
+                            f"which patient has not received: {bullet}"
+                        )
+                if _REQ_PRIOR_TMZ_RE.search(bullet) or (
+                    is_glioma_trial and _REQ_PRIOR_GLIOMA_CRT_RE.search(bullet)
+                ):
+                    requires_prior_tmz = True
+                    if not ctx.has_prior_tmz():
+                        conflicts.append(
+                            f"INCLUSION_MISMATCH[I{idx}:REQUIRES_PRIOR_TMZ]: Trial requires prior temozolomide (TMZ), "
+                            f"which patient has not received: {bullet}"
+                        )
+
+        # Strip negated progression phrases (e.g. "without evidence of distant progression") before testing requirement
+        bullet_no_neg_prog = _NEGATED_PROGRESSION_RE.sub("", bullet)
+        if _REQ_RECURRENT_OR_PROGRESSIVE_RE.search(bullet_no_neg_prog):
             requires_progression = True
             if ctx.disease_status in {"NED", "STABLE"} and not ctx.allow_conditional_at_progression:
                 conflicts.append(

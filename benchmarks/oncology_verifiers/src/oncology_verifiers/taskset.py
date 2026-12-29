@@ -43,8 +43,10 @@ from oncology_verifiers.verifier import (
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 TASKS_FILE = DATA_DIR / "kind_fern_shore_tasks.json"
+AMBER_TASKS_FILE = DATA_DIR / "amber_cove_cedar_tasks.json"
 SYNTHETIC_DEMO_TASKS_FILE = DATA_DIR / "synthetic_demo_tasks.json"
 
+CaseName = Literal["kind_fern_shore", "amber_cove_cedar", "synthetic_demo"]
 SubsetName = Literal["all15", "demo3", "pillars5", "traps8", "baseline2"]
 TaskKind = Literal["pillar", "baseline", "trap"]
 SubsetGroup = Literal["pillars5", "baseline2", "traps8"]
@@ -54,11 +56,16 @@ def resolve_tasks_file(
     tasks_file: Path | str | None = None,
     *,
     subset: SubsetName = "all15",
+    case: CaseName | None = None,
 ) -> Path:
     """Resolve the active taskset JSON, falling back to ``synthetic_demo_tasks.json`` when held-out tasks are absent."""
     if tasks_file is not None:
         return Path(tasks_file)
-    if subset == "demo3":
+    if subset == "demo3" or case == "synthetic_demo":
+        return SYNTHETIC_DEMO_TASKS_FILE
+    if case == "amber_cove_cedar":
+        if AMBER_TASKS_FILE.is_file():
+            return AMBER_TASKS_FILE
         return SYNTHETIC_DEMO_TASKS_FILE
     if TASKS_FILE.is_file():
         return TASKS_FILE
@@ -69,18 +76,23 @@ def using_synthetic_demo_tasks(
     tasks_file: Path | str | None = None,
     *,
     subset: SubsetName = "all15",
+    case: CaseName | None = None,
 ) -> bool:
     """Return True when the loader resolves to the public 3-task ``synthetic_demo_tasks.json`` fixture."""
-    return resolve_tasks_file(tasks_file, subset=subset).resolve() == SYNTHETIC_DEMO_TASKS_FILE.resolve()
+    return (
+        resolve_tasks_file(tasks_file, subset=subset, case=case).resolve()
+        == SYNTHETIC_DEMO_TASKS_FILE.resolve()
+    )
 
 
 def load_raw_tasks(
     tasks_file: Path | str | None = None,
     *,
     subset: SubsetName = "all15",
+    case: CaseName | None = None,
 ) -> list[dict[str, Any]]:
-    """Load the active oncology micro-task JSON (15-task ``kind-fern-shore`` locally, or 3-task synthetic demo fallback)."""
-    resolved = resolve_tasks_file(tasks_file, subset=subset)
+    """Load the active oncology micro-task JSON (held-out case file locally, or 3-task synthetic demo fallback)."""
+    resolved = resolve_tasks_file(tasks_file, subset=subset, case=case)
     doc = json.loads(resolved.read_text(encoding="utf-8"))
     return [dict(row) for row in doc["tasks"]]
 
@@ -89,11 +101,12 @@ def load_reference_replies(
     tasks_file: Path | str | None = None,
     *,
     subset: SubsetName = "all15",
+    case: CaseName | None = None,
 ) -> dict[str, str]:
     """Return ``{task_id: reference_reply}`` for ``vf-validate`` and local replay demos."""
     return {
         str(row["id"]): str(row["reference_reply"])
-        for row in load_raw_tasks(tasks_file=tasks_file, subset=subset)
+        for row in load_raw_tasks(tasks_file=tasks_file, subset=subset, case=case)
     }
 
 
@@ -255,9 +268,19 @@ class OncologyConfig(vf.TasksetConfig):
             "demo3 (explicit 3-task public synthetic demo), pillars5, traps8, or baseline2."
         ),
     )
+    case: CaseName | None = Field(
+        default=None,
+        description=(
+            "Optional benchmark case selector ('kind_fern_shore', 'amber_cove_cedar', or 'synthetic_demo'). "
+            "Falls back cleanly to synthetic_demo_tasks.json when a gitignored held-out task JSON is absent."
+        ),
+    )
     tasks_file: str | None = Field(
         default=None,
-        description="Optional explicit path to a taskset JSON file (defaults to kind_fern_shore_tasks.json with synthetic_demo_tasks.json fallback).",
+        description=(
+            "Optional explicit path to a taskset JSON file (overrides case; defaults to "
+            "kind_fern_shore_tasks.json with synthetic_demo_tasks.json fallback)."
+        ),
     )
     task: OncologyTaskConfig = Field(default_factory=OncologyTaskConfig)
 
@@ -267,7 +290,11 @@ class OncologyTaskset(vf.Taskset[OncologyTask, OncologyConfig]):
 
     def load(self) -> Iterator[OncologyTask]:
         subset = self.config.subset
-        for row in load_raw_tasks(tasks_file=self.config.tasks_file, subset=subset):
+        for row in load_raw_tasks(
+            tasks_file=self.config.tasks_file,
+            subset=subset,
+            case=self.config.case,
+        ):
             group: SubsetGroup = row["subset_group"]
             if subset not in ("all15", "demo3") and group != subset:
                 continue
@@ -300,11 +327,13 @@ def load_environment(
     *,
     max_repair_turns: int = 1,
     tasks_file: str | None = None,
+    case: CaseName | None = None,
 ) -> OncologyTaskset:
     """Instantiate an ``OncologyTaskset`` with automatic synthetic-demo fallback on clean clones."""
     return OncologyTaskset(
         OncologyConfig(
             subset=subset,
+            case=case,
             tasks_file=tasks_file,
             task=OncologyTaskConfig(max_repair_turns=max_repair_turns),
         )

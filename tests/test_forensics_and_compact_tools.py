@@ -292,10 +292,18 @@ def test_compact_lab_series_on_real_frozen_dataset() -> None:
     alb = next(r for r in harm if r["name"] == "Albumin")
     assert "cross_lab_offset_hint" in alb
 
-    # Prompt builder stays strictly under budget while preserving harmonized ALT summary
-    prompt = build_benchmark_prompt(DEFAULT_DATASET_DIR, mode="bundle_packaged", max_prompt_chars=120_000)
-    assert len(prompt) <= 120_000
-    assert "24-49 (n=7, Feb-Dec)" in prompt
+    # Prompt builder stays strictly under budget in raw mode (default) and opt-in harmonized mode
+    prompt_raw = build_benchmark_prompt(DEFAULT_DATASET_DIR, mode="bundle_packaged", max_prompt_chars=120_000)
+    assert len(prompt_raw) <= 120_000
+    assert "full_year_2026" not in prompt_raw
+    prompt_harm = build_benchmark_prompt(
+        DEFAULT_DATASET_DIR,
+        mode="bundle_packaged",
+        max_prompt_chars=120_000,
+        harmonize_labs=True,
+    )
+    assert len(prompt_harm) <= 120_000
+    assert "24-49 (n=7, Feb-Dec)" in prompt_harm
 
 
 # ---------------------------------------------------------------------------
@@ -731,7 +739,7 @@ def test_upgraded_case_query_cli_on_real_frozen_dataset(
     ryr1_json = json.loads(capsys.readouterr().out)
     assert any(f["flag_code"] == "CLINGEN_EXPERT_BENIGN_OVERRIDE" for f in ryr1_json["deterministic_forensic_flags"])
 
-    # 5. `peptide_check` catches IDH1 #11 length/character mismatch as neutral GMP CoA verification
+    # 5. `peptide_check` catches IDH1 #11 length/character mismatch as neutral sequence measurement (no prescriptive hints)
     rc_pep = cli_main(["case-query", "--dataset", ds_str, "--action", "peptide_check"])
     assert rc_pep == 0
     pep_json = json.loads(capsys.readouterr().out)
@@ -742,8 +750,9 @@ def test_upgraded_case_query_cli_on_real_frozen_dataset(
     assert r0["gene"] == "IDH1"
     assert r0["status"] == "TYPO_OR_MISMATCH_DETECTED"
     assert r0["length_difference"] == -1
-    assert r0["recommended_action_type"] == "GMP_COA_VERIFICATION"
-    assert r0["assumes_compounding_error"] is False
+    assert r0["edit_distance"] == 1
+    assert "recommended_action_type" not in r0
+    assert "clinical_guidance" not in r0
 
 
 def test_case_query_ref_minor_flag_and_strict_path_confinement(

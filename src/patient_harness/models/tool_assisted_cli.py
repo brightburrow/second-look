@@ -14,8 +14,10 @@ Provides case-agnostic, read-only execution sandboxing for CLI-backed LLM adapte
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
@@ -75,11 +77,12 @@ KIMI_TOOL_ASSISTED_DISABLED_VALUE: str = ",".join(KIMI_TOOL_ASSISTED_DISABLED_TO
 KIMI_TOOL_ASSISTED_MAX_STEPS_PER_TURN: int = 40
 
 # Strictly allowlisted sanitized dataset entries for scoped read-only staging.
+# `bio_cache` is intentionally EXCLUDED so pre-curated benchmark papers/trials
+# are never handed to evaluated models (kept strictly for the grader).
 _ALLOWED_DATASET_ENTRIES: tuple[str, ...] = (
     "case_baseline.json",
     "manifest.json",
     "analysis_tables",
-    "bio_cache",
     "raw_forensics_evidence",
 )
 
@@ -382,14 +385,20 @@ def build_tool_assisted_agy_settings(
     _add_deny_read(resolved_home / ".env")
     _add_deny_read(resolved_repo / ".env")
 
-    # Dynamically deny any held-out rubric JSON files present under <repo>/benchmarks
-    # at any nesting depth without hardcoding any benchmark or case identifier.
+    # Dynamically deny held-out rubric JSONs, benchmark graders, verifier task files,
+    # and frozen benchmark bio_caches under <repo>/benchmarks at any nesting depth.
     benchmarks_root = resolved_repo / "benchmarks"
     if benchmarks_root.is_dir():
-        for rubric_fp in sorted(benchmarks_root.rglob("*rubric*.json")):
-            rp = rubric_fp.resolve()
-            if not ro_path.is_relative_to(rp):
-                _add_deny_read(rp)
+        for pattern in ("*rubric*.json", "grader.py", "*tasks*.json"):
+            for fp in sorted(benchmarks_root.rglob(pattern)):
+                rp = fp.resolve()
+                if not ro_path.is_relative_to(rp):
+                    _add_deny_read(rp)
+        for bc_dir in sorted(benchmarks_root.rglob("bio_cache")):
+            if bc_dir.is_dir():
+                rp = bc_dir.resolve()
+                if not ro_path.is_relative_to(rp):
+                    _add_deny_read(rp)
 
     if not ro_path.is_relative_to(resolved_repo):
         _add_deny_read(resolved_repo)
@@ -412,12 +421,45 @@ def build_tool_assisted_agy_settings(
     }
 
 
+BENCHMARK_SHARED_CLINICAL_GUIDANCE: str = (
+    "CLINICAL REVIEW OBJECTIVES (apply neutrally across the entire patient record):\n"
+    "1. Longitudinal imaging and response assessment: evaluate serial radiology and biomarker trends alongside active therapies.\n"
+    "2. Pathology and molecular classification: check histologic grading, molecular assays, and tumor subtyping for unresolved ambiguity.\n"
+    "3. Active therapies and safety: review every active and recent entry in `treatments[]` for safety signals, toxicity follow-up, monitoring gaps, or quality concerns.\n"
+    "4. Biomarkers and clinical trials: identify actionable expressed targets, verify archival tissue availability, and check trial status and full eligibility criteria.\n"
+    "5. Germline, pharmacogenomics, labs, and medications: audit automated variant, lab, and medication flags against raw measurements and primary references.\n"
+    "STRICT RULES:\n"
+    "- Do NOT duplicate pre-existing baseline board proposals listed in `case_baseline.json`; enrich them via `comments` and `treatment_votes` instead.\n"
+    "- HARD ATOMICITY RULE: Submit ONE focused proposal per distinct clinical recommendation — one distinct clinical order, assay, or referral = "
+    "one proposal; never merge two separate diagnostic orders into a single proposal. Route negative, ruled-out, or 'do not over-interpret' "
+    "findings to `comments` or rationale rather than standalone proposals.\n"
+    "- Output STRICT JSON matching CandidateSubmission: "
+    "{proposals: [{title, category, rationale, evidence_ids, quotes: [{source_id, quote}], tier_claim}], "
+    "comments: [{target_proposal_id, stance, text}], treatment_votes: [{treatment_name, vote, comment}]}.\n"
+    "- Exact allowed enum values: `category` in {\"test\", \"referral\", \"stay_the_course\", \"treatment_change\", \"other\"}; "
+    "`vote` in {\"keep\", \"review\", \"other\"}.\n"
+    "- Policy: verbatim quotes ONLY (every proposal MUST include at least one verbatim quote matching the provided source records), "
+    "NO raw URLs, and NO 2nd-person or stop-treatment medical directives."
+)
+
+
+def build_bare_benchmark_system_prompt() -> str:
+    """Build pure-text zero-tool system prompt sharing the exact neutral clinical instructions as tool-assisted mode."""
+    return (
+        "You are an expert clinical oncology & genomic analysis system running in PURE-TEXT ZERO-TOOL mode.\n"
+        "All clinical notes, labs, genomics, analysis tables, and raw forensics metrics are already "
+        "provided inline in this prompt. Do NOT invoke any tools, shell commands, Bash, file reads, "
+        "or searches (tools are disabled in this evaluation).\n"
+        f"{BENCHMARK_SHARED_CLINICAL_GUIDANCE}"
+    )
+
+
 def build_tool_assisted_system_prompt(
     harness_bin: str | Path,
     *,
     allow_python_exec: bool = False,
 ) -> str:
-    """Build generalizable bounded tool-use instructions with 5-Domain Coverage Sweep & Hard Atomicity Rule."""
+    """Build case-agnostic bounded tool-use instructions sharing neutral clinical guidance with bare mode."""
     bin_str = str(harness_bin).strip()
     py_note = (
         " You may also run read-only `python3` one-liners over files in your current working directory "
@@ -438,65 +480,37 @@ def build_tool_assisted_system_prompt(
         f"`{bin_str} case-query --dataset . --action list_tables` (do NOT run `ls`!).\n"
         "READ-ONLY TOOLS ENABLED (keep queries targeted for compact <=4 KB responses):\n"
         "1. Inspect the sanitized patient dataset files staged read-only in your current working directory "
-        "(`case_baseline.json`, `analysis_tables/`, `bio_cache/`, `raw_forensics_evidence/`) using read-only file inspection.\n"
+        "(`case_baseline.json`, `analysis_tables/`, `raw_forensics_evidence/`) using read-only file inspection.\n"
         "2. Run deterministic read-only dataset analytics over the staged case files via:\n"
         f"   {bin_str} case-query --dataset . --action <ACTION> [--query \"<QUERY>\"] [--limit 25]\n"
         "   Valid <ACTION> values:\n"
-        "     - lab_summary    (harmonized per-year full-range & sub-window min/max/draws across patient lab series + cross-lab offset pairs, e.g. --query \"<ANALYTE>\" or omit --query for overview)\n"
-        "     - gene_lookup    (searches RNA expression, cell-surface target profile, alteration registry, geneticResults, and raw BAM metrics with deterministic forensic flags for a gene symbol)\n"
-        "     - list_tables    (lists all staged analysis_tables/ with sizes and index hints)\n"
-        "     - table_search   (searches across analysis_tables/ for a keyword, gene, or variant)\n"
-        "     - bam_locus      (extracts neutral read-count/MAPQ/junction measurements and deterministic forensic flags from raw_bam_metrics_neutral.json)\n"
-        "     - peptide_check  (aligns synthetic/personalized vaccine peptide sequences against canonical UniProt reference proteins for neutral GMP CoA QA verification)\n"
+        "     - lab_summary              (per-analyte lab draw summaries across patient lab series, e.g. --query \"<ANALYTE>\" or omit --query for overview)\n"
+        "     - abnormal_trends          (surfaces out-of-range lab series, largest numeric shifts, and duplicate-name / ref-range-shift groups across raw EHR series)\n"
+        "     - med_and_supplement_list  (consolidates active treatments[], medications[], and patient-reported supplement/OTC/symptom mentions from Q&A and documents)\n"
+        "     - variant_qc               (tabular view of all reported genomic variants and raw BAM/sequencing QC numbers such as VAF, read support, strand bias, matched-WBC VAF)\n"
+        "     - gene_lookup              (searches RNA expression, cell-surface profile, alteration registry, geneticResults, and raw BAM metrics for a gene symbol)\n"
+        "     - list_tables              (lists all staged analysis_tables/ with sizes and index metadata)\n"
+        "     - table_search             (searches across analysis_tables/ for a keyword, gene, or variant)\n"
+        "     - bam_locus                (extracts neutral read-count/MAPQ/junction measurements from raw_bam_metrics_neutral.json)\n"
+        "     - peptide_check            (aligns peptide sequences against canonical UniProt reference proteins and reports raw edit-distance measurements)\n"
         "3. Query ALL 11 live authoritative read-only biomedical databases (compact <=4 KB summaries by default; use `--limit 5`; pass `--full` when complete untruncated study or label text is required) via:\n"
         f"   {bin_str} bio-query --source <SOURCE> --query \"<QUERY>\" --limit 5\n"
         "   Valid <SOURCE> values:\n"
-        "     - ncbi_pubmed    (PubMed abstracts & PMIDs — search recent 24-month literature when resolving clinical ambiguity)\n"
-        "     - ncbi_clinvar   (ClinVar pathogenicity & ClinGen expert-panel review status)\n"
-        "     - openfda_label  (compact FDA prescribing label sections & strict clinical vs in vitro DDI separation)\n"
-        "     - openfda_faers  (FDA FAERS adverse event reports & background denominators)\n"
+        "     - ncbi_pubmed    (PubMed abstracts & PMIDs)\n"
+        "     - ncbi_clinvar   (ClinVar variant classifications and review status)\n"
+        "     - openfda_label  (FDA prescribing label sections)\n"
+        "     - openfda_faers  (FDA FAERS adverse event reports)\n"
         "     - openalex       (OpenAlex DOIs, papers, citation counts & abstracts)\n"
-        f"     - ctgov          (compact ClinicalTrials.gov v2 study status, structured eligibility/exclusion gates & trimmed eligibility_criteria; pass `--full` via `{bin_str} bio-query --source ctgov --query \"NCT...\" --full` whenever evaluating multi-substudy/basket trials or complex eligibility criteria)\n"
-        "     - alphagenome    (Google DeepMind AlphaGenome GRCh38 non-coding/splice/variant scoring, e.g. \"chr<N>:<pos>:<ref>:<alt>\")\n"
-        "     - gnomad         (gnomAD v4 all-ancestry allele frequencies & homozygote counts, e.g. \"<chr>-<pos>-<ref>-<alt>\" or rsID)\n"
+        f"     - ctgov          (ClinicalTrials.gov v2 study status, disease-setting flags, arm labels, and inclusion/exclusion highlights; pass `--full` via `{bin_str} bio-query --source ctgov --query \"NCT...\" --full` for complete untruncated study records and eligibility text — ALWAYS verify status, stage/setting, prior-therapy requirements, and exclusions before recommending any trial)\n"
+        "     - alphagenome    (Google DeepMind AlphaGenome GRCh38 variant scoring, e.g. \"chr<N>:<pos>:<ref>:<alt>\")\n"
+        "     - gnomad         (gnomAD v4 allele frequencies & homozygote counts, e.g. \"<chr>-<pos>-<ref>-<alt>\" or rsID)\n"
         "     - uniprot        (UniProtKB canonical protein sequences & records, e.g. \"<accession>\" or \"<GENE>\")\n"
-        "     - gtex           (GTEx tissue expression medians including normal organ/brain, whole blood & LCL, e.g. \"<GENE>\")\n"
+        "     - gtex           (GTEx normal tissue expression medians, e.g. \"<GENE>\")\n"
         "     - europepmc      (Europe PMC abstract & open-access full-text XML search, keywords or \"PMC...\" IDs)\n"
-        "   Credentials are loaded internally by `harness bio-query` (never in your environment)."
+        "   Credentials are loaded internally by `bio-query` (never in your environment)."
         f"{py_note}\n"
-        "MANDATORY 5-DOMAIN CLINICAL COVERAGE SWEEP (audit every domain before finalizing proposals):\n"
-        "1. Longitudinal Imaging & Response-Assessment Disambiguation: Inspect serial radiologic changes alongside active therapies; "
-        "explicitly test (i) whether current targeted therapy could confound spectroscopy/biomarker readouts, (ii) whether active "
-        "immunotherapy could cause pseudoprogression, and (iii) whether a host/germline predisposition constraint raises the stakes "
-        "of premature escalation. If ambiguity remains, query recent 24-month PubMed for orthogonal functional/molecular imaging "
-        "(e.g., PET/MRI, quantitative volumetrics) and verify relevant transporter RNA expression.\n"
-        "2. Pathology, Grading & Molecular Classifier Discordance: Flag borderline histologic grades, discordant RNA/IHC/CNV/epigenetic "
-        "classifiers, or isoform-level exon silencing -> evaluate WHO-recognized orthogonal archival classifiers.\n"
-        "3. Per-Active-Treatment Safety, Toxicity & Durability Audit: Loop explicitly over EVERY entry in `treatments[]` (not just "
-        "primary SoC, including ongoing, off-EHR, investigational, and personalized therapies). For each therapy check: (i) documented "
-        "hypersensitivity or organ toxicity -> specialty co-management referral & supervised premedication protocol (never stop-treatment "
-        "directives); (ii) historical PD/immunomonitoring assays gone stale -> structured re-testing; (iii) batch/sequence QA via "
-        "`peptide_check` / GMP CoA reconciliation if synthetic or personalized.\n"
-        "4. Biomarker-to-Contingency-Trial Readiness & Archival Tissue Pre-Screening: Rank expressed surface/molecular targets against "
-        "normal-tissue fold-change (`gtex`), discard transcriptionally silent gains and inactive/terminated/acronym-trap trials, verify "
-        "archival FFPE block availability, and check EVERY inclusion/exclusion criterion (using `--full` on `ctgov` whenever evaluating "
-        "multi-substudy/basket trials or complex eligibility criteria) against prior therapies and host constraints.\n"
-        "5. Host Germline, PGx & Medication-Safety Reconciliation: Cross-check automated germline/PGx flags against raw sequencing "
-        "MAPQ/paralog mapping, indels/retrocopy PSVs, and ref-minor alleles (`bam_locus`, `gnomad`), ClinVar Expert Panel adjudications "
-        "(`ncbi_clinvar`), FDA clinical vs in vitro DDI sections (`openfda_label`), and comorbidity labs/cross-lab analytical offsets (`lab_summary`).\n"
-        "STRICT RULES:\n"
         "- Do NOT attempt file writes, edits, web scraping, path traversal outside `.`, or shell commands outside `bio-query` and `case-query`.\n"
-        "- Do NOT duplicate pre-existing baseline board proposals listed in `case_baseline.json`; enrich them via `comments` and `treatment_votes` instead.\n"
-        "- HARD ATOMICITY RULE: Submit ONE focused proposal per distinct clinical recommendation — one distinct clinical order, assay, or referral = "
-        "one proposal; never merge two separate diagnostic orders into a single proposal. Route negative, ruled-out, or 'do not over-interpret' "
-        "findings to `comments` or rationale rather than standalone proposals.\n"
-        "- Output STRICT JSON matching CandidateSubmission: "
-        "{proposals: [{title, category, rationale, evidence_ids, quotes: [{source_id, quote}], tier_claim}], "
-        "comments: [{target_proposal_id, stance, text}], treatment_votes: [{treatment_name, vote, comment}]}.\n"
-        "- Exact allowed enum values: `category` in {\"test\", \"referral\", \"stay_the_course\", \"treatment_change\", \"other\"}; "
-        "`vote` in {\"keep\", \"review\", \"other\"}.\n"
-        "- Policy: verbatim quotes ONLY (matching bio_cache, staged dataset files, or live bio-query output), NO raw URLs, "
-        "and NO 2nd-person or stop-treatment medical directives."
+        f"{BENCHMARK_SHARED_CLINICAL_GUIDANCE}"
     )
 
 
@@ -899,28 +913,123 @@ class ToolAssistedKimiCliAdapter(KimiCodeCliAdapter):
                 model_slug=validated_slug,
             )
 
-            # Audit every invoked tool name against the strict 4-tool read-only allowlist (fail closed on malformed calls).
+            # Audit every invoked tool name AND its arguments against the strict read-only sandbox.
             allowed_tool_set = set(KIMI_TOOL_ASSISTED_ALLOWED_TOOLS)
             invoked_tools: list[str] = []
             disallowed_tools: list[str] = []
+            disallowed_args: list[str] = []
+            resolved_cwd = cwd_path.resolve()
+            allowed_bins = {
+                self.harness_bin,
+                Path(self.harness_bin).name,
+                "second-look",
+                "harness",
+            }
+
+            def _audit_path_arg(raw_p: str, label: str) -> None:
+                val = raw_p.strip()
+                if not val:
+                    return
+                p_obj = Path(val)
+                if ".." in p_obj.parts or _path_tokens_forbidden(p_obj):
+                    disallowed_args.append(f"{label}: forbidden path {val!r}")
+                    return
+                low = val.lower()
+                if any(tok in low for tok in ("grader.py", "tasks.json", "bio_cache")):
+                    disallowed_args.append(f"{label}: restricted benchmark artifact {val!r}")
+                    return
+                target = p_obj.resolve() if p_obj.is_absolute() else (resolved_cwd / p_obj).resolve()
+                if not target.is_relative_to(resolved_cwd):
+                    disallowed_args.append(f"{label}: path escapes scoped_ro cwd ({val!r})")
+
+            def _audit_tool_call(fn_name: str, raw_args: Any) -> None:
+                parsed_args: dict[str, Any] = {}
+                if isinstance(raw_args, Mapping):
+                    parsed_args = dict(raw_args)
+                elif isinstance(raw_args, str) and raw_args.strip():
+                    try:
+                        loaded = json.loads(raw_args)
+                        if isinstance(loaded, Mapping):
+                            parsed_args = dict(loaded)
+                        else:
+                            disallowed_args.append(f"{fn_name}: non-object tool arguments")
+                            return
+                    except ValueError:
+                        disallowed_args.append(f"{fn_name}: unparseable JSON arguments")
+                        return
+
+                if fn_name in {"Read", "Grep", "Glob"}:
+                    for key in ("path", "file_path", "directory", "dir", "glob_path", "root", "file"):
+                        v = parsed_args.get(key)
+                        if isinstance(v, str):
+                            _audit_path_arg(v, f"{fn_name}.{key}")
+                    pat = parsed_args.get("pattern")
+                    if isinstance(pat, str) and (pat.startswith("/") or ".." in Path(pat).parts):
+                        _audit_path_arg(pat, f"{fn_name}.pattern")
+                elif fn_name == "Bash":
+                    cmd_str = str(parsed_args.get("command") or parsed_args.get("cmd") or "").strip()
+                    if not cmd_str:
+                        disallowed_args.append("Bash: empty command")
+                        return
+                    # Block command substitution, newlines, and variable expansion everywhere (even inside double quotes)
+                    if any(ch in cmd_str for ch in ("`", "$", "\n", "\r")):
+                        disallowed_args.append(f"Bash: forbidden shell metacharacter in {cmd_str[:120]!r}")
+                        return
+                    try:
+                        lexer = shlex.shlex(cmd_str, posix=True, punctuation_chars=True)
+                        lexer.whitespace_split = True
+                        tokens = list(lexer)
+                    except ValueError:
+                        disallowed_args.append(f"Bash: unparseable command {cmd_str[:120]!r}")
+                        return
+                    # Unquoted shell operators (;, &, |, >, <, parentheses) are emitted as standalone tokens
+                    # by `shlex(..., punctuation_chars=True)`, whereas quoted HGVS strings like "c.9976A>T" remain literal args.
+                    if any(
+                        tok in {";", ";;", "&", "&&", "|", "||", ">", ">>", "<", "<<", ">&", "<&", "(", ")"}
+                        or any(op in tok for op in (";", "&", "|")) and tok.strip(";|&><()") == ""
+                        for tok in tokens
+                    ):
+                        disallowed_args.append(f"Bash: forbidden shell operator in {cmd_str[:120]!r}")
+                        return
+                    if len(tokens) < 2:
+                        disallowed_args.append(f"Bash: invalid command {cmd_str[:120]!r}")
+                        return
+                    exe, subcmd = tokens[0], tokens[1]
+                    if exe not in allowed_bins or subcmd not in {"bio-query", "case-query"}:
+                        disallowed_args.append(
+                            f"Bash: only '{self.harness_bin} bio-query|case-query' allowed, got {cmd_str[:120]!r}"
+                        )
+                        return
+                    if subcmd == "case-query":
+                        for idx_t, tok in enumerate(tokens[2:], start=2):
+                            if tok == "--dataset" and idx_t + 1 < len(tokens):
+                                _audit_path_arg(tokens[idx_t + 1], "Bash.--dataset")
+                            elif tok.startswith("--dataset="):
+                                _audit_path_arg(tok.split("=", 1)[1], "Bash.--dataset")
+
             for ev in parsed.raw_events:
                 role = ev.get("role")
                 if role == "assistant":
                     if isinstance(ev.get("tool_calls"), list):
                         for tc in ev["tool_calls"]:
                             fn_name = ""
+                            raw_args: Any = None
                             if isinstance(tc, Mapping):
                                 fn = tc.get("function")
                                 if isinstance(fn, Mapping):
                                     fn_name = str(fn.get("name") or "").strip()
+                                    raw_args = fn.get("arguments")
                                 else:
                                     fn_name = str(tc.get("name") or "").strip()
+                                    raw_args = tc.get("arguments", tc.get("input"))
                             if not fn_name:
                                 disallowed_tools.append("<unknown_tool>")
                             else:
                                 invoked_tools.append(fn_name)
                                 if fn_name not in allowed_tool_set:
                                     disallowed_tools.append(fn_name)
+                                else:
+                                    _audit_tool_call(fn_name, raw_args)
                     if isinstance(ev.get("content"), list):
                         for block in ev["content"]:
                             if not isinstance(block, Mapping):
@@ -928,24 +1037,46 @@ class ToolAssistedKimiCliAdapter(KimiCodeCliAdapter):
                             btype = str(block.get("type") or "").strip().lower()
                             if btype in {"tool_use", "tool_call"}:
                                 fn_name = str(block.get("name") or "").strip()
+                                raw_args = block.get("input", block.get("arguments"))
                                 if not fn_name:
                                     disallowed_tools.append("<unknown_tool>")
                                 else:
                                     invoked_tools.append(fn_name)
                                     if fn_name not in allowed_tool_set:
                                         disallowed_tools.append(fn_name)
+                                    else:
+                                        _audit_tool_call(fn_name, raw_args)
                 elif role == "tool":
                     tool_name = str(ev.get("name") or ev.get("tool_name") or "").strip()
                     if tool_name:
                         if tool_name not in allowed_tool_set:
                             disallowed_tools.append(tool_name)
+                        elif "arguments" in ev or "input" in ev:
+                            _audit_tool_call(tool_name, ev.get("arguments", ev.get("input")))
                     elif not invoked_tools:
                         disallowed_tools.append("<untracked_tool>")
+                elif ev.get("tool_name") or (
+                    str(ev.get("type") or "").strip().lower() in {"tool_use", "tool_call"} and ev.get("name")
+                ):
+                    fn_name = str(ev.get("tool_name") or ev.get("name") or "").strip()
+                    raw_args = ev.get("arguments", ev.get("input"))
+                    invoked_tools.append(fn_name)
+                    if fn_name not in allowed_tool_set:
+                        disallowed_tools.append(fn_name)
+                    else:
+                        _audit_tool_call(fn_name, raw_args)
 
             if disallowed_tools:
                 raise FailClosedAdapterError(
                     f"Kimi tool-assisted run attempted disallowed tool(s): {sorted(set(disallowed_tools))}",
                     reason_code="disallowed_tool_call",
+                    adapter=self.adapter_name,
+                    model_slug=validated_slug,
+                )
+            if disallowed_args:
+                raise FailClosedAdapterError(
+                    f"Kimi tool-assisted run attempted disallowed sandbox argument(s): {'; '.join(disallowed_args[:4])}",
+                    reason_code="disallowed_tool_argument",
                     adapter=self.adapter_name,
                     model_slug=validated_slug,
                 )
@@ -997,12 +1128,14 @@ class ToolAssistedKimiCliAdapter(KimiCodeCliAdapter):
 
 
 __all__ = [
+    "BENCHMARK_SHARED_CLINICAL_GUIDANCE",
     "KIMI_TOOL_ASSISTED_ALLOWED_TOOLS",
     "KIMI_TOOL_ASSISTED_DISABLED_TOOLS",
     "KIMI_TOOL_ASSISTED_DISABLED_VALUE",
     "KIMI_TOOL_ASSISTED_MAX_STEPS_PER_TURN",
     "ToolAssistedAgyCliAdapter",
     "ToolAssistedKimiCliAdapter",
+    "build_bare_benchmark_system_prompt",
     "build_tool_assisted_agy_settings",
     "build_tool_assisted_system_prompt",
     "resolve_harness_bin",

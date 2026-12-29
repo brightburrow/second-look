@@ -1,0 +1,24 @@
+{
+  "case_id": "copper-vale-elm",
+  "isMadeUp": true,
+  "loci": {
+    "BRAF_V600E": {
+      "chrom": "chr7",
+      "pos": 140753336,
+      "vaf": 0.34,
+      "alt_reads": 210,
+      "depth": 618
+    },
+    "KRAS_G12D": {
+      "chrom": "chr12",
+      "pos": 25245350,
+      "vaf": 0.004,
+      "alt_reads": 3,
+      "depth": 750,
+      "f1r2": 0,
+      "f2r1": 3,
+      "ffpe_c_to_t_deamination_context": true,
+      "repeat_ctdna_vaf": 0.0
+    }
+  }
+}

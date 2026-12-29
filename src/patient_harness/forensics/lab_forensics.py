@@ -1074,12 +1074,143 @@ def _normalize_albumin_g_dl(draw: LabDraw) -> Optional[float]:
     return _normalize_protein_g_dl(draw, "Albumin")
 
 
+def _find_hemolysis_audit(lab_audits: Mapping[str, LabSeriesAudit]) -> Optional[LabSeriesAudit]:
+    for key, audit in lab_audits.items():
+        low = (audit.canonical_name or key or "").strip().lower()
+        if "hemolysis" in low:
+            return audit
+    return None
+
+
+def _is_hemolyzed_draw(draw: LabDraw) -> bool:
+    if draw.value_num is not None and math.isfinite(float(draw.value_num)) and float(draw.value_num) >= 1.0:
+        return True
+    flag_up = (draw.abnormal_flag or "").strip().upper()
+    if flag_up in _ABNORMAL_FLAGS:
+        return True
+    raw_low = (draw.value_raw or "").strip().lower()
+    if re.search(r"\b(?:[1-4]\+|moderate|marked|gross|severe|hemolyz)\b", raw_low):
+        return True
+    return False
+
+
+def _is_hemolysis_free_draw(draw: LabDraw) -> bool:
+    if _is_hemolyzed_draw(draw):
+        return False
+    if draw.value_num is not None and math.isfinite(float(draw.value_num)) and float(draw.value_num) == 0.0:
+        return True
+    flag_up = (draw.abnormal_flag or "").strip().upper()
+    if flag_up in _NORMAL_FLAGS:
+        return True
+    raw_low = (draw.value_raw or "").strip().lower()
+    return bool(re.search(r"\b(?:0\b|none|negative|normal)\b", raw_low))
+
+
+def _detect_hemolysis_pseudohyperkalemia(
+    lab_audits: dict[str, LabSeriesAudit],
+    *,
+    window_days: int = 7,
+) -> Optional[AnalyticalOffsetFinding]:
+    """Detect pre-analytical hemolysis-associated pseudohyperkalemia across paired chemistry draws."""
+    k_audit = lab_audits.get("Potassium")
+    hemo_audit = _find_hemolysis_audit(lab_audits)
+    if k_audit is None or hemo_audit is None:
+        return None
+
+    hemo_by_date: dict[date, list[LabDraw]] = {}
+    for hd in hemo_audit.all_draws:
+        hemo_by_date.setdefault(hd.draw_date, []).append(hd)
+
+    # Propagate performing_lab metadata from same-date Hemolysis Index draws onto Potassium/Creatinine/eGFR
+    # when absent so plots and provenance reflect the distinct labs without altering any numeric values.
+    for target_name in ("Potassium", "Creatinine", "eGFR"):
+        t_audit = lab_audits.get(target_name)
+        if t_audit is None:
+            continue
+        for td in t_audit.all_draws:
+            if td.performing_lab:
+                continue
+            same_day_hemo = [h for h in hemo_by_date.get(td.draw_date, ()) if h.performing_lab]
+            if len(same_day_hemo) == 1:
+                td.performing_lab = same_day_hemo[0].performing_lab
+
+    hemolyzed_k: list[tuple[LabDraw, float, LabDraw]] = []
+    clean_k: list[tuple[LabDraw, float, LabDraw]] = []
+    for kd in sorted(k_audit.all_draws, key=lambda x: x.draw_date):
+        k_val = _normalize_value_to_unit("Potassium", kd.value_num, kd.unit_canonical, "mmol/L")
+        if k_val is None:
+            continue
+        same_day = hemo_by_date.get(kd.draw_date, ())
+        if any(_is_hemolyzed_draw(h) for h in same_day):
+            if k_val >= 5.2 or (kd.abnormal_flag or "").strip().upper() in _ABNORMAL_FLAGS:
+                h_match = next(h for h in same_day if _is_hemolyzed_draw(h))
+                hemolyzed_k.append((kd, k_val, h_match))
+        elif any(_is_hemolysis_free_draw(h) for h in same_day):
+            if 3.5 <= k_val <= 5.1:
+                h_match = next(h for h in same_day if _is_hemolysis_free_draw(h))
+                clean_k.append((kd, k_val, h_match))
+
+    if not hemolyzed_k or not clean_k:
+        return None
+
+    paired_deltas: list[tuple[LabDraw, float, LabDraw, float, float]] = []
+    for kd_hi, v_hi, _ in hemolyzed_k:
+        for kd_ok, v_ok, _ in clean_k:
+            gap = abs((kd_ok.draw_date - kd_hi.draw_date).days)
+            if gap <= window_days and (v_hi - v_ok) >= 0.8 - 1e-9:
+                paired_deltas.append((kd_hi, v_hi, kd_ok, v_ok, round(v_hi - v_ok, 4)))
+
+    if not paired_deltas:
+        return None
+
+    max_k_delta = max(p[4] for p in paired_deltas)
+    hi_vals = [v for _, v, _ in hemolyzed_k]
+    ok_vals = [v for _, v, _ in clean_k]
+    evidence_dates = sorted({d.draw_date for d1, _, d2, _, _ in paired_deltas for d in (d1, d2)})
+    labs_involved = sorted(
+        {
+            lab
+            for d in (*(x[0] for x in hemolyzed_k), *(x[0] for x in clean_k))
+            for lab in ((d.performing_lab or "").strip(),)
+            if lab
+        }
+    )
+    lab_note = f" across distinct labs ({', '.join(labs_involved)})" if labs_involved else ""
+    rationale = (
+        f"Pre-analytical hemolysis-associated pseudohyperkalemia offset detected{lab_note}: "
+        f"{len(hemolyzed_k)} elevated Potassium draws ({min(hi_vals):.1f}-{max(hi_vals):.1f} mmol/L) "
+        f"occurred with documented Hemolysis Index >=2+/abnormal, whereas {len(clean_k)} paired "
+        f"hemolysis-free (grade 0) draws confirmed normokalemia ({min(ok_vals):.1f}-{max(ok_vals):.1f} mmol/L; "
+        f"max paired delta {max_k_delta:.1f} mmol/L within <={window_days}d). Standardize routine chemistry "
+        f"to promptly processed non-hemolyzed plasma rather than reacting to hemolyzed serum spikes."
+    )
+
+    k_audit.suspected_analytical_lab_offset = True
+    if rationale not in k_audit.analytical_offset_flags:
+        k_audit.analytical_offset_flags.append(rationale)
+    hemo_audit.suspected_analytical_lab_offset = True
+    if rationale not in hemo_audit.analytical_offset_flags:
+        hemo_audit.analytical_offset_flags.append(rationale)
+
+    return AnalyticalOffsetFinding(
+        pattern="HEMOLYSIS_PSEUDOHYPERKALEMIA_OFFSET",
+        suspected_analytical_lab_offset=True,
+        analytical_offset_suspected=True,
+        suppress_myeloma_workup=False,
+        labs_involved=labs_involved,
+        evidence_dates=evidence_dates,
+        max_albumin_delta_g_dl=0.0,
+        alternating_pattern_confirmed=len(paired_deltas) >= 2,
+        rationale=rationale,
+    )
+
+
 def detect_analytical_lab_offsets(
     lab_audits: dict[str, LabSeriesAudit],
     *,
     bcp_bcg_config: Optional[Mapping[str, Any]] = None,
 ) -> list[AnalyticalOffsetFinding]:
-    """Detect <=14-day cross-lab systematic oscillations (e.g., BCP vs BCG albumin offset >= 0.4 g/dL).
+    """Detect <=14-day cross-lab systematic oscillations (e.g., BCP vs BCG albumin, hemolysis K+ offset).
 
     Sets `suspected_analytical_lab_offset=True` and populates `analytical_offset_flags`
     directly on affected `LabSeriesAudit` models, suppressing spurious myeloma workups.
@@ -1087,6 +1218,11 @@ def detect_analytical_lab_offsets(
     cfg = dict(DEFAULT_BCP_BCG_CONFIG)
     if bcp_bcg_config:
         cfg.update(bcp_bcg_config)
+
+    findings: list[AnalyticalOffsetFinding] = []
+    hemo_finding = _detect_hemolysis_pseudohyperkalemia(lab_audits)
+    if hemo_finding is not None:
+        findings.append(hemo_finding)
 
     window_days = int(cfg["window_days"])
     alb_delta_thresh = float(cfg["albumin_delta_g_dl"])
@@ -1096,7 +1232,7 @@ def detect_analytical_lab_offsets(
 
     alb_audit = lab_audits.get("Albumin")
     if alb_audit is None:
-        return []
+        return findings
 
     alb_draws = [
         (d, _normalize_albumin_g_dl(d))
@@ -1104,7 +1240,7 @@ def detect_analytical_lab_offsets(
     ]
     alb_draws = [(d, v) for d, v in alb_draws if v is not None]
     if len(alb_draws) < 2:
-        return []
+        return findings
 
     # Check all pairs within <= window_days across distinct performing labs
     cross_pairs: list[tuple[LabDraw, float, LabDraw, float, float]] = []
@@ -1125,7 +1261,7 @@ def detect_analytical_lab_offsets(
                 cross_pairs.append((d1, v1, d2, v2, round(delta, 4)))
 
     if not cross_pairs:
-        return []
+        return findings
 
     # Check whether alternating sign oscillation occurred (e.g., high -> low -> high across labs)
     signed_steps = [v2 - v1 for _, v1, _, v2, _ in cross_pairs]
@@ -1206,7 +1342,7 @@ def detect_analytical_lab_offsets(
         if rationale not in ag_audit.analytical_offset_flags:
             ag_audit.analytical_offset_flags.append(rationale)
 
-    return [
+    findings.append(
         AnalyticalOffsetFinding(
             pattern="BCP_VS_BCG_ALBUMIN_OFFSET",
             suspected_analytical_lab_offset=True,
@@ -1220,7 +1356,8 @@ def detect_analytical_lab_offsets(
             alternating_pattern_confirmed=alternating,
             rationale=rationale,
         )
-    ]
+    )
+    return findings
 
 
 def _normalize_count_per_ul(draw: LabDraw, lab_name: str) -> Optional[float]:
@@ -1402,11 +1539,36 @@ def run_acute_red_flag_triage(
     if k_audit is not None:
         k_hi = float(cfg["potassium_critical_high_mmol_l"])
         k_lo = float(cfg["potassium_critical_low_mmol_l"])
+        hemo_audit = _find_hemolysis_audit(lab_audits)
+        hemo_by_date: dict[date, list[LabDraw]] = {}
+        if hemo_audit is not None:
+            for hd in hemo_audit.all_draws:
+                hemo_by_date.setdefault(hd.draw_date, []).append(hd)
+
+        def _is_resolved_hemolyzed_k(draw: LabDraw) -> bool:
+            """Return True ONLY when draw has concurrent documented hemolysis AND a subsequent <=7d hemolysis-free normal K+."""
+            if not hemo_by_date:
+                return False
+            same_day_hemo = hemo_by_date.get(draw.draw_date, ())
+            if not any(_is_hemolyzed_draw(h) for h in same_day_hemo):
+                return False
+            for other in k_audit.all_draws:
+                delta_days = (other.draw_date - draw.draw_date).days
+                if 0 <= delta_days <= 7 and other is not draw:
+                    ov = _normalize_value_to_unit("Potassium", other.value_num, other.unit_canonical, "mmol/L")
+                    if ov is not None and 3.5 <= ov <= 5.1:
+                        other_hemo = hemo_by_date.get(other.draw_date, ())
+                        if any(_is_hemolysis_free_draw(h) for h in other_hemo):
+                            return True
+            return False
+
         for d in k_audit.all_draws:
             k_val = _normalize_value_to_unit("Potassium", d.value_num, d.unit_canonical, "mmol/L")
             if k_val is None:
                 continue
             if k_val >= k_hi:
+                if _is_resolved_hemolyzed_k(d):
+                    continue
                 alerts.append(
                     UrgentClinicalTriageAlert(
                         category="CRITICAL_ELECTROLYTE",

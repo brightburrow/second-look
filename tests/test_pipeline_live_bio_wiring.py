@@ -994,6 +994,9 @@ def test_runner_harness_adapter_forwards_complete_dataset_live_pull_and_model_sl
         )
 
     # A. bundle_packaged mode -> forwards case_baseline, analysis_tables_dir, raw_bam_metrics_neutral, bio_cache_dir + live kwargs
+    synthetic_rubric = tmp_path / "synthetic_rubric.json"
+    synthetic_rubric.write_text(json.dumps({"pillars": [], "traps": []}), encoding="utf-8")
+
     with patch("patient_harness.pipeline.run_pipeline", side_effect=_fake_run_pipeline):
         res_bundle = run_benchmark_arm(
             arm_name="harness-bundle-wiring",
@@ -1001,6 +1004,7 @@ def test_runner_harness_adapter_forwards_complete_dataset_live_pull_and_model_sl
             model_slug="gemini-helium-xhigh",
             mode="bundle_packaged",
             dataset_dir=ds,
+            gold_rubric_path=synthetic_rubric,
             out_dir=tmp_path / "results_bundle",
             live_bio_pull=True,
             live_fetcher=mock_fetcher,
@@ -1017,7 +1021,8 @@ def test_runner_harness_adapter_forwards_complete_dataset_live_pull_and_model_sl
     assert bundle_b["analysis_tables_dir"] == str(ds / "analysis_tables")
     assert bundle_b["raw_bam_metrics_neutral"]["loci"]["SLC7A5"]["tpm"] == 81.4
     assert "raw_drive_manifest" not in bundle_b
-    assert bundle_b["bio_cache_dir"] == str(ds / "bio_cache")
+    # Live harness runs must NOT receive pre-curated benchmark bio_cache_dir (offline mode B still forwards it)
+    assert "bio_cache_dir" not in bundle_b
 
     # B. full_raw mode -> forwards raw_drive_manifest instead of raw_bam_metrics_neutral
     with patch("patient_harness.pipeline.run_pipeline", side_effect=_fake_run_pipeline):
@@ -1027,6 +1032,7 @@ def test_runner_harness_adapter_forwards_complete_dataset_live_pull_and_model_sl
             model_slug="kimi-code/k3.1-pro",
             mode="full_raw",
             dataset_dir=ds,
+            gold_rubric_path=synthetic_rubric,
             out_dir=tmp_path / "results_full",
             live_bio_pull=False,
         )

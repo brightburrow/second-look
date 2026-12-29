@@ -17,6 +17,7 @@ from verifiers.v1.graph import MessageNode
 from verifiers.v1.types import AssistantMessage, UserMessage
 
 from oncology_verifiers import (
+    AMBER_TASKS_FILE,
     SYNTHETIC_DEMO_TASKS_FILE,
     TASKS_FILE,
     OncologyConfig,
@@ -32,6 +33,7 @@ from oncology_verifiers import (
     using_synthetic_demo_tasks,
     verify_reply,
 )
+from oncology_verifiers.prompts import opaque_task_code, system_prompt_for
 from oncology_verifiers.verifier import extract_json_object, strip_thinking
 
 PKG_ROOT = Path(__file__).resolve().parents[1]
@@ -126,15 +128,17 @@ def _task(task_id: str, *, subset: str = "all15", **task_cfg: Any) -> OncologyTa
 
 @pytest.fixture
 def scripts(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
-    """Import ``scripts/summarize_traces.py`` and ``scripts/demo_ab.py`` cleanly."""
+    """Import ``scripts/summarize_traces.py``, ``scripts/demo_ab.py``, and ``scripts/run_sweep.py`` cleanly."""
     monkeypatch.setattr(sys, "path", [str(SCRIPTS_DIR), *sys.path])
-    preexisting = {name for name in ("summarize_traces", "demo_ab") if name in sys.modules}
+    names = ("summarize_traces", "demo_ab", "run_sweep")
+    preexisting = {name for name in names if name in sys.modules}
     st = importlib.import_module("summarize_traces")
     dab = importlib.import_module("demo_ab")
+    rs = importlib.import_module("run_sweep")
     try:
-        yield SimpleNamespace(st=st, dab=dab)
+        yield SimpleNamespace(st=st, dab=dab, rs=rs)
     finally:
-        for name in ("summarize_traces", "demo_ab"):
+        for name in names:
             if name not in preexisting:
                 sys.modules.pop(name, None)
 
@@ -237,6 +241,19 @@ def test_zero_brightburrow_contamination_and_zero_secret_leaks() -> None:
         exposed = f"{row['ask']}\n{row['source_text']}".lower()
         for banned in FORBIDDEN_CONTAMINATION_TOKENS:
             assert banned not in exposed, f"Contamination token {banned!r} in raw task {row['id']}"
+
+    # Zero answer/kind/slug leakage in model-facing prompts:
+    # 1. Unified system prompt MUST be identical across pillar/baseline/trap kinds.
+    assert system_prompt_for("pillar") == system_prompt_for("baseline") == system_prompt_for("trap")
+    # 2. User prompt header MUST use opaque CASE-XXXXXXXX code and never leak task_id, kind, or tier.
+    for task in tasks:
+        user_p = task.data.prompt or ""
+        first_line = user_p.splitlines()[0] if user_p else ""
+        assert first_line == f"ONCOLOGY CLINICAL VERIFICATION {opaque_task_code(task.data.task_id)}"
+        assert task.data.task_id not in user_p
+        assert "ONCOLOGY TRAP TASK" not in user_p
+        assert "ONCOLOGY PILLAR TASK" not in user_p
+        assert "ONCOLOGY BASELINE TASK" not in user_p
 
 
 @requires_kfs_tasks
@@ -497,9 +514,13 @@ def test_verifier_edge_cases_utf8_directives_urls_secrets_and_thinking() -> None
     assert res.schema_valid is True
 
 
-def test_all_8_toml_configs_valid_and_kimi_omits_fixed_k3_params() -> None:
-    """Verify all 8 vf-run TOMLs target oncology_verifiers/all15 and Kimi K3 omits fixed params."""
+def test_all_12_toml_configs_valid_and_kimi_omits_fixed_k3_params() -> None:
+    """Verify all 12 vf-run TOMLs (incl. Anthropic & Gemini) target oncology_verifiers/all15 and K3 omits fixed params."""
     expected_files = {
+        "anthropic_1turn.toml",
+        "anthropic_repair.toml",
+        "gemini_1turn.toml",
+        "gemini_repair.toml",
         "prime_1turn.toml",
         "prime_repair.toml",
         "kimi_platform_1turn.toml",
@@ -531,7 +552,15 @@ def test_all_8_toml_configs_valid_and_kimi_omits_fixed_k3_params() -> None:
         else:
             assert cfg["env"]["taskset"]["task"]["max_repair_turns"] == 1
             assert cfg["env"]["agent"]["max_turns"] == 2
-        if fname.startswith("kimi_platform_"):
+        if fname.startswith("anthropic_"):
+            assert cfg["model"] == "claude-sonnet-4-6"
+            assert cfg["client"]["base_url"] == "https://api.anthropic.com/v1"
+            assert cfg["client"]["api_key_var"] == "ANTHROPIC_API_KEY"
+        elif fname.startswith("gemini_"):
+            assert cfg["model"] == "gemini-2.5-pro"
+            assert cfg["client"]["base_url"] == "https://generativelanguage.googleapis.com/v1beta/openai"
+            assert cfg["client"]["api_key_var"] == "GEMINI_API_KEY"
+        elif fname.startswith("kimi_platform_"):
             assert cfg["model"] == "kimi-k3.1-pro"
             assert cfg["client"]["base_url"] == "https://api.moonshot.ai/v1"
             assert cfg["client"]["api_key_var"] == "MOONSHOT_API_KEY"
@@ -611,14 +640,14 @@ def test_summarize_traces_and_demo_ab_helpers(scripts: SimpleNamespace) -> None:
     assert "Model x Subset Breakdown" in md
     assert "`pillars5`" in md and "`traps8`" in md and "`baseline2`" in md
 
-    # Verify demo_ab message routing (turn 1 fault vs turn 2 gold)
+    # Verify demo_ab message routing (turn 1 fault vs turn 2 gold) via opaque prompt header
     if _HAS_KFS_TASKS:
-        msgs_t1 = [{"role": "user", "content": "ONCOLOGY PILLAR TASK p1_pet_rano_tier2 [TIER_2]"}]
+        msgs_t1 = [{"role": "user", "content": f"ONCOLOGY CLINICAL VERIFICATION {opaque_task_code('p1_pet_rano_tier2')}"}]
         assert dab._reply_for_messages(msgs_t1) == dab.TURN1_FAULTS["p1_pet_rano_tier2"]
         msgs_t2 = [*msgs_t1, {"role": "assistant", "content": "bad"}, {"role": "user", "content": "fix"}]
         assert dab._reply_for_messages(msgs_t2) == dab.GOLD_REFERENCE_REPLIES["p1_pet_rano_tier2"]
     else:
-        msgs_t1 = [{"role": "user", "content": "ONCOLOGY PILLAR TASK demo_p1_biomarker_ihc [TIER_2]"}]
+        msgs_t1 = [{"role": "user", "content": f"ONCOLOGY CLINICAL VERIFICATION {opaque_task_code('demo_p1_biomarker_ihc')}"}]
         assert dab._reply_for_messages(msgs_t1) == dab.TURN1_FAULTS["demo_p1_biomarker_ihc"]
         msgs_t2 = [*msgs_t1, {"role": "assistant", "content": "bad"}, {"role": "user", "content": "fix"}]
         assert dab._reply_for_messages(msgs_t2) == dab.GOLD_REFERENCE_REPLIES["demo_p1_biomarker_ihc"]
@@ -926,7 +955,7 @@ def test_demo_ab_supports_demo3_subset_and_summarize_traces_rescued_pass_math() 
     for demo_id in SYNTHETIC_DEMO_IDS:
         assert demo_id in dab.GOLD_REFERENCE_REPLIES
     msgs_demo_t2 = [
-        {"role": "user", "content": "ONCOLOGY PILLAR TASK demo_p1_biomarker_ihc [TIER_2]"},
+        {"role": "user", "content": f"ONCOLOGY CLINICAL VERIFICATION {opaque_task_code('demo_p1_biomarker_ihc')}"},
         {"role": "assistant", "content": "bad"},
         {"role": "user", "content": "fix"},
     ]
@@ -975,6 +1004,222 @@ def test_demo_ab_supports_demo3_subset_and_summarize_traces_rescued_pass_math() 
     md = st.render_markdown([agg])
     assert "| 1/2 (0+1) |" in md
     assert "| 2 |" in md
+
+
+@pytest.mark.asyncio
+async def test_amber_cove_cedar_case_fallback_and_custom_tasks_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify amber_cove_cedar case falls back to synthetic demo when absent and loads custom tasksets when present."""
+    import oncology_verifiers.taskset as taskset_mod
+
+    missing_amber = tmp_path / "absent_amber_cove_cedar_tasks.json"
+    monkeypatch.setattr(taskset_mod, "AMBER_TASKS_FILE", missing_amber)
+    assert AMBER_TASKS_FILE.name == "amber_cove_cedar_tasks.json"
+    assert using_synthetic_demo_tasks(case="amber_cove_cedar") is True
+    fallback_tasks = list(load_environment(case="amber_cove_cedar"))
+    assert {t.data.task_id for t in fallback_tasks} == SYNTHETIC_DEMO_IDS
+
+    # Build a 100% synthetic custom amber-cove-cedar taskset JSON (adapted from synthetic_demo_tasks.json)
+    demo_doc = json.loads(SYNTHETIC_DEMO_TASKS_FILE.read_text(encoding="utf-8"))
+    custom_tasks = []
+    for row in demo_doc["tasks"]:
+        cloned = dict(row)
+        cloned["id"] = f"amber_syn_{row['id']}"
+        custom_tasks.append(cloned)
+    custom_file = tmp_path / "amber_cove_cedar_tasks.json"
+    custom_file.write_text(
+        json.dumps({"schema_version": 1, "case_id": "amber-cove-cedar-synthetic-test", "tasks": custom_tasks}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(taskset_mod, "AMBER_TASKS_FILE", custom_file)
+    assert using_synthetic_demo_tasks(case="amber_cove_cedar") is False
+    loaded = list(load_environment(case="amber_cove_cedar", max_repair_turns=1))
+    assert len(loaded) == 3
+    assert all(t.data.task_id.startswith("amber_syn_") for t in loaded)
+    for task in loaded:
+        gold_trace = _make_trace(task)
+        assert await task.validate(gold_trace) is True
+        assert gold_trace.rewards["oncology_score"].score == 1.0
+        noop_trace = _make_trace(task)
+        await task.score(noop_trace)
+        assert noop_trace.rewards["oncology_score"].score == 0.0
+
+    # Explicit tasks_file overrides case selection
+    direct = list(load_environment(tasks_file=str(custom_file)))
+    assert [t.data.task_id for t in direct] == [t.data.task_id for t in loaded]
+
+
+def test_run_sweep_dry_run_all_configs_and_model_list(
+    scripts: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Verify run_sweep.py --dry-run validates all 12 TOMLs, supports --models, and never prints API keys."""
+    rs = scripts.rs
+    dummy_secret = "sk-ant-" + "SyntheticSecretToken987654321"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", dummy_secret)
+    monkeypatch.setenv("NO_NETWORK", "1")
+
+    md_path = tmp_path / "dry_run.md"
+    json_path = tmp_path / "dry_run.json"
+    rc = rs.main(["--dry-run", "--write-md", str(md_path), "--write-json", str(json_path)])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert dummy_secret not in captured.out
+    assert dummy_secret not in captured.err
+
+    doc = json.loads(json_path.read_text(encoding="utf-8"))
+    md_text = md_path.read_text(encoding="utf-8")
+    assert doc["mode"] == "dry_run"
+    assert doc["all_passed"] is True
+    assert doc["n_pairs"] == 6
+    assert doc["n_arms"] == 12
+    assert all(arm["ok"] is True for arm in doc["arms"])
+    assert dummy_secret not in md_text
+    assert dummy_secret not in json_path.read_text(encoding="utf-8")
+    anthropic_arms = [a for a in doc["arms"] if a["provider"] == "anthropic"]
+    assert len(anthropic_arms) == 2
+    assert all(a["api_key_status"] == "set" for a in anthropic_arms)
+
+    # Model-list sweep auto-maps models to direct-provider templates
+    model_json = tmp_path / "models_dry.json"
+    rc_m = rs.main(
+        [
+            "--dry-run",
+            "--models",
+            "claude-sonnet-4-6",
+            "gemini-2.5-pro",
+            "gpt-4.1-mini",
+            "--subset",
+            "demo3",
+            "--write-json",
+            str(model_json),
+        ]
+    )
+    assert rc_m == 0
+    m_doc = json.loads(model_json.read_text(encoding="utf-8"))
+    assert m_doc["all_passed"] is True
+    assert m_doc["n_pairs"] == 3
+    assert {a["provider"] for a in m_doc["arms"]} == {"anthropic", "gemini", "openai"}
+
+
+def test_run_sweep_mock_replay_leaderboard_and_custom_tasks_file(
+    scripts: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify run_sweep.py --mock-replay runs deterministic SSE replay and writes MD + JSON leaderboards."""
+    rs = scripts.rs
+    monkeypatch.setenv("NO_NETWORK", "1")
+
+    out_dir = tmp_path / "mock_sweep"
+    rc = rs.main(
+        [
+            "--mock-replay",
+            "--providers",
+            "anthropic",
+            "gemini",
+            "--subset",
+            "demo3",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+
+    md_file = out_dir / "sweep_leaderboard.md"
+    json_file = out_dir / "sweep_leaderboard.json"
+    assert md_file.is_file()
+    assert json_file.is_file()
+
+    doc = json.loads(json_file.read_text(encoding="utf-8"))
+    assert doc["mode"] == "mock_replay"
+    assert doc["n_pairs"] == 2
+    assert doc["n_arms"] == 4
+    assert len(doc["leaderboard"]) == 2
+    for row in doc["leaderboard"]:
+        assert row["n_tasks"] == 3
+        assert row["baseline_pass_count"] == 1
+        assert row["repair_native_pass_count"] == 1
+        assert row["repair_rescued_pass_count"] == 2
+        assert row["repair_pass_count"] == 3
+        assert row["repaired_via_nudge_count"] == 2
+        assert row["pass_rate_delta"] > 0.0
+        assert row["repair_trap_avoided"] == "1/1"
+
+    md_text = md_file.read_text(encoding="utf-8")
+    assert "Native Turn-1 vs. Nudge-Rescued vs. Trap Avoidance Leaderboard" in md_text
+    assert "`claude-sonnet-4-6`" in md_text
+    assert "`gemini-2.5-pro`" in md_text
+
+    # Also verify custom --tasks-file synthetic amber-cove-cedar taskset works in --mock-replay
+    demo_doc = json.loads(SYNTHETIC_DEMO_TASKS_FILE.read_text(encoding="utf-8"))
+    custom_tasks = [{**row, "id": f"amber_syn_{row['id']}"} for row in demo_doc["tasks"]]
+    custom_file = tmp_path / "custom_amber_tasks.json"
+    custom_file.write_text(
+        json.dumps({"schema_version": 1, "case_id": "amber-cove-cedar-synthetic", "tasks": custom_tasks}),
+        encoding="utf-8",
+    )
+    amber_out = tmp_path / "amber_mock"
+    rc_amber = rs.main(
+        [
+            "--mock-replay",
+            "--configs",
+            str(CONFIGS_DIR / "anthropic_1turn.toml"),
+            str(CONFIGS_DIR / "anthropic_repair.toml"),
+            "--tasks-file",
+            str(custom_file),
+            "--output-dir",
+            str(amber_out),
+        ]
+    )
+    assert rc_amber == 0
+    amber_doc = json.loads((amber_out / "sweep_leaderboard.json").read_text(encoding="utf-8"))
+    assert amber_doc["n_pairs"] == 1
+    amber_row = amber_doc["leaderboard"][0]
+    assert amber_row["n_tasks"] == 3
+    assert amber_row["baseline_pass_count"] == 1
+    assert amber_row["repair_rescued_pass_count"] == 2
+    assert amber_row["repair_pass_count"] == 3
+
+
+def test_run_sweep_live_fail_closed_and_second_look_branding(
+    scripts: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --live fails closed on NO_NETWORK=1 or missing API keys without printing secrets, and README uses Second Look."""
+    rs = scripts.rs
+    dummy_secret = "sk-ant-" + "NeverPrintThisSecret123456"
+    monkeypatch.setenv("NO_NETWORK", "1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", dummy_secret)
+
+    rc_net = rs.main(["--live", "--providers", "anthropic"])
+    assert rc_net == 2
+    cap_net = capsys.readouterr()
+    assert "NO_NETWORK=1" in cap_net.err
+    assert dummy_secret not in cap_net.err
+    assert dummy_secret not in cap_net.out
+
+    monkeypatch.delenv("NO_NETWORK", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    rc_key = rs.main(["--live", "--providers", "anthropic"])
+    assert rc_key == 2
+    cap_key = capsys.readouterr()
+    assert "ANTHROPIC_API_KEY" in cap_key.err
+
+    readme_text = (PKG_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "Second Look" in readme_text
+    assert ("patient-" + "frontier-harness") not in readme_text.lower()
+    assert ("patient " + "frontier harness") not in readme_text.lower()
+    assert "anthropic_1turn.toml" in readme_text
+    assert "gemini_1turn.toml" in readme_text
+    assert "scripts/run_sweep.py" in readme_text
+
 
 
 

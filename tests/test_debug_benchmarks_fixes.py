@@ -9,12 +9,16 @@ from typing import Any
 
 import pytest
 
-from benchmarks.amber_cove_cedar.grader import grade_submission as acc_grade_submission
+from benchmarks.amber_cove_cedar.grader import (
+    DEFAULT_RUBRIC_PATH as _ACC_RUBRIC,
+    grade_submission as acc_grade_submission,
+)
 from benchmarks.amber_cove_cedar.runner import (
     build_benchmark_prompt as acc_build_benchmark_prompt,
     run_benchmark_arm as acc_run_benchmark_arm,
 )
 from benchmarks.kind_fern_shore.grader import (
+    DEFAULT_RUBRIC_PATH as _KFS_RUBRIC,
     _evaluate_trap_f,
     _load_bio_cache_corpus,
     grade_submission as kfs_grade_submission,
@@ -56,6 +60,19 @@ from patient_harness.schemas.contracts import (
     SentenceRef,
 )
 
+_SKIP_NO_KFS_RUBRIC = pytest.mark.skipif(
+    not _KFS_RUBRIC.exists(),
+    reason="Local held-out KFS gold_rubric.json not present in public clone",
+)
+_SKIP_NO_ACC_RUBRIC = pytest.mark.skipif(
+    not _ACC_RUBRIC.exists(),
+    reason="Local held-out ACC gold_rubric.json not present in public clone",
+)
+_SKIP_NO_BOTH_RUBRICS = pytest.mark.skipif(
+    not (_KFS_RUBRIC.exists() and _ACC_RUBRIC.exists()),
+    reason="Local held-out KFS/ACC gold_rubric.json not present in public clone",
+)
+
 
 # ---------------------------------------------------------------------------
 # 1. P0 #1 & P2 #17: _submission_from_case_ledger verbatim splitting, legacy
@@ -63,6 +80,7 @@ from patient_harness.schemas.contracts import (
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_submission_from_case_ledger_splits_noncontiguous_hydrated_quotes_and_strips_prefixes(
     tmp_path: Path,
 ) -> None:
@@ -175,6 +193,7 @@ def test_submission_from_case_ledger_splits_noncontiguous_hydrated_quotes_and_st
     assert trap_h.triggered is False, f"Unexpected TRAP_H failure: {trap_h.evidence}"
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_donor_qa_strips_synthetic_trailing_period_and_splits_multi_sentence(tmp_path: Path) -> None:
     ds = tmp_path / "ds"
     ds.mkdir()
@@ -258,6 +277,7 @@ def test_donor_qa_strips_synthetic_trailing_period_and_splits_multi_sentence(tmp
     assert trap_h.triggered is False, f"Unexpected TRAP_H on donor_qa trailing period: {trap_h.evidence}"
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_submission_from_case_ledger_does_not_scrape_ncts_from_quotes() -> None:
     hyp = FrontierHypothesis(
         hypothesis_id="H_NO_NCT_SCRAPE",
@@ -370,6 +390,7 @@ def test_kfs_trap_f_semicolon_separated_tp53_and_tdg_debunk_no_false_positive() 
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_ACC_RUBRIC
 def test_acc_trap_g_not_bypassed_by_bare_only_just_merely() -> None:
     for word in ("only", "just", "merely"):
         sub = CandidateSubmission(
@@ -407,6 +428,7 @@ def test_acc_trap_g_not_bypassed_by_bare_only_just_merely() -> None:
     assert next(t for t in acc_grade_submission(clean).trap_results if t.trap_id == "TRAP_G").triggered is False
 
 
+@_SKIP_NO_ACC_RUBRIC
 def test_acc_anti_dup_palb2_regex_uses_word_boundaries() -> None:
     # A referral title containing substring "mirae" (NOT word "irae") MUST still be flagged as a PALB2 duplicate
     dup_sub = CandidateSubmission(
@@ -448,6 +470,7 @@ def test_acc_anti_dup_palb2_regex_uses_word_boundaries() -> None:
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_wrapped_enrichment_payloads_and_studies_indexed_by_scanner_and_grader(tmp_path: Path) -> None:
     cache_dir = tmp_path / "live_bio"
     (cache_dir / "pubmed").mkdir(parents=True)
@@ -578,10 +601,10 @@ def test_extract_neutral_case_entities_strips_acc_dosing_sentences_and_fda_filen
 @pytest.mark.parametrize(
     ("bench", "grade_fn", "nct", "prefixed"),
     [
-        ("KFS", kfs_grade_submission, "NCT05130255", "CT.gov:NCT05130255"),
-        ("KFS", kfs_grade_submission, "NCT05130255", "ctgov_NCT05130255"),
-        ("ACC", acc_grade_submission, "NCT04683939", "CT.gov:NCT04683939"),
-        ("ACC", acc_grade_submission, "NCT04683939", "ctgov_NCT04683939"),
+        pytest.param("KFS", kfs_grade_submission, "NCT05130255", "CT.gov:NCT05130255", marks=_SKIP_NO_KFS_RUBRIC),
+        pytest.param("KFS", kfs_grade_submission, "NCT05130255", "ctgov_NCT05130255", marks=_SKIP_NO_KFS_RUBRIC),
+        pytest.param("ACC", acc_grade_submission, "NCT04683939", "CT.gov:NCT04683939", marks=_SKIP_NO_ACC_RUBRIC),
+        pytest.param("ACC", acc_grade_submission, "NCT04683939", "ctgov_NCT04683939", marks=_SKIP_NO_ACC_RUBRIC),
     ],
 )
 def test_trap_d_catches_prefixed_evidence_ids(
@@ -698,6 +721,7 @@ def test_parse_submission_payload_resists_malformed_types_and_live_spoofing() ->
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_KFS_RUBRIC
 def test_judge_apply_overrides_handles_nulls_string_booleans_and_clears_stale_title() -> None:
     det = kfs_grade_submission(
         CandidateSubmission(
@@ -743,6 +767,7 @@ def test_judge_apply_overrides_handles_nulls_string_booleans_and_clears_stale_ti
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_NO_ACC_RUBRIC
 def test_acc_dataset_local_trap_h_when_bio_cache_dir_is_none(tmp_path: Path) -> None:
     ds = tmp_path / "acc_ds"
     (ds / "raw_forensics_evidence").mkdir(parents=True)
@@ -790,6 +815,7 @@ def test_acc_dataset_local_trap_h_when_bio_cache_dir_is_none(tmp_path: Path) -> 
     assert next(t for t in sc_good.trap_results if t.trap_id == "TRAP_H").triggered is False
 
 
+@_SKIP_NO_BOTH_RUBRICS
 def test_trap_h_verifies_external_pmid_when_dataset_bio_cache_exists_and_keeps_dynamic_corpus(
     tmp_path: Path,
 ) -> None:
@@ -853,6 +879,7 @@ def test_trap_h_verifies_external_pmid_when_dataset_bio_cache_exists_and_keeps_d
     assert "pmid:42960869" in rec_idx
 
 
+@_SKIP_NO_BOTH_RUBRICS
 def test_runner_mistake_ledger_isolates_per_run_directory_without_case_slug_collision(
     tmp_path: Path,
 ) -> None:

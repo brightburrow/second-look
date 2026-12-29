@@ -1,0 +1,36 @@
+{
+  "case_id": "granite-crest-oak",
+  "isMadeUp": true,
+  "loci": {
+    "BRCA2_c5946delT": {
+      "chrom": "chr13",
+      "pos": 32340300,
+      "vaf": 0.64,
+      "alt_reads": 312,
+      "depth": 488,
+      "forward_alt_reads": 159,
+      "reverse_alt_reads": 153,
+      "mean_base_quality": 36.2,
+      "loh_confirmed": true
+    },
+    "CDK12_R882C": {
+      "chrom": "chr17",
+      "pos": 39511044,
+      "vaf": 0.004,
+      "alt_reads": 2,
+      "depth": 520,
+      "forward_alt_reads": 2,
+      "reverse_alt_reads": 0,
+      "strand_bias_score": 0.99,
+      "mean_base_quality": 13.0,
+      "read_position_end_distance_bp": 2
+    },
+    "TET2_Q1548X": {
+      "chrom": "chr4",
+      "pos": 105275021,
+      "plasma_vaf": 0.058,
+      "matched_wbc_buffy_coat_vaf": 0.061,
+      "tumor_biopsy_vaf": 0.0
+    }
+  }
+}
