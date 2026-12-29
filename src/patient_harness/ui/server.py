@@ -2084,6 +2084,9 @@ class SecondLookLocalServer(ThreadingHTTPServer):
                         "error_message": redact_text(str(exc))[:500],
                     }
 
+                if staged_dir is not None:
+                    shutil.rmtree(staged_dir, ignore_errors=True)
+
                 with self._jobs_lock:
                     self._jobs[job_id].update(updated)
                     final_snap = dict(self._jobs[job_id])
