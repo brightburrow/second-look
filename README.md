@@ -7,27 +7,38 @@
 
 ## What is this?
 
-When someone has cancer, their records pile up fast: pathology reports, scans, years of blood tests, genetic test results, and sometimes raw tumor sequencing data. Busy care teams rarely have time to read all of it side by side, look up the newest research, and check every clinical trial.
+Patients often leave a short oncology visit with clinic notes, scans, years of blood tests, genetic reports, and sometimes raw tumor sequencing data scattered across different portals and PDFs. The kind of careful side-by-side review that catches data errors, checks every clinical trial's fine print, and surfaces overlooked tests mostly happens at top cancer centers.
 
-**Second Look reads a patient's records, checks them for errors, searches medical research and trial databases, and writes a list of evidence-backed questions and ideas the patient can bring to their oncology team.**
+**Second Look is open-source software that reads a cancer patient's records together, flags likely data errors, searches public medical databases (PubMed, ClinicalTrials.gov, FDA drug labels, ClinVar, and more), and prepares evidence-backed questions for the patient's oncology team.**
 
 Examples of the kinds of things it looks for:
 
 - **Tests that might help but haven't been done yet** — for example, a tissue test on a stored biopsy sample that could show whether the patient qualifies for a particular clinical trial.
-- **Clinical trials worth knowing about** — and, just as important, trials that look like a match but actually aren't (closed, wrong cancer stage, or excluding people with the patient's history).
-- **Medication safety issues** — such as two prescriptions from different doctors that interact, or genetic results that affect how a person processes certain drugs.
-- **Side effects that may need a specialist** — for example, thyroid changes during immunotherapy that might call for an endocrinology referral.
-- **Results that look alarming but are probably errors** — such as a "high potassium" reading caused by a blood sample sitting too long before testing, or a genetic "mutation" that is actually a lab or software artifact.
+- **Clinical trials worth asking about** — and, just as important, trials that only seem to fit (already closed, wrong cancer stage, or excluding people with the patient's prior treatment history).
+- **Medication safety issues** — such as two prescriptions or supplements that interact, or genetic results that affect how a person processes certain drugs.
+- **Side effects that may need a specialist** — for example, thyroid changes or allergic reactions during immunotherapy that call for a specialist referral or structured monitoring.
+- **Results that look alarming but are probably errors** — such as a "high potassium" reading caused by a hemolyzed blood draw, or a genetic "mutation" that is actually a lab or software artifact.
 
-It does **not** diagnose, prescribe, or decide anything. It produces questions and supporting evidence for qualified clinicians to evaluate.
+The output is a **plain-language guide for the patient**, a **short brief for the oncology team**, and a **full research dossier for specialists** — along with trend charts and a verified citation list. It does **not** diagnose, prescribe, or decide anything; it prepares questions and verifiable evidence for qualified clinicians to evaluate.
 
 > [!NOTE]
-> **What Second Look does NOT read yet:** Second Look reads **written radiology reports** (PDF or text), lab tables, pathology notes, VCFs, and optional raw BAM/FASTQ sequencing files — it still does **not** inspect raw DICOM MRI/CT image pixels directly.
+> **What Second Look does NOT read yet:** Second Look reads **written radiology reports** (PDF or text, including scanned PDFs via local OCR), lab tables, pathology notes, VCFs, and optional raw `BAM`/`CRAM`/`FASTQ` sequencing files — it still does **not** inspect raw DICOM MRI/CT image pixels directly. Local `tesseract` (OCR) and `samtools`/`bcftools` (raw sequencing) are optional host tools that gracefully skip or flag when not installed.
 
 ## Who is it for?
 
-- **Patients and families** who want a thorough, organized second look at their own records to discuss with their doctors — either in a **100% local browser app** (`second-look ui`, no terminal commands after startup) or from the command line.
-- **Researchers** studying how well AI models handle real clinical reasoning — including where they make mistakes.
+- **Patients and families** who want a careful, organized second look at their own records to discuss with their doctors — either in a **100% local drag-and-drop browser app** (`second-look ui`, no terminal commands after startup) or from the command line.
+- **Researchers and developers** studying how well AI models handle real multi-omic clinical reasoning, tracking exactly where models make mistakes, and running repeatable multi-provider verifier benchmarks.
+
+## What's new in v0.2.0
+
+- **Local drag-and-drop browser app (`second-look ui`):** Runs strictly on `127.0.0.1` with zero external CDNs. Drop a folder or `.zip` of records (or paste a URL / `join.txt`), preview what was read locally before any AI call, run a review, and read or download all three PDF reports.
+- **Direct AI provider API keys (`--direct-api`):** Run directly with `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), or `MOONSHOT_API_KEY` — no `agy` or `kimi` CLI installation needed.
+- **Automatic scanned-PDF OCR (Stage 1B):** Detects image-only hospital PDFs and extracts text locally via `tesseract` when installed (`--no-ocr` to skip).
+- **Raw sequencing forensics & cloud compute (Stage 2C):** Inspects raw `BAM`/`CRAM`/`FASTQ` files with `samtools`/`bcftools` locally or dispatches heavy jobs to Google Colab or Google Cloud Batch (`--compute local|colab|gcp-batch`).
+- **Independent clean-room math double-check (Stage 6B):** Re-computes lab stats, pharmacology ratios, and FDA adverse-event statistics from scratch before finalizing — stopping automatically if any figure drifts by more than `0.1%`.
+- **Optional AlphaGenome 2 regulatory/splice VUS funnel (Stage 3A):** Automated 3-stage non-coding and splice variant screening with assay routing and steric ASO checks (non-commercial research use only).
+- **Human-gated live Triangle publishing (Stage 7D):** Dry-run by default; live posting to public research boards requires `OPEN_BOARD_CASE`, passing all verification gates, and an explicit human approval token.
+- **Multi-provider `oncology_verifiers` sweep runner:** 12 ready-to-run A/B verifier configs across 6 providers (`OpenAI`, `Anthropic`, `Gemini`, `Kimi`, `Prime Inference`, `Local`) with offline `--dry-run`, `--mock-replay`, and `--live` sweeps.
 
 ---
 
@@ -165,6 +176,18 @@ What we've learned so far:
 
 The test cases, integrity controls, and grading tools are in [`benchmarks/`](benchmarks/).
 
+### 3. Live End-to-End Pipeline Validation (`v0.2.0`)
+
+Beyond benchmark scoring, we also validated the full single-model **`second-look run`** pipeline live from Stage 0 file ingestion through sealed Stage 7 PDFs (`gemini-4-neon-xhigh`, `--live-bio-pull`) on the fictional `amber-cove-cedar` case:
+
+- **Pipeline status:** `COMPLETED` (`exit_code=0`), pulling live openFDA drug/FAERS data and ClinicalTrials.gov v2 eligibility cards and automatically catching paired hemolysis pseudohyperkalemia during deterministic forensics.
+- **Stage 6A verification gate:** `0` hard failures, `0` warnings.
+- **Stage 6B clean-room recomputation:** **`342 / 342` numeric checks passed** (`max_rel_diff = 0.000000`, well inside the `<= 0.1%` fail-closed limit).
+- **Stage 6C fresh-context & visual audit:** **`PASS`** (`7 / 7` checklist items, `0` critical or major defects, visual layout checked across all **26 PDF pages** and **2 300-DPI PNG charts**).
+- **Stage 7 integrity sealing:** **`10 / 10` deliverables verified** against `SHA256SUMS.txt`, with **`7 / 7` clinical/scientific traps avoided** (including actively debunking the terminated trial trap).
+
+*(Single synthetic end-to-end validation run; demonstrates end-to-end software reliability rather than clinical validation.)*
+
 ---
 
 ## Where the evidence comes from
@@ -219,11 +242,15 @@ NO_NETWORK=1 ./verify.sh
 .venv/bin/second-look keys set OPENALEX_API_KEY
 
 # Optional: add any direct AI provider key (no agy/kimi CLI needed!)
-.venv/bin/second-look keys set GEMINI_API_KEY      # or OPENAI_API_KEY / ANTHROPIC_API_KEY
+.venv/bin/second-look keys set GEMINI_API_KEY      # or OPENAI_API_KEY / ANTHROPIC_API_KEY / MOONSHOT_API_KEY
+# Optional (non-commercial research only): Google DeepMind AlphaGenome 2
+.venv/bin/second-look keys set ALPHAGENOME_API_KEY
+
+.venv/bin/second-look keys status
 .venv/bin/second-look keys test
 ```
 
-Where to get keys: [NCBI](https://account.ncbi.nlm.nih.gov/settings/) · [openFDA](https://open.fda.gov/apis/authentication/) · [OpenAlex](https://openalex.org/settings/api) · [Google Gemini](https://aistudio.google.com/apikey) · [OpenAI](https://platform.openai.com/api-keys) · [Anthropic](https://console.anthropic.com/settings/keys)
+Where to get keys: [NCBI](https://account.ncbi.nlm.nih.gov/settings/) · [openFDA](https://open.fda.gov/apis/authentication/) · [OpenAlex](https://openalex.org/settings/api) · [Google Gemini](https://aistudio.google.com/apikey) · [OpenAI](https://platform.openai.com/api-keys) · [Anthropic](https://console.anthropic.com/settings/keys) · [Moonshot / Kimi](https://platform.moonshot.ai/) · [AlphaGenome 2](https://deepmind.google.com/science/alphagenome) *(non-commercial only)*
 
 **4. Try it on the included fictional patient** (no real data involved; zero AI calls)
 
@@ -274,8 +301,8 @@ Reports are written to `runs/<case-id>/` on your computer. Use `second-look stat
 | `second-look status` | Show progress of a run |
 | `second-look keys` | Manage stored API keys (`init`, `set`, `status`, `test`, including direct LLM keys); never prints key values |
 | `second-look bio-query` | Query one of the 11 evidence sources directly (`--source`, `--query`; `--full` for complete records) |
-| `second-look case-query` | Read-only lookups inside a packaged dataset or plain patient folder (`lab_summary`, `gene_lookup`, `table_search`, `list_tables`, `bam_locus`, `peptide_check`) |
-| `second-look bench` | Run, grade, and report benchmark tests (`run` with `--replicates`, `--bare`, `--harmonize-labs`, `--require-quotes-per-proposal`; `grade`; `report`) |
+| `second-look case-query` | Read-only lookups inside a packaged dataset or plain patient folder (`lab_summary`, `gene_lookup`, `table_search`, `list_tables`, `bam_locus`, `peptide_check`, `abnormal_trends`, `med_and_supplement_list`, `variant_qc`) |
+| `second-look bench` | Run, grade, and report benchmark tests (`run` with `--replicates`, `--bare`, `--harmonize-labs`, `--require-quotes-per-proposal`, `--verification-audit`; `grade`; `report`) |
 | `second-look mistakes` | Review recorded model mistakes, grouped by type and model |
 | `second-look export-vf-fixture` | Turn a recorded mistake into a regression test for the `verifiers` framework |
 | `second-look verify` | Run offline tests and check that no secrets or personal paths have leaked into the code |
@@ -305,14 +332,18 @@ Reports are written to `runs/<case-id>/` on your computer. Use `second-look stat
 | Benchmark | Data | What's public |
 |---|---|---|
 | [`amber-cove-cedar`](benchmarks/amber_cove_cedar/README.md) | Fully fictional pancreatic cancer case | Neutral dataset is included; answer key (`gold_rubric.json`) is gitignored and fail-closed |
-| [`synthetic-holdout`](benchmarks/synthetic_holdout/README.md) | 3 fictional generalization cases (EGFR NSCLC, HER2-low Breast, BRAF V600E mCRC) | Neutral datasets and 100% rubric-driven case-agnostic grader are included; all `gold_rubric.json` files are gitignored and fail-closed |
+| [`synthetic-holdout`](benchmarks/synthetic_holdout/README.md) | 6 fictional generalization cases (`EGFR` NSCLC, HER2-low Breast, `BRAF` V600E mCRC, `BRCA2` mCRPC, `BRAF` V600K Melanoma, `FGFR2`+ iCCA) | Neutral datasets and 100% rubric-driven case-agnostic grader are included; all `gold_rubric.json` files are gitignored and fail-closed |
 | [`kind-fern-shore`](benchmarks/kind_fern_shore/README.md) | Real anonymous case from Triangle Health Open Data | Dataset and `gold_rubric.json` are excluded out of respect for donor takedown rights and contamination hygiene; authorized researchers can rebuild locally with `package_dataset.py` |
-| [`oncology-verifiers`](benchmarks/oncology_verifiers/README.md) | Test tasks & multi-model sweep runner for the Prime Intellect `verifiers` framework (unified neutral prompt + opaque `CASE-XXXXXXXX` IDs) | Public task bank + offline/live sweep runner (`benchmarks/oncology_verifiers/scripts/run_sweep.py`); held-out KFS tasks are gitignored |
+| [`oncology-verifiers`](benchmarks/oncology_verifiers/README.md) | Test tasks & multi-provider sweep runner for the Prime Intellect `verifiers` framework (12 TOMLs across 6 providers, unified neutral prompt + opaque `CASE-XXXXXXXX` IDs) | Public 3-task demo bank (`synthetic_demo_tasks.json`) + offline/live sweep runner (`benchmarks/oncology_verifiers/scripts/run_sweep.py`); held-out task JSONs are gitignored |
 
-Run a multi-model verifier sweep (dry-run offline or live):
+Run a multi-provider verifier sweep (dry-run, local mock replay, or live):
 
 ```bash
+# Validate all 12 provider configs offline (0 network calls)
 .venv/bin/python benchmarks/oncology_verifiers/scripts/run_sweep.py --dry-run
+
+# Deterministic local SSE mock A/B replay (writes Markdown + JSON leaderboard)
+.venv/bin/python benchmarks/oncology_verifiers/scripts/run_sweep.py --mock-replay --subset demo3
 ```
 
 Scoring has two parts: how many of the 5 key findings a model discovers (weighted by difficulty, with live topical citation grounding), and deductions for each of the 8 traps it falls into (reporting both *Avoided* and *Actively Debunked* counts, completion rates across replicates, and SHA-256 grader/rubric provenance). Proposals that duplicate ideas already on the case board are also penalized. All rubrics are author-constructed and pending independent clinician validation.
@@ -326,6 +357,7 @@ Scoring has two parts: how many of the 5 key findings a model discovers (weighte
 - **Direct API keys vs. AI CLIs:** You can run directly with `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), or `MOONSHOT_API_KEY` via `--direct-api` (or automatically when neither `agy` nor `kimi` is installed). For Kimi Code CLI: `curl -fsSL https://code.kimi.ai/kimi-code/install.sh | bash`, then `kimi login`.
 - **Automatic scanned-PDF OCR & raw sequencing data (BAM/FASTQ):** Install local tools via `brew install tesseract poppler samtools bcftools minimap2 bedtools htslib pigz`. Stage 2C local runs require `>= max(20 GiB, 3.5x input)` free disk space; large jobs can run on Google Colab or Google Cloud Batch with `--compute colab --colab-gpu T4` or `--compute gcp-batch`.
 - **Key lookup order:** environment variables → project `.env` → `~/.config/second-look/credentials.env` → `~/.env`. See [.env.example](.env.example).
+- **Offline verification:** `NO_NETWORK=1 ./verify.sh` runs the full offline unit & integration test suite, 12-case verification mutation harness, workspace & git-history secret/path leak checks, and `oncology_verifiers` tests with zero API keys or AI CLIs.
 
 </details>
 
