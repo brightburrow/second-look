@@ -35,6 +35,7 @@ from patient_harness.core.log_redactor import (
 )
 from patient_harness.core.policy import (
     HARNESS_COLAB_GPU_CHOICES,
+    PolicyViolationError,
     parse_policy_mode,
     validate_compute_backend,
 )
@@ -194,8 +195,17 @@ def _cmd_init(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
         return 1
-    policy_mode = parse_policy_mode(args.policy)
-    compute_backend, cli_gpu = validate_compute_backend(args.compute, colab_gpu=args.colab_gpu)
+    try:
+        policy_mode = parse_policy_mode(args.policy)
+        compute_backend, cli_gpu = validate_compute_backend(
+            args.compute,
+            colab_gpu=args.colab_gpu,
+            policy_mode=policy_mode,
+            hipaa_baa_confirmed=bool(getattr(args, "hipaa_baa_confirmed", False)),
+        )
+    except (ValueError, PolicyViolationError, PermissionError) as exc:
+        print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
+        return 1
     for subdir in ("state", "data", "packets", "deliverables"):
         (case_dir / subdir).mkdir(parents=True, exist_ok=True)
     mgr = RunStateManager(case_dir)
@@ -340,7 +350,18 @@ def _cmd_export_vf_fixture(args: argparse.Namespace) -> int:
 
         resolved_ledger = ledger_path.resolve()
         search_bases = tuple(dict.fromkeys([resolved_ledger.parent, *list(resolved_ledger.parents)[:2]]))
-        out_path = export_vf_fixture(match, out_dir, base_dirs=search_bases)
+        try:
+            out_path = export_vf_fixture(
+                match,
+                out_dir,
+                base_dirs=search_bases,
+                allow_deidentified_private_export=bool(
+                    getattr(args, "allow_deidentified_private_export", False)
+                ),
+            )
+        except (ValueError, PolicyViolationError, PermissionError) as exc:
+            print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
+            return 1
     except ImportError:
         input_packet: Any = None
         if match.input_packet_path and Path(match.input_packet_path).exists():
@@ -492,11 +513,39 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     ingest_only = bool(getattr(args, "ingest_only", False))
     use_single_model = not bool(getattr(args, "multi_model", False))
+    if bool(getattr(args, "single_model", False)):
+        use_single_model = True
+    hipaa_baa_confirmed = bool(getattr(args, "hipaa_baa_confirmed", False))
     model_arg = getattr(args, "model", None)
     case_id_arg = getattr(args, "case_id", None)
+    compute_arg = getattr(args, "compute", None)
+    policy_arg = getattr(args, "policy", None)
     try:
         if case_id_arg is not None and str(case_id_arg).strip():
             case_id_arg = _validate_case_id(str(case_id_arg))
+        if compute_arg is not None:
+            inferred_private = (
+                parse_policy_mode(policy_arg) == CasePolicyMode.PRIVATE_CASE
+                if policy_arg is not None
+                else (
+                    url_arg is None
+                    and not (isinstance(source_arg, str) and "://" in source_arg)
+                    and not (isinstance(join_txt_arg, str) and "://" in join_txt_arg)
+                    and case_arg is None
+                )
+            )
+            validate_compute_backend(
+                compute_arg,
+                colab_gpu=str(getattr(args, "colab_gpu", "none") or "none"),
+                policy_mode=(CasePolicyMode.PRIVATE_CASE if inferred_private else policy_arg),
+                hipaa_baa_confirmed=hipaa_baa_confirmed,
+            )
+        extra_run_kwargs: dict[str, Any] = {}
+        run_sig_params = inspect.signature(run_pipeline).parameters
+        if "hipaa_baa_confirmed" in run_sig_params:
+            extra_run_kwargs["hipaa_baa_confirmed"] = hipaa_baa_confirmed
+        if "single_model_explicit" in run_sig_params:
+            extra_run_kwargs["single_model_explicit"] = bool(getattr(args, "single_model", False))
         result = run_pipeline(
             case_arg,
             offline_bundle_path=args.offline_bundle,
@@ -506,7 +555,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             join_txt_path=join_txt_arg,
             case_id_override=case_id_arg,
             patient_question_override=getattr(args, "question", None),
-            policy_mode_override=getattr(args, "policy", None),
+            policy_mode_override=policy_arg,
             page_code=getattr(args, "page_code", None),
             ingest_only=ingest_only,
             dry_run_triangle=bool(args.dry_run_triangle),
@@ -517,11 +566,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
             model_slug_override=model_arg,
             single_model=use_single_model,
             enable_ocr=not bool(getattr(args, "no_ocr", False)),
-            compute_backend_override=getattr(args, "compute", None),
+            compute_backend_override=compute_arg,
             colab_gpu=str(getattr(args, "colab_gpu", "none") or "none"),
             direct_api=bool(getattr(args, "direct_api", False)),
             publish_triangle=bool(getattr(args, "publish_triangle", False)),
             human_approved_token=getattr(args, "human_approved_token", None),
+            **extra_run_kwargs,
         )
     except (FileNotFoundError, ValueError, RuntimeError, PermissionError) as exc:
         msg = redact_text(str(exc))
@@ -2103,6 +2153,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=list(HARNESS_COLAB_GPU_CHOICES),
         help="Colab GPU tier ('none' omits --gpu flag on colab CLI)",
     )
+    p_init.add_argument(
+        "--hipaa-baa-confirmed",
+        action="store_true",
+        default=False,
+        help="Confirm HIPAA BAA coverage for GCP Batch compute on PRIVATE_CASE",
+    )
     p_init.add_argument("--cases-dir", default=str(_default_cases_dir()), help="Root cases directory")
     p_init.add_argument("--force", action="store_true", help="Reinitialize existing run_state.json")
     p_init.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
@@ -2149,6 +2205,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--out-dir",
         default=str(Path.cwd() / "exported_fixtures"),
         help="Directory to write exported fixture JSON",
+    )
+    p_export.add_argument(
+        "--allow-deidentified-private-export",
+        action="store_true",
+        default=False,
+        help="Explicitly allow HIPAA Safe Harbor de-identified fixture export for a PRIVATE_CASE event",
     )
     p_export.set_defaults(func=_cmd_export_vf_fixture)
 
@@ -2206,6 +2268,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Experimental: run multiple model families instead of the default single-model mode",
+    )
+    p_run.add_argument(
+        "--single-model",
+        action="store_true",
+        default=False,
+        help="Explicitly force single-model execution mode",
+    )
+    p_run.add_argument(
+        "--hipaa-baa-confirmed",
+        action="store_true",
+        default=False,
+        help="Confirm HIPAA Business Associate Agreement (BAA) coverage for external cloud APIs or GCP Batch in PRIVATE_CASE",
     )
     p_run.add_argument(
         "--compute",

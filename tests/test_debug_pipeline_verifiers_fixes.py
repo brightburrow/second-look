@@ -2230,6 +2230,9 @@ def test_p0_repair_lock_blocks_all_immutable_top_level_fields_both_paths_and_dat
         "oncokb_enabled": True,
         "oncokb_terms_url": "https://evil.example/terms",
         "oncokb_attribution_banner": "forged banner",
+        "non_trial_access_cues": {"FAKE": ["forged"]},
+        "medication_peak_audits": [{"forged": True}],
+        "stage2a_pharmacy_alerts": {"forged": True},
         "mistakes": [{"event_id": "forged"}],
         "preflight_report": {"run_id": "forged", "passed": True},
     }

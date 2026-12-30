@@ -395,10 +395,11 @@ def test_wave4_case8_iron_creek_quartz_deterministic_forensics_and_cleanroom() -
         11.16, abs=1e-3
     )
 
-    # 3. Cockcroft-Gault CrCl: ((140 - 71) * 62) / (72 * 1.85) * 0.85 = 27.2995 mL/min -> SEVERE_G4 (<30)
+    # 3. Cockcroft-Gault CrCl (Winter et al. 2012 IBW 54.19 kg -> 23.862 mL/min; TBW 62 kg -> 27.2995 mL/min) -> SEVERE_G4 (<30)
     assert report.cockcroft_gault_crcl is not None
     assert report.cockcroft_gault_crcl.sex_factor == 0.85
-    assert report.cockcroft_gault_crcl.crcl_ml_min == pytest.approx(27.2995, abs=0.05)
+    assert report.cockcroft_gault_crcl.crcl_ml_min == pytest.approx(23.862, abs=0.05)
+    assert report.cockcroft_gault_crcl.crcl_tbw_ml_min == pytest.approx(27.2995, abs=0.05)
     assert report.cockcroft_gault_crcl.renal_band == "SEVERE_G4"
     assert "RENAL_DOSE_ADJUSTMENT_REVIEW" in report.cockcroft_gault_crcl.flags
 

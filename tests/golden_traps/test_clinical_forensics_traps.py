@@ -335,7 +335,8 @@ def test_clinical_folder_adapter_pdf_density_ds_store_and_checksums(tmp_path: Pa
     res = ingest_clinical_folder(case_dir, case_id="case-01", min_chars_per_page=50.0)
     cm = res.coverage_manifest
     assert cm.docs_total == 5  # 2 PDFs + 1 TXT + 1 CSV + 1 JSON (sidecars and junk excluded!)
-    assert cm.docs_extracted == 5
+    assert cm.docs_extracted == 4  # checksum-failed oncology_note.txt is fail-closed quarantined from extraction
+    assert "checksum_fail:oncology_note.txt" in cm.unread_items
     assert cm.docs_ocr_fallback == 1
     assert res.ocr_fallback_files == ["scanned_mri_fax.pdf"]
     assert "scanned_mri_fax.pdf" in cm.fallback_mappings

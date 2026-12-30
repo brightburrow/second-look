@@ -105,11 +105,122 @@ lab_synonyms:
       - "Sodium"
       - "Sodium, Serum"
       - "Na+"
+  Calcium:
+    unit_canonical: "mg/dL"
+    aliases:
+      - "Calcium"
+      - "Calcium, Serum"
+      - "Calcium, Total"
+      - "Total Calcium"
+      - "Ca"
+  Magnesium:
+    unit_canonical: "mg/dL"
+    aliases:
+      - "Magnesium"
+      - "Magnesium, Serum"
+      - "Magnesium, Plasma"
+      - "Mg"
+      - "Mg2+"
+  Phosphate:
+    unit_canonical: "mg/dL"
+    aliases:
+      - "Phosphate"
+      - "Phosphorus"
+      - "Phosphorus, Serum"
+      - "Phosphate, Serum"
+      - "Inorganic Phosphorus"
+      - "PO4"
+  Glucose:
+    unit_canonical: "mg/dL"
+    aliases:
+      - "Glucose"
+      - "Blood Glucose"
+      - "Serum Glucose"
+      - "Plasma Glucose"
+      - "Fasting Glucose"
+      - "Random Glucose"
+      - "Glucose, Serum"
+      - "Glucose, Plasma"
+      - "Glucose, Fasting"
+      - "Glucose, Random"
+  TSH:
+    unit_canonical: "mIU/L"
+    aliases:
+      - "TSH"
+      - "Thyroid Stimulating Hormone"
+      - "Thyrotropin"
+      - "TSH, Ultrasensitive"
+      - "TSH, 3rd Generation"
+      - "TSH, High Sensitivity"
+  Free_T4:
+    unit_canonical: "ng/dL"
+    aliases:
+      - "Free T4"
+      - "FT4"
+      - "Free Thyroxine"
+      - "Thyroxine, Free"
+      - "T4, Free"
+  INR:
+    unit_canonical: "ratio"
+    aliases:
+      - "INR"
+      - "International Normalized Ratio"
+      - "PT-INR"
+      - "PT/INR"
+  GGT:
+    unit_canonical: "U/L"
+    aliases:
+      - "GGT"
+      - "Gamma-Glutamyl Transferase"
+      - "Gamma Glutamyl Transferase"
+      - "Gamma-GT"
+      - "GGTP"
+  Uric_Acid:
+    unit_canonical: "mg/dL"
+    aliases:
+      - "Uric Acid"
+      - "Uric Acid, Serum"
+      - "Urate"
+      - "Serum Urate"
+  Lipase:
+    unit_canonical: "U/L"
+    aliases:
+      - "Lipase"
+      - "Lipase, Serum"
+      - "Serum Lipase"
+  Cortisol:
+    unit_canonical: "ug/dL"
+    aliases:
+      - "Cortisol"
+      - "Cortisol, Serum"
+      - "Cortisol, AM"
+      - "AM Cortisol"
+      - "Morning Cortisol"
+      - "Cortisol, Total"
+  Troponin:
+    unit_canonical: "ng/L"
+    aliases:
+      - "Troponin"
+      - "Troponin I"
+      - "Troponin T"
+      - "High-Sensitivity Troponin I"
+      - "High-Sensitivity Troponin T"
+      - "hs-TnI"
+      - "hs-TnT"
+      - "cTnI"
+      - "cTnT"
+  ALC:
+    unit_canonical: "K/uL"
+    aliases:
+      - "ALC"
+      - "Absolute Lymphocyte Count"
+      - "Lymphocytes, Absolute"
   LDH:
     unit_canonical: "U/L"
     aliases:
       - "LDH"
       - "Lactate Dehydrogenase"
+      - "LD"
 
 bcp_bcg_analytical_offset:
   window_days: 14
@@ -123,12 +234,19 @@ bcp_bcg_analytical_offset:
 acute_red_flag_thresholds:
   anc_critical_low_per_ul: 500
   platelets_critical_low_per_ul: 20000
+  platelets_urgent_grade3_low_per_ul: 50000
   hemoglobin_critical_low_g_dl: 7.0
   potassium_critical_high_mmol_l: 6.0
   potassium_critical_low_mmol_l: 2.5
+  potassium_urgent_grade3_low_mmol_l: 2.8
   sodium_critical_low_mmol_l: 120.0
   sodium_critical_high_mmol_l: 160.0
   calcium_critical_high_mg_dl: 13.0
+  calcium_critical_low_mg_dl: 7.0
+  magnesium_critical_low_mg_dl: 0.9
+  glucose_critical_low_mg_dl: 45.0
+  glucose_critical_high_mg_dl: 450.0
+  creatinine_critical_high_mg_dl: 4.0
   hys_law:
     alt_uln_multiplier: 3.0
     default_alt_uln_u_l: 44.0
@@ -138,14 +256,36 @@ acute_red_flag_thresholds:
     default_alp_uln_u_l: 120.0
   radiology_emergent_keywords:
     - "acute mass effect"
-    - "mass effect"
+    - "worsening mass effect"
+    - "severe mass effect"
     - "midline shift"
     - "herniation"
     - "uncal herniation"
+    - "tonsillar herniation"
+    - "subfalcine herniation"
+    - "transtentorial herniation"
     - "acute hemorrhage"
     - "intracranial hemorrhage"
+    - "subarachnoid hemorrhage"
+    - "subdural hematoma"
+    - "epidural hematoma"
     - "acute hydrocephalus"
+    - "obstructive hydrocephalus"
     - "spinal cord compression"
+    - "epidural cord compression"
+    - "epidural spinal cord compression"
+    - "cauda equina compression"
+    - "pulmonary embolism"
+    - "saddle pulmonary embolism"
+    - "cardiac tamponade"
+    - "pericardial tamponade"
+    - "tension pneumothorax"
+    - "superior vena cava syndrome"
+    - "svc syndrome"
+    - "bowel perforation"
+    - "pneumoperitoneum"
+    - "acute bowel obstruction"
+    - "airway compromise"
 
 genomics_forensics_defaults:
   min_mapq_paralog_clean: 60
@@ -297,6 +437,70 @@ medication_aliases:
     - "neoantigen peptide vaccine"
     - "personalized cancer vaccine"
     - "neoantigen vaccine"
+  trastuzumab_deruxtecan:
+    - "fam-trastuzumab deruxtecan-nxki"
+    - "fam-trastuzumab deruxtecan"
+    - "trastuzumab deruxtecan"
+    - "enhertu"
+    - "t-dxd"
+    - "ds-8201a"
+  ado_trastuzumab_emtansine:
+    - "ado-trastuzumab emtansine"
+    - "trastuzumab emtansine"
+    - "kadcyla"
+    - "t-dm1"
+  sacituzumab_govitecan:
+    - "sacituzumab govitecan-hziy"
+    - "sacituzumab govitecan"
+    - "trodelvy"
+    - "immu-132"
+  datopotamab_deruxtecan:
+    - "datopotamab deruxtecan-dlnk"
+    - "datopotamab deruxtecan"
+    - "datroway"
+    - "dato-dxd"
+  patritumab_deruxtecan:
+    - "patritumab deruxtecan"
+    - "her3-dxd"
+  enfortumab_vedotin:
+    - "enfortumab vedotin-ejfv"
+    - "enfortumab vedotin"
+    - "padcev"
+  tisotumab_vedotin:
+    - "tisotumab vedotin-tftv"
+    - "tisotumab vedotin"
+    - "tivdak"
+  brentuximab_vedotin:
+    - "brentuximab vedotin"
+    - "adcetris"
+  polatuzumab_vedotin:
+    - "polatuzumab vedotin-piiq"
+    - "polatuzumab vedotin"
+    - "polivy"
+  mirvetuximab_soravtansine:
+    - "mirvetuximab soravtansine-gynx"
+    - "mirvetuximab soravtansine"
+    - "elahere"
+  loncastuximab_tesirine:
+    - "loncastuximab tesirine-lpyl"
+    - "loncastuximab tesirine"
+    - "zynlonta"
+  nab_paclitaxel:
+    - "nanoparticle albumin-bound paclitaxel"
+    - "albumin-bound paclitaxel"
+    - "paclitaxel protein-bound"
+    - "nab-paclitaxel"
+    - "abraxane"
+  liposomal_doxorubicin:
+    - "pegylated liposomal doxorubicin"
+    - "liposomal doxorubicin"
+    - "doxil"
+    - "caelyx"
+  liposomal_irinotecan:
+    - "irinotecan liposome"
+    - "liposomal irinotecan"
+    - "nal-iri"
+    - "onivyde"
   vorasidenib:
     - "vorasidenib"
     - "voranigo"
@@ -686,6 +890,41 @@ gastric_ph_dependent_anticancer_drugs:
     antacid_severity: "LOW"
     mechanism: "Capmatinib demonstrates pH-dependent aqueous solubility in vitro, with modest exposure reduction observed with chronic PPI therapy."
     spacing_guidance: "Consider oncology pharmacist medication reconciliation to confirm acid-suppressant necessity and monitor clinical response/tolerability."
+  selpercatinib:
+    aliases: ["selpercatinib", "retevmo"]
+    ppi_severity: "HIGH"
+    h2ra_severity: "MODERATE"
+    antacid_severity: "MODERATE"
+    mechanism: "Gastric pH elevation markedly lowers fasting selpercatinib solubility and systemic AUC/Cmax."
+    spacing_guidance: "FDA label discusses taking selpercatinib with food if a PPI cannot be avoided, or spacing selpercatinib 2 hours before / 10 hours after an H2RA and 2 hours from local antacids; review with oncology pharmacist."
+  nilotinib:
+    aliases: ["nilotinib", "tasigna"]
+    ppi_severity: "HIGH"
+    h2ra_severity: "MODERATE"
+    antacid_severity: "MODERATE"
+    mechanism: "PPIs reduce nilotinib absorption (AUC ~34%, Cmax ~27% decrease) via sustained gastric pH elevation."
+    spacing_guidance: "FDA labeling notes avoiding concurrent PPIs; discuss H2RA (~10h before / ~2h after nilotinib) or antacid (~2h spacing) options with the oncology pharmacist."
+  pexidartinib:
+    aliases: ["pexidartinib", "turalio"]
+    ppi_severity: "HIGH"
+    h2ra_severity: "MODERATE"
+    antacid_severity: "MODERATE"
+    mechanism: "PPIs decrease pexidartinib AUC ~50% and Cmax ~55% due to pH-dependent solubility."
+    spacing_guidance: "Discuss avoiding PPIs with oncology pharmacist; local antacids (+/-2h spacing) or H2RAs (2h before or 10h after) are discussed in labeling."
+  belumosudil:
+    aliases: ["belumosudil", "rezurock"]
+    ppi_severity: "HIGH"
+    h2ra_severity: "MODERATE"
+    antacid_severity: "LOW"
+    mechanism: "Rabeprazole/omeprazole co-administration reduces belumosudil AUC by ~80% at standard once-daily dosing."
+    spacing_guidance: "FDA label discusses twice-daily belumosudil dose adjustment during unavoidable PPI co-administration; review dosing with the oncology pharmacist."
+  lapatinib:
+    aliases: ["lapatinib", "tykerb"]
+    ppi_severity: "MODERATE"
+    h2ra_severity: "MODERATE"
+    antacid_severity: "LOW"
+    mechanism: "Esomeprazole decreases lapatinib bioavailability by ~26% via reduced gastric dissolution."
+    spacing_guidance: "Review chronic acid-suppressant necessity with the oncology pharmacist."
 
 acid_reducing_agents:
   ppis:
@@ -695,16 +934,19 @@ acid_reducing_agents:
     lansoprazole: ["lansoprazole", "prevacid"]
     rabeprazole: ["rabeprazole", "aciphex"]
     dexlansoprazole: ["dexlansoprazole", "dexilant"]
+    vonoprazan: ["vonoprazan", "voquezna"]
   h2ras:
     famotidine: ["famotidine", "pepcid"]
     cimetidine: ["cimetidine", "tagamet"]
     nizatidine: ["nizatidine", "axid"]
+    ranitidine: ["ranitidine", "zantac"]
   antacids:
     calcium_carbonate: ["calcium carbonate", "rolaids"]
     aluminum_hydroxide: ["aluminum hydroxide", "alternagel", "amphojel"]
     magnesium_hydroxide: ["magnesium hydroxide", "milk of magnesia"]
+    sodium_bicarbonate: ["sodium bicarbonate"]
     tums: ["tums"]
-    maalox: ["maalox", "mylanta"]
+    maalox: ["maalox", "mylanta", "gaviscon"]
 
 qtc_prolonging_drugs:
   known:
@@ -723,6 +965,27 @@ qtc_prolonging_drugs:
     arsenic_trioxide:
       role: "oncology"
       aliases: ["arsenic trioxide", "trisenox"]
+    quizartinib:
+      role: "oncology"
+      aliases: ["quizartinib", "vanflyta"]
+    toremifene:
+      role: "oncology"
+      aliases: ["toremifene", "fareston"]
+    adagrasib:
+      role: "oncology"
+      aliases: ["adagrasib", "krazati"]
+    ceritinib:
+      role: "oncology"
+      aliases: ["ceritinib", "zykadia"]
+    gilteritinib:
+      role: "oncology"
+      aliases: ["gilteritinib", "xospata"]
+    panobinostat:
+      role: "oncology"
+      aliases: ["panobinostat", "farydak"]
+    revumenib:
+      role: "oncology"
+      aliases: ["revumenib", "revuforj"]
     ondansetron:
       role: "supportive"
       aliases: ["ondansetron", "zofran"]
@@ -741,6 +1004,12 @@ qtc_prolonging_drugs:
     azithromycin:
       role: "supportive"
       aliases: ["azithromycin", "zithromax", "z-pak"]
+    clarithromycin:
+      role: "supportive"
+      aliases: ["clarithromycin", "biaxin"]
+    erythromycin:
+      role: "supportive"
+      aliases: ["erythromycin"]
     citalopram:
       role: "supportive"
       aliases: ["citalopram", "celexa"]
@@ -750,6 +1019,9 @@ qtc_prolonging_drugs:
     haloperidol:
       role: "supportive"
       aliases: ["haloperidol", "haldol"]
+    prochlorperazine:
+      role: "supportive"
+      aliases: ["prochlorperazine", "compazine"]
     methadone:
       role: "supportive"
       aliases: ["methadone", "dolophine"]
@@ -778,6 +1050,33 @@ qtc_prolonging_drugs:
     selpercatinib:
       role: "oncology"
       aliases: ["selpercatinib", "retevmo"]
+    cabozantinib:
+      role: "oncology"
+      aliases: ["cabozantinib", "cabometyx", "cometriq"]
+    pazopanib:
+      role: "oncology"
+      aliases: ["pazopanib", "votrient"]
+    sorafenib:
+      role: "oncology"
+      aliases: ["sorafenib", "nexavar"]
+    lapatinib:
+      role: "oncology"
+      aliases: ["lapatinib", "tykerb"]
+    vorinostat:
+      role: "oncology"
+      aliases: ["vorinostat", "zolinza"]
+    romidepsin:
+      role: "oncology"
+      aliases: ["romidepsin", "istodax"]
+    leuprolide:
+      role: "oncology"
+      aliases: ["leuprolide", "lupron", "eligard"]
+    degarelix:
+      role: "oncology"
+      aliases: ["degarelix", "firmagon"]
+    relugolix:
+      role: "oncology"
+      aliases: ["relugolix", "orgovyx"]
     granisetron:
       role: "supportive"
       aliases: ["granisetron", "kytril", "sancuso"]
@@ -787,6 +1086,27 @@ qtc_prolonging_drugs:
     posaconazole:
       role: "supportive"
       aliases: ["posaconazole", "noxafil"]
+    itraconazole:
+      role: "supportive"
+      aliases: ["itraconazole", "sporanox"]
+    olanzapine:
+      role: "supportive"
+      aliases: ["olanzapine", "zyprexa"]
+    quetiapine:
+      role: "supportive"
+      aliases: ["quetiapine", "seroquel"]
+    metoclopramide:
+      role: "supportive"
+      aliases: ["metoclopramide", "reglan"]
+    hydroxyzine:
+      role: "supportive"
+      aliases: ["hydroxyzine", "atarax", "vistaril"]
+    amitriptyline:
+      role: "supportive"
+      aliases: ["amitriptyline", "elavil"]
+    trazodone:
+      role: "supportive"
+      aliases: ["trazodone", "desyrel"]
 
 herbal_otc_interferences:
   st_johns_wort:
@@ -857,6 +1177,7 @@ herbal_otc_interferences:
     flag_code: "BIOTIN_IMMUNOASSAY_INTERFERENCE"
     severity: "HIGH"
     min_dose_mg: 5.0
+    moderate_min_dose_mg: 1.0
     aliases:
       - "biotin"
       - "vitamin b7"
@@ -867,12 +1188,57 @@ herbal_otc_interferences:
     affected_immunoassays:
       - "TSH"
       - "Free T4"
+      - "Free T3"
       - "Troponin"
       - "PSA"
       - "CEA"
       - "CA-125"
-    mechanism: "High-dose biotin (>=5 mg/day) interferes with streptavidin-biotin clinical immunoassays, causing falsely low TSH/Troponin or falsely elevated Free T4 and distorting tumor markers (PSA, CEA, CA-125)."
-    discussion_cue: "High-dose biotin (>=5 mg/day) can distort streptavidin-biotin immunoassays (including TSH, Free T4, Troponin, PSA, CEA, and CA-125); consider discussing biotin dose verification and pre-draw washout timing with the clinical team and laboratory."
+      - "CA 19-9"
+      - "CA 15-3"
+      - "CA 27.29"
+      - "AFP"
+      - "beta-hCG"
+      - "Thyroglobulin"
+      - "Cortisol"
+      - "ACTH"
+      - "PTH"
+    mechanism: "Pharmacologic biotin (>=1-5 mg/day, especially with reduced renal clearance) interferes with streptavidin-biotin clinical immunoassays, causing falsely low TSH/Troponin or falsely elevated Free T4/T3 and distorting tumor markers (PSA, CEA, CA-125, CA 19-9, CA 15-3, AFP, Thyroglobulin)."
+    discussion_cue: "Pharmacologic biotin (>=1-5 mg/day) can distort streptavidin-biotin immunoassays (including TSH, Free T4, Troponin, PSA, CEA, CA-125, CA 19-9, CA 15-3, AFP, and Thyroglobulin); consider discussing biotin dose verification and pre-draw washout timing with the clinical team and laboratory."
+  cannabidiol_cbd:
+    flag_code: "CANNABINOID_CYP3A4_CYP2C19_UGT_INHIBITION"
+    severity: "MODERATE"
+    aliases:
+      - "cannabidiol"
+      - "cbd oil"
+      - "cbd tincture"
+      - "cbd gummy"
+      - "cbd gummies"
+      - "cbd capsule"
+      - "cbd supplement"
+      - "epidiolex"
+      - "medical cannabis extract"
+    mechanism: "Cannabidiol inhibits CYP3A4, CYP2C19, UGT1A9/2B7, and BCRP/P-gp, potentially increasing systemic exposure and hepatotoxicity risk of oral TKIs and chemotherapeutics."
+    discussion_cue: "Cannabidiol (CBD) and concentrated cannabis extracts can inhibit CYP3A4/CYP2C19/UGT enzymes and efflux transporters, potentially altering oral anticancer drug exposure and liver enzyme profiles; consider reviewing supplement use with the oncology pharmacist."
+  nsaid_antifolate_clearance:
+    flag_code: "NSAID_ANTIFOLATE_RENAL_CLEARANCE_INTERACTION"
+    severity: "HIGH"
+    interacting_oncology_drugs: ["pemetrexed", "alimta", "methotrexate", "trexall"]
+    aliases:
+      - "ibuprofen"
+      - "advil"
+      - "motrin"
+      - "naproxen"
+      - "aleve"
+      - "ketorolac"
+      - "toradol"
+      - "meloxicam"
+      - "mobic"
+      - "diclofenac"
+      - "indomethacin"
+      - "celecoxib"
+      - "celebrex"
+    mechanism: "NSAIDs reduce renal tubular secretion (OAT3) and glomerular filtration of pemetrexed and methotrexate, markedly increasing myelosuppression, mucositis, and nephrotoxicity risk."
+    discussion_cue: "Concurrent NSAIDs can impair renal tubular clearance of pemetrexed or methotrexate and elevate severe myelosuppression risk; consider reviewing peri-infusion NSAID hold timing with the oncology pharmacist."
 
 pretreatment_safety_screenings:
   hbv_hcv_hiv_serology:
@@ -883,10 +1249,14 @@ pretreatment_safety_screenings:
       HBsAg: ["hbsag", "hepatitis b surface antigen", "hep b surface ag"]
       anti-HBc: ["anti-hbc", "hbcab", "hepatitis b core antibody", "hep b core ab"]
       anti-HBs: ["anti-hbs", "hbsab", "hepatitis b surface antibody", "hep b surface ab"]
+      "HCV Ab": ["hcv ab", "anti-hcv", "hepatitis c antibody", "hep c ab", "hcv rna"]
+      "HIV Ag/Ab": ["hiv ag/ab", "hiv-1/2", "hiv 1/2", "hiv screen", "hiv antibody"]
     trigger_drugs:
       - "rituximab"
       - "obinutuzumab"
       - "ofatumumab"
+      - "daratumumab"
+      - "isatuximab"
       - "teclistamab"
       - "elranatamab"
       - "epcoritamab"
@@ -901,7 +1271,29 @@ pretreatment_safety_screenings:
       - "brexucabtagene"
       - "idecabtagene"
       - "ciltacabtagene"
+      - "pembrolizumab"
+      - "nivolumab"
+      - "ipilimumab"
+      - "atezolizumab"
+      - "durvalumab"
+      - "cemiplimab"
+      - "dostarlimab"
+      - "avelumab"
+      - "relatlimab"
+      - "ibrutinib"
+      - "acalabrutinib"
+      - "zanubrutinib"
+      - "pirtobrutinib"
+      - "imatinib"
+      - "dasatinib"
+      - "nilotinib"
+      - "bosutinib"
+      - "ponatinib"
+      - "bortezomib"
+      - "carfilzomib"
+      - "venetoclax"
       - "doxorubicin"
+      - "liposomal doxorubicin"
       - "epirubicin"
       - "daunorubicin"
       - "idarubicin"
@@ -910,6 +1302,7 @@ pretreatment_safety_screenings:
       - "carboplatin"
       - "oxaliplatin"
       - "paclitaxel"
+      - "nab-paclitaxel"
       - "docetaxel"
       - "gemcitabine"
       - "etoposide"
@@ -924,24 +1317,27 @@ pretreatment_safety_screenings:
       - "pemetrexed"
       - "ifosfamide"
       - "melphalan"
-    discussion_cue: "ASCO/NCCN guidelines recommend baseline HBV serology (HBsAg, anti-HBc, anti-HBs; plus HCV/HIV screening as clinically indicated) prior to anti-CD20, anti-BCMA/CD19 bispecific/CAR-T, anthracycline, or cytotoxic systemic therapy to prevent fatal viral reactivation; confirm baseline results with the oncology care team."
+    discussion_cue: "ASCO/NCCN guidelines recommend universal baseline HBV serology (HBsAg, anti-HBc, anti-HBs; plus HCV/HIV screening as clinically indicated) prior to anti-CD20/anti-CD38, bispecific/CAR-T, immune checkpoint inhibitor, BTK/BCR-ABL TKI, anthracycline, or cytotoxic systemic therapy to prevent viral reactivation; confirm baseline results with the oncology care team."
   cardiac_lvef_ecg:
     guideline_authority: "ASCO/NCCN/ESC Cardio-Oncology"
     required_tests: ["LVEF (ECHO/MUGA)", "12-lead ECG"]
     documentation_patterns:
-      "LVEF (ECHO/MUGA)": ["lvef", "echocardiogram", "transthoracic echo", "tte", "echo", "muga"]
-      "12-lead ECG": ["12-lead ecg", "ecg", "ekg", "electrocardiogram", "baseline qtc", "qtc"]
+      "LVEF (ECHO/MUGA)": ["lvef", "echocardiogram", "transthoracic echo", "cardiac echo", "2d echo", "doppler echo", "tte", "muga", "ejection fraction"]
+      "12-lead ECG": ["12-lead ecg", "ecg", "ekg", "electrocardiogram", "baseline qtc"]
     trigger_drugs:
       - "doxorubicin"
+      - "liposomal doxorubicin"
       - "epirubicin"
       - "daunorubicin"
       - "idarubicin"
       - "trastuzumab"
       - "trastuzumab deruxtecan"
+      - "trastuzumab_deruxtecan"
       - "t-dxd"
       - "enhertu"
       - "pertuzumab"
       - "ado-trastuzumab emtansine"
+      - "ado_trastuzumab_emtansine"
       - "t-dm1"
       - "sunitinib"
       - "pazopanib"
@@ -952,7 +1348,10 @@ pretreatment_safety_screenings:
       - "zanubrutinib"
       - "osimertinib"
       - "ribociclib"
-    discussion_cue: "Cardio-oncology and NCCN/ASCO guidelines recommend baseline cardiac LVEF assessment (ECHO/MUGA) and 12-lead ECG prior to anthracyclines, HER2-directed agents, VEGF TKIs, BTK inhibitors, osimertinib, or ribociclib; verify baseline cardiac workup with the oncology care team."
+      - "nilotinib"
+      - "vandetanib"
+      - "quizartinib"
+    discussion_cue: "Cardio-oncology and NCCN/ASCO guidelines recommend baseline cardiac LVEF assessment (ECHO/MUGA) and 12-lead ECG prior to anthracyclines, HER2-directed agents, VEGF TKIs, BTK inhibitors, osimertinib, ribociclib, or high-QTc-risk TKIs; verify baseline cardiac workup with the oncology care team."
   pulmonary_ild_screening:
     guideline_authority: "NCCN/FDA Label"
     required_tests: ["Baseline HRCT/Chest CT", "Baseline PFTs/DLCO or ILD symptom counseling"]
@@ -961,9 +1360,11 @@ pretreatment_safety_screenings:
       "Baseline PFTs/DLCO or ILD symptom counseling": ["pfts", "pulmonary function", "dlco", "ild symptom", "pneumonitis counseling", "interstitial lung disease"]
     trigger_drugs:
       - "trastuzumab deruxtecan"
+      - "trastuzumab_deruxtecan"
       - "t-dxd"
       - "enhertu"
       - "datopotamab deruxtecan"
+      - "datopotamab_deruxtecan"
       - "dato-dxd"
       - "nivolumab"
       - "pembrolizumab"
@@ -977,7 +1378,8 @@ pretreatment_safety_screenings:
       - "osimertinib"
       - "brigatinib"
       - "lorlatinib"
-    discussion_cue: "ADCs (T-DXd, Dato-DXd), immune checkpoint inhibitors, and EGFR/ALK TKIs carry clinically significant ILD/pneumonitis risk; confirm baseline chest CT/HRCT, PFTs/DLCO where indicated, and proactive pulmonary symptom reporting plan with the oncology care team."
+      - "bleomycin"
+    discussion_cue: "ADCs (T-DXd, Dato-DXd), immune checkpoint inhibitors, bleomycin, and EGFR/ALK TKIs carry clinically significant ILD/pneumonitis risk; confirm baseline chest CT/HRCT, PFTs/DLCO where indicated, and proactive pulmonary symptom reporting plan with the oncology care team."
   endocrine_glucose_baseline:
     guideline_authority: "ASCO/NCCN"
     required_tests: ["TSH", "Free T4", "AM Cortisol", "Fasting Glucose/HbA1c"]
@@ -1007,14 +1409,14 @@ pretreatment_safety_screenings:
         required_tests: ["DPYD genotyping"]
         documentation_patterns:
           "DPYD genotyping": ["dpyd", "dihydropyrimidine dehydrogenase"]
-        trigger_drugs: ["fluorouracil", "5-fu", "5-fluorouracil", "capecitabine", "xeloda"]
-        discussion_cue: "CPIC Level A guidance supports pre-treatment DPYD pharmacogenomic testing prior to fluoropyrimidines (5-FU/capecitabine) to identify deficiency linked to severe or fatal toxicity; discuss DPYD status with the oncology team and pharmacist."
+        trigger_drugs: ["fluorouracil", "5-fu", "5-fluorouracil", "capecitabine", "xeloda", "tegafur"]
+        discussion_cue: "CPIC Level A guidance supports pre-treatment DPYD pharmacogenomic testing prior to fluoropyrimidines (5-FU/capecitabine/tegafur) to identify deficiency linked to severe or fatal toxicity; discuss DPYD status with the oncology team and pharmacist."
       UGT1A1:
         required_tests: ["UGT1A1 genotyping"]
         documentation_patterns:
           "UGT1A1 genotyping": ["ugt1a1", "ugt1a1*28", "ugt1a1*6"]
-        trigger_drugs: ["irinotecan", "camptosar", "onivyde", "sacituzumab govitecan", "trodelvy"]
-        discussion_cue: "CPIC/FDA labeling highlights UGT1A1 (*28/*6) pharmacogenomic status prior to irinotecan or sacituzumab govitecan due to elevated severe neutropenia and diarrhea risk; discuss UGT1A1 testing with the oncology team."
+        trigger_drugs: ["irinotecan", "camptosar", "liposomal irinotecan", "liposomal_irinotecan", "nal-iri", "onivyde", "sacituzumab govitecan", "sacituzumab_govitecan", "trodelvy"]
+        discussion_cue: "CPIC/FDA labeling highlights UGT1A1 (*28/*6) pharmacogenomic status prior to irinotecan, liposomal irinotecan, or sacituzumab govitecan due to elevated severe neutropenia and diarrhea risk; discuss UGT1A1 testing with the oncology team."
       TPMT_NUDT15:
         required_tests: ["TPMT genotyping", "NUDT15 genotyping"]
         documentation_patterns:
@@ -1026,5 +1428,5 @@ pretreatment_safety_screenings:
         required_tests: ["G6PD screening"]
         documentation_patterns:
           "G6PD screening": ["g6pd", "glucose-6-phosphate dehydrogenase"]
-        trigger_drugs: ["rasburicase", "elitek"]
-        discussion_cue: "FDA boxed warning and CPIC Level A guidance recommend G6PD deficiency screening prior to rasburicase due to risk of severe acute hemolysis and methemoglobinemia; confirm G6PD status with the care team."
+        trigger_drugs: ["rasburicase", "elitek", "dapsone"]
+        discussion_cue: "FDA boxed warning and CPIC Level A guidance recommend G6PD deficiency screening prior to rasburicase or dapsone due to risk of severe acute hemolysis and methemoglobinemia; confirm G6PD status with the care team."

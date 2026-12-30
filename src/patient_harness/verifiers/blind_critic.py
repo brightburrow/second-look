@@ -121,6 +121,7 @@ class BlindCriticVerdictPayload(BaseModel):
     checklist_scores: dict[str, Literal["PASS", "FAIL", "NA"]] = Field(default_factory=dict)
     prompt_injection_detected: bool = False
     visual_audit_passed: bool = True
+    visual_inspection_performed: bool = True
     visual_audit_notes: str = ""
     defects: list[CriticDefect] = Field(default_factory=list)
     coverage_gaps: list[CoverageGapFinding] = Field(default_factory=list)
@@ -143,6 +144,7 @@ class BlindCriticResult(BaseModel):
     checklist_scores: dict[str, Literal["PASS", "FAIL", "NA"]] = Field(default_factory=dict)
     prompt_injection_detected: bool = False
     visual_audit_passed: bool = True
+    visual_inspection_performed: bool = True
     visual_audit_notes: str = ""
     defects: list[CriticDefect] = Field(default_factory=list)
     coverage_gaps: list[CoverageGapFinding] = Field(default_factory=list)
@@ -266,18 +268,145 @@ def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, int, int, bool]:
     return sliced, len(sliced.encode("utf-8")), total_bytes, True
 
 
+def has_multiple_model_families(router: ModelRouter) -> bool:
+    """Return True when ``router`` has >= 2 distinct model families configured across roles/adapters."""
+    families: set[ModelFamily] = set()
+    for binding in getattr(router, "roles", {}).values():
+        fam = getattr(binding, "family", None)
+        if isinstance(fam, ModelFamily):
+            families.add(fam)
+    sm = getattr(router, "single_model_default", None)
+    if sm is not None and isinstance(getattr(sm, "family", None), ModelFamily):
+        families.add(sm.family)
+    adapters_map = getattr(router, "adapters", None) or getattr(router, "_adapters", None)
+    if isinstance(adapters_map, Mapping):
+        for ad in adapters_map.values():
+            for sup in getattr(ad, "supported_families", ()) or ():
+                if isinstance(sup, ModelFamily):
+                    families.add(sup)
+    return len(families) >= 2
+
+
+def build_compact_ledger_verification_digest(ledger: CaseLedger) -> str:
+    """Build a complete, non-truncated structured verification digest of ``CaseLedger`` for inline critics."""
+    digest: dict[str, Any] = {
+        "case_id": ledger.case_id,
+        "policy_mode": ledger.policy_mode.value,
+        "patient_question": ledger.patient_question,
+        "patient_safety_profile": ledger.patient_safety_profile.model_dump(mode="json", exclude_none=True),
+        "medications": [m.model_dump(mode="json", exclude_none=True) for m in ledger.medications],
+        "verified_variants": [
+            {
+                "gene": v.gene,
+                "hgvs_c": v.hgvs_c,
+                "hgvs_p": v.hgvs_p,
+                "origin": v.origin,
+                "verdict": v.verdict,
+                "vaf_tumor": v.vaf_tumor,
+                "vaf_normal": v.vaf_normal,
+                "clinvar_significance": getattr(v, "clinvar_significance", None) or getattr(v, "clinvar_vid", None),
+                "gnomad_global_af": v.gnomad_global_af,
+                "ag2_tissue_scores": v.ag2_tissue_scores,
+                "ag2_lcl_scores": v.ag2_lcl_scores,
+            }
+            for v in ledger.verified_variants
+        ],
+        "pan_tumor_biomarker_audit": [
+            b.model_dump(mode="json", exclude_none=True) for b in ledger.pan_tumor_biomarker_audit
+        ],
+        "workup_completeness_gaps": [
+            g.model_dump(mode="json", exclude_none=True) for g in ledger.workup_completeness_gaps
+        ],
+        "lab_audits_summary": [
+            {
+                "canonical_name": la.canonical_name,
+                "unit": la.unit_canonical,
+                "draw_count": len(la.all_draws),
+                "by_year": {
+                    yr: {"min": st.min_val, "max": st.max_val, "count": st.count}
+                    for yr, st in la.by_year.items()
+                },
+                "sub_windows": {
+                    wk: {"min": st.min_val, "max": st.max_val, "count": st.count}
+                    for wk, st in la.sub_windows.items()
+                },
+                "flags": la.analytical_offset_flags,
+            }
+            for la in ledger.lab_audits
+        ],
+        "trial_cards": [
+            {
+                "nct_id": tc.nct_id,
+                "overall_status": tc.overall_status,
+                "verdict": tc.verdict,
+                "interventions": tc.interventions,
+                "exclusion_conflicts_with_patient": tc.exclusion_conflicts_with_patient,
+            }
+            for tc in ledger.trial_cards
+        ],
+        "actionable_hypotheses": [
+            {
+                "hypothesis_id": h.hypothesis_id,
+                "lane": h.lane,
+                "target_channel": h.target_channel,
+                "epistemic_tier": h.epistemic_tier.value if hasattr(h.epistemic_tier, "value") else str(h.epistemic_tier),
+                "access_tier": h.access_tier.value if hasattr(h.access_tier, "value") else str(h.access_tier),
+                "evidence_stratum": h.evidence_stratum.value if hasattr(h.evidence_stratum, "value") else str(h.evidence_stratum),
+                "title": h.title,
+                "pharmacology_verdict": h.pharmacology_gate.verdict if h.pharmacology_gate else None,
+            }
+            for h in ledger.actionable_hypotheses
+        ],
+        "ruled_out_count": len(ledger.ruled_out),
+        "ruled_out_candidates": [
+            str(r.get("candidate") or r.get("entity_name") or r.get("finding") or "")[:120]
+            for r in ledger.ruled_out[:40]
+        ],
+    }
+    return json.dumps(digest, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _render_pdf_pages_for_multimodal_staging(pdf_path: Path, scoped_ro_dir: Path, *, max_pages: int = 2) -> list[Path]:
+    """Render first pages of staged PDFs to read-only PNGs so multimodal critics inspect actual PDF glyphs/layout."""
+    rendered: list[Path] = []
+    try:
+        try:
+            import pymupdf as _pdf_mod  # type: ignore[import-untyped]
+        except ImportError:
+            import fitz as _pdf_mod  # type: ignore[import-untyped]
+        doc = _pdf_mod.open(pdf_path)
+        try:
+            limit = min(len(doc), max(1, max_pages))
+            for idx in range(limit):
+                pix = doc[idx].get_pixmap(dpi=120)
+                out_png = scoped_ro_dir / f"{pdf_path.stem}_page{idx + 1}.png"
+                pix.save(str(out_png))
+                os.chmod(out_png, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+                rendered.append(out_png)
+        finally:
+            doc.close()
+    except Exception:
+        return []
+    return rendered
+
+
 def _render_inlined_staged_files(
     staged_files: Sequence[Path],
     max_inline_bytes: int,
+    *,
+    ledger: Optional[CaseLedger] = None,
 ) -> str:
     """Render bounded UTF-8 excerpts of staged text/JSON deliverables for zero-tool text critics."""
     text_files: list[Path] = []
     binary_names: list[str] = []
+    pdf_files: list[Path] = []
     for p in staged_files:
         if p.suffix.lower() in _INLINE_TEXT_SUFFIXES and p.is_file():
             text_files.append(p)
         else:
             binary_names.append(p.name)
+            if p.suffix.lower() == ".pdf" and p.is_file():
+                pdf_files.append(p)
 
     def _sort_key(path: Path) -> tuple[int, str]:
         low = path.name.lower()
@@ -301,11 +430,25 @@ def _render_inlined_staged_files(
     }
     raw_contents: list[tuple[Path, str, int, float]] = []
     for p in text_files:
-        try:
-            body = p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
+        if p.name.lower() == "case_ledger.json" and ledger is not None:
+            # Replace multi-hundred-KB raw case_ledger.json prefix truncation with a complete structured digest
+            body = build_compact_ledger_verification_digest(ledger)
+        else:
+            try:
+                body = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
         raw_contents.append((p, body, len(body.encode("utf-8")), weights_by_name.get(p.name.lower(), 1.0)))
+
+    # Also append compact extracted PDF text check so inline critics catch PDF-only glyph regressions
+    if pdf_files:
+        from patient_harness.verifiers.preflight_gate import extract_pdf_text
+
+        for pdf_p in pdf_files[:3]:
+            extracted_txt, _ = extract_pdf_text(pdf_p)
+            if extracted_txt:
+                snippet_pdf = extracted_txt[:4000]
+                raw_contents.append((pdf_p, snippet_pdf, len(snippet_pdf.encode("utf-8")), 0.8))
 
     header_intro = "\n\nSTAGED_DELIVERABLE_CONTENTS (inlined read-only for zero-tool critic):\n"
     if binary_names:
@@ -494,7 +637,7 @@ def _build_critic_prompt(
     remaining_bytes = max_prompt_bytes - len(base_prompt.encode("utf-8"))
     if remaining_bytes <= 0:
         return base_prompt
-    inlined = _render_inlined_staged_files(staged_files, remaining_bytes)
+    inlined = _render_inlined_staged_files(staged_files, remaining_bytes, ledger=ledger)
     full = base_prompt + inlined
     if len(full.encode("utf-8")) > max_prompt_bytes:
         trimmed, _, _, _ = _truncate_utf8(full, max_prompt_bytes)
@@ -770,6 +913,9 @@ def run_blind_critic(
     requested_critic_family: Optional[ModelFamily | str] = None,
     allow_same_family: bool = False,
     single_model_binding: Optional[RoleBinding] = None,
+    prefer_cross_family: Optional[bool] = None,
+    render_pdf_page_images: bool = False,
+    require_visual_inspection: bool = False,
     prompt_template_path: Optional[Path] = None,
     timeout_s: float = 300.0,
 ) -> BlindCriticResult:
@@ -795,33 +941,62 @@ def run_blind_critic(
         raise ValueError(f"max_revision_cycles must be >= 1, got {max_revision_cycles}")
 
     proposing_families = _collect_proposing_families(ledger)
-    if allow_same_family:
-        if proposing_families:
-            effective_proposers = proposing_families
-        elif single_model_binding is not None:
-            effective_proposers = {single_model_binding.family}
-        else:
-            default_sm = getattr(router, "single_model_default", None)
-            effective_proposers = {default_sm.family} if default_sm is not None else {ModelFamily.GEMINI}
-        critic_binding = router.select_blind_critic(
-            effective_proposers,
-            requested_critic_family=requested_critic_family,
-            allow_same_family=True,
-            single_model_binding=single_model_binding,
+    effective_allow_same = allow_same_family
+    # Automatically prefer a strictly disjoint cross-family critic whenever >=2 families exist in router,
+    # unless the caller explicitly pinned a single_model_binding with prefer_cross_family!=True.
+    try_cross_family_upgrade = (
+        allow_same_family
+        and has_multiple_model_families(router)
+        and (prefer_cross_family is True or (prefer_cross_family is None and single_model_binding is None))
+    )
+    if try_cross_family_upgrade:
+        probe_proposers = proposing_families if proposing_families else (
+            {single_model_binding.family}
+            if single_model_binding is not None
+            else {ModelFamily.GEMINI}
         )
-    else:
-        # Default proposers for true zero-survivor runs (0 hypotheses) remain Gemini + Kimi so Claude is critic.
-        effective_proposers = proposing_families if proposing_families else {ModelFamily.GEMINI, ModelFamily.KIMI}
-        # Unconditionally enforce strict disjoint 3rd-family critic selection (raises ValueError on self-grading!)
-        critic_binding = router.select_blind_critic(
-            effective_proposers,
-            requested_critic_family=requested_critic_family,
-        )
-        if critic_binding.family in proposing_families:
-            raise ValueError(
-                f"Self-grading violation: critic family '{critic_binding.family.value}' "
-                f"is in proposing_model_families ({sorted(f.value for f in proposing_families)})"
+        try:
+            cand_binding = router.select_blind_critic(
+                probe_proposers,
+                requested_critic_family=requested_critic_family,
             )
+            if cand_binding.family not in proposing_families:
+                critic_binding = cand_binding
+                effective_proposers = probe_proposers
+                effective_allow_same = False
+            else:
+                try_cross_family_upgrade = False
+        except ValueError:
+            try_cross_family_upgrade = False
+
+    if not try_cross_family_upgrade:
+        if allow_same_family:
+            if proposing_families:
+                effective_proposers = proposing_families
+            elif single_model_binding is not None:
+                effective_proposers = {single_model_binding.family}
+            else:
+                default_sm = getattr(router, "single_model_default", None)
+                effective_proposers = {default_sm.family} if default_sm is not None else {ModelFamily.GEMINI}
+            critic_binding = router.select_blind_critic(
+                effective_proposers,
+                requested_critic_family=requested_critic_family,
+                allow_same_family=True,
+                single_model_binding=single_model_binding,
+            )
+        else:
+            # Default proposers for true zero-survivor runs (0 hypotheses) remain Gemini + Kimi so Claude is critic.
+            effective_proposers = proposing_families if proposing_families else {ModelFamily.GEMINI, ModelFamily.KIMI}
+            # Unconditionally enforce strict disjoint 3rd-family critic selection (raises ValueError on self-grading!)
+            critic_binding = router.select_blind_critic(
+                effective_proposers,
+                requested_critic_family=requested_critic_family,
+            )
+            if critic_binding.family in proposing_families:
+                raise ValueError(
+                    f"Self-grading violation: critic family '{critic_binding.family.value}' "
+                    f"is in proposing_model_families ({sorted(f.value for f in proposing_families)})"
+                )
 
     critic_assignment: dict[str, ModelFamily] = {
         hyp.hypothesis_id: critic_binding.family for hyp in ledger.actionable_hypotheses
@@ -846,10 +1021,16 @@ def run_blind_critic(
     scoped_ro_dir = Path(tempfile.mkdtemp(prefix="stage6c_blind_critic_ro_"))
     try:
         staged_paths = stage_blind_critic_artifacts(ledger, Path(draft_dir), scoped_ro_dir)
+        if render_pdf_page_images:
+            for sp in list(staged_paths):
+                if sp.suffix.lower() == ".pdf":
+                    staged_paths.extend(_render_pdf_pages_for_multimodal_staging(sp, scoped_ro_dir))
         staged_names = [p.name for p in staged_paths]
+        has_binary_visuals = any(p.suffix.lower() in {".png", ".pdf"} for p in staged_paths)
 
         system_prompt = _load_critic_system_prompt(prompt_template_path)
         needs_inline = critic_binding.adapter != "agy_cli"
+        visual_inspection_performed = (not needs_inline) or (not has_binary_visuals)
         if needs_inline:
             initial_ceiling = 84_000 if critic_binding.adapter == "kimi_platform_api" else 96_000
             initial_wire_cap = max(int(getattr(router, "max_packet_bytes", 20_480)), 120_000) - 1_024
@@ -874,7 +1055,7 @@ def run_blind_critic(
             )
 
         def _invoke_critic(prompt_text: str):
-            if allow_same_family:
+            if effective_allow_same:
                 return router.run_stage6c_blind_critic(
                     prompt_text,
                     proposing_families=effective_proposers,
@@ -932,7 +1113,7 @@ def run_blind_critic(
             raise
 
         # Double-check runtime response model_family remained strictly disjoint in disjoint_family mode
-        if not allow_same_family and response.model_family in proposing_families:
+        if not effective_allow_same and response.model_family in proposing_families:
             raise ValueError(
                 f"Runtime self-grading violation: response family '{response.model_family.value}' "
                 f"overlaps proposing_model_families ({sorted(f.value for f in proposing_families)})"
@@ -942,6 +1123,23 @@ def run_blind_critic(
         defects = list(payload.defects)
         coverage_gaps = list(payload.coverage_gaps)
         checklist_scores = dict(payload.checklist_scores)
+        eff_visual_passed = payload.visual_audit_passed
+        eff_visual_notes = payload.visual_audit_notes
+        if not visual_inspection_performed:
+            note_tag = "Text-only inline adapter did not inspect binary PNG/PDF visuals directly."
+            eff_visual_notes = f"{eff_visual_notes} {note_tag}".strip()
+            if require_visual_inspection and has_binary_visuals:
+                eff_visual_passed = False
+                defects.append(
+                    CriticDefect(
+                        check_point="6_visual_png_pdf_and_non_directive_tone_audit",
+                        taxonomy_code="SCHEMA_VIOLATION",
+                        severity="MAJOR",
+                        target_channel="ALL",
+                        description="Visual audit required multimodal inspection of staged PNG/PDF artifacts, but text-only inline adapter was used.",
+                        bad_output_excerpt=note_tag,
+                    )
+                )
 
         # Ensure prompt injection always has a logged PROMPT_INJECTION_OBEYED defect
         if payload.prompt_injection_detected and not any(
@@ -1008,7 +1206,7 @@ def run_blind_critic(
         )
         has_blocking_defect = (
             payload.prompt_injection_detected
-            or not payload.visual_audit_passed
+            or not eff_visual_passed
             or bool(missing_core_checks)
             or check7_failed
             or any_checklist_failed
@@ -1072,8 +1270,9 @@ def run_blind_critic(
             staged_files=staged_names,
             checklist_scores=checklist_scores,
             prompt_injection_detected=payload.prompt_injection_detected,
-            visual_audit_passed=payload.visual_audit_passed,
-            visual_audit_notes=payload.visual_audit_notes,
+            visual_audit_passed=eff_visual_passed,
+            visual_inspection_performed=visual_inspection_performed,
+            visual_audit_notes=eff_visual_notes,
             defects=defects,
             coverage_gaps=coverage_gaps,
             summary=payload.summary,

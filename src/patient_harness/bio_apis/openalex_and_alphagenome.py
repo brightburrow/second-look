@@ -84,6 +84,12 @@ _NON_GRCH38_PREFIX_RE = re.compile(r"^(?:grch37|hg19)\b", re.IGNORECASE)
 _LCL_KEY_MARKERS = (
     "efo:0002784",
     "efo_0002784",
+    "efo:0000572",
+    "efo_0000572",
+    "efo:0005292",
+    "efo_0005292",
+    "clo:0009318",
+    "clo_0009318",
     "lymphoblastoid",
     "ebv-transformed",
     "lcl",
@@ -148,6 +154,20 @@ class OpenAlexWork(BaseModel):
     cited_by_count: int = Field(default=0, ge=0)
     open_access_url: Optional[str] = None
     abstract: str = ""
+    is_retracted: bool = False
+    is_preprint: bool = False
+
+
+_PREPRINT_VENUE_MARKERS: tuple[str, ...] = (
+    "biorxiv",
+    "medrxiv",
+    "arxiv",
+    "research square",
+    "ssrn",
+    "chemrxiv",
+    "preprints.org",
+    "authorea",
+)
 
 
 def parse_openalex_work(raw: Mapping[str, Any]) -> OpenAlexWork:
@@ -189,9 +209,22 @@ def parse_openalex_work(raw: Mapping[str, Any]) -> OpenAlexWork:
     if not abstract:
         abstract = reconstruct_abstract_from_inverted_index(raw.get("abstract_inverted_index"))
 
+    title_str = str(raw.get("display_name") or raw.get("title") or "").strip()
+    is_retracted = bool(raw.get("is_retracted", False)) or bool(
+        re.match(r"^\s*(?:RETRACTED(?:\s+ARTICLE)?|RETRACTION)\s*[:\-]", title_str, re.IGNORECASE)
+    )
+    work_type = str(raw.get("type") or raw.get("type_crossref") or "").strip().lower()
+    venue_low = (venue or "").lower()
+    doi_low = (doi or "").lower()
+    is_preprint = (
+        work_type in {"preprint", "posted-content"}
+        or any(marker in venue_low for marker in _PREPRINT_VENUE_MARKERS)
+        or doi_low.startswith(("10.1101/", "10.21203/rs."))
+    )
+
     return OpenAlexWork(
         openalex_id=str(raw.get("id") or "").strip(),
-        title=str(raw.get("display_name") or raw.get("title") or "").strip(),
+        title=title_str,
         authors=authors,
         year=year,
         doi=doi,
@@ -200,6 +233,8 @@ def parse_openalex_work(raw: Mapping[str, Any]) -> OpenAlexWork:
         cited_by_count=max(0, int(raw.get("cited_by_count") or 0)),
         open_access_url=oa_url,
         abstract=abstract,
+        is_retracted=is_retracted,
+        is_preprint=is_preprint,
     )
 
 

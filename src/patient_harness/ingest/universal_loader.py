@@ -60,6 +60,7 @@ from patient_harness.ingest.clinical_folder_adapter import (
 )
 from patient_harness.ingest.clinical_parsers import (
     build_imaging_timeline_and_comparability,
+    extract_ngs_pdf_metadata,
 )
 from patient_harness.ingest.lab_normalizer import parse_lab_date
 from patient_harness.schemas.contracts import CasePolicyMode
@@ -236,6 +237,14 @@ _MED_DOSE_ALIASES: tuple[str, ...] = ("dose_and_schedule", "dose", "dosage", "st
 _MED_STATUS_ALIASES: tuple[str, ...] = ("status", "med_status", "state")
 _MED_START_ALIASES: tuple[str, ...] = ("start_date", "started", "start", "date_started", "begin_date")
 _MED_END_ALIASES: tuple[str, ...] = ("end_date", "stopped", "end", "stop_date", "discontinued_date")
+_MED_HOLD_ALIASES: tuple[str, ...] = ("hold_dates", "hold_date", "held_date", "held_dates", "date_held")
+_MED_RESTART_ALIASES: tuple[str, ...] = (
+    "restart_dates",
+    "restart_date",
+    "restarted_date",
+    "resumed_date",
+    "date_restarted",
+)
 _MED_NOTE_ALIASES: tuple[str, ...] = ("source_note", "notes", "note", "indication", "reason", "comments")
 
 _JOIN_KV_KEY_MAP: dict[str, str] = {
@@ -1029,54 +1038,230 @@ def _fhir_codeable_text(obj: Any) -> str:
     return ""
 
 
-def _decode_fhir_attachment(att: Mapping[str, Any]) -> str:
+def _fhir_coding_codes(obj: Any) -> list[str]:
+    if not isinstance(obj, Mapping):
+        return []
+    out: list[str] = []
+    codings = obj.get("coding")
+    if isinstance(codings, list):
+        for coding in codings:
+            if isinstance(coding, Mapping):
+                c = str(coding.get("code") or "").strip()
+                if c:
+                    out.append(c)
+    return out
+
+
+def _fhir_has_category(res: Mapping[str, Any], target_token: str) -> bool:
+    t_low = target_token.lower()
+    cats = res.get("category")
+    if isinstance(cats, Mapping):
+        cats = [cats]
+    if not isinstance(cats, list):
+        return False
+    for cat in cats:
+        if not isinstance(cat, Mapping):
+            continue
+        if t_low in _fhir_codeable_text(cat).lower():
+            return True
+        for c in _fhir_coding_codes(cat):
+            if t_low == c.lower() or t_low in c.lower():
+                return True
+    return False
+
+
+_FHIR_VITAL_LOINCS: dict[str, str] = {
+    "8302-2": "height",
+    "8306-3": "height",
+    "3137-7": "height",
+    "29463-7": "weight",
+    "3141-9": "weight",
+    "3142-7": "weight",
+    "39156-5": "bmi",
+    "85354-9": "bp_panel",
+    "8480-6": "systolic_bp",
+    "8462-4": "diastolic_bp",
+    "8867-4": "heart_rate",
+    "8310-5": "temperature",
+    "2708-6": "spo2",
+    "59408-5": "spo2",
+    "9279-1": "respiratory_rate",
+    "89247-1": "ecog_ps",
+    "89243-0": "kps_score",
+    "10230-1": "lvef",
+    "18043-0": "lvef",
+}
+
+
+def _classify_fhir_vital_or_metric(code_obj: Any, is_vital_cat: bool) -> Optional[str]:
+    for c in _fhir_coding_codes(code_obj):
+        if c in _FHIR_VITAL_LOINCS:
+            return _FHIR_VITAL_LOINCS[c]
+    disp = _fhir_codeable_text(code_obj).strip().lower()
+    if not disp:
+        return "other_vital" if is_vital_cat else None
+    if "ecog" in disp and ("performance" in disp or "status" in disp or disp == "ecog"):
+        return "ecog_ps"
+    if "karnofsky" in disp or disp == "kps":
+        return "kps_score"
+    if "left ventricular ejection fraction" in disp or disp == "lvef":
+        return "lvef"
+    if disp in {"body height", "height", "stature"} or (is_vital_cat and "height" in disp):
+        return "height"
+    if disp in {"body weight", "weight"} or (is_vital_cat and "weight" in disp):
+        return "weight"
+    if disp in {"bmi", "body mass index"} or (is_vital_cat and "bmi" in disp):
+        return "bmi"
+    if is_vital_cat:
+        if "systolic" in disp:
+            return "systolic_bp"
+        if "diastolic" in disp:
+            return "diastolic_bp"
+        if "heart rate" in disp or "pulse" in disp:
+            return "heart_rate"
+        if "temp" in disp:
+            return "temperature"
+        if "oxygen saturation" in disp or "spo2" in disp:
+            return "spo2"
+        if "respirat" in disp:
+            return "respiratory_rate"
+        return "other_vital"
+    return None
+
+
+def _convert_fhir_vital_value(kind: str, val: float, unit: str) -> tuple[Optional[str], Optional[float]]:
+    u = unit.strip().lower().replace("[", "").replace("]", "")
+    if kind == "height":
+        if u in {"cm", "centimeter", "centimeters"}:
+            return "height_cm", round(val, 2)
+        if u in {"m", "meter", "meters"}:
+            return "height_cm", round(val * 100.0, 2)
+        if u in {"in", "in_i", "in_us", "inch", "inches"}:
+            return "height_cm", round(val * 2.54, 2)
+        if u in {"ft", "ft_i", "feet"}:
+            return "height_cm", round(val * 30.48, 2)
+        if 100.0 <= val <= 250.0:
+            return "height_cm", round(val, 2)
+        return None, None
+    if kind == "weight":
+        if u in {"kg", "kilogram", "kilograms"}:
+            return "weight_kg", round(val, 2)
+        if u in {"g", "gram", "grams"}:
+            return "weight_kg", round(val / 1000.0, 2)
+        if u in {"lb", "lbs", "lb_av", "pound", "pounds"}:
+            return "weight_kg", round(val * 0.45359237, 2)
+        return None, None
+    if kind == "bmi":
+        return "bmi_kg_m2", round(val, 2)
+    if kind == "ecog_ps" and 0.0 <= val <= 5.0:
+        return "ecog_ps", float(int(round(val)))
+    if kind == "kps_score" and 0.0 <= val <= 100.0:
+        return "kps_score", float(int(round(val)))
+    if kind == "lvef" and 0.0 <= val <= 100.0:
+        return "baseline_lvef_pct", round(val, 1)
+    return None, None
+
+
+def _decode_fhir_attachment(att: Mapping[str, Any]) -> tuple[str, bool]:
+    """Return ``(extracted_text, is_pdf)`` from a FHIR Attachment."""
     ctype = str(att.get("contentType") or "").strip().lower()
     raw_b64 = att.get("data")
     if isinstance(raw_b64, str) and raw_b64.strip():
-        if not ctype or ctype.startswith("text/") or "json" in ctype or "xml" in ctype:
-            # Estimate decoded length before allocating
-            if len(raw_b64) <= int(MAX_FHIR_ATTACHMENT_DECODE_BYTES * 1.4):
+        if len(raw_b64) <= int(MAX_FHIR_ATTACHMENT_DECODE_BYTES * 1.4):
+            try:
+                decoded = base64.b64decode(raw_b64, validate=False)
+            except (ValueError, binascii.Error):
+                return "", False
+            if len(decoded) > MAX_FHIR_ATTACHMENT_DECODE_BYTES:
+                return "", False
+            is_pdf = ("pdf" in ctype) or decoded.startswith(b"%PDF-")
+            if is_pdf:
                 try:
-                    decoded = base64.b64decode(raw_b64, validate=False)
-                    if len(decoded) <= MAX_FHIR_ATTACHMENT_DECODE_BYTES:
-                        return decoded.decode("utf-8", errors="replace").strip()
-                except (ValueError, binascii.Error):
-                    return ""
-    return ""
+                    import pymupdf as _pdf_mod  # type: ignore[import-untyped]
+                except ImportError:
+                    try:
+                        import fitz as _pdf_mod  # type: ignore[import-untyped]
+                    except ImportError:
+                        return "", True
+                try:
+                    with _pdf_mod.open(stream=decoded, filetype="pdf") as pdf_doc:
+                        pages = [p.get_text("text") or "" for p in pdf_doc]
+                    return "\n".join(pages).strip(), True
+                except Exception:
+                    return "", True
+            if not ctype or ctype.startswith("text/") or "json" in ctype or "xml" in ctype:
+                return decoded.decode("utf-8", errors="replace").strip(), False
+    return "", False
+
+
+_RADIOLOGY_DOC_TITLE_RE = re.compile(
+    r"\b(?:radiolog\w*|imaging|ct\s+(?:chest|abdomen|pelvis|head|brain|neck| thorax|scan)|"
+    r"mri\s+(?:brain|spine|head|abdomen|pelvis|liver)|pet[-/\s]?ct|fdg[-/\s]?pet|"
+    r"chest\s+x[- ]?ray|ultrasound|echocardiogram)\b",
+    re.IGNORECASE,
+)
 
 
 def parse_fhir_bundle(
     payload: Mapping[str, Any],
     *,
     source_label: str = "fhir_bundle",
+    reference_date: Optional[date] = None,
 ) -> dict[str, Any]:
-    """Extract Conditions, Observations (labs), Medications, and Documents from a FHIR R4 Bundle."""
+    """Extract HIPAA-safe Demographics, Conditions, Allergies, Procedures, Vitals, Labs, Meds, and Docs from a FHIR R4 Bundle."""
     conditions: list[dict[str, Any]] = []
+    historical_conditions: list[dict[str, Any]] = []
+    allergies: list[dict[str, Any]] = []
+    procedures: list[dict[str, Any]] = []
+    vitals: list[dict[str, Any]] = []
+    patient_demographics: dict[str, Any] = {}
     raw_labs: list[dict[str, Any]] = []
     raw_medications: list[dict[str, Any]] = []
     clinical_docs: list[dict[str, Any]] = []
+    radiology_texts: list[str] = []
+    ngs_pdf_metadata: list[dict[str, Any]] = []
 
     entries = payload.get("entry")
     if not isinstance(entries, list):
         return {
             "conditions": conditions,
+            "historical_conditions": historical_conditions,
+            "allergies": allergies,
+            "procedures": procedures,
+            "vitals": vitals,
+            "patient_demographics": patient_demographics,
             "raw_labs": raw_labs,
             "raw_medications": raw_medications,
             "clinical_docs": clinical_docs,
+            "radiology_texts": radiology_texts,
+            "ngs_pdf_metadata": ngs_pdf_metadata,
         }
 
-    # Pre-index contained/bundle Medication resources by id for medicationReference lookups
+    # Pre-index contained/bundle Medication resources & determine latest clinical date for HIPAA-safe age
     med_id_to_name: dict[str, str] = {}
+    clinical_dates: list[date] = []
     for item in entries:
         if not isinstance(item, Mapping):
             continue
         res = item.get("resource")
-        if isinstance(res, Mapping) and res.get("resourceType") == "Medication":
+        if not isinstance(res, Mapping):
+            continue
+        if res.get("resourceType") == "Medication":
             mid = str(res.get("id") or "").strip()
             mname = _fhir_codeable_text(res.get("code"))
             if mid and mname:
                 med_id_to_name[mid] = mname
                 med_id_to_name[f"Medication/{mid}"] = mname
+        for dt_field in ("effectiveDateTime", "recordedDate", "onsetDateTime", "authoredOn", "issued", "performedDateTime"):
+            raw_d = res.get(dt_field)
+            if isinstance(raw_d, str) and raw_d.strip():
+                try:
+                    clinical_dates.append(parse_lab_date(raw_d.strip()))
+                except ValueError:
+                    pass
+
+    ref_dt = reference_date or (max(clinical_dates) if clinical_dates else date.today())
+    latest_vital_dates: dict[str, str] = {}
 
     for idx, item in enumerate(entries, start=1):
         if not isinstance(item, Mapping):
@@ -1086,19 +1271,57 @@ def parse_fhir_bundle(
             continue
         rtype = str(res.get("resourceType") or "").strip()
 
-        if rtype == "Condition":
+        if rtype == "Patient":
+            # HIPAA Safe Harbor: extract ONLY administrative gender and integer age capped at 90 (NEVER name/MRN/DOB/address/telecom!)
+            gender = str(res.get("gender") or "").strip().lower()
+            if gender in {"female", "male", "other"}:
+                patient_demographics["sex"] = gender
+            bdate_raw = str(res.get("birthDate") or "").strip()
+            if len(bdate_raw) >= 4 and bdate_raw[:4].isdigit():
+                try:
+                    byear = int(bdate_raw[:4])
+                    parts_b = bdate_raw.split("-")
+                    bmonth = int(parts_b[1]) if len(parts_b) >= 2 and parts_b[1].isdigit() else 1
+                    bday = int(parts_b[2][:2]) if len(parts_b) >= 3 and parts_b[2][:2].isdigit() else 1
+                    raw_age = ref_dt.year - byear
+                    if len(parts_b) >= 2 and (ref_dt.month, ref_dt.day) < (bmonth, bday):
+                        raw_age -= 1
+                    if 0 <= raw_age <= 125:
+                        if raw_age >= 90:
+                            patient_demographics["age_years"] = 90
+                            patient_demographics["age_capped_90_plus"] = True
+                            patient_demographics["age_years_or_bracket"] = "90+"
+                        else:
+                            patient_demographics["age_years"] = raw_age
+                            patient_demographics["age_years_or_bracket"] = str(raw_age)
+                except ValueError:
+                    pass
+
+        elif rtype == "Condition":
+            verif_raw = (
+                _fhir_codeable_text(res.get("verificationStatus"))
+                or (str(res.get("verificationStatus") or "") if isinstance(res.get("verificationStatus"), str) else "")
+            ).strip().lower()
+            if verif_raw in {"refuted", "entered-in-error"}:
+                continue
             cname = _fhir_codeable_text(res.get("code"))
-            status = _fhir_codeable_text(res.get("clinicalStatus"))
+            status = (
+                _fhir_codeable_text(res.get("clinicalStatus"))
+                or (str(res.get("clinicalStatus") or "") if isinstance(res.get("clinicalStatus"), str) else "")
+            ).strip()
+            status_low = status.lower()
             recorded = str(res.get("onsetDateTime") or res.get("recordedDate") or "").strip()
             if cname:
-                conditions.append(
-                    {
-                        "id": str(res.get("id") or f"fhir_cond_{idx}"),
-                        "text": cname,
-                        "status": status or "unknown",
-                        "date": recorded or None,
-                    }
-                )
+                cond_entry = {
+                    "id": str(res.get("id") or f"fhir_cond_{idx}"),
+                    "text": cname,
+                    "status": status or "unknown",
+                    "date": recorded or None,
+                }
+                if status_low in {"inactive", "remission", "resolved"}:
+                    historical_conditions.append(cond_entry)
+                else:
+                    conditions.append(cond_entry)
                 parts = [f"Diagnosis: {cname}"]
                 if status:
                     parts.append(f"clinical status: {status}")
@@ -1115,7 +1338,118 @@ def parse_fhir_bundle(
                     }
                 )
 
+        elif rtype == "AllergyIntolerance":
+            verif_raw = (
+                _fhir_codeable_text(res.get("verificationStatus"))
+                or (str(res.get("verificationStatus") or "") if isinstance(res.get("verificationStatus"), str) else "")
+            ).strip().lower()
+            if verif_raw in {"refuted", "entered-in-error"}:
+                continue
+            substance = _fhir_codeable_text(res.get("code"))
+            if not substance and isinstance(res.get("reaction"), list):
+                for rxn_obj in res["reaction"]:
+                    if isinstance(rxn_obj, Mapping):
+                        substance = _fhir_codeable_text(rxn_obj.get("substance"))
+                        if substance:
+                            break
+            if not substance:
+                continue
+            reactions: list[str] = []
+            severities: list[str] = []
+            if isinstance(res.get("reaction"), list):
+                for rxn_obj in res["reaction"]:
+                    if not isinstance(rxn_obj, Mapping):
+                        continue
+                    for manif in rxn_obj.get("manifestation") or ():
+                        mtxt = _fhir_codeable_text(manif)
+                        if mtxt and mtxt not in reactions:
+                            reactions.append(mtxt)
+                    sev = str(rxn_obj.get("severity") or "").strip()
+                    if sev and sev not in severities:
+                        severities.append(sev)
+            crit = str(res.get("criticality") or "").strip()
+            if crit and not severities:
+                severities.append(crit)
+            clin_status = (
+                _fhir_codeable_text(res.get("clinicalStatus"))
+                or (str(res.get("clinicalStatus") or "") if isinstance(res.get("clinicalStatus"), str) else "")
+                or "active"
+            ).strip().lower()
+            onset = str(res.get("onsetDateTime") or res.get("recordedDate") or "").strip() or None
+            rxn_str = ", ".join(reactions) or None
+            sev_str = ", ".join(severities) or None
+            summary_parts = [substance]
+            if rxn_str:
+                summary_parts.append(f"reaction: {rxn_str}")
+            if sev_str:
+                summary_parts.append(f"severity: {sev_str}")
+            alg_entry = {
+                "substance": substance,
+                "reaction": rxn_str,
+                "severity": sev_str,
+                "status": clin_status,
+                "onset_date": onset,
+                "negated": False,
+                "text": "; ".join(summary_parts),
+            }
+            allergies.append(alg_entry)
+            clinical_docs.append(
+                {
+                    "doc_id": f"fhir_allergy_{res.get('id') or idx}",
+                    "title": f"Allergy: {substance}",
+                    "text": f"Allergy/Intolerance: {alg_entry['text']}.",
+                    "provenance": "CLINICAL_RECORD",
+                    "source_path": source_label,
+                    "file_type": "fhir",
+                }
+            )
+
+        elif rtype == "Procedure":
+            p_status = str(res.get("status") or "completed").strip().lower()
+            if p_status in {"entered-in-error", "not-done", "stopped"}:
+                continue
+            pname = _fhir_codeable_text(res.get("code"))
+            if not pname:
+                continue
+            perf_period = res.get("performedPeriod")
+            pdate = str(
+                res.get("performedDateTime")
+                or (perf_period.get("start") if isinstance(perf_period, Mapping) else "")
+                or ""
+            ).strip() or None
+            sites: list[str] = []
+            for bsite in res.get("bodySite") or ():
+                stxt = _fhir_codeable_text(bsite)
+                if stxt and stxt not in sites:
+                    sites.append(stxt)
+            site_str = ", ".join(sites) or None
+            proc_entry = {
+                "name": pname,
+                "date": pdate,
+                "target_site": site_str,
+                "status": p_status,
+            }
+            procedures.append(proc_entry)
+            p_parts = [f"Procedure: {pname}"]
+            if site_str:
+                p_parts.append(f"site: {site_str}")
+            if pdate:
+                p_parts.append(f"date: {pdate}")
+            clinical_docs.append(
+                {
+                    "doc_id": f"fhir_procedure_{res.get('id') or idx}",
+                    "title": f"Procedure: {pname}",
+                    "text": "; ".join(p_parts) + ".",
+                    "provenance": "CLINICAL_RECORD",
+                    "source_path": source_label,
+                    "file_type": "fhir",
+                }
+            )
+
         elif rtype == "Observation":
+            obs_status = str(res.get("status") or "").strip().lower()
+            if obs_status in {"entered-in-error", "cancelled"}:
+                continue
             obs_eff_period = res.get("effectivePeriod")
             obs_date = str(
                 res.get("effectiveDateTime")
@@ -1135,25 +1469,63 @@ def parse_fhir_bundle(
             if isinstance(performers, list) and performers and isinstance(performers[0], Mapping):
                 performer = str(performers[0].get("display") or "").strip()
 
+            is_vital_cat = _fhir_has_category(res, "vital-signs")
+
             def _extract_obs_row(node: Mapping[str, Any], fallback_name: str) -> Optional[dict[str, Any]]:
                 tname = _fhir_codeable_text(node.get("code")) or fallback_name
                 if not tname:
                     return None
                 val_raw = ""
                 val_num: Optional[float] = None
+                comparator: Optional[str] = None
                 unit = ""
                 vq = node.get("valueQuantity")
                 if isinstance(vq, Mapping) and vq.get("value") is not None:
                     val_num = _try_float(vq.get("value"))
-                    val_raw = str(vq.get("value"))
+                    raw_comp = str(vq.get("comparator") or "").strip()
+                    if raw_comp in {"<", "<=", ">", ">="}:
+                        comparator = raw_comp
+                        val_raw = f"{raw_comp}{vq.get('value')}"
+                    else:
+                        val_raw = str(vq.get("value"))
                     unit = str(vq.get("unit") or vq.get("code") or "").strip()
+                elif node.get("valueInteger") is not None:
+                    val_num = _try_float(node.get("valueInteger"))
+                    val_raw = str(node.get("valueInteger"))
                 elif node.get("valueString") is not None:
                     val_raw = str(node.get("valueString")).strip()
+                    val_num = _try_float(val_raw)
                 elif isinstance(node.get("valueCodeableConcept"), Mapping):
                     val_raw = _fhir_codeable_text(node.get("valueCodeableConcept"))
                 else:
                     return None
                 if not val_raw:
+                    return None
+
+                vital_kind = _classify_fhir_vital_or_metric(node.get("code"), is_vital_cat)
+                if vital_kind is not None:
+                    vrec: dict[str, Any] = {
+                        "name": tname,
+                        "kind": vital_kind,
+                        "date": obs_date,
+                        "value": val_num if val_num is not None else val_raw,
+                        "unit": unit,
+                    }
+                    if val_num is not None:
+                        ckey, cval = _convert_fhir_vital_value(vital_kind, val_num, unit)
+                        if ckey and cval is not None:
+                            vrec["canonical_key"] = ckey
+                            vrec["canonical_value"] = cval
+                            if ckey in {"ecog_ps", "kps_score"}:
+                                iv = int(round(cval))
+                                if ckey not in patient_demographics or obs_date >= latest_vital_dates.get(ckey, ""):
+                                    patient_demographics[ckey] = iv
+                                    latest_vital_dates[ckey] = obs_date
+                            elif ckey in {"height_cm", "weight_kg", "baseline_lvef_pct"}:
+                                if ckey not in patient_demographics or obs_date >= latest_vital_dates.get(ckey, ""):
+                                    patient_demographics[ckey] = cval
+                                    latest_vital_dates[ckey] = obs_date
+                    vitals.append(vrec)
                     return None
 
                 flag: Optional[str] = None
@@ -1180,6 +1552,8 @@ def parse_fhir_bundle(
                 }
                 if val_num is not None:
                     row["value_num"] = val_num
+                if comparator:
+                    row["comparator"] = comparator
                 if flag:
                     row["flag"] = flag
                 if ref_low is not None:
@@ -1191,15 +1565,16 @@ def parse_fhir_bundle(
                 return row
 
             parent_name = _fhir_codeable_text(res.get("code"))
-            row = _extract_obs_row(res, parent_name)
-            if row is not None:
-                raw_labs.append(row)
-            elif isinstance(res.get("component"), list):
+            if isinstance(res.get("component"), list) and res.get("valueQuantity") is None and res.get("valueString") is None and res.get("valueCodeableConcept") is None:
                 for comp in res["component"]:
                     if isinstance(comp, Mapping):
                         crow = _extract_obs_row(comp, parent_name)
                         if crow is not None:
                             raw_labs.append(crow)
+            else:
+                row = _extract_obs_row(res, parent_name)
+                if row is not None:
+                    raw_labs.append(row)
 
         elif rtype in {"MedicationStatement", "MedicationRequest", "MedicationAdministration"}:
             med_name = _fhir_codeable_text(res.get("medicationCodeableConcept"))
@@ -1233,13 +1608,16 @@ def parse_fhir_bundle(
                         break
 
             raw_status = str(res.get("status") or "").strip().lower()
+            if raw_status in {"entered-in-error", "not-taken", "not-done", "draft", "cancelled", "rejected"}:
+                continue
             status_map = {
                 "active": "ACTIVE",
                 "in-progress": "ACTIVE",
+                "intended": "ACTIVE",
                 "on-hold": "HELD",
+                "suspended": "HELD",
                 "stopped": "COMPLETED",
                 "completed": "COMPLETED",
-                "cancelled": "COMPLETED",
             }
             mapped_status = status_map.get(raw_status, "ACTIVE")
 
@@ -1281,19 +1659,24 @@ def parse_fhir_bundle(
             raw_medications.append(med_row)
 
         elif rtype in {"DiagnosticReport", "DocumentReference"}:
+            dr_status = str(res.get("status") or "").strip().lower()
+            if dr_status in {"entered-in-error", "cancelled"}:
+                continue
             title = (
                 _fhir_codeable_text(res.get("code"))
                 or _fhir_codeable_text(res.get("type"))
                 or str(res.get("description") or res.get("id") or f"{rtype}_{idx}").strip()
             )
             parts: list[str] = []
+            had_pdf_attachment = False
             if rtype == "DiagnosticReport":
                 concl = str(res.get("conclusion") or "").strip()
                 if concl:
                     parts.append(concl)
                 for pform in res.get("presentedForm") or ():
                     if isinstance(pform, Mapping):
-                        decoded = _decode_fhir_attachment(pform)
+                        decoded, is_pdf = _decode_fhir_attachment(pform)
+                        had_pdf_attachment = had_pdf_attachment or is_pdf
                         if decoded:
                             parts.append(decoded)
             else:
@@ -1303,7 +1686,8 @@ def parse_fhir_bundle(
                 for content_item in res.get("content") or ():
                     if isinstance(content_item, Mapping) and isinstance(content_item.get("attachment"), Mapping):
                         att = content_item["attachment"]
-                        decoded = _decode_fhir_attachment(att)
+                        decoded, is_pdf = _decode_fhir_attachment(att)
+                        had_pdf_attachment = had_pdf_attachment or is_pdf
                         if decoded:
                             parts.append(decoded)
                         elif att.get("title") and not parts:
@@ -1311,22 +1695,57 @@ def parse_fhir_bundle(
 
             body = "\n\n".join(p for p in parts if p).strip()
             if body:
-                clinical_docs.append(
-                    {
-                        "doc_id": f"fhir_{rtype.lower()}_{res.get('id') or idx}",
-                        "title": title,
-                        "text": body,
-                        "provenance": "CLINICAL_RECORD",
-                        "source_path": source_label,
-                        "file_type": "fhir",
-                    }
+                is_rad = (
+                    _fhir_has_category(res, "imaging")
+                    or _fhir_has_category(res, "radiology")
+                    or _fhir_has_category(res, "lp29684-5")
+                    or bool(_RADIOLOGY_DOC_TITLE_RE.search(title))
                 )
+                if is_rad:
+                    radiology_texts.append(body)
+                ngs_meta_dict: Optional[dict[str, Any]] = None
+                if (
+                    had_pdf_attachment
+                    or _fhir_has_category(res, "ge")
+                    or _fhir_has_category(res, "genetics")
+                    or _fhir_has_category(res, "pathology")
+                    or "ngs" in title.lower()
+                    or "genomic" in title.lower()
+                    or "molecular" in title.lower()
+                ):
+                    ngs_meta = extract_ngs_pdf_metadata(
+                        body, source_label=f"{source_label}:{res.get('id') or idx}"
+                    )
+                    if ngs_meta.is_ngs_report:
+                        ngs_meta_dict = ngs_meta.to_dict()
+                        ngs_pdf_metadata.append(ngs_meta_dict)
+
+                doc_entry: dict[str, Any] = {
+                    "doc_id": f"fhir_{rtype.lower()}_{res.get('id') or idx}",
+                    "title": title,
+                    "text": body,
+                    "provenance": "CLINICAL_RECORD",
+                    "source_path": source_label,
+                    "file_type": "fhir",
+                }
+                if is_rad:
+                    doc_entry["category"] = "IMAGING"
+                if ngs_meta_dict is not None:
+                    doc_entry["ngs_pdf_metadata"] = ngs_meta_dict
+                clinical_docs.append(doc_entry)
 
     return {
         "conditions": conditions,
+        "historical_conditions": historical_conditions,
+        "allergies": allergies,
+        "procedures": procedures,
+        "vitals": vitals,
+        "patient_demographics": patient_demographics,
         "raw_labs": raw_labs,
         "raw_medications": raw_medications,
         "clinical_docs": clinical_docs,
+        "radiology_texts": radiology_texts,
+        "ngs_pdf_metadata": ngs_pdf_metadata,
     }
 
 
@@ -1474,6 +1893,8 @@ def _route_tabular_rows(
     status_col = _find_column(norm_map, _MED_STATUS_ALIASES)
     start_col = _find_column(norm_map, _MED_START_ALIASES)
     end_col = _find_column(norm_map, _MED_END_ALIASES)
+    hold_col = _find_column(norm_map, _MED_HOLD_ALIASES)
+    restart_col = _find_column(norm_map, _MED_RESTART_ALIASES)
     note_col = _find_column(norm_map, _MED_NOTE_ALIASES)
 
     lab_val_col = _find_column(norm_map, _LAB_VALUE_ALIASES)
@@ -1521,6 +1942,36 @@ def _route_tabular_rows(
                     mrec["end_date"] = row[end_col].strip()
                 except ValueError:
                     pass
+            if hold_col and row.get(hold_col, "").strip():
+                hold_vals = [
+                    tok.strip()
+                    for tok in re.split(r"[;,]", row[hold_col])
+                    if tok.strip()
+                ]
+                valid_holds: list[str] = []
+                for hv in hold_vals:
+                    try:
+                        parse_lab_date(hv)
+                        valid_holds.append(hv)
+                    except ValueError:
+                        pass
+                if valid_holds:
+                    mrec["hold_dates"] = valid_holds
+            if restart_col and row.get(restart_col, "").strip():
+                restart_vals = [
+                    tok.strip()
+                    for tok in re.split(r"[;,]", row[restart_col])
+                    if tok.strip()
+                ]
+                valid_restarts: list[str] = []
+                for rv in restart_vals:
+                    try:
+                        parse_lab_date(rv)
+                        valid_restarts.append(rv)
+                    except ValueError:
+                        pass
+                if valid_restarts:
+                    mrec["restart_dates"] = valid_restarts
             if note_col and row.get(note_col, "").strip():
                 mrec["notes"] = row[note_col].strip()
             meds.append(mrec)
@@ -1897,6 +2348,8 @@ def load_folder_as_bundle(
     latest_vital_dates: dict[str, str] = {}
     dicom_entries: list[dict[str, Any]] = []
     ngs_pdf_metadata_list: list[dict[str, Any]] = []
+    radiology_texts: list[str] = []
+    inferred_demographics: dict[str, Any] = {}
     discovered_question: Optional[str] = None
     inferred_from_json_id: Optional[str] = None
 
@@ -2001,13 +2454,20 @@ def load_folder_as_bundle(
                     for lk, lv in (ccda_obj.get("latest_vitals") or {}).items():
                         if lk not in latest_vitals and lv is not None:
                             latest_vitals[str(lk)] = lv
+                    for dk, dv in (ccda_obj.get("patient_demographics") or {}).items():
+                        if dv is not None and str(dk) not in inferred_demographics:
+                            inferred_demographics[str(dk)] = dv
                     for n_idx, note in enumerate(ccda_obj.get("narrative_notes") or (), start=1):
                         if isinstance(note, Mapping) and str(note.get("text") or "").strip():
+                            note_txt = str(note["text"]).strip()
+                            note_title = str(note.get("section_title") or Path(doc.rel_path).name)
+                            if str(note.get("category") or "") == "narrative_radiology" or _RADIOLOGY_DOC_TITLE_RE.search(note_title):
+                                radiology_texts.append(note_txt)
                             clinical_docs.append(
                                 {
                                     "doc_id": f"{doc.doc_id}_note_{n_idx:02d}",
-                                    "title": str(note.get("section_title") or Path(doc.rel_path).name),
-                                    "text": str(note["text"]).strip(),
+                                    "title": note_title,
+                                    "text": note_txt,
                                     "provenance": "CLINICAL_RECORD",
                                     "source_path": doc.rel_path,
                                     "file_type": "ccda",
@@ -2123,6 +2583,25 @@ def load_folder_as_bundle(
                     raw_labs.extend(fhir_out["raw_labs"])
                     raw_medications.extend(fhir_out["raw_medications"])
                     clinical_docs.extend(fhir_out["clinical_docs"])
+                    allergies.extend(fhir_out.get("allergies") or ())
+                    procedures.extend(fhir_out.get("procedures") or ())
+                    vitals.extend(fhir_out.get("vitals") or ())
+                    radiology_texts.extend(fhir_out.get("radiology_texts") or ())
+                    for ngs_item in fhir_out.get("ngs_pdf_metadata") or ():
+                        summary["ngs_pdf_metadata_extracted"] += 1
+                        ngs_pdf_metadata_list.append(ngs_item)
+                    for vit in fhir_out.get("vitals") or ():
+                        if isinstance(vit, Mapping):
+                            ckey = vit.get("canonical_key")
+                            cval = vit.get("canonical_value")
+                            if ckey in {"height_cm", "weight_kg", "bmi_kg_m2"} and cval is not None:
+                                vdt = str(vit.get("date") or "")
+                                if str(ckey) not in latest_vitals or vdt >= latest_vital_dates.get(str(ckey), ""):
+                                    latest_vitals[str(ckey)] = cval
+                                    latest_vital_dates[str(ckey)] = vdt
+                    for dk, dv in (fhir_out.get("patient_demographics") or {}).items():
+                        if dv is not None and str(dk) not in inferred_demographics:
+                            inferred_demographics[str(dk)] = dv
                 elif _is_triangle_case_json(obj, filename=doc.rel_path):
                     tri_norm = _normalize_triangle_json(obj)
                     is_baseline = rel_name_low == "case_baseline.json"
@@ -2273,15 +2752,20 @@ def load_folder_as_bundle(
         bundle["procedures"] = procedures
     if vitals:
         bundle["vitals"] = vitals
+    if radiology_texts:
+        bundle["radiology_texts"] = _dedupe_str_list(radiology_texts)
+    demo = dict(bundle.get("patient_demographics") or {}) if isinstance(bundle.get("patient_demographics"), Mapping) else {}
+    for dk, dv in inferred_demographics.items():
+        if dv is not None and dk not in demo:
+            demo[dk] = dv
     if latest_vitals:
         summary["vitals_summary"] = dict(latest_vitals)
-        demo = dict(bundle.get("patient_demographics") or {}) if isinstance(bundle.get("patient_demographics"), Mapping) else {}
         if "height_cm" not in demo and isinstance(latest_vitals.get("height_cm"), (int, float)):
             demo["height_cm"] = latest_vitals["height_cm"]
         if "weight_kg" not in demo and isinstance(latest_vitals.get("weight_kg"), (int, float)):
             demo["weight_kg"] = latest_vitals["weight_kg"]
-        if demo:
-            bundle["patient_demographics"] = demo
+    if demo:
+        bundle["patient_demographics"] = demo
 
     if triangle_payload is not None:
         bundle["triangle_public_json"] = triangle_payload
@@ -2545,6 +3029,7 @@ def _merge_ingest_results(
     vitals: list[dict[str, Any]] = []
     dicom_entries: list[dict[str, Any]] = []
     ngs_pdf_metadata_list: list[dict[str, Any]] = []
+    radiology_texts: list[str] = []
     merged_vitals_summary: dict[str, Any] = {}
     fallback_vitals_summary: dict[str, Any] = {}
     merged_demographics: dict[str, Any] = {}
@@ -2638,6 +3123,8 @@ def _merge_ingest_results(
             dicom_entries.extend(b["imaging_timeline"])
         if isinstance(b.get("ngs_pdf_metadata"), list):
             ngs_pdf_metadata_list.extend(b["ngs_pdf_metadata"])
+        if isinstance(b.get("radiology_texts"), list):
+            radiology_texts.extend(str(rt) for rt in b["radiology_texts"] if str(rt).strip())
         if isinstance(s.get("vitals_summary"), Mapping):
             for vk, vv in s["vitals_summary"].items():
                 if vv is not None and str(vk) not in fallback_vitals_summary:
@@ -2724,6 +3211,8 @@ def _merge_ingest_results(
     if ngs_pdf_metadata_list:
         merged_bundle["ngs_pdf_metadata"] = ngs_pdf_metadata_list
         merged_summary["ngs_pdf_metadata"] = ngs_pdf_metadata_list
+    if radiology_texts:
+        merged_bundle["radiology_texts"] = _dedupe_str_list(radiology_texts)
     merged_vital_dates: dict[str, str] = {}
     for vit in vitals:
         if isinstance(vit, Mapping):

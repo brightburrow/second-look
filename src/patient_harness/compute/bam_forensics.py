@@ -12,6 +12,7 @@ written into neutral outputs.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import gzip
 import inspect
 import json
 import math
@@ -136,7 +137,14 @@ class BamLocusQuery(BaseModel):
     end_1b: Optional[int] = Field(default=None, ge=1)
     ref: Optional[str] = None
     alt: Optional[str] = None
-    query_kind: Literal["snv_mapq", "splice_junctions", "tandem_repeat", "exon_depth", "multi"] = "snv_mapq"
+    query_kind: Literal[
+        "snv_mapq",
+        "splice_junctions",
+        "tandem_repeat",
+        "exon_depth",
+        "structural_sv",
+        "multi",
+    ] = "snv_mapq"
     tracks: list[str] = Field(default_factory=list)
     exon_pairs: list[tuple[int, int, str]] = Field(default_factory=list)
     junction_tolerance_bp: int = Field(default=5, ge=0)
@@ -145,6 +153,8 @@ class BamLocusQuery(BaseModel):
     repeat_end_1b: Optional[int] = Field(default=None, ge=1)
     exon_regions: list[dict[str, Any]] = Field(default_factory=list)
     gc_bins: list[tuple[float, float]] = Field(default_factory=lambda: [tuple(b) for b in DEFAULT_GC_BINS])
+    control_baseline_ratio: Optional[float] = Field(default=None, gt=0.0)
+    tumor_purity: Optional[float] = Field(default=None, gt=0.0, le=1.0)
     reference_assembly: str = "unspecified"
 
     @model_validator(mode="after")
@@ -190,6 +200,7 @@ class BamLocusResult(BaseModel):
     tandem_repeat_alleles: dict[str, dict[str, int]] = Field(default_factory=dict)
     gc_normalized_exons: list[dict[str, Any]] = Field(default_factory=list)
     transcript_exon_dna_rna_depths: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    structural_read_metrics: dict[str, dict[str, Any]] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -426,22 +437,33 @@ def stratify_locus_by_mapq(
     *,
     min_mapq_clean: int = 60,
     min_baseq: int = 0,
+    min_baseq_clean: int = 20,
     reference_fasta: Optional[Path | str] = None,
     runner: Optional[CommandRunner] = None,
 ) -> dict[str, Any]:
-    """Compare `samtools mpileup -q 0` vs `-q <min_mapq_clean>` to stratify raw vs high-MAPQ reads."""
+    """Compare `samtools mpileup -q 0` vs `-q <min_mapq_clean> -Q <min_baseq_clean>` to stratify raw vs clean high-MAPQ reads."""
     if pos_1b < 1:
         raise ValueError(f"pos_1b must be >= 1, got {pos_1b}")
     if min_mapq_clean < 0:
         raise ValueError(f"min_mapq_clean must be >= 0, got {min_mapq_clean}")
 
     region = f"{chrom}:{pos_1b}-{pos_1b}"
-    base_cmd = ["samtools", "mpileup", "-Q", str(min_baseq), "-r", region]
-    if reference_fasta is not None:
-        base_cmd.extend(["-f", str(reference_fasta)])
+    ref_args = ["-f", str(reference_fasta)] if reference_fasta is not None else []
+    eff_clean_bq = max(int(min_baseq), int(min_baseq_clean))
 
-    raw_cmd = [*base_cmd[:2], "-q", "0", *base_cmd[2:], str(bam_path)]
-    clean_cmd = [*base_cmd[:2], "-q", str(min_mapq_clean), *base_cmd[2:], str(bam_path)]
+    raw_cmd = ["samtools", "mpileup", "-q", "0", "-Q", str(int(min_baseq)), "-r", region, *ref_args, str(bam_path)]
+    clean_cmd = [
+        "samtools",
+        "mpileup",
+        "-q",
+        str(min_mapq_clean),
+        "-Q",
+        str(eff_clean_bq),
+        "-r",
+        region,
+        *ref_args,
+        str(bam_path),
+    ]
 
     raw_proc = invoke_subprocess_runner(raw_cmd, runner=runner, timeout_sec=DEFAULT_SAMTOOLS_TIMEOUT_SEC)
     if raw_proc.returncode != 0:
@@ -521,7 +543,7 @@ def stratify_locus_by_mapq(
 def _iter_sam_introns(
     sam_lines: Iterable[str],
     *,
-    skip_duplicates: bool = False,
+    skip_duplicates: bool = True,
 ) -> Iterable[tuple[int, int]]:
     """Yield 1-based closed `(intron_start_1b, intron_end_1b)` spans from SAM CIGAR `N` ops."""
     skip_mask = 0x4 | 0x100 | 0x200 | 0x800 | (0x400 if skip_duplicates else 0)
@@ -557,7 +579,7 @@ def _iter_sam_introns(
 def extract_all_splice_junctions_from_sam(
     sam_lines: Iterable[str],
     *,
-    skip_duplicates: bool = False,
+    skip_duplicates: bool = True,
     top_n: int = 50,
 ) -> list[dict[str, Any]]:
     """Extract all CIGAR `N` splice junctions in neutral format compatible with Stage 2B."""
@@ -582,7 +604,7 @@ def count_splice_junctions_from_sam(
     exon_pairs: Sequence[tuple[int, int, str]],
     *,
     tolerance_bp: int = 5,
-    skip_duplicates: bool = False,
+    skip_duplicates: bool = True,
 ) -> dict[str, int]:
     """Count exact canonical split-read splice junctions matching `exon_pairs` from SAM CIGAR `N` ops.
 
@@ -624,7 +646,7 @@ def measure_tandem_repeat_alleles(
     repeat_end_1b: int,
     *,
     flank_bp: int = 1,
-    skip_duplicates: bool = False,
+    skip_duplicates: bool = True,
 ) -> dict[str, int]:
     """Count tandem-repeat copy-number alleles from reads fully spanning `[repeat_start_1b, repeat_end_1b]`.
 
@@ -753,6 +775,165 @@ def _assign_gc_bin(gc_pct: float, gc_bins: Sequence[tuple[float, float]]) -> tup
     return total - 1, _format_gc_bin_label(gc_bins[-1][0], gc_bins[-1][1], total - 1, total)
 
 
+_ILLUMINA_ADAPTER_MOTIFS: tuple[str, ...] = (
+    "AGATCGGAAGAGC",      # TruSeq Universal / Index
+    "CTGTCTCTTATACACATCT",  # Nextera Transposase
+    "TGGAATTCTCGG",       # Illumina Small RNA 3'
+)
+
+
+def summarize_sam_structural_metrics(
+    sam_lines: Iterable[str],
+    *,
+    min_soft_clip_bp: int = 5,
+    discordant_abs_tlen_cutoff: int = 1000,
+    skip_duplicates: bool = True,
+) -> dict[str, Any]:
+    """Extract strictly neutral soft-clip, `SA:` split-alignment, mate-discordance, and `TLEN` counts from SAM lines."""
+    skip_mask = 0x4 | 0x100 | 0x200 | 0x800 | (0x400 if skip_duplicates else 0)
+    primary_reads = 0
+    soft_clipped_reads = 0
+    chimeric_sa_reads = 0
+    discordant_mate_reads = 0
+    improper_pair_reads = 0
+    abs_tlens: list[int] = []
+
+    for raw_line in sam_lines:
+        line = raw_line.strip()
+        if not line or line.startswith("@"):
+            continue
+        cols = line.split("\t")
+        if len(cols) < 9:
+            continue
+        try:
+            flag = int(cols[1])
+            tlen = int(cols[8])
+        except ValueError:
+            continue
+        if flag & skip_mask:
+            continue
+        primary_reads += 1
+        cigar = cols[5]
+        if cigar and cigar != "*":
+            sc_max = max((int(l_s) for l_s, op in _CIGAR_TOKEN_RE.findall(cigar) if op == "S"), default=0)
+            if sc_max >= min_soft_clip_bp:
+                soft_clipped_reads += 1
+        if any(tok.startswith("SA:Z:") for tok in cols[11:]):
+            chimeric_sa_reads += 1
+        is_paired = bool(flag & 0x1)
+        mate_unmapped = bool(flag & 0x8)
+        if is_paired and not mate_unmapped:
+            rnext = cols[6]
+            if not (flag & 0x2):
+                improper_pair_reads += 1
+            if rnext not in {"=", cols[2]} or abs(tlen) > discordant_abs_tlen_cutoff:
+                discordant_mate_reads += 1
+            elif abs(tlen) > 0:
+                abs_tlens.append(abs(tlen))
+
+    median_tlen = round(float(statistics.median(abs_tlens)), 2) if abs_tlens else None
+    return {
+        "primary_reads": primary_reads,
+        "soft_clipped_reads": soft_clipped_reads,
+        "chimeric_sa_reads": chimeric_sa_reads,
+        "discordant_mate_reads": discordant_mate_reads,
+        "improper_pair_reads": improper_pair_reads,
+        "median_abs_tlen": median_tlen,
+    }
+
+
+def preflight_fastq_file(
+    fastq_path: Path | str,
+    *,
+    max_reads: int = 10_000,
+) -> dict[str, Any]:
+    """Perform neutral streaming QC preflight on `.fastq` / `.fastq.gz` files (headers, Phred, Q30, GC%, adapters)."""
+    path = Path(fastq_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"FASTQ file not found: {path}")
+    opener = gzip.open if path.name.lower().endswith(".gz") else open
+    reads_sampled = 0
+    total_bases = 0
+    gc_bases = 0
+    q30_bases = 0
+    phred_sum = 0
+    min_ascii = 255
+    max_ascii = 0
+    adapter_reads = 0
+    format_valid = True
+
+    try:
+        with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+            while reads_sampled < max_reads:
+                hdr = fh.readline()
+                if not hdr:
+                    break
+                seq = fh.readline()
+                plus = fh.readline()
+                qual = fh.readline()
+                if not (seq and plus and qual):
+                    format_valid = False
+                    break
+                hdr_s = hdr.rstrip("\r\n")
+                seq_s = seq.rstrip("\r\n").upper()
+                plus_s = plus.rstrip("\r\n")
+                qual_s = qual.rstrip("\r\n")
+                if not hdr_s.startswith("@") or not plus_s.startswith("+") or len(seq_s) != len(qual_s) or len(seq_s) == 0:
+                    format_valid = False
+                    break
+                reads_sampled += 1
+                total_bases += len(seq_s)
+                gc_bases += seq_s.count("G") + seq_s.count("C")
+                if any(motif in seq_s for motif in _ILLUMINA_ADAPTER_MOTIFS):
+                    adapter_reads += 1
+                for ch in qual_s:
+                    code = ord(ch)
+                    if code < min_ascii:
+                        min_ascii = code
+                    if code > max_ascii:
+                        max_ascii = code
+                    phred_sum += code
+                    if (code - 33) >= 30:
+                        q30_bases += 1
+    except (OSError, EOFError):
+        format_valid = False
+
+    if reads_sampled == 0 or total_bases == 0:
+        return {
+            "filename": path.name,
+            "format_valid": False,
+            "reads_sampled": 0,
+            "phred_encoding": "unknown",
+            "mean_read_length": 0.0,
+            "mean_phred_q": None,
+            "q30_base_fraction": None,
+            "gc_pct": None,
+            "illumina_adapter_read_fraction": None,
+        }
+
+    # Distinguish Sanger/Illumina 1.8+ Phred+33 vs legacy Phred+64
+    phred_offset = 64 if (min_ascii >= 59 and max_ascii > 75) else 33
+    phred_encoding = "Phred+64" if phred_offset == 64 else "Phred+33"
+    mean_phred = round((phred_sum / total_bases) - phred_offset, 3)
+    if phred_offset == 64:
+        # Re-adjust Q30 estimate for Phred+64 if detected
+        q30_frac = round(max(0.0, min(1.0, (mean_phred - 15.0) / 25.0)), 6)
+    else:
+        q30_frac = round(q30_bases / total_bases, 6)
+
+    return {
+        "filename": path.name,
+        "format_valid": format_valid,
+        "reads_sampled": reads_sampled,
+        "phred_encoding": phred_encoding,
+        "mean_read_length": round(total_bases / reads_sampled, 2),
+        "mean_phred_q": mean_phred,
+        "q30_base_fraction": q30_frac,
+        "gc_pct": round((100.0 * gc_bases) / total_bases, 2),
+        "illumina_adapter_read_fraction": round(adapter_reads / reads_sampled, 6),
+    }
+
+
 def compute_gc_normalized_exon_depth(
     normal_depths: Sequence[float],
     tumor_depths: Sequence[float],
@@ -761,8 +942,16 @@ def compute_gc_normalized_exon_depth(
     gc_bins: Sequence[tuple[float, float]] = DEFAULT_GC_BINS,
     exon_labels: Optional[Sequence[str]] = None,
     diploid_mask: Optional[Sequence[bool]] = None,
+    control_baseline_ratio: Optional[float] = None,
+    tumor_purity: Optional[float] = None,
 ) -> list[dict[str, Any]]:
-    """Compute GC-bin-normalized tumor/normal copy-number ratios per exon."""
+    """Compute GC-bin-normalized tumor/normal copy-number ratios per exon.
+
+    Prevents single-gene whole-locus self-cancellation: when `diploid_mask` is omitted and all
+    exons in a single-gene query shift concordantly (`median(T/N) < 0.65` whole-gene deletion or
+    `> 1.45` whole-gene amplification with low relative dispersion), anchors to `1.0` (or caller
+    `control_baseline_ratio`) instead of dividing the deleted/amplified gene by its own shifted median.
+    """
     n = len(normal_depths)
     if len(tumor_depths) != n or len(exon_gc_pcts) != n:
         raise ValueError(
@@ -772,6 +961,10 @@ def compute_gc_normalized_exon_depth(
         raise ValueError(f"exon_labels length ({len(exon_labels)}) must match exon count ({n})")
     if diploid_mask is not None and len(diploid_mask) != n:
         raise ValueError(f"diploid_mask length ({len(diploid_mask)}) must match exon count ({n})")
+    if control_baseline_ratio is not None and (not math.isfinite(control_baseline_ratio) or control_baseline_ratio <= 0.0):
+        raise ValueError(f"control_baseline_ratio must be finite and > 0, got {control_baseline_ratio!r}")
+    if tumor_purity is not None and (not math.isfinite(tumor_purity) or not (0.0 < tumor_purity <= 1.0)):
+        raise ValueError(f"tumor_purity must be in (0.0, 1.0], got {tumor_purity!r}")
     if not gc_bins:
         raise ValueError("gc_bins must contain at least one (low, high) interval")
     if n == 0:
@@ -799,9 +992,23 @@ def compute_gc_normalized_exon_depth(
         parsed_rows.append((i, label, n_d, t_d, gc, bin_idx, bin_label, raw_ratio))
 
     global_median = statistics.median(global_ratios) if global_ratios else None
+
+    # Detect whole-gene concordant CNV shift when no diploid control exons were supplied
+    use_unit_baseline_for_concordant_shift = False
+    if diploid_mask is None and control_baseline_ratio is None and global_median is not None and len(global_ratios) >= 1:
+        if global_median < 0.65 or global_median > 1.45:
+            mad = statistics.median([abs(r - global_median) for r in global_ratios])
+            rel_mad = mad / max(global_median, 0.05)
+            if rel_mad <= 0.35:
+                use_unit_baseline_for_concordant_shift = True
+
     bin_medians: dict[int, Optional[float]] = {}
     for bin_idx in range(len(gc_bins)):
-        if bin_ratios_diploid[bin_idx]:
+        if control_baseline_ratio is not None:
+            bin_medians[bin_idx] = float(control_baseline_ratio)
+        elif use_unit_baseline_for_concordant_shift:
+            bin_medians[bin_idx] = 1.0
+        elif bin_ratios_diploid[bin_idx]:
             bin_medians[bin_idx] = statistics.median(bin_ratios_diploid[bin_idx])
         elif diploid_mask is not None and global_median is not None:
             bin_medians[bin_idx] = global_median
@@ -817,26 +1024,33 @@ def compute_gc_normalized_exon_depth(
             norm_ratio: Optional[float] = raw_ratio / baseline
             est_cn: Optional[float] = 2.0 * norm_ratio
             log2_ratio: Optional[float] = math.log2(norm_ratio) if norm_ratio > 0.0 else None
+            purity_cn: Optional[float] = (
+                round(max(0.0, (2.0 * norm_ratio - 2.0 * (1.0 - float(tumor_purity))) / float(tumor_purity)), 4)
+                if tumor_purity is not None
+                else None
+            )
         else:
             norm_ratio = None
             est_cn = None
             log2_ratio = None
+            purity_cn = None
 
-        results.append(
-            {
-                "exon_index": i,
-                "exon": label,
-                "normal_depth": round(n_d, 4),
-                "tumor_depth": round(t_d, 4),
-                "gc_pct": round(gc, 2),
-                "gc_bin": bin_label,
-                "raw_t_n_ratio": round(raw_ratio, 6) if raw_ratio is not None else None,
-                "gc_bin_baseline_median": round(baseline, 6) if baseline is not None else None,
-                "gc_normalized_ratio": round(norm_ratio, 6) if norm_ratio is not None else None,
-                "log2_ratio": round(log2_ratio, 6) if log2_ratio is not None else None,
-                "estimated_copy_number": round(est_cn, 4) if est_cn is not None else None,
-            }
-        )
+        row_dict: dict[str, Any] = {
+            "exon_index": i,
+            "exon": label,
+            "normal_depth": round(n_d, 4),
+            "tumor_depth": round(t_d, 4),
+            "gc_pct": round(gc, 2),
+            "gc_bin": bin_label,
+            "raw_t_n_ratio": round(raw_ratio, 6) if raw_ratio is not None else None,
+            "gc_bin_baseline_median": round(baseline, 6) if baseline is not None else None,
+            "gc_normalized_ratio": round(norm_ratio, 6) if norm_ratio is not None else None,
+            "log2_ratio": round(log2_ratio, 6) if log2_ratio is not None else None,
+            "estimated_copy_number": round(est_cn, 4) if est_cn is not None else None,
+        }
+        if purity_cn is not None:
+            row_dict["purity_adjusted_copy_number"] = purity_cn
+        results.append(row_dict)
     return results
 
 
@@ -1006,6 +1220,7 @@ def run_local_bam_forensics(
         repeat_alleles_all: dict[str, dict[str, int]] = {}
         gc_norm_exons: list[dict[str, Any]] = []
         tx_exon_depths: dict[str, list[dict[str, Any]]] = {}
+        structural_metrics_all: dict[str, dict[str, Any]] = {}
 
         # 1. SNV / Indel MAPQ stratification
         if query.pos_1b is not None and query.query_kind in ("snv_mapq", "multi"):
@@ -1133,7 +1348,7 @@ def run_local_bam_forensics(
                 def _measure_depth(pair: Optional[tuple[Path, dict[str, Any]]]) -> Optional[float]:
                     if pair is None:
                         return None
-                    cmd = ["samtools", "depth", "-a", "-r", ex_region]
+                    cmd = ["samtools", "depth", "-a", "-s", "-r", ex_region]
                     if reference_fasta is not None:
                         cmd.extend(["--reference", str(reference_fasta)])
                     cmd.append(str(pair[0]))
@@ -1177,6 +1392,32 @@ def run_local_bam_forensics(
                     gc_pcts,
                     gc_bins=query.gc_bins or DEFAULT_GC_BINS,
                     exon_labels=ex_labels,
+                    control_baseline_ratio=query.control_baseline_ratio,
+                    tumor_purity=query.tumor_purity,
+                )
+
+        # 5. Structural / chimeric / insert-size metrics (`soft_clipped_reads`, `chimeric_sa_reads`, `median_abs_tlen`)
+        if (
+            query.query_kind == "structural_sv"
+            and query.start_1b is not None
+            and query.end_1b is not None
+        ):
+            sv_region = f"{query.chrom}:{query.start_1b}-{query.end_1b}"
+            for aln_path, meta in selected_tracks:
+                if not meta["index_present"]:
+                    continue
+                cmd = ["samtools", "view"]
+                if reference_fasta is not None:
+                    cmd.extend(["-T", str(reference_fasta)])
+                cmd.extend([str(aln_path), sv_region])
+                proc = invoke_subprocess_runner(cmd, runner=runner, timeout_sec=DEFAULT_SAMTOOLS_TIMEOUT_SEC)
+                if proc.returncode != 0:
+                    raise RuntimeError(
+                        f"samtools view failed (exit {proc.returncode}) at {sv_region}: "
+                        f"{redact_text(proc.stderr.strip())}"
+                    )
+                structural_metrics_all[meta["track"]] = summarize_sam_structural_metrics(
+                    (proc.stdout or "").splitlines()
                 )
 
         l_res = BamLocusResult(
@@ -1194,6 +1435,7 @@ def run_local_bam_forensics(
             tandem_repeat_alleles=repeat_alleles_all,
             gc_normalized_exons=gc_norm_exons,
             transcript_exon_dna_rna_depths=tx_exon_depths,
+            structural_read_metrics=structural_metrics_all,
             warnings=res_warnings,
         )
         locus_results.append(l_res)
@@ -1255,24 +1497,43 @@ def run_local_bam_forensics(
             tx_bucket = gene_bucket.setdefault("transcript_exon_dna_rna_depths", {})
             for tx_name, rows in tx_exon_depths.items():
                 tx_bucket.setdefault(tx_name, []).extend(rows)
+        if structural_metrics_all:
+            sv_bucket = gene_bucket.setdefault("structural_read_metrics", {})
+            sv_bucket.update(structural_metrics_all)
+
+    # Optional streaming FASTQ preflight if `.fastq` / `.fastq.gz` files reside in input dir(s)
+    fastq_qc: dict[str, dict[str, Any]] = {}
+    raw_scan_inputs = [Path(bam_dir_or_files)] if isinstance(bam_dir_or_files, (str, Path)) else [Path(p) for p in bam_dir_or_files]
+    for fq_root in raw_scan_inputs:
+        fq_candidates = sorted(fq_root.rglob("*")) if fq_root.is_dir() else ([fq_root] if fq_root.is_file() else [])
+        for fq_p in fq_candidates:
+            if not fq_p.is_file() or is_junk_file(fq_p):
+                continue
+            low_n = fq_p.name.lower()
+            if low_n.endswith((".fastq.gz", ".fq.gz", ".fastq", ".fq")):
+                fastq_qc[fq_p.name] = preflight_fastq_file(fq_p)
+
+    alignment_qc_block: dict[str, Any] = {
+        "reference_assembly": reference_assembly,
+        "bams": {
+            meta["filename"]: {
+                "format": meta["format"],
+                "track": meta["track"],
+                "size_bytes": meta["size_bytes"],
+                "index_present": meta["index_present"],
+                "index_filename": meta["index_filename"],
+            }
+            for meta in discovered_meta
+        },
+        "excluded_junk_count": excluded_junk_count,
+    }
+    if fastq_qc:
+        alignment_qc_block["fastqs"] = fastq_qc
 
     neutral_metrics: dict[str, Any] = {
         "schema_version": "2.0.0",
         "measurement_policy": NEUTRAL_MEASUREMENT_POLICY,
-        "alignment_qc": {
-            "reference_assembly": reference_assembly,
-            "bams": {
-                meta["filename"]: {
-                    "format": meta["format"],
-                    "track": meta["track"],
-                    "size_bytes": meta["size_bytes"],
-                    "index_present": meta["index_present"],
-                    "index_filename": meta["index_filename"],
-                }
-                for meta in discovered_meta
-            },
-            "excluded_junk_count": excluded_junk_count,
-        },
+        "alignment_qc": alignment_qc_block,
         "loci": loci_neutral,
     }
 
@@ -1471,7 +1732,7 @@ def count_splice_junctions(sam_lines: list[str], exon_pairs: list, tolerance_bp:
             ref_pos = int(cols[3])
         except ValueError:
             continue
-        if flag & (0x4 | 0x100 | 0x200 | 0x800):
+        if flag & (0x4 | 0x100 | 0x200 | 0x400 | 0x800):
             continue
         cigar = cols[5]
         if "N" not in cigar:
@@ -1508,7 +1769,7 @@ def measure_repeat(sam_lines: list[str], unit: str, rstart: int, rend: int) -> d
         if len(cols) < 10:
             continue
         try:
-            if int(cols[1]) & (0x4 | 0x100 | 0x200 | 0x800):
+            if int(cols[1]) & (0x4 | 0x100 | 0x200 | 0x400 | 0x800):
                 continue
             pos = int(cols[3])
         except ValueError:
@@ -1618,7 +1879,7 @@ def main() -> int:
             for aln_p, trk in sel_tracks:
                 extra = ["-f", args.reference_fasta] if args.reference_fasta else []
                 raw_txt = run_samtools(["samtools", "mpileup", "-q", "0", "-Q", "0", "-r", region, *extra, str(aln_p)])
-                cln_txt = run_samtools(["samtools", "mpileup", "-q", str(MIN_MAPQ_CLEAN), "-Q", "0", "-r", region, *extra, str(aln_p)])
+                cln_txt = run_samtools(["samtools", "mpileup", "-q", str(MIN_MAPQ_CLEAN), "-Q", "20", "-r", region, *extra, str(aln_p)])
                 raw_c = parse_mpileup_base_counts(raw_txt, ref)
                 cln_c = parse_mpileup_base_counts(cln_txt, ref)
                 high_m = {{b: cln_c[b] for b in VALID_BASES if cln_c[b] > 0}}
@@ -1738,9 +1999,17 @@ def main() -> int:
                     if ratio is not None:
                         by_bin[b_lbl].append(ratio)
                     ex_rows.append((idx, str(ex.get("exon") or f"exon_{{idx + 1}}"), dn, dt, gc, b_lbl, ratio))
+                all_ratios = [r[6] for r in ex_rows if r[6] is not None]
+                g_med = statistics.median(all_ratios) if all_ratios else None
+                ctrl_base = spec.get("control_baseline_ratio")
+                unit_shift = False
+                if ctrl_base is None and g_med is not None and (g_med < 0.65 or g_med > 1.45):
+                    mad = statistics.median([abs(v - g_med) for v in all_ratios])
+                    if (mad / max(g_med, 0.05)) <= 0.35:
+                        unit_shift = True
                 out_exons = []
                 for idx, lbl, dn, dt, gc, b_lbl, ratio in ex_rows:
-                    med = statistics.median(by_bin[b_lbl]) if by_bin[b_lbl] else None
+                    med = float(ctrl_base) if ctrl_base else (1.0 if unit_shift else (statistics.median(by_bin[b_lbl]) if by_bin[b_lbl] else None))
                     n_ratio = (ratio / med) if (ratio is not None and med and med > 0) else None
                     out_exons.append({{
                         "exon_index": idx,

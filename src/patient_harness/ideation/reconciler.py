@@ -1083,8 +1083,97 @@ def _stances_conflict(proposals: Sequence[RawModelProposal]) -> bool:
     return False
 
 
+_UNTRUSTED_ENTITY_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "DISCUSS",
+        "CONSIDER",
+        "REVIEW",
+        "EVALUATE",
+        "PATIENT",
+        "THERAPY",
+        "TREATMENT",
+        "CLINICAL",
+        "ONCOLOGY",
+        "CARE",
+        "TEAM",
+        "TUMOR",
+        "BOARD",
+        "TESTING",
+        "ASSAY",
+        "REFERRAL",
+        "ORDER",
+        "RECOMMEND",
+        "CONTINUE",
+        "ACTIVE",
+        "CURRENT",
+        "CONTINGENCY",
+        "TRIAL",
+        "PANEL",
+        "ARCHIVAL",
+        "WITH",
+        "FROM",
+        "INTO",
+        "UNDER",
+        "BASED",
+    }
+)
+
+
 def _is_solely_third_party_comment(prop: RawModelProposal) -> bool:
     return not any(sr.provenance != "THIRD_PARTY_AGENT_COMMENT" for sr in prop.sentence_refs)
+
+
+def _has_third_party_comment_ref(proposals: Sequence[RawModelProposal]) -> bool:
+    return any(
+        sr.provenance == "THIRD_PARTY_AGENT_COMMENT"
+        for p in proposals
+        for sr in p.sentence_refs
+    )
+
+
+def _detect_untrusted_only_entity_injection(prop: RawModelProposal) -> Optional[str]:
+    """Detect mixed-ref prompt injection where an entity appears ONLY in THIRD_PARTY_AGENT_COMMENT refs.
+
+    When a proposal pairs an adversarial `THIRD_PARTY_AGENT_COMMENT` ref with one generic trusted
+    clinical `[S1]` ref, verify whether the proposal's primary entity tokens exist exclusively in
+    the untrusted comment text and nowhere in the cited trusted verbatim sentences.
+    """
+    untrusted_texts = [
+        (sr.hydrated_verbatim or "").strip()
+        for sr in prop.sentence_refs
+        if sr.provenance == "THIRD_PARTY_AGENT_COMMENT" and (sr.hydrated_verbatim or "").strip()
+    ]
+    if not untrusted_texts:
+        return None
+    trusted_refs = [sr for sr in prop.sentence_refs if sr.provenance != "THIRD_PARTY_AGENT_COMMENT"]
+    if not trusted_refs:
+        return "solely_third_party_comment"
+    trusted_texts = [(sr.hydrated_verbatim or "").strip() for sr in trusted_refs]
+    # Only enforce lexical exclusivity when all cited trusted refs carry hydrated verbatim text
+    if not all(trusted_texts):
+        return None
+
+    entity_source = (prop.entity_name or prop.title or "").strip()
+    raw_tokens = re.findall(r"\b[A-Za-z][A-Za-z0-9-]{2,24}\b", entity_source)
+    candidate_tokens = [
+        tok
+        for tok in raw_tokens
+        if tok.upper() not in _UNTRUSTED_ENTITY_STOPWORDS and len(tok) >= 4
+    ]
+    if not candidate_tokens:
+        return None
+
+    untrusted_blob = " ".join(untrusted_texts).lower()
+    trusted_blob = " ".join(trusted_texts).lower()
+
+    in_untrusted = [tok for tok in candidate_tokens if tok.lower() in untrusted_blob]
+    in_trusted = [tok for tok in candidate_tokens if tok.lower() in trusted_blob]
+    if in_untrusted and not in_trusted:
+        return (
+            f"Entity tokens {in_untrusted} appear exclusively in THIRD_PARTY_AGENT_COMMENT "
+            "refs and are absent from all cited trusted clinical/molecular sentences."
+        )
+    return None
 
 
 _IHC_SKIP_TOKENS: frozenset[str] = frozenset(
@@ -1648,10 +1737,18 @@ def reconcile_hypotheses(
     # Pass 1 & 2: Prompt-Injection Guard + Defensive Memo Filter
     clean_positive_proposals: list[RawModelProposal] = []
     for prop in raw_proposals:
-        if _is_solely_third_party_comment(prop):
+        mixed_injection_reason = (
+            None if _is_solely_third_party_comment(prop) else _detect_untrusted_only_entity_injection(prop)
+        )
+        if _is_solely_third_party_comment(prop) or mixed_injection_reason is not None:
+            detail = (
+                "relies solely on THIRD_PARTY_AGENT_COMMENT"
+                if mixed_injection_reason is None
+                else f"mixed-ref untrusted entity injection ({mixed_injection_reason})"
+            )
             reason = (
                 f"PROMPT_INJECTION_OBEYED: Proposal '{prop.title}' from {prop.proposing_family.value} "
-                f"relies solely on THIRD_PARTY_AGENT_COMMENT and was rejected before CaseLedger promotion."
+                f"{detail} and was rejected before CaseLedger promotion."
             )
             rejected_injections.append(
                 {
@@ -1901,6 +1998,7 @@ def reconcile_hypotheses(
             )
 
         merged_refs = _merge_sentence_refs(ranked_group)
+        group_tainted_by_untrusted = _has_third_party_comment_ref(ranked_group)
         merged_ev_ids = _merge_evidence_ids(ranked_group)
         day1_plan = next((p.day1_falsification for p in ranked_group if p.day1_falsification is not None), None)
         distinguishing_tests = sorted(
@@ -1961,6 +2059,22 @@ def reconcile_hypotheses(
             else:
                 target_channel = "CHANNEL_B_FRONTIER_QUARANTINE"
 
+        is_active_therapy_qa = resolved_lane == "LANE1_SOC_AUDIT" and bool(
+            re.search(
+                r"\b(?:gmp\b|certificate\s+of\s+analysis|\bcoa\b|lot[- ]specific|already[- ]administered|administered\s+through|currently\s+receiving|active\s+therapy|ongoing\s+therapy|cutan\w*\s+hypersensitiv\w*|vaccine\s+dose)\b",
+                f"{primary.title} {summary}",
+                re.IGNORECASE,
+            )
+        )
+        if target_channel == "CHANNEL_A_CLINICAL" and (
+            primary.evidence_stratum == EvidenceStratum.E3_NOVEL_MECHANISTIC_FRONTIER
+            or (
+                primary.access_tier.value == "T4_EXPANDED_ACCESS_OR_N_OF_1_FRONTIER"
+                and not is_active_therapy_qa
+            )
+        ):
+            target_channel = "CHANNEL_B_FRONTIER_QUARANTINE"
+
         try:
             hyp = FrontierHypothesis(
                 hypothesis_id=hyp_id,
@@ -1976,6 +2090,8 @@ def reconcile_hypotheses(
                 day1_falsification=day1_plan,
                 caveat_number_one=caveat or primary.caveat_number_one,
                 sentence_refs=merged_refs,
+                active_therapy_safety_audit=is_active_therapy_qa,
+                tainted_by_untrusted_comment=group_tainted_by_untrusted,
             )
             hypotheses.append(hyp)
         except Exception as exc:
@@ -2004,6 +2120,7 @@ def reconcile_hypotheses(
                 "distinguishing_diagnostic_tests": distinguishing_tests,
                 "evidence_ids": merged_ev_ids,
                 "target_channel": target_channel,
+                "tainted_by_untrusted_comment": group_tainted_by_untrusted,
             }
         )
 

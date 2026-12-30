@@ -835,7 +835,7 @@ def test_seal_refuses_unverified_and_red_flag_banner_renders(tmp_path: Path) -> 
     draft = render_draft_deliverables(ledger, tmp_path / "runs" / "kind-fern-shore")
     assert "URGENT CLINICAL TRIAGE ALERT" in draft.channel_texts["A"]
     assert "ANC 320 /uL" in draft.channel_texts["A"]
-    assert "Prompt Care-Team Contact" in draft.channel_texts["C"]
+    assert "When to Contact Your Care Team Promptly" in draft.channel_texts["C"]
 
     # Stage 7 MUST refuse to seal when preflight_report is None or passed=False
     with pytest.raises(PermissionError, match="preflight_report.passed must be True"):

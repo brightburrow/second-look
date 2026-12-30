@@ -44,11 +44,12 @@ from patient_harness.compute.bam_forensics import (
 from patient_harness.core.io_utils import atomic_write_json, atomic_write_text
 from patient_harness.core.log_redactor import redact_text
 from patient_harness.core.policy import (
+    PolicyViolationError,
     check_local_disk_preflight,
     validate_compute_backend,
 )
 from patient_harness.ingest.clinical_folder_adapter import is_junk_file
-from patient_harness.schemas.contracts import ComputeBackend
+from patient_harness.schemas.contracts import CasePolicyMode, ComputeBackend
 
 DEFAULT_COLAB_MAX_UPLOAD_MB: int = 50
 DEFAULT_COLAB_MANDATORY_TIMEOUT_SEC: int = 0
@@ -75,6 +76,161 @@ _SAFE_GCP_TOKEN_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,62}$")
 _TERMINAL_GCP_JOB_STATES: frozenset[str] = frozenset(
     {"SUCCEEDED", "FAILED", "CANCELLED", "DELETION_IN_PROGRESS", "DELETED"}
 )
+
+_PHI_RG_STRIP_TAGS: frozenset[str] = frozenset({"DS", "CN", "PI", "FO", "KS", "PG"})
+
+
+def _normalize_case_policy_mode(
+    policy_mode: Optional[CasePolicyMode | str],
+) -> Optional[CasePolicyMode]:
+    """Normalize optional `CasePolicyMode` enum or string name."""
+    if policy_mode is None:
+        return None
+    if isinstance(policy_mode, CasePolicyMode):
+        return policy_mode
+    raw = str(policy_mode).strip().upper()
+    if not raw:
+        return None
+    if raw == "PRIVATE_CASE":
+        return CasePolicyMode.PRIVATE_CASE
+    if raw == "OPEN_BOARD_CASE":
+        return CasePolicyMode.OPEN_BOARD_CASE
+    raise ValueError(f"Unsupported policy_mode {policy_mode!r}")
+
+
+def sanitize_sam_header_phi(sam_text: str, *, redacted_sample_id: str = "REDACTED_SAMPLE") -> str:
+    """Strip patient/institution PHI from SAM `@RG` (`SM:`, `DS:`, `CN:`) and `@CO` comment lines."""
+    out_lines: list[str] = []
+    for raw_line in (sam_text or "").splitlines():
+        if raw_line.startswith("@CO"):
+            continue
+        if raw_line.startswith("@RG\t"):
+            kept_fields = ["@RG"]
+            for tok in raw_line.split("\t")[1:]:
+                if ":" not in tok:
+                    continue
+                tag = tok.split(":", 1)[0]
+                if tag == "SM":
+                    kept_fields.append(f"SM:{redacted_sample_id}")
+                elif tag in _PHI_RG_STRIP_TAGS:
+                    continue
+                else:
+                    kept_fields.append(tok)
+            out_lines.append("\t".join(kept_fields))
+        else:
+            out_lines.append(raw_line)
+    return "\n".join(out_lines) + ("\n" if sam_text.endswith("\n") else "")
+
+
+def _collect_padded_target_regions(
+    loci_specs: Sequence[BamLocusQuery | Mapping[str, Any]],
+    *,
+    pad_bp: int = 500,
+) -> list[str]:
+    """Extract deduplicated `chrom:start-end` target regions from Stage 2C `loci_specs` for mini-BAM slicing."""
+    regions: list[str] = []
+    seen: set[str] = set()
+    for item in loci_specs:
+        q = item if isinstance(item, BamLocusQuery) else BamLocusQuery.model_validate(item)
+        bounds: list[int] = []
+        if q.pos_1b is not None:
+            bounds.extend([q.pos_1b, q.pos_1b])
+        if q.start_1b is not None and q.end_1b is not None:
+            bounds.extend([q.start_1b, q.end_1b])
+        if q.repeat_start_1b is not None and q.repeat_end_1b is not None:
+            bounds.extend([q.repeat_start_1b, q.repeat_end_1b])
+        for a, b, _ in q.exon_pairs:
+            bounds.extend([int(a), int(b)])
+        for ex in q.exon_regions:
+            if "start" in ex and "end" in ex:
+                bounds.extend([int(ex["start"]), int(ex["end"])])
+        if not bounds:
+            continue
+        lo = max(1, min(bounds) - pad_bp)
+        hi = max(bounds) + pad_bp
+        reg = f"{q.chrom}:{lo}-{hi}"
+        if reg not in seen:
+            seen.add(reg)
+            regions.append(reg)
+    return regions
+
+
+def slice_target_loci_mini_bams(
+    genomics_dir: Path | str,
+    sliced_out_dir: Path | str,
+    loci_specs: Sequence[BamLocusQuery | Mapping[str, Any]],
+    *,
+    strip_phi_headers: bool = True,
+    reference_fasta: Optional[Path | str] = None,
+    pad_bp: int = 500,
+    runner: Optional[CommandRunner] = None,
+) -> tuple[list[Path], list[str]]:
+    """Locally slice indexed BAM/CRAMs strictly around `loci_specs` and strip `@RG` `SM:`/`DS:`/`@CO` PHI before cloud staging."""
+    regions = _collect_padded_target_regions(loci_specs, pad_bp=pad_bp)
+    if not regions:
+        return [], ["No coordinate intervals in loci_specs for local target-locus mini-BAM slicing."]
+
+    gen_root = Path(genomics_dir).resolve()
+    out_root = Path(sliced_out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    raw_files, _, _ = discover_raw_sequencing_files(gen_root)
+
+    sliced_files: list[Path] = []
+    notes: list[str] = []
+    for rf in raw_files:
+        if rf.suffix.lower() not in ALIGNMENT_SUFFIXES:
+            continue
+        idx_candidates = (
+            (Path(f"{rf}.bai"), rf.with_suffix(".bai"))
+            if rf.suffix.lower() == ".bam"
+            else (Path(f"{rf}.crai"), rf.with_suffix(".crai"))
+        )
+        if not any(c.is_file() for c in idx_candidates):
+            notes.append(f"Cannot slice {rf.name} locally without .bai/.crai index.")
+            continue
+        rel = rf.resolve().relative_to(gen_root) if rf.resolve().is_relative_to(gen_root) else Path(rf.name)
+        dest_bam = (out_root / rel).with_suffix(".bam")
+        dest_bam.parent.mkdir(parents=True, exist_ok=True)
+
+        view_cmd = ["samtools", "view", "-h"]
+        if reference_fasta is not None:
+            view_cmd.extend(["-T", str(reference_fasta)])
+        view_cmd.extend([str(rf), *regions])
+        view_proc = invoke_subprocess_runner(view_cmd, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC)
+        if view_proc.returncode != 0:
+            notes.append(f"Local samtools view slice failed for {rf.name}: {redact_text(view_proc.stderr.strip())}")
+            continue
+        sam_payload = sanitize_sam_header_phi(view_proc.stdout or "") if strip_phi_headers else (view_proc.stdout or "")
+        tmp_sam = dest_bam.with_suffix(".sliced.sam")
+        atomic_write_text(tmp_sam, sam_payload)
+        try:
+            bam_proc = invoke_subprocess_runner(
+                ["samtools", "view", "-b", "-o", str(dest_bam), str(tmp_sam)],
+                runner=runner,
+                timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC,
+            )
+            if bam_proc.returncode != 0:
+                notes.append(
+                    f"Local samtools BAM conversion failed for {dest_bam.name}: {redact_text(bam_proc.stderr.strip())}"
+                )
+                continue
+            idx_proc = invoke_subprocess_runner(
+                ["samtools", "index", str(dest_bam)],
+                runner=runner,
+                timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC,
+            )
+            if idx_proc.returncode != 0:
+                notes.append(
+                    f"Local samtools index failed for {dest_bam.name}: {redact_text(idx_proc.stderr.strip())}"
+                )
+                continue
+            sliced_files.append(dest_bam)
+        finally:
+            try:
+                tmp_sam.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return sliced_files, notes
 
 ComputeStatus = Literal[
     "COMPLETED",
@@ -454,8 +610,16 @@ class ColabComputeBackend:
         min_mapq_clean: int = 60,
         reference_assembly: str = "unspecified",
         ssh_dir: Optional[Path | str] = None,
+        policy_mode: Optional[CasePolicyMode | str] = None,
         config_path: Optional[Path | str] = None,
     ) -> None:
+        resolved_policy = _normalize_case_policy_mode(policy_mode)
+        if resolved_policy == CasePolicyMode.PRIVATE_CASE:
+            raise PolicyViolationError(
+                "ComputeBackend.COLAB is strictly forbidden in PRIVATE_CASE: consumer Google Colab "
+                "runtimes lack a HIPAA BAA and cannot process raw patient BAM/CRAM/FASTQ data."
+            )
+        self.policy_mode = resolved_policy
         cfg = load_compute_config(config_path)["colab"]
         _, cli_gpu = validate_compute_backend(ComputeBackend.COLAB, colab_gpu=colab_gpu)
         self.colab_gpu = colab_gpu
@@ -569,8 +733,15 @@ class ColabComputeBackend:
         runner: Optional[CommandRunner] = None,
         dry_run: bool = False,
         which_fn: Optional[Callable[[str], Optional[str]]] = None,
+        policy_mode: Optional[CasePolicyMode | str] = None,
     ) -> ComputeExecutionResult:
         """Prepare worker script, route file transfers, run Colab job, and verify runtime teardown."""
+        eff_policy = _normalize_case_policy_mode(policy_mode) or self.policy_mode
+        if eff_policy == CasePolicyMode.PRIVATE_CASE:
+            raise PolicyViolationError(
+                "ComputeBackend.COLAB is strictly forbidden in PRIVATE_CASE: consumer Google Colab "
+                "runtimes lack a HIPAA BAA and cannot process raw patient BAM/CRAM/FASTQ data."
+            )
         raw_files, _, _ = discover_raw_sequencing_files(genomics_dir)
         if not raw_files:
             return ComputeExecutionResult(
@@ -778,8 +949,26 @@ class GcpBatchComputeBackend:
         max_run_duration_sec: int = 14_400,
         min_mapq_clean: int = 60,
         reference_assembly: str = "unspecified",
+        policy_mode: Optional[CasePolicyMode | str] = None,
+        hipaa_baa_confirmed: bool = False,
+        no_external_ip: bool = True,
+        slice_target_loci_locally: bool = False,
+        cleanup_staged_gcs: Optional[bool] = None,
+        reference_fasta: Optional[Path | str] = None,
         config_path: Optional[Path | str] = None,
     ) -> None:
+        resolved_policy = _normalize_case_policy_mode(policy_mode)
+        if resolved_policy == CasePolicyMode.PRIVATE_CASE and not hipaa_baa_confirmed:
+            raise PolicyViolationError(
+                "GcpBatchComputeBackend in PRIVATE_CASE requires hipaa_baa_confirmed=True "
+                "(signed Google Cloud HIPAA BAA + private VPC / bucket controls verified)."
+            )
+        self.policy_mode = resolved_policy
+        self.hipaa_baa_confirmed = bool(hipaa_baa_confirmed)
+        self.no_external_ip = bool(no_external_ip)
+        self.slice_target_loci_locally = bool(slice_target_loci_locally)
+        self.cleanup_staged_gcs = cleanup_staged_gcs
+        self.reference_fasta = reference_fasta
         cfg = load_compute_config(config_path)["gcp_batch"]
         self.allowed_machine_types: tuple[str, ...] = tuple(
             cfg.get("machine_types") or DEFAULT_GCP_MACHINE_TYPES
@@ -832,6 +1021,7 @@ class GcpBatchComputeBackend:
         worker_script_mount_path: Optional[str] = None,
         genomics_mount_path: Optional[str] = None,
         output_json_mount_path: Optional[str] = None,
+        gcs_remote_path: Optional[str] = None,
     ) -> dict[str, Any]:
         """Construct and validate a GCP Batch Spot VM JSON job specification."""
         safe_job_name = self._validate_job_name(job_name)
@@ -852,9 +1042,14 @@ class GcpBatchComputeBackend:
             }
         ]
         if self.gcs_bucket:
+            remote_path = (
+                gcs_remote_path.strip().removeprefix("gs://").strip("/")
+                if gcs_remote_path
+                else self.gcs_bucket.strip().removeprefix("gs://").lstrip("/")
+            )
             volumes.append(
                 {
-                    "gcs": {"remotePath": self.gcs_bucket.strip().removeprefix("gs://").lstrip("/")},
+                    "gcs": {"remotePath": remote_path},
                     "mountPath": "/mnt/disks/gcs",
                 }
             )
@@ -915,6 +1110,19 @@ class GcpBatchComputeBackend:
                     "second-look-stage": "stage2c-bam-forensics",
                     "second-look-job": re.sub(r"[^a-z0-9_-]", "-", safe_job_name.lower())[:63],
                 },
+                **(
+                    {
+                        "network": {
+                            "networkInterfaces": [
+                                {
+                                    "noExternalIpAddress": True,
+                                }
+                            ]
+                        }
+                    }
+                    if self.no_external_ip
+                    else {}
+                ),
             },
             "logsPolicy": {
                 "destination": "CLOUD_LOGGING",
@@ -930,6 +1138,8 @@ class GcpBatchComputeBackend:
         region: str,
         runner: Optional[CommandRunner],
         warnings: list[str],
+        gcs_job_uri: Optional[str] = None,
+        cleanup_gcs: bool = False,
     ) -> bool:
         """Verify job reached terminal state (deleting if active) and 0 active VMs remain."""
         safe_name = self._validate_job_name(job_name)
@@ -1050,7 +1260,29 @@ class GcpBatchComputeBackend:
         except Exception as exc:
             warnings.append(f"GCP Batch VM teardown check error: {redact_text(str(exc))}")
 
-        return bool(job_terminal and zero_active_vms)
+        gcs_cleaned = True
+        if cleanup_gcs and gcs_job_uri:
+            rm_cmd = ["gcloud", "storage", "rm", "--recursive", gcs_job_uri]
+            try:
+                rm_proc = invoke_subprocess_runner(
+                    rm_cmd, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC
+                )
+                if rm_proc.returncode != 0:
+                    rm_err = (rm_proc.stderr or "").lower()
+                    if not any(tok in rm_err for tok in ("not found", "matched no objects", "404")):
+                        gcs_cleaned = False
+                        warnings.append(
+                            f"GCP Batch teardown failed to delete staged GCS objects at {gcs_job_uri} "
+                            f"(exit {rm_proc.returncode}): {redact_text((rm_proc.stderr or '').strip())}"
+                        )
+            except Exception as rm_exc:
+                gcs_cleaned = False
+                warnings.append(
+                    f"GCP Batch teardown error while deleting staged GCS objects at {gcs_job_uri}: "
+                    f"{redact_text(str(rm_exc))}"
+                )
+
+        return bool(job_terminal and zero_active_vms and gcs_cleaned)
 
     def execute(
         self,
@@ -1062,8 +1294,17 @@ class GcpBatchComputeBackend:
         dry_run: bool = False,
         job_name: Optional[str] = None,
         which_fn: Optional[Callable[[str], Optional[str]]] = None,
+        policy_mode: Optional[CasePolicyMode | str] = None,
+        hipaa_baa_confirmed: Optional[bool] = None,
     ) -> ComputeExecutionResult:
-        """Emit Spot VM Batch job spec, submit via `gcloud`, and verify 0-VM teardown in `finally`."""
+        """Emit Spot VM Batch job spec, submit via `gcloud`, and verify 0-VM + GCS teardown in `finally`."""
+        eff_policy = _normalize_case_policy_mode(policy_mode) or self.policy_mode
+        eff_baa = self.hipaa_baa_confirmed if hipaa_baa_confirmed is None else bool(hipaa_baa_confirmed)
+        if eff_policy == CasePolicyMode.PRIVATE_CASE and not eff_baa:
+            raise PolicyViolationError(
+                "GcpBatchComputeBackend in PRIVATE_CASE requires hipaa_baa_confirmed=True "
+                "(signed Google Cloud HIPAA BAA + private VPC / bucket controls verified)."
+            )
         raw_files, _, _ = discover_raw_sequencing_files(genomics_dir)
         if not raw_files:
             return ComputeExecutionResult(
@@ -1089,7 +1330,92 @@ class GcpBatchComputeBackend:
         )
         atomic_write_text(script_path, script_src, mode=0o755)
 
-        job_spec = self.build_spot_job_spec(job_name=resolved_job_name)
+        gcs_remote_prefix: Optional[str] = None
+        gcs_job_uri: Optional[str] = None
+        stage_cmds: list[list[str]] = []
+        download_cmd: Optional[list[str]] = None
+        slicing_notes: list[str] = []
+        effective_stage_root = Path(genomics_dir).resolve()
+        effective_raw_files = list(raw_files)
+
+        resolver_early = which_fn or shutil.which
+        should_slice_mini_bams = (
+            self.slice_target_loci_locally
+            or (
+                eff_policy == CasePolicyMode.PRIVATE_CASE
+                and bool(loci_specs)
+                and not dry_run
+                and (runner is None and bool(resolver_early("samtools")))
+            )
+        )
+        if should_slice_mini_bams and loci_specs and not dry_run:
+            sliced_dir = work_path / "sliced_mini_bams"
+            sliced_bams, slice_msgs = slice_target_loci_mini_bams(
+                genomics_dir,
+                sliced_dir,
+                loci_specs,
+                strip_phi_headers=True,
+                reference_fasta=self.reference_fasta,
+                runner=runner,
+            )
+            slicing_notes.extend(slice_msgs)
+            if sliced_bams:
+                effective_stage_root = sliced_dir.resolve()
+                effective_raw_files = sliced_bams
+            elif eff_policy == CasePolicyMode.PRIVATE_CASE and self.slice_target_loci_locally:
+                return ComputeExecutionResult(
+                    backend="gcp-batch",
+                    status="FAILED",
+                    warnings=[
+                        "PRIVATE_CASE local target-locus mini-BAM slicing produced 0 sliced BAMs; "
+                        "refusing to upload unsliced whole-genome alignment files.",
+                        *slicing_notes,
+                    ],
+                    teardown_verified=True,
+                )
+
+        if self.gcs_bucket:
+            bucket_clean = self.gcs_bucket.strip().removeprefix("gs://").strip("/")
+            gcs_remote_prefix = f"{bucket_clean}/stage2c/{resolved_job_name}"
+            gcs_job_uri = f"gs://{gcs_remote_prefix}"
+            stage_cmds.append(
+                ["gcloud", "storage", "cp", str(script_path), f"{gcs_job_uri}/stage2c_gcp_worker.py"]
+            )
+            gen_root_resolved = effective_stage_root
+            files_to_stage: list[Path] = []
+            seen_stage: set[Path] = set()
+            for rf in effective_raw_files:
+                rf_resolved = rf.resolve()
+                if rf_resolved not in seen_stage:
+                    files_to_stage.append(rf)
+                    seen_stage.add(rf_resolved)
+                for idx_ext in (".bai", ".crai", ".csi", ".tbi"):
+                    cand_idx = Path(f"{rf}{idx_ext}")
+                    if cand_idx.is_file() and cand_idx.resolve() not in seen_stage:
+                        files_to_stage.append(cand_idx)
+                        seen_stage.add(cand_idx.resolve())
+            for fp in files_to_stage:
+                fp_resolved = fp.resolve()
+                rel_p = (
+                    fp_resolved.relative_to(gen_root_resolved).as_posix()
+                    if fp_resolved.is_relative_to(gen_root_resolved)
+                    else fp.name
+                )
+                stage_cmds.append(
+                    ["gcloud", "storage", "cp", str(fp), f"{gcs_job_uri}/genomics/{rel_p}"]
+                )
+            download_cmd = [
+                "gcloud",
+                "storage",
+                "cp",
+                f"{gcs_job_uri}/raw_bam_metrics_neutral.json",
+                str(local_output),
+            ]
+
+        job_spec = self.build_spot_job_spec(
+            job_name=resolved_job_name,
+            gcs_remote_path=gcs_remote_prefix,
+        )
         atomic_write_json(job_spec_path, job_spec)
 
         submit_cmd = [
@@ -1135,11 +1461,13 @@ class GcpBatchComputeBackend:
             "json",
         ]
         cmd_preview = [
+            *[_format_cmd_preview(c) for c in stage_cmds],
             _format_cmd_preview(submit_cmd),
             _format_cmd_preview(describe_cmd),
+            *([_format_cmd_preview(download_cmd)] if download_cmd is not None else []),
             _format_cmd_preview(vm_check_cmd),
         ]
-        warnings: list[str] = []
+        warnings: list[str] = list(slicing_notes)
 
         if dry_run:
             warnings.append("Dry-run mode: generated validated GCP Batch Spot VM JSON spec without submission.")
@@ -1165,6 +1493,21 @@ class GcpBatchComputeBackend:
                 script_path=str(script_path),
             )
 
+        if not self.gcs_bucket:
+            warnings.append(
+                "gcs_bucket is required for gcp-batch execution so the worker script and genome "
+                "files can be staged to the VM and output JSON retrieved; refusing to submit an empty job."
+            )
+            return ComputeExecutionResult(
+                backend="gcp-batch",
+                status="FAILED",
+                command_preview=cmd_preview,
+                warnings=warnings,
+                teardown_verified=True,
+                job_spec=job_spec,
+                script_path=str(script_path),
+            )
+
         resolver = which_fn or shutil.which
         if runner is None and not resolver("gcloud"):
             warnings.append("Required CLI 'gcloud' not found on PATH for gcp-batch backend.")
@@ -1178,65 +1521,107 @@ class GcpBatchComputeBackend:
                 script_path=str(script_path),
             )
 
-        if not self.gcs_bucket:
-            warnings.append(
-                "No gcs_bucket configured; stage worker script and genomics files onto the VM/mount "
-                "before live execution and retrieve output JSON before Spot VM teardown."
-            )
-
         teardown_verified = False
         exec_error: Optional[str] = None
+        submitted_or_attempted = False
+        staged_any_object = False
+        effective_cleanup_gcs = (
+            self.cleanup_staged_gcs
+            if self.cleanup_staged_gcs is not None
+            else (runner is None or eff_policy == CasePolicyMode.PRIVATE_CASE)
+        )
         try:
-            submit_proc = invoke_subprocess_runner(
-                submit_cmd, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC
-            )
-            if submit_proc.returncode != 0:
-                exec_error = (
-                    f"gcloud batch jobs submit failed (exit {submit_proc.returncode}): "
-                    f"{redact_text(submit_proc.stderr.strip())}"
+            for sc in stage_cmds:
+                stage_proc = invoke_subprocess_runner(
+                    sc, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC
                 )
-            elif runner is None:
-                # Poll async GCP Batch job until terminal state so finally teardown does not kill a newly submitted job.
-                max_polls = max(1, self.max_run_duration_sec // 10)
-                for poll_idx in range(max_polls):
-                    poll_proc = invoke_subprocess_runner(
-                        describe_cmd, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC
+                if stage_proc.returncode != 0:
+                    exec_error = (
+                        f"gcloud storage staging failed (exit {stage_proc.returncode}): "
+                        f"{redact_text(stage_proc.stderr.strip())}"
                     )
-                    if poll_proc.returncode != 0:
-                        exec_error = (
-                            f"gcloud batch jobs describe failed while waiting for completion "
-                            f"(exit {poll_proc.returncode}): {redact_text(poll_proc.stderr.strip())}"
+                    break
+                staged_any_object = True
+
+            if exec_error is None:
+                submitted_or_attempted = True
+                submit_proc = invoke_subprocess_runner(
+                    submit_cmd, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC
+                )
+                if submit_proc.returncode != 0:
+                    exec_error = (
+                        f"gcloud batch jobs submit failed (exit {submit_proc.returncode}): "
+                        f"{redact_text(submit_proc.stderr.strip())}"
+                    )
+                elif runner is None:
+                    # Poll async GCP Batch job until terminal state so finally teardown does not kill a newly submitted job.
+                    max_polls = max(1, self.max_run_duration_sec // 10)
+                    for poll_idx in range(max_polls):
+                        poll_proc = invoke_subprocess_runner(
+                            describe_cmd, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC
                         )
-                        break
-                    try:
-                        poll_obj = json.loads(poll_proc.stdout or "{}")
-                    except ValueError:
-                        poll_obj = {}
-                    state = str(
-                        (poll_obj.get("status") or {}).get("state")
-                        if isinstance(poll_obj, Mapping) and isinstance(poll_obj.get("status"), Mapping)
-                        else poll_obj.get("state", "")
-                        if isinstance(poll_obj, Mapping)
-                        else ""
-                    ).upper()
-                    if state in _TERMINAL_GCP_JOB_STATES:
-                        if state != "SUCCEEDED":
-                            exec_error = f"GCP Batch job {resolved_job_name} ended in state {state}."
-                        break
-                    if poll_idx + 1 < max_polls:
-                        time.sleep(10.0)
-                else:
-                    exec_error = f"Timed out waiting for GCP Batch job {resolved_job_name} to reach terminal state."
+                        if poll_proc.returncode != 0:
+                            exec_error = (
+                                f"gcloud batch jobs describe failed while waiting for completion "
+                                f"(exit {poll_proc.returncode}): {redact_text(poll_proc.stderr.strip())}"
+                            )
+                            break
+                        try:
+                            poll_obj = json.loads(poll_proc.stdout or "{}")
+                        except ValueError:
+                            poll_obj = {}
+                        state = str(
+                            (poll_obj.get("status") or {}).get("state")
+                            if isinstance(poll_obj, Mapping) and isinstance(poll_obj.get("status"), Mapping)
+                            else poll_obj.get("state", "")
+                            if isinstance(poll_obj, Mapping)
+                            else ""
+                        ).upper()
+                        if state in _TERMINAL_GCP_JOB_STATES:
+                            if state != "SUCCEEDED":
+                                exec_error = f"GCP Batch job {resolved_job_name} ended in state {state}."
+                            break
+                        if poll_idx + 1 < max_polls:
+                            time.sleep(10.0)
+                    else:
+                        exec_error = f"Timed out waiting for GCP Batch job {resolved_job_name} to reach terminal state."
+
+            if exec_error is None and download_cmd is not None:
+                dl_proc = invoke_subprocess_runner(
+                    download_cmd, runner=runner, timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC
+                )
+                if dl_proc.returncode != 0:
+                    exec_error = (
+                        f"gcloud storage output retrieval failed (exit {dl_proc.returncode}): "
+                        f"{redact_text(dl_proc.stderr.strip())}"
+                    )
         except Exception as exc:
             exec_error = f"GCP Batch submission raised error: {redact_text(str(exc))}"
         finally:
-            teardown_verified = self._verify_teardown(
-                job_name=resolved_job_name,
-                project=project,
-                region=region,
-                runner=runner,
-                warnings=warnings,
-            )
+            if submitted_or_attempted:
+                teardown_verified = self._verify_teardown(
+                    job_name=resolved_job_name,
+                    project=project,
+                    region=region,
+                    runner=runner,
+                    warnings=warnings,
+                    gcs_job_uri=gcs_job_uri,
+                    cleanup_gcs=effective_cleanup_gcs,
+                )
+            elif staged_any_object and effective_cleanup_gcs and gcs_job_uri:
+                rm_proc = invoke_subprocess_runner(
+                    ["gcloud", "storage", "rm", "--recursive", gcs_job_uri],
+                    runner=runner,
+                    timeout_sec=DEFAULT_CLOUD_CLI_TIMEOUT_SEC,
+                )
+                teardown_verified = rm_proc.returncode == 0
+                if not teardown_verified:
+                    warnings.append(
+                        f"GCP Batch staging rollback failed to delete {gcs_job_uri} "
+                        f"(exit {rm_proc.returncode}): {redact_text((rm_proc.stderr or '').strip())}"
+                    )
+            else:
+                teardown_verified = True
 
         if exec_error is not None:
             warnings.append(exec_error)
@@ -1250,15 +1635,24 @@ class GcpBatchComputeBackend:
                 script_path=str(script_path),
             )
 
-        metrics_path: Optional[str] = str(local_output) if local_output.is_file() else None
-        if metrics_path is None:
+        if not local_output.is_file():
             warnings.append(
-                f"GCP Batch execution finished but output JSON was not staged locally at {local_output.name}."
+                f"GCP Batch execution finished but output JSON was not retrieved at {local_output.name}; "
+                "refusing to mark COMPLETED."
+            )
+            return ComputeExecutionResult(
+                backend="gcp-batch",
+                status="FAILED",
+                command_preview=cmd_preview,
+                warnings=warnings,
+                teardown_verified=teardown_verified,
+                job_spec=job_spec,
+                script_path=str(script_path),
             )
         return ComputeExecutionResult(
             backend="gcp-batch",
             status="COMPLETED",
-            metrics_json_path=metrics_path,
+            metrics_json_path=str(local_output),
             command_preview=cmd_preview,
             warnings=warnings,
             teardown_verified=teardown_verified,
@@ -1276,6 +1670,7 @@ def dispatch_stage2c_compute(
     colab_gpu: str = "none",
     gcp_project: Optional[str] = None,
     gcp_region: str = "us-central1",
+    gcs_bucket: Optional[str] = None,
     runner: Optional[CommandRunner] = None,
     dry_run: bool = False,
     machine_type: str = "n2-highmem-8",
@@ -1285,9 +1680,14 @@ def dispatch_stage2c_compute(
     ssh_dir: Optional[Path | str] = None,
     which_fn: Optional[Callable[[str], Optional[str]]] = None,
     disk_preflight_fn: Optional[Callable[..., tuple[bool, int, int]]] = None,
+    policy_mode: Optional[CasePolicyMode | str] = None,
+    hipaa_baa_confirmed: bool = False,
+    slice_target_loci_locally: bool = False,
+    cleanup_staged_gcs: Optional[bool] = None,
 ) -> ComputeExecutionResult:
     """Route Stage 2C BAM/FASTQ forensics across `local`, `colab`, and `gcp-batch`."""
     resolved_backend, _ = validate_compute_backend(compute_backend, colab_gpu=colab_gpu)
+    resolved_policy = _normalize_case_policy_mode(policy_mode)
 
     if resolved_backend == ComputeBackend.LOCAL:
         backend = LocalComputeBackend(
@@ -1310,6 +1710,7 @@ def dispatch_stage2c_compute(
             min_mapq_clean=min_mapq_clean,
             reference_assembly=reference_assembly,
             ssh_dir=ssh_dir,
+            policy_mode=resolved_policy,
         )
         return colab_backend.execute(
             genomics_dir=genomics_dir,
@@ -1318,14 +1719,21 @@ def dispatch_stage2c_compute(
             runner=runner,
             dry_run=dry_run,
             which_fn=which_fn,
+            policy_mode=resolved_policy,
         )
 
     gcp_backend = GcpBatchComputeBackend(
         gcp_project=gcp_project,
         gcp_region=gcp_region,
+        gcs_bucket=gcs_bucket,
         machine_type=machine_type,
         min_mapq_clean=min_mapq_clean,
         reference_assembly=reference_assembly,
+        policy_mode=resolved_policy,
+        hipaa_baa_confirmed=hipaa_baa_confirmed,
+        slice_target_loci_locally=slice_target_loci_locally,
+        cleanup_staged_gcs=cleanup_staged_gcs,
+        reference_fasta=reference_fasta,
     )
     return gcp_backend.execute(
         genomics_dir=genomics_dir,
@@ -1334,4 +1742,6 @@ def dispatch_stage2c_compute(
         runner=runner,
         dry_run=dry_run,
         which_fn=which_fn,
+        policy_mode=resolved_policy,
+        hipaa_baa_confirmed=hipaa_baa_confirmed,
     )

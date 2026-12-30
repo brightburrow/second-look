@@ -700,16 +700,54 @@ def parse_bibtex(bib_text: str) -> list[BibEntry]:
     return entries
 
 
+_SYNTHETIC_BIB_PLACEHOLDER_RE = re.compile(
+    r"(?:clinical\s+oncology\s+study\s+group|indexed\s+biomedical\s+reference\s+pmid)",
+    re.IGNORECASE,
+)
+
+
+def is_synthetic_placeholder_bib_entry(entry: BibEntry | Mapping[str, Any]) -> bool:
+    """Return True if a BibTeX entry contains fabricated placeholder title/author metadata."""
+    if isinstance(entry, BibEntry):
+        blob = f"{entry.title} {' '.join(entry.authors)}"
+    else:
+        blob = f"{entry.get('title', '')} {entry.get('author', '')} {entry.get('authors', '')}"
+    return bool(_SYNTHETIC_BIB_PLACEHOLDER_RE.search(blob))
+
+
 def verify_bibtex_entry(
     bib_entry: BibEntry,
-    api_entry: BibEntry,
+    api_entry: Optional[BibEntry] = None,
+    *,
+    expected_title: Optional[str] = None,
+    expected_authors: Optional[Sequence[str]] = None,
+    expected_doi: Optional[str] = None,
+    expected_year: Optional[int] = None,
+    expected_pmid: Optional[str] = None,
 ) -> BibVerificationResult:
     """Enforce `norm_title(bib) == norm_title(api)` and exact co-author list verification.
 
+    Accepts either an authoritative `api_entry: BibEntry` or explicit `expected_*` keyword fields.
     Catches `M04` (altered co-author name in `refs.bib` while keeping a valid DOI) as well as
-    title hallucination, missing/extra co-authors, and year/DOI drift.
+    title hallucination, synthetic placeholder authors, missing/extra co-authors, and year/DOI drift.
     """
+    if api_entry is None:
+        api_entry = BibEntry(
+            cite_key=bib_entry.cite_key,
+            entry_type=bib_entry.entry_type,
+            title=expected_title if expected_title is not None else bib_entry.title,
+            authors=list(expected_authors) if expected_authors is not None else list(bib_entry.authors),
+            year=int(expected_year) if expected_year is not None else bib_entry.year,
+            doi=expected_doi if expected_doi is not None else bib_entry.doi,
+            pmid=expected_pmid if expected_pmid is not None else bib_entry.pmid,
+        )
+
     errors: list[str] = []
+
+    if is_synthetic_placeholder_bib_entry(bib_entry):
+        errors.append(
+            f"SYNTHETIC_PLACEHOLDER_METADATA[{bib_entry.cite_key}]: fabricated placeholder title/author forbidden in refs.bib"
+        )
 
     norm_bib_title = normalize_title(bib_entry.title)
     norm_api_title = normalize_title(api_entry.title)

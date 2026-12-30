@@ -39,9 +39,13 @@ from patient_harness.core.io_utils import (
 )
 from patient_harness.forensics.lab_forensics import grade_ctcae_all_series
 from patient_harness.grounding.bibtex_builder import (
+    BibEntry,
+    is_synthetic_placeholder_bib_entry,
     parse_bibtex_raw_entries,
+    render_bibtex,
     split_bibtex_authors,
 )
+from patient_harness.models.base import extract_json_from_text
 from patient_harness.schemas.contracts import (
     CaseLedger,
     EpistemicTier,
@@ -258,8 +262,30 @@ _PATIENT_PLAIN_GLOSS_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bIHC\b"), "tissue protein staining (IHC)"),
     (re.compile(r"\birAEs\b"), "immune-related side effects"),
     (re.compile(r"\birAE\b"), "immune-related side effect"),
+    (
+        re.compile(
+            r"\binduces\s+CYP3A4(?:\s+per\s+FDA\s+labeling\s+Section\s+[\d.]+)?",
+            re.IGNORECASE,
+        ),
+        "can speed up how the body breaks down certain other medicines",
+    ),
+    (
+        re.compile(
+            r"\b(?:FDA[- ]label\s+clinical\s+)?CYP3A4\s+induction(?:\s*\(\s*Section\s*[\d.]+(?:\s*,?\s*affecting[^)]*)?\))?",
+            re.IGNORECASE,
+        ),
+        "drug-interaction effects on how other prescriptions are processed",
+    ),
     (re.compile(r"\bCYP3A4\s+DDI\b", re.IGNORECASE), "CYP3A4 drug-drug interaction"),
     (re.compile(r"\bDDI\b"), "drug-drug interaction"),
+    (re.compile(r"\bper\s+FDA\s+labeling\s+Section\s+[\d.]+\b", re.IGNORECASE), "noted in FDA prescribing information"),
+    (re.compile(r"\b(?:Grade\s*\d+\s+)?(?:hepatotoxicity|transaminitis|recurrent[- ]DILI|\bDILI\b)\b", re.IGNORECASE), "elevated liver blood tests"),
+    (re.compile(r"\bcutaneous\s+hypersensitivity\b", re.IGNORECASE), "skin allergy reaction"),
+    (re.compile(r"\bLC-MS/HPLC\s+spectra\b", re.IGNORECASE), "laboratory quality-check records"),
+    (re.compile(r"\bGMP\s+Certificate\s+of\s+Analysis\b", re.IGNORECASE), "manufacturer quality certificate"),
+    (re.compile(r"\b3D\s+volumetric\s+T2/FLAIR\s+RANO\s*2\.0\b", re.IGNORECASE), "3D brain MRI volume measurements"),
+    (re.compile(r"\bRANO\s*2\.0\b", re.IGNORECASE), "standardized brain MRI response criteria"),
+    (re.compile(r"\bEHR\s+duplicate[- ]medication\s+alerts\b", re.IGNORECASE), "duplicate-medication chart alerts"),
     (re.compile(r"\bMRCP\b"), "bile-duct MRI (MRCP)"),
     (re.compile(r"\bDWI\b"), "diffusion-weighted MRI"),
     (re.compile(r"\bLFTs\b"), "liver blood tests"),
@@ -436,12 +462,17 @@ def _plain_language_patient_gloss(text: str) -> str:
 
 
 def _format_patient_takeaway(title: str, caveat: str) -> str:
-    """Render a concise, collaborative, jargon-free Channel C discussion bullet."""
+    """Render a concise, collaborative, Grade 6-8 plain-language Channel C discussion bullet."""
     t = " ".join((title or "").split()).strip()
+    # Normalize slashed specialty headers like "Allergy/Immunology" before lowercasing
+    t = re.sub(r"\bAllergy/Immunology\b", "allergy and immunology", t, flags=re.IGNORECASE)
     # Soften ALL imperative verb openings into collaborative patient-question framing
     imperative_rewrites: tuple[tuple[str, str], ...] = (
         (r"^Order\s+", "Discuss with your care team whether to obtain "),
+        (r"^Pre-?authorize\s+", "Ask your care team whether to plan ahead for "),
+        (r"^Refer\s+first[- ]degree\s+relatives\s+for\s+", "Ask your care team and a genetic counselor about family testing for "),
         (r"^Refer\s+(?:to|for)\s+", "Ask your care team about a referral to "),
+        (r"^Refer\s+", "Ask your care team about a referral for "),
         (r"^Perform\s+", "Discuss with your care team whether to perform "),
         (r"^Obtain\s+", "Discuss with your care team whether to obtain "),
         (r"^Initiate\s+", "Ask your care team about "),
@@ -458,6 +489,7 @@ def _format_patient_takeaway(title: str, caveat: str) -> str:
         (r"^Check\s+", "Ask your care team about checking "),
         (r"^Monitor\s+", "Ask your care team about monitoring "),
         (r"^Consider\s+", "Ask your care team whether to consider "),
+        (r"^Discuss\s+", "Discuss with your care team "),
     )
     for pat, repl in imperative_rewrites:
         new_t = re.sub(pat, repl, t, flags=re.IGNORECASE)
@@ -465,17 +497,29 @@ def _format_patient_takeaway(title: str, caveat: str) -> str:
             t = new_t
             break
     if not re.match(r"^(?:Ask|Discuss)\b", t, re.IGNORECASE):
-        t = "Ask your care team about " + (t[0].lower() + t[1:] if len(t) > 1 and t[0].isupper() and not t[:2].isupper() else t)
+        first_word = t.split(" ", 1)[0]
+        preserve_cap = (
+            len(first_word) >= 2
+            and (
+                first_word[:2].isupper()
+                or any(ch.isdigit() for ch in first_word)
+                or "/" in first_word
+            )
+        )
+        lowered = t if preserve_cap else (t[0].lower() + t[1:] if len(t) > 1 else t.lower())
+        t = "Ask your care team about " + lowered
     t = _INTERNAL_CITATION_TAG_RE.sub("", t)
     t = _plain_language_patient_gloss(t).rstrip(".")
 
-    # Keep only the first concise caveat in plain patient-facing language
-    c_raw = (caveat or "").split("|", 1)[0].strip()
+    # Keep only the first concise clause/sentence of caveat in plain patient-facing language
+    c_raw = (caveat or "").split("|", 1)[0].split(";", 1)[0].strip()
     c_clean = _INTERNAL_CITATION_TAG_RE.sub("", c_raw)
     c_clean = _plain_language_patient_gloss(c_clean)
-    if len(c_clean) > 220:
+    if len(c_clean) > 190:
         first_sent = c_clean.split(". ", 1)[0].strip()
         c_clean = first_sent + ("." if first_sent and not first_sent.endswith(".") else "")
+    elif c_clean and not c_clean.endswith("."):
+        c_clean += "."
     if c_clean:
         return f"{t}: {c_clean}"
     return f"{t}."
@@ -768,6 +812,11 @@ def render_markdown_to_pdf(
             story.append(Paragraph(_md_inline_to_rl_xml(stripped[4:].strip()), h3_style))
         elif stripped.startswith("> "):
             story.append(Paragraph(_md_inline_to_rl_xml(stripped[2:].strip()), quote_style))
+        elif re.match(r"^-\s*\[([ xX])\]\s+", stripped):
+            chk_m = re.match(r"^-\s*\[([ xX])\]\s+(.*)$", stripped)
+            assert chk_m is not None
+            box_lbl = "[x]" if chk_m.group(1).lower() == "x" else "[ ]"
+            story.append(Paragraph(f"{box_lbl} {_md_inline_to_rl_xml(chk_m.group(2).strip())}", body_style))
         elif stripped.startswith("- "):
             story.append(Paragraph(f"* {_md_inline_to_rl_xml(stripped[2:].strip())}", body_style))
         else:
@@ -814,6 +863,25 @@ def render_markdown_to_pdf(
     return target
 
 
+def _format_variant_tiers(var: VerifiedVariant, allow_oncokb: bool = False) -> str:
+    """Format clinical actionability tiers (AMP/ASCO/CAP, ESCAT, OncoKB, resistance) for Channel A."""
+    parts: list[str] = []
+    if var.amp_asco_cap_tier and var.amp_asco_cap_tier.strip():
+        val = var.amp_asco_cap_tier.strip()
+        parts.append(val if "amp" in val.lower() or "tier" in val.lower() else f"AMP Tier {val}")
+    if var.escat_tier and var.escat_tier.strip():
+        val = var.escat_tier.strip()
+        parts.append(val if "escat" in val.lower() else f"ESCAT {val}")
+    if allow_oncokb:
+        if var.oncokb_level and var.oncokb_level.strip():
+            val = var.oncokb_level.strip()
+            parts.append(val if "oncokb" in val.lower() else f"OncoKB {val}")
+        if getattr(var, "oncokb_resistance_level", None) and str(var.oncokb_resistance_level).strip():
+            rval = str(var.oncokb_resistance_level).strip()
+            parts.append(rval if "oncokb" in rval.lower() else f"OncoKB Res {rval}")
+    return "; ".join(parts) if parts else "N/A"
+
+
 def _build_jinja_env(templates_dir: Path) -> Environment:
     env = Environment(
         loader=FileSystemLoader(str(templates_dir)),
@@ -831,6 +899,7 @@ def _build_jinja_env(templates_dir: Path) -> Environment:
     env.filters["pretty_label"] = _pretty_display_label
     env.globals["half_up"] = _safe_half_up
     env.globals["clean_num"] = _clean_num
+    env.globals["format_variant_tiers"] = _format_variant_tiers
     return env
 
 
@@ -1371,19 +1440,21 @@ def _build_lines_of_therapy_rows(
         if hold_dates:
             hd_str = ", ".join(d.isoformat() for d in hold_dates)
             tox_bits.append(f"Dose hold ({hd_str})")
-        for item in elevated_ctcae:
-            if int(item["max_grade"]) < 2:
-                continue
-            dt_g = item.get("max_grade_date")
-            if dt_g is not None:
-                if start_dt is not None and dt_g < start_dt:
+        # Never attribute out-of-window perioperative/historical CTCAE labs when start_date is unrecorded
+        if start_dt is not None:
+            for item in elevated_ctcae:
+                if int(item["max_grade"]) < 2:
                     continue
-                if end_dt is not None and dt_g > end_dt:
-                    continue
-            val_part = f" ({item['peak_val_str']})" if item.get("peak_val_str") else ""
-            tox_bits.append(f"{item['analyte']} Grade {item['max_grade']}{val_part}")
-            if len(tox_bits) >= 3:
-                break
+                dt_g = item.get("max_grade_date")
+                if dt_g is not None:
+                    if dt_g < start_dt:
+                        continue
+                    if end_dt is not None and dt_g > end_dt:
+                        continue
+                val_part = f" ({item['peak_val_str']})" if item.get("peak_val_str") else ""
+                tox_bits.append(f"{item['analyte']} Grade {item['max_grade']}{val_part}")
+                if len(tox_bits) >= 3:
+                    break
         note_clean = _sanitize_non_directive(note, allow_oncokb=allow_oncokb)
         if note_clean and re.search(
             r"\b(?:toxicit|rash|neuropath|hepatotox|transaminit|neutropen|thrombocytopen|anemia|pneumonit|colit|diarrhea|fatigue|pruritus|mucositis|nausea|infusion reaction|irae)\w*\b",
@@ -1392,7 +1463,11 @@ def _build_lines_of_therapy_rows(
         ):
             if not any(note_clean.lower() in t.lower() for t in tox_bits):
                 tox_bits.append(note_clean[:120])
-        return "; ".join(tox_bits) if tox_bits else "None documented"
+        if tox_bits:
+            return "; ".join(tox_bits)
+        if start_dt is None:
+            return "Dates unrecorded — see Longitudinal Lab Audit"
+        return "None documented"
 
     rows: list[dict[str, str]] = []
     med_line_num = 0
@@ -1496,14 +1571,131 @@ def _build_lines_of_therapy_rows(
     return rows
 
 
+_PRIMARY_CNS_GLIOMA_CUE_RE = re.compile(
+    r"\b(?:astrocytoma|oligodendroglioma|glioblastoma|\bgbm\b|diffuse\s+glioma|low[- ]grade\s+glioma|high[- ]grade\s+glioma|idh[12]?[- ]mutant\s+glioma|ependymoma)\b",
+    re.IGNORECASE,
+)
+
+_FALLBACK_DIAGNOSIS_PHRASE_RE = re.compile(
+    r"\b((?:WHO\s+(?:CNS\d?\s+)?Grade\s+[1-4]\s+|Grade\s+[1-4]\s+|right\s+frontal\s+|left\s+frontal\s+|temporal\s+|parietal\s+|metastatic\s+|locally\s+advanced\s+|recurrent\s+|stage\s+[I1-4V]+[A-C]?\s+){0,3}"
+    r"(?:IDH[12]?[- ]mutant\s+|HER2[- ](?:positive|negative|low)\s+|BRCA[12]?[- ]mutant\s+|KRAS[^,;.]*\s+|EGFR[- ]mutant\s+)?"
+    r"(?:astrocytoma|oligodendroglioma|glioblastoma|glioma|pancreatic\s+(?:ductal\s+)?adenocarcinoma|colorectal\s+(?:adeno)?carcinoma|colon\s+cancer|rectal\s+cancer|non[- ]small\s+cell\s+lung\s+cancer|lung\s+adenocarcinoma|breast\s+(?:adeno)?carcinoma|breast\s+cancer|ovarian\s+carcinoma|prostate\s+adenocarcinoma|melanoma|cholangiocarcinoma|hepatocellular\s+carcinoma|renal\s+cell\s+carcinoma|sarcoma|lymphoma|myeloma|leukemia))\b",
+    re.IGNORECASE,
+)
+
+
+def _infer_primary_condition_fallback(
+    ledger: CaseLedger,
+    primary_condition: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve primary tumor diagnosis when structured pathology/imaging findings are absent."""
+    if primary_condition and primary_condition.strip():
+        return primary_condition.strip()
+    search_pool: list[str] = [ledger.patient_question or ""]
+    for hyp in ledger.actionable_hypotheses:
+        for sr in hyp.sentence_refs:
+            if sr.provenance in {"CLINICAL_RECORD", "DONOR_VERIFIED_UPDATE"} and sr.hydrated_verbatim:
+                search_pool.append(sr.hydrated_verbatim)
+    for row in ledger.ruled_out[:12]:
+        if isinstance(row, Mapping):
+            search_pool.append(str(row.get("reason") or ""))
+    for text in search_pool:
+        m = _FALLBACK_DIAGNOSIS_PHRASE_RE.search(text)
+        if m:
+            found = " ".join(m.group(1).split()).strip()
+            return found[0].upper() + found[1:] if found else None
+    return None
+
+
+def _is_primary_cns_glioma_case(
+    ledger: CaseLedger,
+    primary_condition: Optional[str] = None,
+) -> bool:
+    """Return True if clinical records establish a primary CNS glioma/astrocytoma diagnosis."""
+    probes: list[str] = [primary_condition or "", ledger.patient_question or ""]
+    for f in ledger.imaging_and_pathology_findings:
+        probes.append(f.summary or "")
+    for s in ledger.pathology_specimens:
+        probes.extend([s.histology or "", s.anatomical_site or ""])
+    inferred = _infer_primary_condition_fallback(ledger, primary_condition=primary_condition)
+    if inferred:
+        probes.append(inferred)
+    return bool(_PRIMARY_CNS_GLIOMA_CUE_RE.search(" ".join(probes)))
+
+
+def _is_unverified_or_refuted_pan_tumor_positive(
+    entry: PanTumorBiomarkerEntry,
+    ledger: CaseLedger,
+) -> bool:
+    """Detect `(notes)`-only unverified or forensically refuted `TESTED_POSITIVE` pan-tumor rows."""
+    if entry.status != "TESTED_POSITIVE":
+        return False
+    assay_txt = f"{entry.assay_used or ''} {entry.observed_value or ''} {entry.result_summary or ''}".strip()
+    if re.search(r"\(notes\)\s*$", (entry.assay_used or "").strip(), re.IGNORECASE) or re.search(
+        r"\(notes\)", assay_txt, re.IGNORECASE
+    ):
+        return True
+    bname_low = entry.biomarker.lower()
+    # Cross-check whether clinical hypotheses or ruled_out explicitly refute unverified note mentions of this marker
+    refutation_texts = [
+        *(f"{h.title} {h.summary}" for h in ledger.actionable_hypotheses),
+        *(f"{r.get('candidate', '')} {r.get('reason', '')}" for r in ledger.ruled_out if isinstance(r, Mapping)),
+    ]
+    marker_tokens = [tok for tok in re.split(r"[^a-z0-9]+", bname_low) if len(tok) >= 3 and tok not in {"fusions", "positive"}]
+    for rtxt in refutation_texts:
+        rlow = rtxt.lower()
+        if any(mt in rlow for mt in marker_tokens) and re.search(
+            r"\b(?:unverified\s+note|lack\s+clinical\s+assay\s+confirmation|pathwayflagoverride|false[- ]positive\s+note|mss\s+status)\b",
+            rlow,
+        ):
+            return True
+    return False
+
+
+def _is_biomarker_discouraged_for_case(
+    biomarker_text: str,
+    ledger: CaseLedger,
+    *,
+    is_cns_glioma: bool,
+) -> bool:
+    """Return True if requesting tissue testing for `biomarker_text` contradicts histology or ruled_out."""
+    b_low = biomarker_text.lower()
+    # Check explicit ruled_out warnings against depleting tissue on this biomarker
+    for row in ledger.ruled_out:
+        if not isinstance(row, Mapping):
+            continue
+        cand_low = str(row.get("candidate") or "").lower()
+        reas_low = str(row.get("reason") or "").lower()
+        if ("her2" in b_low or "erbb2" in b_low) and ("her2" in cand_low or "erbb2" in cand_low):
+            return True
+        if ("pole" in b_low or "pold1" in b_low) and ("pole" in cand_low or "pold1" in cand_low):
+            return True
+        if any(k in reas_low for k in ("tissue depletion", "scarce archival", "do not deplete", "tissue stewardship")):
+            if ("her2" in b_low and "her2" in reas_low) or ("pole" in b_low and "pole" in reas_low):
+                return True
+    if is_cns_glioma:
+        if "her2" in b_low:
+            return True
+        if "pole" in b_low or "pold1" in b_low:
+            tmb_neg = any(
+                "tmb" in b.biomarker.lower() and b.status == "TESTED_NEGATIVE"
+                for b in ledger.pan_tumor_biomarker_audit
+            )
+            if tmb_neg:
+                return True
+    return False
+
+
 def _build_channel_a_biomarker_and_gap_scorecards(
     ledger: CaseLedger,
     *,
     rejected_drug_names: set[str],
     inactive_nct_ids: set[str],
     allow_oncokb: bool,
+    primary_condition: Optional[str] = None,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """Build strictly quarantined Channel A Pan-Tumor Biomarker & Workup Completeness Scorecard rows."""
+    is_cns_glioma = _is_primary_cns_glioma_case(ledger, primary_condition=primary_condition)
     biomarker_rows: list[dict[str, str]] = []
     for entry in ledger.pan_tumor_biomarker_audit:
         blob = " ".join(
@@ -1522,6 +1714,8 @@ def _build_channel_a_biomarker_and_gap_scorecards(
             blob, rejected_drug_names=rejected_drug_names, inactive_nct_ids=inactive_nct_ids
         ):
             continue
+        unverified_note_pos = _is_unverified_or_refuted_pan_tumor_positive(entry, ledger)
+        display_status = "UNVERIFIED_NOTE_MENTION" if unverified_note_pos else entry.status
         assay_result_parts: list[str] = []
         if entry.assay_used:
             assay_result_parts.append(_sanitize_non_directive(entry.assay_used, allow_oncokb=allow_oncokb))
@@ -1530,6 +1724,10 @@ def _build_channel_a_biomarker_and_gap_scorecards(
         elif entry.result_summary:
             assay_result_parts.append(_sanitize_non_directive(entry.result_summary, allow_oncokb=allow_oncokb))
         caveat_parts: list[str] = []
+        if unverified_note_pos:
+            caveat_parts.append(
+                "Unverified clinical-note mention without primary laboratory assay confirmation; verify original molecular report before clinical interpretation."
+            )
         if entry.clinical_caveat:
             caveat_parts.append(_sanitize_non_directive(entry.clinical_caveat, allow_oncokb=allow_oncokb))
         elif entry.histology_and_assay_caveats:
@@ -1543,9 +1741,10 @@ def _build_channel_a_biomarker_and_gap_scorecards(
         biomarker_rows.append(
             {
                 "biomarker": _sanitize_non_directive(entry.biomarker, allow_oncokb=allow_oncokb),
-                "status": entry.status,
+                "status": display_status,
                 "assay_and_result": " — ".join(p for p in assay_result_parts if p) or "Not documented",
                 "caveat_and_cue": " ".join(p for p in caveat_parts if p) or "Review testing status with oncology team.",
+                "verified_positive": "false" if unverified_note_pos else ("true" if entry.status == "TESTED_POSITIVE" else "false"),
             }
         )
 
@@ -1561,6 +1760,8 @@ def _build_channel_a_biomarker_and_gap_scorecards(
         if not _is_channel_a_quarantine_safe(
             blob, rejected_drug_names=rejected_drug_names, inactive_nct_ids=inactive_nct_ids
         ):
+            continue
+        if _is_biomarker_discouraged_for_case(blob, ledger, is_cns_glioma=is_cns_glioma):
             continue
         title_clean = _sanitize_non_directive(gap.title, allow_oncokb=allow_oncokb)
         rat_clean = _sanitize_non_directive(gap.rationale, allow_oncokb=allow_oncokb)
@@ -1593,6 +1794,7 @@ def _build_tumor_board_one_liner(
     rejected_drug_names: set[str],
     inactive_nct_ids: set[str],
     allow_oncokb: bool,
+    primary_condition: Optional[str] = None,
 ) -> dict[str, str]:
     """Assemble a concise, 100%-ledger-grounded Page-1 Tumor Board Executive One-Liner."""
     psp = ledger.patient_safety_profile
@@ -1600,7 +1802,7 @@ def _build_tumor_board_one_liner(
     if psp.sex:
         demo_bits.append(psp.sex)
 
-    # Diagnosis / pathology summary
+    # Diagnosis / pathology summary (with fallback to primary_condition / verified clinical-record diagnosis)
     diag_bits: list[str] = []
     for f in ledger.imaging_and_pathology_findings:
         if f.category in {"DIAGNOSIS", "PATHOLOGY"} and f.summary:
@@ -1615,14 +1817,26 @@ def _build_tumor_board_one_liner(
         spec_parts = [p for p in (spec.histology, spec.grade, spec.anatomical_site) if p]
         if spec_parts:
             diag_bits.append(_sanitize_non_directive(" / ".join(spec_parts), allow_oncokb=allow_oncokb))
+    if not diag_bits:
+        fallback_cond = _infer_primary_condition_fallback(ledger, primary_condition=primary_condition)
+        if fallback_cond:
+            cand = _sanitize_non_directive(fallback_cond, allow_oncokb=allow_oncokb)
+            if cand and _is_channel_a_quarantine_safe(
+                cand, rejected_drug_names=rejected_drug_names, inactive_nct_ids=inactive_nct_ids
+            ):
+                diag_bits.append(cand)
 
-    # Key positive biomarkers & verified actionable/germline variants
+    # Key verified positive biomarkers & verified actionable/germline variants (excluding unverified note artifacts)
     bm_bits: list[str] = []
     for var in clinical_variants[:4]:
         prot = f" {var.hgvs_p}" if var.hgvs_p else f" {var.hgvs_c}"
         bm_bits.append(f"{var.gene}{prot} ({var.origin})")
+    if not any(v.origin == "germline" for v in clinical_variants[:4]) and psp.germline_predisposition_hazards:
+        g_clean = _sanitize_non_directive(psp.germline_predisposition_hazards[0], allow_oncokb=allow_oncokb)
+        if g_clean:
+            bm_bits.append(g_clean)
     for row in channel_a_biomarker_audit:
-        if row["status"] == "TESTED_POSITIVE":
+        if row.get("status") == "TESTED_POSITIVE" and row.get("verified_positive", "true") != "false":
             bm_bits.append(f"{row['biomarker']} positive")
     diag_bm_str = "; ".join([*diag_bits, *bm_bits[:5]])
 
@@ -1669,8 +1883,10 @@ def _build_patient_records_checklist(
     *,
     imaging_comparability_hints: Optional[Sequence[Any]] = None,
     allow_oncokb: bool = False,
+    primary_condition: Optional[str] = None,
 ) -> list[dict[str, str]]:
     """Build a warm, plain-language, strictly non-directive Channel C 'Records & Tests to Request' checklist."""
+    is_cns_glioma = _is_primary_cns_glioma_case(ledger, primary_condition=primary_condition)
     items: list[dict[str, str]] = []
     seen_keys: set[str] = set()
 
@@ -1764,11 +1980,12 @@ def _build_patient_records_checklist(
             "Knowing exact prior radiation fields and doses helps radiation and medical oncologists evaluate safe local options if needed in the future.",
         )
 
-    # 4. Missing or inadequate pan-tumor biomarkers
+    # 4. Missing or inadequate pan-tumor biomarkers (synchronized against histology & ruled_out tissue stewardship)
     missing_bms = [
         b
         for b in ledger.pan_tumor_biomarker_audit
         if b.status in {"NOT_TESTED", "INADEQUATE_ASSAY"}
+        and not _is_biomarker_discouraged_for_case(b.biomarker, ledger, is_cns_glioma=is_cns_glioma)
     ]
     if missing_bms:
         bm_names = ", ".join(dict.fromkeys(b.biomarker for b in missing_bms[:5]))
@@ -1817,6 +2034,8 @@ def _build_patient_records_checklist(
         if gap.severity not in {"CRITICAL", "MAJOR"}:
             continue
         g_low = f"{gap.category} {gap.title} {gap.rationale}".lower()
+        if _is_biomarker_discouraged_for_case(g_low, ledger, is_cns_glioma=is_cns_glioma):
+            continue
         if any(kw in g_low for kw in handled_keywords):
             continue
         if missing_bms and any(b.biomarker.lower() in g_low for b in missing_bms):
@@ -1884,26 +2103,25 @@ def _build_default_channel_c_questions(ledger: CaseLedger) -> list[str]:
             re.search(r"\b(?:ddi|drug[- ]?drug|pharmac(?:ist|y)|cyp3a|reconcil)\b", f"{h.title} {h.summary}", re.IGNORECASE)
             for h in ledger.actionable_hypotheses
         )
-        ddi_clause = (
-            ", and how should my care team and clinical pharmacist reconcile potential drug interactions "
-            "with my other active prescriptions"
-            if has_ddi_review
-            else ""
-        )
         questions.append(
-            f"Given my recent records, how should we evaluate my current oncology therapy ({med_desc}) "
-            f"going forward{ddi_clause}, and what clinical criteria would signal a need to adjust this plan?"
+            f"Given my recent records, how is my current cancer treatment ({med_desc}) working, "
+            "and what signs or test changes would lead us to adjust this plan?"
         )
+        if has_ddi_review:
+            questions.append(
+                "Could our clinical pharmacist review my current prescription and over-the-counter medicine list "
+                "to check for any drug interactions?"
+            )
     else:
         questions.append(
             "Based on my complete pathology, imaging, and laboratory records, does my current care plan remain optimal?"
         )
 
     if ledger.patient_safety_profile.germline_predisposition_hazards:
-        hazard = ledger.patient_safety_profile.germline_predisposition_hazards[0]
+        hazard = re.sub(r"\s*\((?:pathogenic|likely\s+pathogenic)\)\s*", " ", ledger.patient_safety_profile.germline_predisposition_hazards[0], flags=re.IGNORECASE).strip()
         questions.append(
-            f"How does the germline finding ({hazard}) influence long-term surveillance, family cascade "
-            "follow-up, and future treatment selection?"
+            f"How does the inherited genetic finding ({hazard}) shape my long-term screening plan, "
+            "future treatment choices, and genetic-counseling options for my family?"
         )
 
     if ledger.patient_safety_profile.documented_allergies_hypersensitivities:
@@ -1952,6 +2170,7 @@ def _build_default_channel_c_questions(ledger: CaseLedger) -> list[str]:
             getattr(tc, "us_sites_count", 0) or 0
         ) > 0
 
+    is_cns_glioma = _is_primary_cns_glioma_case(ledger)
     active_trials = [
         tc
         for tc in ledger.trial_cards
@@ -1960,6 +2179,12 @@ def _build_default_channel_c_questions(ledger: CaseLedger) -> list[str]:
         and tc.nct_id.upper() not in ruled_out_ncts
         and not _trial_has_clinical_conflict(tc)
         and not _trial_has_closed_us_sites(tc)
+        and not _trial_is_excluded_by_ledger(
+            tc,
+            ledger,
+            ruled_out_ncts,
+            is_cns_glioma=is_cns_glioma,
+        )[0]
     ]
     us_active_trials = [tc for tc in active_trials if _trial_has_active_us_site(tc)]
     chosen_trials = us_active_trials if us_active_trials else active_trials
@@ -1979,37 +2204,47 @@ def _build_default_channel_c_questions(ledger: CaseLedger) -> list[str]:
     return questions
 
 
-def build_default_bibtex(ledger: CaseLedger) -> str:
-    """Deterministically compile a valid BibTeX file from CaseLedger references and provenance."""
+def build_default_bibtex(
+    ledger: CaseLedger,
+    *,
+    verified_bib_entries: Optional[Sequence[BibEntry]] = None,
+    require_verified_literature: bool = False,
+) -> str:
+    """Deterministically compile a valid BibTeX file from verified literature entries, trial cards, and provenance.
+
+    Never fabricates synthetic placeholder `@article` records (such as 'Clinical Oncology Study Group'
+    or 'Indexed Biomedical Reference PMID ...'). When `require_verified_literature=True`, fails closed
+    if PMIDs are cited in the ledger without corresponding verified `BibEntry` metadata.
+    """
     entries: list[str] = []
     seen_keys: set[str] = set()
 
-    # Extract PMIDs referenced in ledger hydrated quotes/summaries
     pmid_re = re.compile(r"\bPMID[:\s#]*(\d{5,9})\b", re.IGNORECASE)
-    pmids: list[str] = []
+    pmids: set[str] = set()
     for tc in ledger.trial_cards:
         for sr in tc.sentence_refs:
             if sr.hydrated_verbatim:
-                pmids.extend(pmid_re.findall(sr.hydrated_verbatim))
+                pmids.update(pmid_re.findall(sr.hydrated_verbatim))
     for hyp in ledger.actionable_hypotheses:
-        pmids.extend(pmid_re.findall(hyp.summary))
+        pmids.update(pmid_re.findall(hyp.summary))
         for sr in hyp.sentence_refs:
             if sr.hydrated_verbatim:
-                pmids.extend(pmid_re.findall(sr.hydrated_verbatim))
+                pmids.update(pmid_re.findall(sr.hydrated_verbatim))
 
-    for pmid in sorted(set(pmids)):
-        key = f"pmid_{pmid}"
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        entries.append(
-            f"@article{{{key},\n"
-            f"  title = {{Indexed Biomedical Reference PMID {pmid}}},\n"
-            f"  author = {{Clinical Oncology Study Group}},\n"
-            f"  journal = {{PubMed}},\n"
-            f"  year = {{{ledger.coverage_manifest.captured_at_utc.year}}},\n"
-            f"  note = {{PMID:{pmid}}}\n"
-            f"}}"
+    covered_pmids: set[str] = set()
+    if verified_bib_entries:
+        rendered_lit = render_bibtex(list(verified_bib_entries)).strip()
+        if rendered_lit:
+            entries.append(rendered_lit)
+        for b_ent in verified_bib_entries:
+            seen_keys.add(b_ent.cite_key)
+            if b_ent.pmid:
+                covered_pmids.add(re.sub(r"^PMID:\s*", "", b_ent.pmid.strip(), flags=re.IGNORECASE))
+
+    unresolved_pmids = sorted(pmids - covered_pmids)
+    if require_verified_literature and unresolved_pmids:
+        raise ValueError(
+            f"build_default_bibtex refused to fabricate placeholder BibTeX metadata for unverified PMIDs: {unresolved_pmids}"
         )
 
     for tc in ledger.trial_cards:
@@ -2090,6 +2325,10 @@ def verify_bibtex_metadata(
     parsed: dict[str, dict[str, str]] = {}
     for _, key, fields in parse_bibtex_raw_entries(bibtex_text):
         parsed[key] = fields
+        if is_synthetic_placeholder_bib_entry(fields):
+            errors.append(
+                f"BIBTEX_SYNTHETIC_PLACEHOLDER:{key}: fabricated placeholder author/title forbidden in refs.bib"
+            )
 
     for key, expected in expected_records.items():
         if key not in parsed:
@@ -2120,6 +2359,446 @@ def verify_bibtex_metadata(
     return errors
 
 
+_CORE_ONCOLOGY_LAB_KEYS: frozenset[str] = frozenset(
+    {
+        "potassium",
+        "sodium",
+        "calcium",
+        "ionized_calcium",
+        "corrected_calcium",
+        "magnesium",
+        "phosphate",
+        "phosphorus",
+        "glucose",
+        "creatinine",
+        "bun",
+        "egfr",
+        "alt",
+        "ast",
+        "alp",
+        "alkaline_phosphatase",
+        "ggt",
+        "total_bilirubin",
+        "direct_bilirubin",
+        "albumin",
+        "total_protein",
+        "ag_ratio",
+        "inr",
+        "ldh",
+        "uric_acid",
+        "lipase",
+        "amylase",
+        "tsh",
+        "free_t4",
+        "cortisol",
+        "troponin",
+        "bnp",
+        "nt_probnp",
+        "qtc",
+        "wbc",
+        "white_blood_cells",
+        "anc",
+        "neutrophils_abs",
+        "alc",
+        "lymphocytes_abs",
+        "hemoglobin",
+        "platelets",
+        "rbc",
+        "red_blood_cells",
+        "cea",
+        "ca19_9",
+        "ca_19_9",
+        "ca125",
+        "ca_125",
+        "psa",
+        "afp",
+        "hbsag",
+        "hbcab",
+        "hcv_ab",
+        "hemolysis_index",
+    }
+)
+
+_CHANNEL_C_DIRECTIVE_GUARD_RE = re.compile(
+    r"\b(?:you\s+(?:must|should)\s+(?:stop|discontinue|hold|skip|change)|"
+    r"(?:stop|discontinue|quit)\s+(?:taking|using|your)|"
+    r"change\s+your\s+dose|do\s+not\s+take\s+your)\b",
+    re.IGNORECASE,
+)
+
+
+def _partition_channel_a_lab_audits(
+    lab_audits: Sequence[Any],
+) -> tuple[list[Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Partition lab_audits into primary clinical/abnormal labs, qualitative rows, and supplementary normal rows."""
+    primary: list[Any] = []
+    qualitative_rows: list[dict[str, Any]] = []
+    supplementary_rows: list[dict[str, Any]] = []
+    compact_mode = len(lab_audits) > 15
+
+    for lab in lab_audits:
+        has_quant_windows = bool(lab.by_year or lab.sub_windows)
+        if not has_quant_windows:
+            draws_sorted = sorted(lab.all_draws, key=lambda d: d.draw_date)
+            if draws_sorted:
+                latest_val = (draws_sorted[-1].value_raw or "").strip() or "Recorded"
+                uniq_dates = list(dict.fromkeys(d.draw_date.isoformat() for d in draws_sorted))
+                date_str = ", ".join(uniq_dates[-3:])
+                qualitative_rows.append(
+                    {
+                        "name": _pretty_display_label(lab.canonical_name),
+                        "latest_value": _clean_clinician_text(latest_val),
+                        "dates": date_str,
+                        "count": len(draws_sorted),
+                    }
+                )
+            continue
+
+        any_abnormal = any(not st.all_normal for st in lab.by_year.values()) or any(
+            not st.all_normal for st in lab.sub_windows.values()
+        )
+        norm_key = re.sub(r"[^a-z0-9]+", "_", lab.canonical_name.lower()).strip("_")
+        is_core = norm_key in _CORE_ONCOLOGY_LAB_KEYS
+        if not compact_mode or any_abnormal or lab.suspected_analytical_lab_offset or is_core:
+            primary.append(lab)
+        else:
+            all_mins = [st.min_val for st in lab.by_year.values()]
+            all_maxs = [st.max_val for st in lab.by_year.values()]
+            tot_n = sum(st.count for st in lab.by_year.values())
+            yrs = sorted(lab.by_year.keys())
+            yr_str = f"{yrs[0]}–{yrs[-1]}" if len(yrs) > 1 else (yrs[0] if yrs else "N/A")
+            unit_sfx = f" {lab.unit_canonical}" if lab.unit_canonical else ""
+            range_str = (
+                f"{_clean_num(min(all_mins))}–{_clean_num(max(all_maxs))}{unit_sfx}"
+                if all_mins and all_maxs
+                else "Within normal limits"
+            )
+            supplementary_rows.append(
+                {
+                    "name": _pretty_display_label(lab.canonical_name),
+                    "range_str": range_str,
+                    "years": yr_str,
+                    "count": tot_n,
+                }
+            )
+    return primary, qualitative_rows, supplementary_rows
+
+
+def _build_stage2a_pharmacy_and_med_peak_rows(
+    ledger: CaseLedger,
+    *,
+    allow_oncokb: bool,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Format `CaseLedger.stage2a_pharmacy_alerts` and `medication_peak_audits` for Channel A."""
+    pharm_rows: list[dict[str, str]] = []
+    raw_pharm = getattr(ledger, "stage2a_pharmacy_alerts", None) or {}
+    if isinstance(raw_pharm, Mapping):
+        for cat_key, val in sorted(raw_pharm.items(), key=lambda kv: str(kv[0])):
+            if not val:
+                continue
+            cat_lbl = _pretty_display_label(str(cat_key))
+            items = val if isinstance(val, (list, tuple)) else [val]
+            for it in items[:8]:
+                if isinstance(it, Mapping):
+                    alert_txt = str(
+                        it.get("alert")
+                        or it.get("summary")
+                        or it.get("finding")
+                        or it.get("drug")
+                        or it.get("message")
+                        or ""
+                    ).strip()
+                    ctx_txt = str(
+                        it.get("rationale")
+                        or it.get("context")
+                        or it.get("recommendation")
+                        or it.get("detail")
+                        or ""
+                    ).strip()
+                    if not alert_txt and ctx_txt:
+                        alert_txt, ctx_txt = ctx_txt, ""
+                else:
+                    alert_txt = str(it).strip()
+                    ctx_txt = "Stage 2A deterministic oncology-pharmacy check"
+                if alert_txt:
+                    pharm_rows.append(
+                        {
+                            "category": cat_lbl,
+                            "alert": _sanitize_non_directive(alert_txt, allow_oncokb=allow_oncokb),
+                            "context": _sanitize_non_directive(
+                                ctx_txt or "Review with oncology clinical pharmacist.",
+                                allow_oncokb=allow_oncokb,
+                            ),
+                        }
+                    )
+
+    peak_rows: list[dict[str, str]] = []
+    raw_peaks = getattr(ledger, "medication_peak_audits", None) or []
+    if isinstance(raw_peaks, Sequence):
+        for item in list(raw_peaks)[:12]:
+            if not isinstance(item, Mapping):
+                continue
+            med_name = str(item.get("medication") or item.get("canonical_name") or item.get("regimen") or "").strip()
+            analyte = str(item.get("analyte") or item.get("canonical_lab") or "").strip()
+            peak_val = item.get("peak_value") if item.get("peak_value") is not None else item.get("max_val")
+            unit = str(item.get("unit") or "").strip()
+            peak_dt = str(item.get("peak_date") or item.get("date") or "").strip()
+            win_txt = str(item.get("window") or item.get("status") or "On-therapy window").strip()
+            summary = str(item.get("summary") or "").strip()
+            if not summary and analyte and peak_val is not None:
+                dt_part = f" on {peak_dt}" if peak_dt else ""
+                summary = f"{analyte}: {_clean_num(peak_val)} {unit}{dt_part}".strip()
+            if med_name and summary:
+                peak_rows.append(
+                    {
+                        "medication": _sanitize_non_directive(med_name, allow_oncokb=allow_oncokb),
+                        "peak_summary": _sanitize_non_directive(summary, allow_oncokb=allow_oncokb),
+                        "window": _sanitize_non_directive(win_txt, allow_oncokb=allow_oncokb),
+                    }
+                )
+    return pharm_rows, peak_rows
+
+
+def _build_germline_support_callout(ledger: CaseLedger) -> Optional[str]:
+    """Return a compassionate, certified-genetic-counselor support callout when pathogenic germline findings exist."""
+    germline_labels: list[str] = []
+    for h in ledger.patient_safety_profile.germline_predisposition_hazards:
+        cleaned = re.sub(r"\s*\((?:pathogenic|likely\s+pathogenic)\)\s*", "", h, flags=re.IGNORECASE).strip()
+        if cleaned:
+            germline_labels.append(cleaned)
+    for v in ledger.verified_variants:
+        if v.origin == "germline" and v.verdict == "VERIFIED_GERMLINE_HAZARD":
+            lbl = f"{v.gene} {v.hgvs_p or v.hgvs_c}".strip()
+            if not any(v.gene.lower() in g.lower() for g in germline_labels):
+                germline_labels.append(lbl)
+    if not germline_labels:
+        return None
+    joined = "; ".join(germline_labels[:2])
+    return (
+        f"Your records note an inherited genetic finding ({joined}). Inherited findings can feel overwhelming, "
+        "and you do not need to navigate them alone—meeting with a certified genetic counselor alongside your "
+        "oncology team can help explain personalized screening, treatment safety, and supportive options for "
+        "close family members at a pace that feels comfortable."
+    )
+
+
+def build_channel_c_safe_input_struct(
+    ledger: CaseLedger,
+    *,
+    imaging_comparability_hints: Optional[Sequence[Any]] = None,
+    primary_condition: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build a deterministically pre-filtered, quarantine-safe input struct for Channel C rendering/translation.
+
+    Guarantees ZERO `ruled_out` candidates, ZERO ineligible/inactive trials, ZERO `TIER_3`/`TIER_4`
+    research items, histology-gated records/tests checklist items, calm urgent-vs-routine framing,
+    and compassionate genetic-counseling support when pathogenic germline variants exist.
+    """
+    allow_oncokb = bool(ledger.oncokb_enabled)
+    channel_a_hyps = [
+        h
+        for h in ledger.actionable_hypotheses
+        if h.target_channel == "CHANNEL_A_CLINICAL"
+        and h.epistemic_tier in {EpistemicTier.TIER_1_CLINICAL_RECORD, EpistemicTier.TIER_2_RAW_SEQUENCING}
+    ]
+    active_meds = _prioritize_active_meds_for_display(
+        [m for m in ledger.medications if m.status in {"ACTIVE", "OFF_EHR_ACTIVE"}]
+    )
+    prompt_alerts = [
+        _plain_language_patient_gloss(_clean_patient_flag(flag))
+        for flag in ledger.patient_safety_profile.acute_red_flags
+        if _clean_patient_flag(flag)
+    ]
+    takeaways = [_format_patient_takeaway(h.title, h.caveat_number_one) for h in channel_a_hyps]
+    default_questions = _build_default_channel_c_questions(ledger)
+    checklist = _build_patient_records_checklist(
+        ledger,
+        imaging_comparability_hints=imaging_comparability_hints,
+        allow_oncokb=allow_oncokb,
+        primary_condition=primary_condition,
+    )
+    germline_callout = _build_germline_support_callout(ledger)
+
+    ruled_out_ncts = {
+        m.group(1).upper()
+        for row in ledger.ruled_out
+        if isinstance(row, Mapping)
+        for m in _NCT_ID_RE.finditer(" ".join(str(v) for v in row.values() if v is not None))
+    }
+    is_cns_glioma = _is_primary_cns_glioma_case(ledger, primary_condition=primary_condition)
+    eligible_ncts = [
+        tc.nct_id
+        for tc in ledger.trial_cards
+        if tc.verdict in {"ELIGIBLE_DISCUSSION", "CONDITIONAL_AT_PROGRESSION"}
+        and tc.overall_status.upper() == "RECRUITING"
+        and tc.nct_id.upper() not in ruled_out_ncts
+        and not tc.exclusion_conflicts_with_patient
+        and not _trial_is_excluded_by_ledger(
+            tc,
+            ledger,
+            ruled_out_ncts,
+            is_cns_glioma=is_cns_glioma,
+        )[0]
+    ]
+
+    return {
+        "case_id": ledger.case_id,
+        "patient_question": ledger.patient_question,
+        "prompt_contact_alerts": prompt_alerts,
+        "active_therapies": [
+            {
+                "name": m.canonical_name,
+                "dose_and_schedule": m.dose_and_schedule,
+            }
+            for m in active_meds
+        ],
+        "germline_support_callout": germline_callout,
+        "approved_discussion_takeaways": takeaways,
+        "default_care_team_questions": default_questions,
+        "eligible_contingency_nct_ids": eligible_ncts,
+        "records_and_tests_checklist": checklist,
+    }
+
+
+def translate_channel_c_patient_guide(
+    ledger: CaseLedger,
+    *,
+    router: Optional[Any] = None,
+    role_name: str = "stage4_gemini",
+    prompt_template_path: Optional[Path | str] = None,
+    imaging_comparability_hints: Optional[Sequence[Any]] = None,
+    primary_condition: Optional[str] = None,
+    timeout_s: float = 120.0,
+) -> dict[str, Any]:
+    """Translate pre-filtered Channel C clinical points into Grade 6-8 patient prose via hybrid policy.
+
+    Uses `templates/prompts/channel_c_translator_prompt.txt` over `build_channel_c_safe_input_struct`
+    when `router` is provided and `NO_NETWORK != 1`, enforcing deterministic post-checks for
+    non-directiveness, number/NCT provenance, and `ruled_out` exclusion, with a deterministic
+    Grade 6-8 plain-language fallback whenever offline or if any post-check fails.
+    """
+    safe_struct = build_channel_c_safe_input_struct(
+        ledger,
+        imaging_comparability_hints=imaging_comparability_hints,
+        primary_condition=primary_condition,
+    )
+    fallback_result = {
+        "prompt_contact_alerts": safe_struct["prompt_contact_alerts"],
+        "germline_support_callout": safe_struct["germline_support_callout"],
+        "discussion_takeaways": list(safe_struct["approved_discussion_takeaways"]),
+        "care_team_questions": list(safe_struct["default_care_team_questions"]),
+        "records_and_tests_checklist": list(safe_struct["records_and_tests_checklist"]),
+        "used_llm_translator": False,
+    }
+    if router is None or os.environ.get("NO_NETWORK") == "1":
+        return fallback_result
+
+    tpl_path = (
+        Path(prompt_template_path)
+        if prompt_template_path is not None
+        else DEFAULT_TEMPLATES_DIR / "prompts" / "channel_c_translator_prompt.txt"
+    )
+    sys_prompt = (
+        tpl_path.read_text(encoding="utf-8").strip()
+        if tpl_path.is_file()
+        else "Translate the approved JSON into plain-language patient care-team questions and discussion takeaways."
+    )
+    import json as _json
+
+    safe_json = _json.dumps(safe_struct, ensure_ascii=False, sort_keys=True)
+    allowed_ncts = {n.upper() for n in safe_struct["eligible_contingency_nct_ids"]}
+    allowed_nums = set(re.findall(r"\b\d+(?:\.\d+)?\b", safe_json))
+
+    def _line_passes_post_guard(line: str) -> bool:
+        s = line.strip()
+        if not s or _CHANNEL_C_DIRECTIVE_GUARD_RE.search(s) or _CHANNEL_A_TIER_LEAK_RE.search(s):
+            return False
+        for m in _NCT_ID_RE.finditer(s):
+            if m.group(1).upper() not in allowed_ncts:
+                return False
+        for num in re.findall(r"\b\d+(?:\.\d+)?\b", s):
+            if num not in allowed_nums:
+                return False
+        return True
+
+    try:
+        user_prompt = f"APPROVED_CLINICAL_SUMMARY_JSON:\n{safe_json}"
+        if hasattr(router, "invoke_role"):
+            resp = router.invoke_role(role_name, f"{sys_prompt}\n\n{user_prompt}", timeout_s=timeout_s)
+        elif hasattr(router, "resolve_single_model_binding") and hasattr(router, "invoke_binding"):
+            binding = router.resolve_single_model_binding()
+            resp = router.invoke_binding(binding, user_prompt, system_prompt=sys_prompt, timeout_s=timeout_s)
+        else:
+            return fallback_result
+        parsed = getattr(resp, "structured_output", None) or extract_json_from_text(getattr(resp, "text", ""))
+        if not isinstance(parsed, Mapping):
+            return fallback_result
+        raw_qs = parsed.get("care_team_questions")
+        raw_ts = parsed.get("discussion_takeaways")
+        clean_qs = (
+            [str(q).strip() for q in raw_qs if str(q).strip() and _line_passes_post_guard(str(q))]
+            if isinstance(raw_qs, list)
+            else []
+        )
+        clean_ts = (
+            [str(t).strip() for t in raw_ts if str(t).strip() and _line_passes_post_guard(str(t))]
+            if isinstance(raw_ts, list)
+            else []
+        )
+        if not clean_qs:
+            return fallback_result
+        return {
+            "prompt_contact_alerts": safe_struct["prompt_contact_alerts"],
+            "germline_support_callout": safe_struct["germline_support_callout"],
+            "discussion_takeaways": clean_ts if clean_ts else fallback_result["discussion_takeaways"],
+            "care_team_questions": clean_qs,
+            "records_and_tests_checklist": fallback_result["records_and_tests_checklist"],
+            "used_llm_translator": True,
+        }
+    except Exception:
+        return fallback_result
+
+
+def _trial_is_excluded_by_ledger(
+    tc: Any,
+    ledger: CaseLedger,
+    ruled_out_ncts: set[str],
+    *,
+    is_cns_glioma: bool,
+) -> tuple[bool, Optional[str]]:
+    """Return `(is_excluded, reason)` if a TrialEligibilityCard is ruled out or clinically mismatched."""
+    nct_up = tc.nct_id.upper()
+    if tc.verdict in {"INACTIVE_TRIAL", "LIKELY_INELIGIBLE"} or tc.overall_status.upper() != "RECRUITING":
+        return True, None
+    if tc.exclusion_conflicts_with_patient:
+        return True, "; ".join(str(x) for x in tc.exclusion_conflicts_with_patient)
+    if nct_up in ruled_out_ncts:
+        for row in ledger.ruled_out:
+            if isinstance(row, Mapping):
+                blob = " ".join(str(v) for v in row.values() if v is not None)
+                if nct_up in blob.upper():
+                    return True, _clean_ruled_out_reason(row.get("reason") or "Ruled out on eligibility audit.")
+        return True, "Ruled out on clinical eligibility audit."
+    # Check histology/germline safety contradictions (e.g., NEC-only trial in primary CNS glioma, or pediatric alkylator/etoposide in germline TP53 LFS)
+    title_low = (tc.title or "").lower()
+    interv_low = " ".join(tc.interventions or ()).lower()
+    if is_cns_glioma and "neuroendocrine carcinoma" in title_low and not any(
+        k in title_low for k in ("glioma", "astrocytoma", "brain", "cns", "solid tumor")
+    ):
+        return True, "Histology mismatch: trial restricted to neuroendocrine carcinoma (primary CNS glioma excluded)."
+    has_tp53_lfs = any(
+        "tp53" in h.lower() for h in ledger.patient_safety_profile.germline_predisposition_hazards
+    ) or any(
+        v.gene.upper() == "TP53" and v.origin == "germline" and v.verdict == "VERIFIED_GERMLINE_HAZARD"
+        for v in ledger.verified_variants
+    )
+    if has_tp53_lfs and "pediatric" in title_low and any(
+        alk in interv_low for alk in ("cyclophosphamide", "etoposide", "ifosfamide", "busulfan")
+    ):
+        return True, "Excluded on age/germline safety: pediatric genotoxic alkylator/topoisomerase regimen contraindicated in germline TP53 Li-Fraumeni syndrome."
+    return False, None
+
+
 def _prepare_template_context(
     ledger: CaseLedger,
     *,
@@ -2127,6 +2806,8 @@ def _prepare_template_context(
     swimmer_timeline_rel_path: Optional[str] = None,
     imaging_comparability_hints: Optional[Sequence[Any]] = None,
     draw_ref_bounds: Optional[Mapping[Any, Any]] = None,
+    primary_condition: Optional[str] = None,
+    translator_router: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Assemble strictly quarantined Jinja2 template context directly from CaseLedger."""
     channel_a_hypotheses: list[FrontierHypothesis] = [
@@ -2221,20 +2902,64 @@ def _prepare_template_context(
     ag2_variants = [v for v in ledger.verified_variants if v.ag2_tissue_scores or v.ag2_lcl_scores]
     has_ag2_scores = bool(ag2_variants)
 
-    active_trials = [
-        tc
-        for tc in ledger.trial_cards
-        if tc.verdict in {"ELIGIBLE_DISCUSSION", "CONDITIONAL_AT_PROGRESSION"}
-        and tc.overall_status.upper() == "RECRUITING"
-    ]
-    inactive_or_ineligible_trials = [
-        tc
-        for tc in ledger.trial_cards
-        if tc.verdict in {"INACTIVE_TRIAL", "LIKELY_INELIGIBLE"}
-        or tc.overall_status.upper() != "RECRUITING"
-    ]
+    is_cns_glioma = _is_primary_cns_glioma_case(ledger, primary_condition=primary_condition)
+    ruled_out_ncts = {
+        m.group(1).upper()
+        for row in deduped_ruled_out
+        for m in _NCT_ID_RE.finditer(" ".join(str(v) for v in row.values() if v is not None))
+    }
+    for hyp in ledger.actionable_hypotheses:
+        if re.search(r"\b(?:ineligible|excluded|ruled\s+out|does\s+not\s+qualify)\b", f"{hyp.title} {hyp.summary}", re.IGNORECASE):
+            for m in _NCT_ID_RE.finditer(f"{hyp.title} {hyp.summary}"):
+                ruled_out_ncts.add(m.group(1).upper())
 
-    # Consensus / Disagreement map rows (aligned with ideation/reconciler.py schema + legacy aliases)
+    active_trials = []
+    inactive_or_ineligible_trials = []
+    seen_excluded_ncts: set[str] = set()
+    for tc in ledger.trial_cards:
+        is_excl, extra_reason = _trial_is_excluded_by_ledger(
+            tc,
+            ledger,
+            ruled_out_ncts,
+            is_cns_glioma=is_cns_glioma,
+        )
+        if not is_excl:
+            active_trials.append(tc)
+        else:
+            nct_up = tc.nct_id.upper()
+            if nct_up not in seen_excluded_ncts:
+                seen_excluded_ncts.add(nct_up)
+                if extra_reason and not tc.exclusion_conflicts_with_patient:
+                    tc_disp = tc.model_copy(
+                        update={
+                            "verdict": "LIKELY_INELIGIBLE" if tc.overall_status.upper() == "RECRUITING" else tc.verdict,
+                            "exclusion_conflicts_with_patient": [extra_reason],
+                        }
+                    )
+                    inactive_or_ineligible_trials.append(tc_disp)
+                else:
+                    inactive_or_ineligible_trials.append(tc)
+
+    # Non-trial / expanded access pathways from CaseLedger + eligible trial cards
+    non_trial_access_rows: list[dict[str, Any]] = []
+    ledger_nt_cues = getattr(ledger, "non_trial_access_cues", None) or {}
+    if isinstance(ledger_nt_cues, Mapping):
+        for scope_key, cues in sorted(ledger_nt_cues.items(), key=lambda kv: str(kv[0])):
+            clean_cues = [_clean_clinician_text(c) for c in (cues or ()) if str(c).strip()]
+            if clean_cues:
+                non_trial_access_rows.append(
+                    {"scope": _pretty_display_label(scope_key), "cues": clean_cues}
+                )
+    for tc in active_trials:
+        if tc.non_trial_access_cues:
+            clean_cues = [_clean_clinician_text(c) for c in tc.non_trial_access_cues if str(c).strip()]
+            if clean_cues:
+                non_trial_access_rows.append({"scope": tc.nct_id, "cues": clean_cues})
+
+    # Consensus / Disagreement map rows (dynamically resolving target_channel from live actionable_hypotheses)
+    live_channel_by_hyp_id: dict[str, str] = {
+        h.hypothesis_id: h.target_channel for h in ledger.actionable_hypotheses
+    }
     disagreement_rows: list[dict[str, str]] = []
     if ledger.disagreement_map:
         for item in ledger.disagreement_map:
@@ -2270,10 +2995,15 @@ def _prepare_template_context(
                         note_parts.append(f"Distinguishing tests: {', '.join(clean_tests)}")
                 note_val = "; ".join(note_parts) if note_parts else "Reconciled hypothesis entry"
 
+            hyp_id_str = str(item.get("hypothesis_id") or item.get("id") or "N/A")
+            resolved_tchan = live_channel_by_hyp_id.get(
+                hyp_id_str,
+                str(item.get("target_channel") or "CHANNEL_B_FRONTIER_QUARANTINE"),
+            )
             disagreement_rows.append(
                 {
-                    "hypothesis_id": str(item.get("hypothesis_id") or item.get("id") or "N/A"),
-                    "target_channel": str(item.get("target_channel") or "CHANNEL_B_FRONTIER_QUARANTINE"),
+                    "hypothesis_id": hyp_id_str,
+                    "target_channel": resolved_tchan,
                     "proposing_families": fam_str or "N/A",
                     "consensus_status": str(item.get("consensus_status") or "SINGLE_FAMILY_DIVERGENT"),
                     "note": note_val,
@@ -2294,14 +3024,17 @@ def _prepare_template_context(
     active_medications = _prioritize_active_meds_for_display(
         [m for m in ledger.medications if m.status in {"ACTIVE", "OFF_EHR_ACTIVE"}]
     )
-    channel_a_takeaways = [
-        _format_patient_takeaway(h.title, h.caveat_number_one)
-        for h in channel_a_hypotheses
-    ]
+    translated_c = translate_channel_c_patient_guide(
+        ledger,
+        router=translator_router,
+        imaging_comparability_hints=imaging_comparability_hints,
+        primary_condition=primary_condition,
+    )
+    channel_a_takeaways = list(translated_c["discussion_takeaways"])
     questions = (
         list(channel_c_questions)
         if channel_c_questions is not None and len(channel_c_questions) > 0
-        else _build_default_channel_c_questions(ledger)
+        else list(translated_c["care_team_questions"])
     )
 
     allow_oncokb = bool(ledger.oncokb_enabled)
@@ -2321,6 +3054,7 @@ def _prepare_template_context(
         rejected_drug_names=rejected_drug_names,
         inactive_nct_ids=inactive_nct_ids,
         allow_oncokb=allow_oncokb,
+        primary_condition=primary_condition,
     )
     tumor_board_one_liner = _build_tumor_board_one_liner(
         ledger,
@@ -2331,10 +3065,14 @@ def _prepare_template_context(
         rejected_drug_names=rejected_drug_names,
         inactive_nct_ids=inactive_nct_ids,
         allow_oncokb=allow_oncokb,
+        primary_condition=primary_condition,
     )
-    patient_records_checklist = _build_patient_records_checklist(
+    patient_records_checklist = list(translated_c["records_and_tests_checklist"])
+    primary_clinical_labs, qualitative_lab_rows, supplementary_normal_lab_rows = _partition_channel_a_lab_audits(
+        ledger.lab_audits
+    )
+    stage2a_pharmacy_alert_rows, medication_peak_audit_rows = _build_stage2a_pharmacy_and_med_peak_rows(
         ledger,
-        imaging_comparability_hints=imaging_comparability_hints,
         allow_oncokb=allow_oncokb,
     )
 
@@ -2351,15 +3089,23 @@ def _prepare_template_context(
         "has_ag2_scores": has_ag2_scores,
         "active_trials": active_trials,
         "inactive_or_ineligible_trials": inactive_or_ineligible_trials,
+        "non_trial_access_rows": non_trial_access_rows,
         "disagreement_rows": disagreement_rows,
         "active_medications": active_medications,
         "channel_a_takeaways": channel_a_takeaways,
         "care_team_questions": questions,
+        "prompt_contact_alerts": translated_c["prompt_contact_alerts"],
+        "germline_support_callout": translated_c["germline_support_callout"],
         "tumor_board_one_liner": tumor_board_one_liner,
         "lines_of_therapy_rows": lines_of_therapy_rows,
         "channel_a_biomarker_audit": channel_a_biomarker_audit,
         "channel_a_workup_gaps": channel_a_workup_gaps,
         "organ_function_rows": organ_function_rows,
+        "stage2a_pharmacy_alert_rows": stage2a_pharmacy_alert_rows,
+        "medication_peak_audit_rows": medication_peak_audit_rows,
+        "primary_clinical_labs": primary_clinical_labs,
+        "qualitative_lab_rows": qualitative_lab_rows,
+        "supplementary_normal_lab_rows": supplementary_normal_lab_rows,
         "swimmer_timeline_rel_path": swimmer_timeline_rel_path,
         "patient_records_checklist": patient_records_checklist,
     }
@@ -2372,11 +3118,14 @@ def render_draft_deliverables(
     templates_dir: Optional[Path | str] = None,
     channel_c_questions: Optional[Sequence[str]] = None,
     bibtex_text: Optional[str] = None,
+    verified_bib_entries: Optional[Sequence[BibEntry]] = None,
     faers_rows: Optional[Sequence[Any]] = None,
     faers_drug_name: Optional[str] = None,
     figure_dpi: int = 300,
     imaging_comparability_hints: Optional[Sequence[Any]] = None,
     draw_ref_bounds: Optional[Mapping[Any, Any]] = None,
+    primary_condition: Optional[str] = None,
+    translator_router: Optional[Any] = None,
 ) -> DraftBundle:
     """Stage 5B Pre-Verification Draft Build: renders Channels A/B/C MD + PDFs + 300-DPI PNGs into drafts/."""
     run_root = Path(run_dir)
@@ -2408,6 +3157,8 @@ def render_draft_deliverables(
         swimmer_timeline_rel_path=swimmer_rel_path,
         imaging_comparability_hints=imaging_comparability_hints,
         draw_ref_bounds=draw_ref_bounds,
+        primary_condition=primary_condition,
+        translator_router=translator_router,
     )
 
     # 2. Deterministically render Markdown Channels A, B, and C directly from CaseLedger
@@ -2472,7 +3223,11 @@ def render_draft_deliverables(
 
     # 4. Persist canonical CaseLedger JSON & refs.bib inside drafts/
     ledger_json_path = atomic_write_json(draft_dir / "case_ledger.json", ledger)
-    resolved_bib = bibtex_text if bibtex_text is not None else build_default_bibtex(ledger)
+    resolved_bib = (
+        bibtex_text
+        if bibtex_text is not None
+        else build_default_bibtex(ledger, verified_bib_entries=verified_bib_entries)
+    )
     bibtex_path = atomic_write_text(draft_dir / "refs.bib", resolved_bib)
 
     return DraftBundle(

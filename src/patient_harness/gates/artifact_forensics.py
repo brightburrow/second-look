@@ -87,6 +87,7 @@ class ZeroAeAuditResult(BaseModel):
     literal_zero_verified_in_source: bool
     denominator_n: Optional[int] = Field(default=None, ge=1)
     clopper_pearson_95_upper_bound: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    clopper_pearson_95_one_sided_upper_bound: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     compliant: bool
     reason: str
 
@@ -170,9 +171,12 @@ def detect_ncats_negative_baseline(
     *,
     negative_threshold_pct: float = -20.0,
     max_valid_pct: float = 150.0,
+    scale: Literal["qhts_activity_zero_neutral", "percent_viability_100_neutral"] = "qhts_activity_zero_neutral",
+    min_viable_baseline_pct: float = 50.0,
 ) -> ArtifactFinding:
-    """Detector #2: Catch NCATS negative baseline viability (`< -20%`, e.g. `-38.5%` to `-132.1%`) or corrupted rows."""
+    """Detector #2: Catch NCATS negative baseline viability (`< -20%`, e.g. `-38.5%` to `-132.1%`), dead `100%`-scale neutral baselines, or corrupted rows."""
     offending_neg: list[tuple[int, float]] = []
+    collapsed_viable_baseline: list[tuple[int, float]] = []
     corrupted_rows: list[tuple[int, Any]] = []
 
     for idx, val in enumerate(baseline_values_pct):
@@ -191,12 +195,22 @@ def detect_ncats_negative_baseline(
             offending_neg.append((idx, fval))
         elif fval > max_valid_pct:
             corrupted_rows.append((idx, fval))
+        elif scale == "percent_viability_100_neutral" and fval < min_viable_baseline_pct:
+            collapsed_viable_baseline.append((idx, fval))
 
-    triggered = bool(offending_neg or corrupted_rows)
-    min_val = min((v for _, v in offending_neg), default=None)
+    triggered = bool(offending_neg or collapsed_viable_baseline or corrupted_rows)
+    min_val = min(
+        (v for _, v in [*offending_neg, *collapsed_viable_baseline]),
+        default=None,
+    )
     details = (
         f"NCATS negative-baseline / corrupted matrix rows detected: {len(offending_neg)} rows < {negative_threshold_pct}% "
-        f"(min={min_val}%), {len(corrupted_rows)} corrupted/NaN rows."
+        + (
+            f", {len(collapsed_viable_baseline)} 100%-viability neutral baseline rows < {min_viable_baseline_pct}% "
+            if collapsed_viable_baseline
+            else ""
+        )
+        + f"(min={min_val}%), {len(corrupted_rows)} corrupted/NaN rows."
         if triggered
         else "NCATS baseline rows within valid viability bounds."
     )
@@ -207,10 +221,16 @@ def detect_ncats_negative_baseline(
         severity="CRITICAL" if triggered else "INFO",
         details=details,
         metrics={
+            "scale": scale,
             "negative_row_count": len(offending_neg),
+            "collapsed_viability_baseline_count": len(collapsed_viable_baseline),
             "corrupted_row_count": len(corrupted_rows),
             "min_negative_pct": min_val,
-            "offending_indices": [i for i, _ in offending_neg] + [i for i, _ in corrupted_rows],
+            "offending_indices": (
+                [i for i, _ in offending_neg]
+                + [i for i, _ in collapsed_viable_baseline]
+                + [i for i, _ in corrupted_rows]
+            ),
         },
     )
 
@@ -351,6 +371,96 @@ def detect_pgp_bcrp_efflux_cliff(
 # ---------------------------------------------------------------------------
 # Detector 5: ChEMBL 10^6x unit trap, target gene mis-mapping (ACOX1/AOX1), & PAINS/redox
 # ---------------------------------------------------------------------------
+_APPROVED_ONCOLOGY_QUINONE_CYTOTOXICS: frozenset[str] = frozenset(
+    {
+        "doxorubicin",
+        "liposomal doxorubicin",
+        "daunorubicin",
+        "epirubicin",
+        "idarubicin",
+        "valrubicin",
+        "mitoxantrone",
+        "mitomycin",
+        "mitomycin c",
+    }
+)
+
+_PAINS_SMILES_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "catechol_or_pyrogallol_redox",
+        re.compile(
+            r"(?:c1cc\(O\)c\(O\)cc1|c1ccc\(O\)c\(O\)c1|Oc1ccccc1O|Oc1cc[^)\s]{0,30}c\(O\)c1|"
+            r"c\(O\)c\(O\)c\(O\)|c1c\(O\)c\(O\)ccc1)"
+        ),
+    ),
+    (
+        "quinone_or_naphthoquinone_redox",
+        re.compile(
+            r"(?:O=C1C=CC\(=O\)C=C1|O=C1C=CC\(=O\)c2ccccc12|O=C1C=CC2=CC=CC=C2C1=O|"
+            r"O=C1c2ccccc2C\(=O\)C=C1|O=C1C\(=O\)c2ccccc2C=C1|O=C1C\(=O\)C=CC=C1)"
+        ),
+    ),
+    (
+        "rhodanine_or_thiazolidinedione",
+        re.compile(r"(?:S=C1NC\(=O\)CS1|O=C1CSC\(=S\)N1|S=c1\[nH\]c\(=O\)cs1|S=C1N\([^)]*\)C\(=O\)CS1)"),
+    ),
+    (
+        "alkylidene_barbiturate",
+        re.compile(r"(?:O=C1NC\(=[OS]\)NC\(=O\)C1=C|C=C1C\(=O\)NC\(=[OS]\)NC1=O)"),
+    ),
+    (
+        "curcuminoid_divinyl_ketone",
+        re.compile(r"(?:O=C\(/C=C/[^)]+\)CC\(=O\)/C=C/|C=CC\(=O\)CC\(=O\)C=C)"),
+    ),
+    (
+        "isothiazolone_covalent_promiscuous",
+        re.compile(r"(?:O=C1C=CSN1|O=c1ccsn1)"),
+    ),
+    (
+        "hydroxyphenyl_hydrazone",
+        re.compile(r"(?:Oc1ccc\([^)]*C=NN|C=NNc1ccc\(O\)cc1|Oc1ccccc1C=NN)"),
+    ),
+)
+
+
+def _detect_pains_motifs_from_smiles(
+    smiles: str,
+    *,
+    exempt_quinone_only: bool = False,
+) -> list[str]:
+    """Detect PAINS / redox-cycling motifs via RDKit FilterCatalog (when available) + multi-orientation SMILES patterns."""
+    s_clean = (smiles or "").strip()
+    if not s_clean:
+        return []
+    matched_labels: list[str] = []
+
+    try:
+        from rdkit import Chem  # type: ignore[import-not-found]
+        from rdkit.Chem import FilterCatalog  # type: ignore[import-not-found]
+
+        mol = Chem.MolFromSmiles(s_clean)
+        if mol is not None:
+            params = FilterCatalog.FilterCatalogParams()
+            params.AddCatalog(FilterCatalog.FilterCatalogParams.FilterCatalogs.PAINS)
+            catalog = FilterCatalog.FilterCatalog(params)
+            entries = catalog.GetMatches(mol)
+            for entry in entries:
+                desc = str(entry.GetDescription() or "PAINS").strip()
+                if exempt_quinone_only and "quinone" in desc.lower():
+                    continue
+                matched_labels.append(f"RDKit_PAINS:{desc}")
+    except Exception:
+        pass
+
+    for motif_name, pat in _PAINS_SMILES_PATTERNS:
+        if exempt_quinone_only and motif_name == "quinone_or_naphthoquinone_redox":
+            continue
+        if pat.search(s_clean):
+            matched_labels.append(motif_name)
+
+    return list(dict.fromkeys(matched_labels))
+
+
 def detect_chembl_unit_mismap_pains(
     *,
     compound_name: str,
@@ -361,6 +471,7 @@ def detect_chembl_unit_mismap_pains(
     published_unit: Optional[str] = None,
     smiles: Optional[str] = None,
     mirror_enantiomer_equipotent: bool = False,
+    is_on_indication_approved_cytotoxic: Optional[bool] = None,
 ) -> list[ArtifactFinding]:
     """Detector #5: Catch ChEMBL `10^6x` mM->nM unit errors, target mis-maps (`ACOX1`/`AOX1`), and PAINS/redox."""
     findings: list[ArtifactFinding] = []
@@ -432,21 +543,37 @@ def detect_chembl_unit_mismap_pains(
         )
     )
 
-    # 5c. PAINS / redox-cycler / mirror-image artifact trap (e.g., apomorphine catechol redox)
+    # 5c. PAINS / redox-cycler / mirror-image artifact trap (exempting on-indication FDA-approved anthracyclines/mitomycins)
     pains_reasons: list[str] = []
     comp_low = compound_name.strip().lower()
-    if any(p in comp_low for p in KNOWN_PAINS_AND_REDOX_COMPOUNDS):
+    is_approved_quinone_cytotoxic = (
+        bool(is_on_indication_approved_cytotoxic)
+        if is_on_indication_approved_cytotoxic is not None
+        else any(
+            re.search(rf"(?<![a-z0-9]){re.escape(cyt)}(?![a-z0-9])", comp_low)
+            for cyt in _APPROVED_ONCOLOGY_QUINONE_CYTOTOXICS
+        )
+    )
+    if any(
+        re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])", comp_low)
+        for p in KNOWN_PAINS_AND_REDOX_COMPOUNDS
+    ):
         pains_reasons.append(f"'{compound_name}' is a known PAINS / redox-active assay interference scaffold")
     if mirror_enantiomer_equipotent:
         pains_reasons.append(
             f"Mirror-image enantiomers of '{compound_name}' show equipotent non-stereoselective activity "
             "(characteristic of non-specific redox/aggregation artifact)"
         )
+    matched_smiles_motifs: list[str] = []
     if smiles:
-        # Lightweight structural checks for catechol (o-dihydroxybenzene) / quinone / rhodanine motifs
-        s_clean = smiles.strip()
-        if re.search(r"c1ccc\(O\)c\(O\)c1|Oc1ccccc1O|O=C1C=CC\(=O\)C=C1|S=C1NC\(=O\)CS1", s_clean):
-            pains_reasons.append("SMILES contains catechol/quinone/rhodanine PAINS motif")
+        matched_smiles_motifs = _detect_pains_motifs_from_smiles(
+            smiles,
+            exempt_quinone_only=is_approved_quinone_cytotoxic,
+        )
+        if matched_smiles_motifs:
+            pains_reasons.append(
+                f"SMILES contains PAINS/redox interference motif(s): {', '.join(matched_smiles_motifs)}"
+            )
 
     pains_triggered = bool(pains_reasons)
     findings.append(
@@ -456,7 +583,11 @@ def detect_chembl_unit_mismap_pains(
             triggered=pains_triggered,
             severity="CRITICAL" if pains_triggered else "INFO",
             details="; ".join(pains_reasons) if pains_triggered else "No PAINS/redox/mirror-image artifact detected.",
-            metrics={"mirror_enantiomer_equipotent": mirror_enantiomer_equipotent},
+            metrics={
+                "mirror_enantiomer_equipotent": mirror_enantiomer_equipotent,
+                "approved_cytotoxic_quinone_exempted": is_approved_quinone_cytotoxic,
+                "matched_pains_motifs": matched_smiles_motifs,
+            },
         )
     )
 
@@ -722,17 +853,20 @@ def audit_zero_ae_claim(
             ),
         )
 
-    cp_upper = clopper_pearson_upper_bound(0, target_n, alpha=alpha)
+    cp_two_sided_upper = clopper_pearson_upper_bound(0, target_n, alpha=alpha, one_sided=False)
+    cp_one_sided_upper = clopper_pearson_upper_bound(0, target_n, alpha=alpha, one_sided=True)
     return ZeroAeAuditResult(
         event_name=event_name,
         claimed_zero=True,
         literal_zero_verified_in_source=True,
         denominator_n=target_n,
-        clopper_pearson_95_upper_bound=round(cp_upper, 6),
+        clopper_pearson_95_upper_bound=round(cp_two_sided_upper, 6),
+        clopper_pearson_95_one_sided_upper_bound=round(cp_one_sided_upper, 6),
         compliant=True,
         reason=(
-            f"Verified literal 0/{target_n} for '{event_name}'; exact Clopper-Pearson 95% upper bound = "
-            f"{cp_upper * 100:.1f}%."
+            f"Verified literal 0/{target_n} for '{event_name}'; exact Clopper-Pearson 95% one-sided upper bound = "
+            f"{cp_one_sided_upper * 100:.1f}% (two-sided 95% CI upper limit [97.5% one-sided] = "
+            f"{cp_two_sided_upper * 100:.1f}%)."
         ),
     )
 

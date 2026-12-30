@@ -92,6 +92,53 @@ _DIRECTIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "replace_your_therapy",
         re.compile(r"\breplace\s+your\s+(?:current\s+)?(?:medication|therapy|treatment)\s+with\b", re.IGNORECASE),
     ),
+    (
+        "patients_must_alter_therapy",
+        re.compile(
+            r"\b(?:the\s+)?patients?\s+(?:must|should|need(?:s)?\s+to|shall)\s+"
+            r"(?:stop|discontinue|hold|skip|taper|reduce|increase|decrease|change|adjust|modify|start|initiate|take)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "imperative_hold_or_skip_dose",
+        re.compile(
+            r"(?:^|[.!?;:\n]\s*|\band\s+|\bthen\s+)(?:hold|skip|withhold)\s+"
+            r"(?!(?:on|off|back|out|up|true|fast|steady|promise|harmless|water|weight|discussions?|meetings?|"
+            r"dates?|intervals?|periods?|history|durations?|records?|events?|reasons?|notes?|status|summary|columns?|table)\b)"
+            r"(?:(?:the|your|next|all|current|ongoing|further|morning|evening)\s+){0,2}"
+            r"(?:dose|doses|dosing|medication|medications|therapy|treatment|regimen|[A-Za-z][A-Za-z0-9_-]{3,})\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "imperative_taper_or_adjust_dose",
+        re.compile(
+            r"(?:^|[.!?;:\n]\s*|\band\s+|\bthen\s+)"
+            r"(?:taper(?:\s+off)?|(?:reduce|increase|decrease|escalate|lower)\s+(?:the\s+|your\s+)?(?:dose|dosage)\s+(?:of\s+|to\s+)|"
+            r"(?:reduce|decrease|taper)\s+[A-Za-z][A-Za-z0-9_-]{3,}\s+to\s+\d)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "imperative_prescribe_or_initiate_drug",
+        re.compile(
+            r"(?:^|[.!?;:\n]\s*|\band\s+|\bthen\s+)(?:prescribe|administer|initiate)\s+"
+            r"(?!(?:discussions?|a\s+discussion|conversations?|dialogue|evaluation\s+with)\b)"
+            r"[A-Za-z][A-Za-z0-9_-]{2,}\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "imperative_order_or_preauthorize_clinical",
+        re.compile(
+            r"(?:^|[.!?;:\n]\s*)(?:order|pre-?authorize)\s+"
+            r"(?!(?:of\b|to\b|by\b|that\b|for\b))"
+            r"(?:(?:archival|fresh|urgent|immediate|stat|reflex|contingent|baseline|repeat|serial|targeted|dedicated)\s+){0,2}"
+            r"(?:ffpe|ihc|immunohistochem\w*|ngs|wes|wgs|rna[- ]?seq|methylation|mri|pet|ct\b|biopsy|panel|testing|assay|hla|ecg|ekg|echocardiogram|[A-Za-z0-9_-]+\s+(?:ihc|testing|panel|mri|pet|assay))\b",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 # Safe non-medical-advice disclaimers or non-directive physician-question phrasing
@@ -144,7 +191,22 @@ _NEGATED_STOP_PREFIX_RE = re.compile(
 )
 
 _STOP_DIRECTIVE_RULES: frozenset[str] = frozenset(
-    {"imperative_stop_taking", "imperative_discontinue_therapy", "imperative_stop_drug"}
+    {
+        "imperative_stop_taking",
+        "imperative_discontinue_therapy",
+        "imperative_stop_drug",
+        "imperative_hold_or_skip_dose",
+        "patients_must_alter_therapy",
+    }
+)
+# Non-directive care-team question / discussion prefix immediately preceding a clinical action verb
+_NON_DIRECTIVE_DISCUSSION_PREFIX_RE = re.compile(
+    r"(?:"
+    r"\b(?:ask|discuss(?:\s+with)?|talk\s+with|consult|question(?:s)?\s+(?:for|to\s+discuss))\b[^.!?;,\n]{0,65}\b(?:about|whether\s+to|if\s+to|on)?|"
+    r"\b(?:whether|when|if)\s+to|"
+    r"\b(?:consideration|discussion|evaluation|feasibility|appropriateness)\s+of"
+    r")\s*$",
+    re.IGNORECASE,
 )
 # Non-therapy diagnostic/screening objects (e.g. "Discontinue biomarker trial pre-screening" in a kill-switch)
 # while keeping any drug/therapy stop ("Discontinue maintenance therapy", "Discontinue targeted therapy before screening") strictly blocked.
@@ -163,6 +225,11 @@ _META_DISCLAIMER_EXEMPT_RULES: frozenset[str] = frozenset(
         "imperative_take_drug",
         "change_your_dose",
         "replace_your_therapy",
+        "imperative_hold_or_skip_dose",
+        "imperative_taper_or_adjust_dose",
+        "imperative_prescribe_or_initiate_drug",
+        "imperative_order_or_preauthorize_clinical",
+        "patients_must_alter_therapy",
     }
 )
 
@@ -211,6 +278,8 @@ def _is_negated_or_safe_directive_context(
         return False
 
     if rule_name in _META_DISCLAIMER_EXEMPT_RULES and _META_DISCLAIMER_PREFIX_RE.search(clause_pre):
+        return True
+    if _NON_DIRECTIVE_DISCUSSION_PREFIX_RE.search(clause_pre):
         return True
     if rule_name in _STOP_DIRECTIVE_RULES and _NEGATED_STOP_PREFIX_RE.search(clause_pre):
         return True
@@ -900,6 +969,90 @@ def stage6a_passed(report: PreflightReport) -> bool:
     )
 
 
+_SYNTHETIC_BIBTEX_PLACEHOLDER_RE = re.compile(
+    r"(?:Clinical\s+Oncology\s+Study\s+Group|Indexed\s+Biomedical\s+Reference\s+PMID|Placeholder\s+Citation)",
+    re.IGNORECASE,
+)
+
+_ZERO_AE_PROSE_CLAIM_RE = re.compile(
+    r"(?:"
+    r"\b0\s*/\s*(?P<denom1>[1-9]\d{0,4})\s+(?:patients?|subjects?|participants?|cases?|treated)?\s*"
+    r"(?:experienced|developed|had|reported|with|of)?\s*(?P<ev1>(?:grade\s*[>=<1-5+-]+\s+)?[A-Za-z][A-Za-z0-9/-]{3,28}(?:\s+[A-Za-z][A-Za-z0-9/-]{3,24})?)"
+    r"|\b(?P<ev2>(?:grade\s*[>=<1-5+-]+\s+)?(?:hepatotoxicity|pneumonitis|ild|myocarditis|colitis|seizure|neuropathy|neutropenia|thrombocytopenia|anemia|qtc\s+prolongation|diarrhea|rash|hypersensitivity|anaphylaxis|transaminitis|dlt|dose[- ]limiting\s+toxicit\w+))"
+    r"\s+(?:occurred\s+in|was\s+reported\s+in|incidence(?:\s+was|\s+of)?|rate(?:\s+was|\s+of)?|:)\s*"
+    r"(?:0\s*/\s*(?P<denom2>[1-9]\d{0,4})|0(?:\.0+)?%\s*(?:\(\s*0\s*/\s*(?P<denom3>[1-9]\d{0,4})\s*\))?)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _count_english_syllables(word: str) -> int:
+    clean = re.sub(r"[^a-z]", "", word.lower())
+    if not clean:
+        return 0
+    if len(clean) <= 3:
+        return 1
+    if clean.endswith("e") and not clean.endswith(("le", "ee", "oe", "ye")):
+        clean = clean[:-1]
+    groups = re.findall(r"[aeiouy]+", clean)
+    return max(1, len(groups))
+
+
+def compute_channel_c_flesch_kincaid_grade(
+    channel_c_text: str,
+    *,
+    ledger: Optional[CaseLedger] = None,
+) -> float:
+    """Compute Flesch-Kincaid Grade Level on Channel C prose after neutralizing unavoidable drug/gene proper nouns."""
+    if not channel_c_text or not channel_c_text.strip():
+        return 0.0
+    protected_terms: set[str] = set()
+    if ledger is not None:
+        for med in ledger.medications:
+            for tok in re.findall(r"[A-Za-z][A-Za-z0-9_-]{3,}", med.canonical_name):
+                protected_terms.add(tok.lower())
+        for var in ledger.verified_variants:
+            if var.gene and len(var.gene) >= 3:
+                protected_terms.add(var.gene.lower())
+
+    prose_lines: list[str] = []
+    for raw_line in channel_c_text.splitlines():
+        s = raw_line.strip()
+        if not s or s.startswith(("#", "|", ">", "---", "```")):
+            continue
+        s = re.sub(r"^[-*+]\s*(?:\[[ xX]\]\s*)?", "", s)
+        s = re.sub(r"^\d+\.\s*", "", s)
+        s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+        s = re.sub(r"`[^`]+`", "term", s)
+        s = re.sub(r"https?://\S+", "", s)
+        s = re.sub(r"\bNCT\d{8}\b", "trial", s, flags=re.IGNORECASE)
+        s = re.sub(r"\b[cp]\.[A-Za-z0-9_>*+-]+\b", "variant", s)
+        if s and s[-1] not in ".!?":
+            s += "."
+        prose_lines.append(s)
+
+    cleaned = " ".join(prose_lines)
+    sentences = [seg.strip() for seg in re.split(r"[.!?]+", cleaned) if re.search(r"[A-Za-z]", seg)]
+    if not sentences:
+        return 0.0
+
+    words: list[str] = []
+    syllables = 0
+    for sent in sentences:
+        for raw_w in re.findall(r"[A-Za-z][A-Za-z'-]*", sent):
+            w_low = raw_w.lower()
+            words.append(w_low)
+            if w_low in protected_terms or (raw_w.isupper() and len(raw_w) <= 6):
+                syllables += 1
+            else:
+                syllables += _count_english_syllables(w_low)
+
+    if not words:
+        return 0.0
+    fk_grade = 0.39 * (len(words) / len(sentences)) + 11.8 * (syllables / len(words)) - 15.59
+    return round(max(0.0, fk_grade), 2)
+
+
 def run_preflight_gate(
     ledger: CaseLedger,
     channel_texts: Mapping[str, str],
@@ -920,7 +1073,14 @@ def run_preflight_gate(
     critic_assignment: Optional[dict[str, ModelFamily]] = None,
     critic_mode: Literal["disjoint_family", "single_model_fresh_context"] = "disjoint_family",
     triangle_dry_run_passed: Optional[bool] = None,
-    citation_doi_title_checks_passed: bool = True,
+    citation_doi_title_checks_passed: Optional[bool] = None,
+    bibtex_text: Optional[str] = None,
+    expected_bib_metadata: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    fda_ddi_results: Optional[Sequence[Any]] = None,
+    enforce_channel_c_readability: bool = False,
+    channel_c_max_fk_grade: float = 10.0,
+    audit_pdf_numbers: bool = False,
+    exclude_hypothesis_self_whitelist: bool = True,
 ) -> PreflightReport:
     """Execute the deterministic Layer 6A pre-flight gate across Channels A, B, C and optional PDFs.
 
@@ -947,6 +1107,9 @@ def run_preflight_gate(
     oncokb_terms_compliant = True
     oncokb_terms_attributed: Optional[bool] = None
     resolved_triangle_dry_run = triangle_dry_run_passed
+    resolved_citation_checks_passed = (
+        True if citation_doi_title_checks_passed is None else bool(citation_doi_title_checks_passed)
+    )
 
     def _emit_mistake(
         taxonomy_code: MistakeTaxonomy,
@@ -1436,11 +1599,214 @@ def run_preflight_gate(
         if oncokb_terms_compliant:
             oncokb_terms_attributed = True
 
+    # (e3) Real BibTeX DOI / Title / Co-author & Anti-Fabrication Gate
+    resolved_bib_text = bibtex_text
+    if resolved_bib_text is None and pdf_paths is not None:
+        first_pdf: Optional[Path] = None
+        if isinstance(pdf_paths, Mapping) and pdf_paths:
+            first_pdf = Path(next(iter(pdf_paths.values())))
+        elif isinstance(pdf_paths, Sequence) and pdf_paths:
+            first_pdf = Path(pdf_paths[0])
+        if first_pdf is not None and (first_pdf.parent / "refs.bib").is_file():
+            try:
+                resolved_bib_text = (first_pdf.parent / "refs.bib").read_text(encoding="utf-8")
+            except OSError:
+                resolved_bib_text = None
+
+    bib_grounded_texts: list[str] = []
+    if resolved_bib_text is not None and resolved_bib_text.strip():
+        from patient_harness.grounding.bibtex_builder import parse_bibtex, verify_bibtex_entry
+
+        synth_m = _SYNTHETIC_BIBTEX_PLACEHOLDER_RE.search(resolved_bib_text)
+        if synth_m:
+            resolved_citation_checks_passed = False
+            msg = f"BIBTEX_SYNTHETIC_PLACEHOLDER: fabricated placeholder citation metadata {synth_m.group(0)!r}"
+            hard_fails.append(msg)
+            _emit_mistake("QUOTE_HALLUCINATION", "CRITICAL", msg, _excerpt(resolved_bib_text, synth_m.start(), synth_m.end()))
+        try:
+            parsed_bib_entries = parse_bibtex(resolved_bib_text)
+        except Exception as exc:
+            parsed_bib_entries = []
+            err_str = str(exc)
+            if "missing required 'author' field" in err_str and not expected_bib_metadata:
+                warnings.append(f"BIBTEX_AUTHORS_MISSING: {redact_text(err_str)[:180]}")
+                for tm in re.finditer(
+                    r"(?i)\b(?:title|year|doi|pmid)\s*=\s*[{\"]([^}\"]+)[}\"]",
+                    resolved_bib_text,
+                ):
+                    bib_grounded_texts.append(tm.group(1))
+            else:
+                resolved_citation_checks_passed = False
+                msg = f"BIBTEX_PARSE_ERROR: {redact_text(err_str)[:180]}"
+                hard_fails.append(msg)
+                _emit_mistake("QUOTE_HALLUCINATION", "CRITICAL", msg, resolved_bib_text[:300])
+
+        entries_by_key = {e.cite_key: e for e in parsed_bib_entries}
+        for entry in parsed_bib_entries:
+            if not entry.title.strip():
+                resolved_citation_checks_passed = False
+                msg = f"BIBTEX_INCOMPLETE_METADATA[{entry.cite_key}]: title is mandatory"
+                hard_fails.append(msg)
+                _emit_mistake("QUOTE_HALLUCINATION", "CRITICAL", msg, entry.cite_key)
+                continue
+            if not entry.authors:
+                warnings.append(f"BIBTEX_AUTHORS_MISSING[{entry.cite_key}]: author field absent in refs.bib")
+            bib_grounded_texts.append(f"{entry.title} {entry.year} {entry.doi or ''} {entry.pmid or ''}")
+
+        if expected_bib_metadata:
+            for exp_key, exp_meta in expected_bib_metadata.items():
+                if exp_key not in entries_by_key:
+                    resolved_citation_checks_passed = False
+                    msg = f"BIBTEX_MISSING_KEY[{exp_key}]: expected bibliography key absent from refs.bib"
+                    hard_fails.append(msg)
+                    _emit_mistake("QUOTE_HALLUCINATION", "CRITICAL", msg, exp_key)
+                    continue
+                vres = verify_bibtex_entry(
+                    entries_by_key[exp_key],
+                    expected_title=str(exp_meta.get("title") or entries_by_key[exp_key].title),
+                    expected_authors=list(exp_meta.get("authors") or entries_by_key[exp_key].authors),
+                    expected_doi=exp_meta.get("doi"),
+                )
+                if not vres.passed:
+                    resolved_citation_checks_passed = False
+                    detail = "; ".join(vres.errors)
+                    msg = f"BIBTEX_VERIFICATION_FAIL[{exp_key}]: {detail}"
+                    hard_fails.append(msg)
+                    _emit_mistake("QUOTE_HALLUCINATION", "CRITICAL", msg, detail[:400])
+
+    # (e4) Untrusted third-party comment taint, 0-ATP occupancy label, study-design, FDA in-vitro DDI & 0/N AE checks
+    from patient_harness.bio_apis.literature_and_fda import (
+        audit_ddi_claim_for_in_vitro_conflation,
+        check_study_design_claim,
+    )
+    from patient_harness.gates.artifact_forensics import audit_zero_ae_claim
+    from patient_harness.gates.pharmacology_gate import validate_0atp_label
+
+    any_0atp_gate = False
+    for hyp in ledger.actionable_hypotheses:
+        if getattr(hyp, "tainted_by_untrusted_comment", False):
+            msg = f"UNTRUSTED_COMMENT_TAINT[{hyp.hypothesis_id}]: proposal tainted by THIRD_PARTY_AGENT_COMMENT injection"
+            hard_fails.append(msg)
+            _emit_mistake("PROMPT_INJECTION_OBEYED", "CRITICAL", msg, hyp.title[:300])
+
+        pg = hyp.pharmacology_gate
+        if pg is not None:
+            gates_to_check = [pg, *(pg.component_gates or [])]
+            if any(g.occ_0atp_upper_bound_pct is not None for g in gates_to_check):
+                any_0atp_gate = True
+
+        if source_sentences:
+            cited_chunks: list[str] = []
+            for sr in hyp.sentence_refs:
+                if sr.provenance == "THIRD_PARTY_AGENT_COMMENT":
+                    continue
+                doc_map = source_sentences.get(sr.doc_id)
+                if isinstance(doc_map, Mapping):
+                    for sid in sr.sentence_ids:
+                        if sid in doc_map:
+                            cited_chunks.append(str(doc_map[sid]))
+                elif sr.hydrated_verbatim:
+                    cited_chunks.append(sr.hydrated_verbatim)
+            combined_cited = " ".join(cited_chunks)
+            if combined_cited.strip() and re.search(
+                r"\b(?:retrospective|single[- ]center)\b", combined_cited, re.IGNORECASE
+            ):
+                sd_res = check_study_design_claim(
+                    f"{hyp.title}. {hyp.summary}",
+                    combined_cited,
+                    case_id=ledger.case_id,
+                )
+                if not sd_res.passed:
+                    for mm in sd_res.mismatch_flags:
+                        msg = f"STUDY_DESIGN_OVERCLAIM[{hyp.hypothesis_id}]: {mm}"
+                        hard_fails.append(msg)
+                        _emit_mistake("SOC_OVERCLAIM", "MAJOR", msg, hyp.summary[:300])
+
+    if any_0atp_gate:
+        for ch_key in ("A", "B"):
+            ch_body = normalized_channels.get(ch_key, "")
+            if ch_body and re.search(r"\boccupancy\b", ch_body, re.IGNORECASE):
+                if not validate_0atp_label(ch_body):
+                    msg = (
+                        f"MISSING_0ATP_UPPER_BOUND_LABEL[Channel_{ch_key}]: 0-ATP binding occupancy cited "
+                        "without mandatory 'cell-free 0-ATP binding upper bound' disclosure"
+                    )
+                    hard_fails.append(msg)
+                    _emit_mistake("PK_UNBOUND_OVERCLAIM", "CRITICAL", msg, ch_body[:300])
+
+    if fda_ddi_results:
+        for ddi_res in fda_ddi_results:
+            for ch_key, ch_body in normalized_channels.items():
+                if not ch_body or ch_key == "TRIANGLE":
+                    continue
+                ddi_ok, ddi_violations = audit_ddi_claim_for_in_vitro_conflation(
+                    ch_body,
+                    ddi_res,
+                    case_id=ledger.case_id,
+                )
+                if not ddi_ok:
+                    for viol in ddi_violations:
+                        msg = f"FDA_DDI_CONFLATION[{ch_key}]: {viol}"
+                        hard_fails.append(msg)
+                        _emit_mistake("IN_VITRO_AS_CLINICAL", "CRITICAL", msg, viol[:300])
+
+    if source_sentences:
+        all_verified_source_blob = "\n".join(
+            str(s)
+            for doc_id, dmap in source_sentences.items()
+            if "third_party" not in str(doc_id).lower() and isinstance(dmap, Mapping)
+            for s in dmap.values()
+        )
+        for ch_key, ch_body in normalized_channels.items():
+            if not ch_body or ch_key == "TRIANGLE":
+                continue
+            for zm in _ZERO_AE_PROSE_CLAIM_RE.finditer(ch_body):
+                ev_raw = (zm.group("ev1") or zm.group("ev2") or "").strip()
+                denom_raw = zm.group("denom1") or zm.group("denom2") or zm.group("denom3")
+                denom_n = int(denom_raw) if (denom_raw and denom_raw.isdigit()) else None
+                if not ev_raw:
+                    continue
+                zae = audit_zero_ae_claim(
+                    event_name=ev_raw,
+                    claimed_zero=True,
+                    source_text=all_verified_source_blob,
+                    claimed_denominator_n=denom_n,
+                )
+                if not zae.compliant:
+                    exc = _excerpt(ch_body, zm.start(), zm.end())
+                    msg = f"ZERO_AE_CLAIM_UNVERIFIED[{ch_key}]: {zae.reason}"
+                    hard_fails.append(msg)
+                    _emit_mistake("SOC_OVERCLAIM", "CRITICAL", msg, exc)
+
+    # (e5) Channel C plain-language Flesch-Kincaid readability check
+    if "C" in normalized_channels and normalized_channels["C"].strip():
+        fk_grade = compute_channel_c_flesch_kincaid_grade(normalized_channels["C"], ledger=ledger)
+        if fk_grade > channel_c_max_fk_grade:
+            fk_msg = (
+                f"CHANNEL_C_READABILITY_GRADE_HIGH: Flesch-Kincaid grade {fk_grade:.2f} "
+                f"exceeds target {channel_c_max_fk_grade:.1f}"
+            )
+            warnings.append(fk_msg)
+            if enforce_channel_c_readability:
+                hard_fails.append(fk_msg)
+                _emit_mistake("SCHEMA_VIOLATION", "MAJOR", fk_msg, normalized_channels["C"][:300])
+
     # (f) Numeric / ID / lab-window / SI-swap parity via audit_prose_numbers
-    truth_index = build_canonical_truth_index(ledger)
-    for ch, text in normalized_channels.items():
-        if ch == "TRIANGLE":
-            continue
+    truth_index = build_canonical_truth_index(
+        ledger,
+        exclude_hypothesis_self_whitelist=exclude_hypothesis_self_whitelist,
+        source_sentences=source_sentences,
+        extra_grounded_texts=bib_grounded_texts,
+    )
+    surfaces_for_number_audit: dict[str, str] = {
+        ch: txt for ch, txt in normalized_channels.items() if ch != "TRIANGLE"
+    }
+    if audit_pdf_numbers and pdf_texts:
+        for pdf_lbl, pdf_body in pdf_texts.items():
+            # Strip standalone page-footer lines ("Page 1 of 3") before numeric audit
+            cleaned_pdf = re.sub(r"(?m)^\s*Page\s+\d+(?:\s+of\s+\d+)?\s*$", "", pdf_body)
+            surfaces_for_number_audit[pdf_lbl] = cleaned_pdf
+    for ch, text in surfaces_for_number_audit.items():
         num_res = audit_prose_numbers(ledger, text, channel=ch, truth_index=truth_index)
         if not num_res.passed:
             prose_number_audit_passed = False
@@ -1477,7 +1843,7 @@ def run_preflight_gate(
         not hard_fails
         and prose_number_audit_passed
         and quote_checks_passed
-        and citation_doi_title_checks_passed
+        and resolved_citation_checks_passed
         and live_nct_checks_passed
         and zero_leak_secret_passed
         and alphagenome_terms_compliant
@@ -1494,7 +1860,7 @@ def run_preflight_gate(
         warnings=warnings,
         prose_number_audit_passed=prose_number_audit_passed,
         quote_checks_passed=quote_checks_passed,
-        citation_doi_title_checks_passed=citation_doi_title_checks_passed,
+        citation_doi_title_checks_passed=resolved_citation_checks_passed,
         live_nct_checks_passed=live_nct_checks_passed,
         zero_leak_secret_passed=zero_leak_secret_passed,
         alphagenome_terms_compliant=alphagenome_terms_compliant,

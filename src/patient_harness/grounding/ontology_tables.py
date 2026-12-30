@@ -274,17 +274,32 @@ CPIC_PGX_TABLE: dict[str, dict[str, Any]] = {
     "DPYD": {
         "guideline": "CPIC",
         "key_substrates": ["fluorouracil", "capecitabine", "tegafur"],
-        "fallback_loci": ["rs3918290 (*2A)", "rs55886062 (*13)", "rs67376798", "rs75017182 (HapB3)"],
+        "fallback_loci": [
+            "rs3918290 (*2A, c.1905+1G>A)",
+            "rs55886062 (*13, c.1679T>G)",
+            "rs67376798 (c.2846A>T)",
+            "rs75017182 (HapB3 causal intronic c.1129-5923C>G)",
+            "rs56038477 (HapB3 exonic proxy c.1236G>A — incomplete LD with c.1129-5923C>G)",
+            "rs115232898 (c.557A>G, p.Tyr186Cys)",
+        ],
+        "assay_warning": (
+            "Exome-only panels capture exonic proxy c.1236G>A (rs56038477) without causal deep-intronic "
+            "c.1129-5923C>G (rs75017182); incomplete linkage disequilibrium warrants direct c.1129-5923C>G verification."
+        ),
     },
     "TPMT": {
         "guideline": "CPIC",
         "key_substrates": ["azathioprine", "mercaptopurine", "thioguanine"],
-        "fallback_loci": ["rs1800462 (*2)", "rs1800460 (*3B)", "rs1142345 (*3C)"],
+        "fallback_loci": ["rs1800462 (*2)", "rs1800460 (*3B, c.460G>A)", "rs1142345 (*3C, c.719A>G)"],
+        "phasing_warning": (
+            "Unphased heterozygous c.460G>A + c.719A>G cannot distinguish cis *1/*3A (Intermediate Metabolizer) "
+            "from trans *3B/*3C compound heterozygosity (Poor Metabolizer)."
+        ),
     },
     "NUDT15": {
         "guideline": "CPIC",
         "key_substrates": ["azathioprine", "mercaptopurine", "thioguanine"],
-        "fallback_loci": ["rs116855232 (*3)"],
+        "fallback_loci": ["rs116855232 (*3, c.415C>T)", "rs746071566 (*2/*6 indel)"],
     },
     "SLCO1B1": {
         "guideline": "CPIC",
@@ -396,6 +411,206 @@ GLIOMA_BIOMARKER_TABLE: dict[str, dict[str, Any]] = {
         "assay_caveat": "Requires standardized edited/optimized 3T MRS sequence and experienced neuroradiology read.",
     },
 }
+
+# Clinical paralog / pseudogene short-read cross-mapping watchlist (GRCh38 1-based closed regions & exons).
+CLINICAL_PARALOG_WATCHLIST: dict[str, dict[str, Any]] = {
+    "PMS2": {
+        "homolog": "PMS2CL (and PMS2P pseudogenes)",
+        "affected_exons": [11, 12, 13, 14, 15],
+        "grch38_chrom": "chr7",
+        "grch38_interval": (5970925, 5999500),
+        "sequence_identity_pct": 98.5,
+        "orthogonal_assay_cue": (
+            "Short-read NGS in PMS2 exons 11-15 exhibits >98% homology and gene conversion with PMS2CL; "
+            "discuss long-range PCR, RNA-based sequencing, or MLPA verification with molecular pathology."
+        ),
+    },
+    "CHEK2": {
+        "homolog": "CHEK2P2 / chr15/16/22/X/Y duplicated exons 10-14 paralogs",
+        "affected_exons": [10, 11, 12, 13, 14],
+        "grch38_chrom": "chr22",
+        "grch38_interval": (28687743, 28703500),
+        "sequence_identity_pct": 97.5,
+        "orthogonal_assay_cue": (
+            "CHEK2 exons 10-14 (including c.1100delC) share high homology with multi-chromosomal CHEK2 pseudogenes; "
+            "discuss long-range PCR confirmation with molecular pathology."
+        ),
+    },
+    "PIK3CA": {
+        "homolog": "chr22q11.2processed/unprocessed PIK3CA pseudogene (exons 9-13, incl. E542/E545 helical domain)",
+        "affected_exons": [9, 10, 11, 12, 13],
+        "grch38_chrom": "chr3",
+        "grch38_interval": (179218000, 179229000),
+        "sequence_identity_pct": 97.0,
+        "orthogonal_assay_cue": (
+            "PIK3CA exons 9-13 share ~97% homology with a chromosome 22q11.2 pseudogene; "
+            "verify unique chr3 alignment and primer specificity for helical-domain calls."
+        ),
+    },
+    "CYP2D6": {
+        "homolog": "CYP2D7 / CYP2D8P",
+        "affected_exons": [1, 2, 3, 4, 5, 6, 7, 8, 9],
+        "grch38_chrom": "chr22",
+        "grch38_interval": (42126499, 42130865),
+        "sequence_identity_pct": 97.0,
+        "orthogonal_assay_cue": (
+            "CYP2D6 shares ~97% homology and hybrid structural rearrangements with CYP2D7; "
+            "discuss dedicated PGx CNV/hybrid allele genotyping with clinical pharmacology."
+        ),
+    },
+    "CYP21A2": {
+        "homolog": "CYP21A1P",
+        "affected_exons": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        "grch38_chrom": "chr6",
+        "grch38_interval": (32038300, 32041700),
+        "sequence_identity_pct": 98.0,
+        "orthogonal_assay_cue": (
+            "CYP21A2 shares ~98% sequence identity with neighboring pseudogene CYP21A1P in the RCCX module; "
+            "discuss long-range PCR + MLPA confirmation."
+        ),
+    },
+    "SMN1": {
+        "homolog": "SMN2",
+        "affected_exons": [1, 2, 3, 4, 5, 6, 7, 8],
+        "grch38_chrom": "chr5",
+        "grch38_interval": (70924941, 70953015),
+        "sequence_identity_pct": 99.9,
+        "orthogonal_assay_cue": (
+            "SMN1 and SMN2 are >99.9% identical across coding exons (distinguished by exon 7 c.840C>T); "
+            "discuss paralog-specific MLPA or digital PCR confirmation."
+        ),
+    },
+    "IKBKG": {
+        "homolog": "IKBKGP1",
+        "affected_exons": [3, 4, 5, 6, 7, 8, 9, 10],
+        "grch38_chrom": "chrX",
+        "grch38_interval": (154547000, 154570000),
+        "sequence_identity_pct": 99.0,
+        "orthogonal_assay_cue": (
+            "IKBKG exons 3-10 overlap >99%-identical pseudogene IKBKGP1; "
+            "discuss IKBKG-specific long-range PCR confirmation."
+        ),
+    },
+    "PKD1": {
+        "homolog": "PKD1P1-PKD1P6",
+        "affected_exons": list(range(1, 34)),
+        "grch38_chrom": "chr16",
+        "grch38_interval": (2090000, 2138000),
+        "sequence_identity_pct": 97.7,
+        "orthogonal_assay_cue": (
+            "PKD1 exons 1-33 share ~97.7% homology with six chromosome 16p pseudogenes (PKD1P1-P6); "
+            "discuss long-range PCR or capture-validated confirmation."
+        ),
+    },
+}
+
+# Deterministic free-text oncology diagnosis -> MSKCC OncoTree code resolver table.
+ONCOTREE_DIAGNOSIS_SYNONYMS: tuple[tuple[str, str], ...] = (
+    ("anaplastic oligodendroglioma", "AO"),
+    ("oligodendroglioma", "ODG"),
+    ("diffuse astrocytoma", "DIFG"),
+    ("idh-mutant astrocytoma", "DIFG"),
+    ("idh1-mutant astrocytoma", "DIFG"),
+    ("astrocytoma", "DIFG"),
+    ("glioblastoma", "GBM"),
+    ("diffuse midline glioma", "DIPG"),
+    ("glioma", "GB"),
+    ("non-small cell lung cancer", "NSCLC"),
+    ("non small cell lung cancer", "NSCLC"),
+    ("lung adenocarcinoma", "LUAD"),
+    ("lung squamous", "LUSC"),
+    ("small cell lung cancer", "SCLC"),
+    ("nsclc", "NSCLC"),
+    ("intrahepatic cholangiocarcinoma", "IHCH"),
+    ("extrahepatic cholangiocarcinoma", "EHCH"),
+    ("cholangiocarcinoma", "CHOL"),
+    ("biliary tract", "CHOL"),
+    ("pancreatic ductal adenocarcinoma", "PAAD"),
+    ("pancreatic adenocarcinoma", "PAAD"),
+    ("pancreatic cancer", "PAAD"),
+    ("pdac", "PAAD"),
+    ("colorectal adenocarcinoma", "COADREAD"),
+    ("colorectal cancer", "COADREAD"),
+    ("colon adenocarcinoma", "COAD"),
+    ("colon cancer", "COAD"),
+    ("rectal adenocarcinoma", "READ"),
+    ("rectal cancer", "READ"),
+    ("high-grade serous ovarian", "HGSOC"),
+    ("ovarian serous", "SOC"),
+    ("ovarian cancer", "OVARY"),
+    ("fallopian tube", "HGSOC"),
+    ("primary peritoneal", "HGSOC"),
+    ("invasive breast carcinoma", "BRCA"),
+    ("triple-negative breast", "BRCA"),
+    ("breast cancer", "BRCA"),
+    ("breast carcinoma", "BRCA"),
+    ("prostate adenocarcinoma", "PRAD"),
+    ("castration-resistant prostate", "PRAD"),
+    ("prostate cancer", "PRAD"),
+    ("cutaneous melanoma", "SKCM"),
+    ("uveal melanoma", "UM"),
+    ("melanoma", "MEL"),
+    ("clear cell renal cell", "CCRCC"),
+    ("renal cell carcinoma", "RCC"),
+    ("urothelial carcinoma", "BLCA"),
+    ("bladder cancer", "BLCA"),
+    ("endometrial carcinoma", "UCEC"),
+    ("uterine endometrioid", "UEC"),
+    ("endometrial cancer", "UCEC"),
+    ("gastric adenocarcinoma", "STAD"),
+    ("gastroesophageal", "ESCA"),
+    ("esophageal adenocarcinoma", "ESCA"),
+    ("hepatocellular carcinoma", "HCC"),
+    ("gastrointestinal stromal tumor", "GIST"),
+    ("gist", "GIST"),
+    ("papillary thyroid", "THPA"),
+    ("medullary thyroid", "THME"),
+    ("anaplastic thyroid", "THAP"),
+    ("thyroid carcinoma", "THYROID"),
+    ("salivary gland", "SACA"),
+    ("secretory carcinoma", "SACA"),
+    ("soft tissue sarcoma", "SOFT_TISSUE"),
+    ("inflammatory myofibroblastic", "IMT"),
+    ("sarcoma", "SOFT_TISSUE"),
+    ("acute myeloid leukemia", "AML"),
+    ("myelodysplastic", "MDS"),
+    ("multiple myeloma", "PCM"),
+    ("chronic lymphocytic leukemia", "CLL"),
+    ("diffuse large b-cell lymphoma", "DLBCL"),
+)
+
+
+def lookup_paralog_watchlist(gene: str) -> Optional[dict[str, Any]]:
+    """Lookup clinical paralog / pseudogene short-read cross-mapping metadata for a gene."""
+    resolved = resolve_hgnc_symbol(gene)
+    sym = resolved["symbol"] if resolved else (gene or "").strip().upper()
+    entry = CLINICAL_PARALOG_WATCHLIST.get(sym)
+    if entry is None:
+        return None
+    return {"gene": sym, **entry}
+
+
+def resolve_oncotree_code(diagnosis_or_code: Optional[str]) -> Optional[str]:
+    """Deterministically resolve a free-text diagnosis or OncoTree code to a valid OncoTree symbol."""
+    raw = (diagnosis_or_code or "").strip()
+    if not raw:
+        return None
+    # Pass valid short uppercase OncoTree tokens (e.g., LUAD, BRCA, COADREAD, SOFT_TISSUE) unchanged
+    if re.fullmatch(r"[A-Z][A-Z0-9_]{1,15}", raw):
+        return raw
+    low = raw.lower()
+    best: Optional[tuple[int, str]] = None
+    for phrase, code in ONCOTREE_DIAGNOSIS_SYNONYMS:
+        if re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", low):
+            if best is None or len(phrase) > best[0]:
+                best = (len(phrase), code)
+    if best is not None:
+        return best[1]
+    # Also accept lowercase exact OncoTree codes like "luad" or "gbm"
+    known_codes = {code for _, code in ONCOTREE_DIAGNOSIS_SYNONYMS}
+    if raw.upper() in known_codes:
+        return raw.upper()
+    return None
 
 # Pre-computed alias -> canonical symbol lookup map
 _HGNC_ALIAS_INDEX: dict[str, str] = {}

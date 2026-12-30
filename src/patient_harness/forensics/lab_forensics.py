@@ -150,22 +150,51 @@ DEFAULT_RED_FLAG_CONFIG: dict[str, Any] = {
     "hys_law_window_days": 7,
     "potassium_critical_high_mmol_l": 6.0,
     "potassium_critical_low_mmol_l": 2.8,
+    "potassium_urgent_grade3_low_mmol_l": 2.8,
     "sodium_critical_low_mmol_l": 120.0,
     "sodium_critical_high_mmol_l": 160.0,
     "calcium_critical_high_mg_dl": 13.0,
+    "calcium_critical_low_mg_dl": 7.0,
+    "magnesium_critical_low_mg_dl": 0.9,
+    "glucose_critical_low_mg_dl": 45.0,
+    "glucose_critical_high_mg_dl": 450.0,
+    "creatinine_critical_high_mg_dl": 4.0,
     "hemoglobin_critical_low_g_dl": 7.0,
     "platelets_critical_low_per_ul": 50000.0,
+    "platelets_urgent_grade3_low_per_ul": 50000.0,
     "anc_critical_low_per_ul": 500.0,
     "radiology_emergent_keywords": [
         "midline shift",
         "herniation",
         "uncal herniation",
         "tonsillar herniation",
+        "subfalcine herniation",
+        "transtentorial herniation",
         "acute hemorrhage",
         "intracranial hemorrhage",
+        "subarachnoid hemorrhage",
+        "subdural hematoma",
+        "epidural hematoma",
         "acute mass effect",
+        "worsening mass effect",
+        "severe mass effect",
         "acute hydrocephalus",
+        "obstructive hydrocephalus",
         "spinal cord compression",
+        "epidural cord compression",
+        "epidural spinal cord compression",
+        "cauda equina compression",
+        "pulmonary embolism",
+        "saddle pulmonary embolism",
+        "cardiac tamponade",
+        "pericardial tamponade",
+        "tension pneumothorax",
+        "superior vena cava syndrome",
+        "svc syndrome",
+        "bowel perforation",
+        "pneumoperitoneum",
+        "acute bowel obstruction",
+        "airway compromise",
     ],
 }
 
@@ -386,6 +415,130 @@ CANONICAL_LAB_SYNONYMS: dict[str, dict[str, Any]] = {
             "calcium",
             "calcium (ca)",
             "calcium, serum",
+            "calcium, total",
+            "total calcium",
+        ),
+    },
+    "Magnesium": {
+        "unit_canonical": "mg/dL",
+        "aliases": (
+            "magnesium",
+            "magnesium, serum",
+            "magnesium, plasma",
+            "mg",
+            "mg2+",
+        ),
+    },
+    "Phosphate": {
+        "unit_canonical": "mg/dL",
+        "aliases": (
+            "phosphate",
+            "phosphorus",
+            "phosphorus, serum",
+            "inorganic phosphorus",
+            "po4",
+        ),
+    },
+    "Glucose": {
+        "unit_canonical": "mg/dL",
+        "aliases": (
+            "glucose",
+            "blood glucose",
+            "serum glucose",
+            "plasma glucose",
+            "fasting glucose",
+            "random glucose",
+            "glucose, serum",
+            "glucose, plasma",
+            "glucose, fasting",
+            "glucose, random",
+        ),
+    },
+    "TSH": {
+        "unit_canonical": "mIU/L",
+        "aliases": (
+            "tsh",
+            "thyroid stimulating hormone",
+            "thyrotropin",
+            "tsh, ultrasensitive",
+            "tsh, 3rd generation",
+            "tsh, high sensitivity",
+        ),
+    },
+    "Free T4": {
+        "unit_canonical": "ng/dL",
+        "aliases": (
+            "free t4",
+            "ft4",
+            "free thyroxine",
+            "thyroxine, free",
+            "t4, free",
+        ),
+    },
+    "INR": {
+        "unit_canonical": "ratio",
+        "aliases": (
+            "inr",
+            "international normalized ratio",
+            "pt-inr",
+            "pt/inr",
+        ),
+    },
+    "GGT": {
+        "unit_canonical": "U/L",
+        "aliases": (
+            "ggt",
+            "gamma-glutamyl transferase",
+            "gamma glutamyl transferase",
+            "gamma-gt",
+            "ggtp",
+        ),
+    },
+    "Uric Acid": {
+        "unit_canonical": "mg/dL",
+        "aliases": (
+            "uric acid",
+            "uric acid, serum",
+            "urate",
+            "serum urate",
+        ),
+    },
+    "Lipase": {
+        "unit_canonical": "U/L",
+        "aliases": (
+            "lipase",
+            "lipase, serum",
+            "serum lipase",
+        ),
+    },
+    "Cortisol": {
+        "unit_canonical": "ug/dL",
+        "aliases": (
+            "cortisol",
+            "cortisol, serum",
+            "cortisol, am",
+            "am cortisol",
+            "morning cortisol",
+        ),
+    },
+    "Troponin": {
+        "unit_canonical": "ng/L",
+        "aliases": (
+            "troponin",
+            "troponin i",
+            "troponin t",
+            "hs-tni",
+            "hs-tnt",
+            "ctni",
+            "ctnt",
+        ),
+    },
+    "ALC": {
+        "unit_canonical": "K/uL",
+        "aliases": (
+            "alc",
+            "absolute lymphocyte count",
+            "lymphocytes, absolute",
         ),
     },
     "Anion Gap": {
@@ -394,7 +547,7 @@ CANONICAL_LAB_SYNONYMS: dict[str, dict[str, Any]] = {
     },
     "LDH": {
         "unit_canonical": "U/L",
-        "aliases": ("ldh", "lactate dehydrogenase"),
+        "aliases": ("ldh", "lactate dehydrogenase", "ld"),
     },
 }
 
@@ -477,6 +630,17 @@ def load_forensics_config(
                     rf_cfg["sodium_critical_high_mmol_l"] = float(raw_rf["sodium_critical_high_mmol_l"])
                 if "calcium_critical_high_mg_dl" in raw_rf:
                     rf_cfg["calcium_critical_high_mg_dl"] = float(raw_rf["calcium_critical_high_mg_dl"])
+                for opt_float_key in (
+                    "platelets_urgent_grade3_low_per_ul",
+                    "potassium_urgent_grade3_low_mmol_l",
+                    "calcium_critical_low_mg_dl",
+                    "magnesium_critical_low_mg_dl",
+                    "glucose_critical_low_mg_dl",
+                    "glucose_critical_high_mg_dl",
+                    "creatinine_critical_high_mg_dl",
+                ):
+                    if opt_float_key in raw_rf:
+                        rf_cfg[opt_float_key] = float(raw_rf[opt_float_key])
                 if "severe_transaminitis_uln_multiplier" in raw_rf:
                     rf_cfg["severe_transaminitis_uln_multiplier"] = float(
                         raw_rf["severe_transaminitis_uln_multiplier"]
@@ -555,11 +719,14 @@ class UrgentClinicalTriageAlert(BaseModel):
     category: Literal[
         "SEVERE_TRANSAMINITIS",
         "HY_LAW_DILI",
+        "CHOLESTATIC_HEPATOBILIARY_HYPERBILIRUBINEMIA",
         "CRITICAL_ELECTROLYTE",
+        "CRITICAL_METABOLIC_OR_RENAL",
         "CRITICAL_HEMATOLOGY",
         "EMERGENT_RADIOLOGY",
     ]
     severity: Literal["EMERGENT", "URGENT"] = "EMERGENT"
+    temporal_status: Literal["ACTIVE", "HISTORICAL_RESOLVED"] = "ACTIVE"
     event_date: Optional[date] = None
     metric_or_keyword: str
     observed_value: str
@@ -991,15 +1158,71 @@ def validate_full_year_range_claim(
     )
 
 
+_NON_ONCOLOGY_SUPPORTIVE_ONLY_MEDS: frozenset[str] = frozenset(
+    {
+        "omeprazole", "pantoprazole", "esomeprazole", "lansoprazole", "rabeprazole",
+        "dexlansoprazole", "vonoprazan", "famotidine", "cimetidine", "ranitidine",
+        "ondansetron", "granisetron", "prochlorperazine", "metoclopramide", "olanzapine",
+        "levothyroxine", "levetiracetam", "lamotrigine", "diltiazem", "hydroxyzine",
+        "pancrelipase", "metformin", "atorvastatin", "amlodipine", "lisinopril",
+        "acetaminophen", "diphenhydramine", "lorazepam", "dexamethasone", "prednisone",
+        "methylprednisolone", "prednisolone", "hydrocortisone", "triamcinolone",
+    }
+)
+
+_ONCOLOGY_DRUG_NAME_CUE_RE = re.compile(
+    r"(?:mab|nib|ciclib|parib|platin|taxel|rubicin|tecan|vedotin|govitecan|zomib|"
+    r"imus|vir|bine|tadine|mustine|poside|trexate|uracil|vaccine|neoantigen|car-t|teclistamab|tarlatamab)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_probable_oncology_medication(med: MedicationTimelineEntry) -> bool:
+    cname = (med.canonical_name or "").strip().lower()
+    if not cname or cname in _NON_ONCOLOGY_SUPPORTIVE_ONLY_MEDS:
+        return False
+    if _ONCOLOGY_DRUG_NAME_CUE_RE.search(cname):
+        return True
+    if cname in DEFAULT_GASTRIC_PH_DEPENDENT_DRUGS:
+        return True
+    for tier in ("known", "conditional"):
+        spec = DEFAULT_QTC_PROLONGING_DRUGS.get(tier, {}).get(cname)
+        if isinstance(spec, Mapping) and spec.get("role") == "oncology":
+            return True
+    return cname not in _NON_ONCOLOGY_SUPPORTIVE_ONLY_MEDS
+
+
+def _infer_oncology_treatment_start_date(
+    medications: Sequence[MedicationTimelineEntry],
+) -> Optional[date]:
+    onco_starts = [
+        m.start_date
+        for m in medications
+        if m.start_date is not None and _is_probable_oncology_medication(m)
+    ]
+    if onco_starts:
+        return min(onco_starts)
+    all_starts = [m.start_date for m in medications if m.start_date is not None]
+    return min(all_starts) if all_starts else None
+
+
 def audit_medications_against_lab_peaks(
     medications: Sequence[MedicationTimelineEntry],
     lab_audits: Mapping[str, LabSeriesAudit],
     *,
-    monitored_labs: Sequence[str] = ("ALT", "AST", "Total_Bilirubin"),
+    monitored_labs: Sequence[str] = (
+        "ALT",
+        "AST",
+        "Total_Bilirubin",
+        "Creatinine",
+        "Lipase",
+        "ANC",
+        "Platelets",
+    ),
     hold_match_window_days: int = 14,
     ref_bounds: Mapping[str, tuple[Optional[float], Optional[float]]] = DEFAULT_REFERENCE_BOUNDS,
 ) -> list[MedicationPeakAudit]:
-    """Verify medication hold and restart dates directly against raw lab peaks."""
+    """Verify medication hold and restart dates directly against raw lab peaks and hematologic nadirs."""
     peak_audits: list[MedicationPeakAudit] = []
 
     _lab_key_aliases: dict[str, tuple[str, ...]] = {
@@ -1012,11 +1235,23 @@ def audit_medications_against_lab_peaks(
         "Total_Protein": ("Total_Protein", "Total Protein"),
         "Total Protein": ("Total Protein", "Total_Protein"),
     }
+    _nadir_labs: dict[str, tuple[str, float, float]] = {
+        "ANC": ("/uL", 1000.0, 500.0),
+        "Absolute Neutrophils": ("/uL", 1000.0, 500.0),
+        "Platelets": ("/uL", 50000.0, 25000.0),
+    }
+    _extra_default_ulns: dict[str, tuple[str, float]] = {
+        "Lipase": ("U/L", 60.0),
+        "Creatinine": ("mg/dL", 1.3),
+    }
+
+    lab_audits_ci = {k.strip().lower(): v for k, v in lab_audits.items()}
 
     for med in medications:
+        has_holds_or_restarts = bool(med.hold_dates or med.restart_dates)
+        is_onco_med = _is_probable_oncology_medication(med)
         for lab_name in monitored_labs:
             audit = None
-            lab_audits_ci = {k.strip().lower(): v for k, v in lab_audits.items()}
             for cand_key in _lab_key_aliases.get(lab_name, (lab_name,)):
                 if cand_key in lab_audits:
                     audit = lab_audits[cand_key]
@@ -1027,13 +1262,26 @@ def audit_medications_against_lab_peaks(
                     break
             if audit is None:
                 continue
-            bounds_key, resolved_bounds = _resolve_ref_bounds_key(lab_name, ref_bounds)
-            target_unit = _DEFAULT_REFERENCE_UNITS.get(bounds_key or lab_name, "")
-            uln = resolved_bounds[1] if resolved_bounds is not None else None
+
+            is_nadir_lab = lab_name in _nadir_labs
+            if is_nadir_lab:
+                target_unit, record_nadir_thresh, severe_unheld_nadir_thresh = _nadir_labs[lab_name]
+                uln = None
+                bounds_key = "ANC" if "anc" in lab_name.lower() or "neutrophil" in lab_name.lower() else "Platelets"
+            else:
+                bounds_key, resolved_bounds = _resolve_ref_bounds_key(lab_name, ref_bounds)
+                target_unit = _DEFAULT_REFERENCE_UNITS.get(bounds_key or lab_name, "")
+                uln = resolved_bounds[1] if resolved_bounds is not None else None
+                if (not target_unit or uln is None) and lab_name in _extra_default_ulns:
+                    def_u, def_hi = _extra_default_ulns[lab_name]
+                    target_unit = target_unit or def_u
+                    uln = def_hi if uln is None else uln
 
             def _scaled(d: LabDraw) -> Optional[float]:
                 if d.value_num is None or not math.isfinite(float(d.value_num)):
                     return None
+                if is_nadir_lab:
+                    return _normalize_count_per_ul(d, bounds_key or lab_name)
                 if target_unit and d.unit_canonical:
                     return _normalize_value_to_unit(
                         bounds_key or lab_name, d.value_num, d.unit_canonical, target_unit
@@ -1056,8 +1304,16 @@ def audit_medications_against_lab_peaks(
             if not relevant_pairs:
                 continue
 
-            peak_draw, peak_val = max(relevant_pairs, key=lambda pair: (pair[1], pair[0].draw_date))
-            peak_unit = target_unit if (target_unit and peak_draw.unit_canonical) else audit.unit_canonical
+            if is_nadir_lab:
+                # Avoid attributing cytopenia nadirs to purely supportive medications unless they carry explicit hold/restart dates
+                if not has_holds_or_restarts and not is_onco_med:
+                    continue
+                peak_draw, peak_val = min(relevant_pairs, key=lambda pair: (pair[1], pair[0].draw_date))
+            else:
+                if lab_name in {"Creatinine", "Lipase"} and not has_holds_or_restarts and not is_onco_med:
+                    continue
+                peak_draw, peak_val = max(relevant_pairs, key=lambda pair: (pair[1], pair[0].draw_date))
+            peak_unit = target_unit if (target_unit and peak_draw.unit_canonical) else (target_unit or audit.unit_canonical)
 
             # Match against documented hold dates
             matched_hold: Optional[date] = None
@@ -1074,7 +1330,7 @@ def audit_medications_against_lab_peaks(
                 and min_gap <= hold_match_window_days
             )
 
-            # Find first restart date on/after matched hold or peak
+            # Find first restart date on/after matched hold or peak/nadir
             anchor_date = matched_hold or peak_draw.draw_date
             restarts_after = [rd for rd in sorted(med.restart_dates) if rd >= anchor_date]
             matched_restart = restarts_after[0] if restarts_after else None
@@ -1084,19 +1340,38 @@ def audit_medications_against_lab_peaks(
             if matched_restart is not None:
                 post_vals = [sv for d, sv in numeric_pairs if d.draw_date >= matched_restart]
                 if post_vals:
-                    post_restart_max = max(post_vals)
-                    resolved_after_hold = post_restart_max < peak_val and (
-                        uln is None or post_restart_max <= uln * 1.5
-                    )
+                    if is_nadir_lab:
+                        post_restart_max = min(post_vals)
+                        recov_floor = 1000.0 if bounds_key == "ANC" else 75000.0
+                        resolved_after_hold = post_restart_max > peak_val and post_restart_max >= recov_floor
+                    else:
+                        post_restart_max = max(post_vals)
+                        resolved_after_hold = post_restart_max < peak_val and (
+                            uln is None or post_restart_max <= uln * 1.5
+                        )
 
             discrepancies: list[str] = []
             if med.hold_dates and not hold_verified:
+                extremum_lbl = "nadir" if is_nadir_lab else "peak"
                 discrepancies.append(
                     f"{med.canonical_name} hold date(s) {[d.isoformat() for d in med.hold_dates]} "
-                    f"do not align within {hold_match_window_days}d of {lab_name} peak "
+                    f"do not align within {hold_match_window_days}d of {lab_name} {extremum_lbl} "
                     f"{peak_val:g} {peak_unit} on {peak_draw.draw_date.isoformat()}"
                 )
-            elif not med.hold_dates and uln is not None and peak_val >= 3.0 * uln:
+            elif not med.hold_dates and is_onco_med:
+                if is_nadir_lab and peak_val < severe_unheld_nadir_thresh:
+                    discrepancies.append(
+                        f"Severe {lab_name} nadir ({peak_val:g} {peak_unit} on "
+                        f"{peak_draw.draw_date.isoformat()}, CTCAE Grade 4) occurred during {med.canonical_name} "
+                        f"without a documented hold date"
+                    )
+                elif not is_nadir_lab and uln is not None and peak_val >= 3.0 * uln:
+                    discrepancies.append(
+                        f"Marked {lab_name} elevation ({peak_val:g} {peak_unit} on "
+                        f"{peak_draw.draw_date.isoformat()}, >=3x ULN) occurred during {med.canonical_name} "
+                        f"without a documented hold date"
+                    )
+            elif not med.hold_dates and not is_nadir_lab and lab_name in {"ALT", "AST", "Total_Bilirubin"} and uln is not None and peak_val >= 3.0 * uln:
                 discrepancies.append(
                     f"Marked {lab_name} elevation ({peak_val:g} {peak_unit} on "
                     f"{peak_draw.draw_date.isoformat()}, >=3x ULN) occurred during {med.canonical_name} "
@@ -1116,8 +1391,11 @@ def audit_medications_against_lab_peaks(
                             f"Restart date {rd.isoformat()} precedes hold date {earliest_hold.isoformat()}"
                         )
 
-            # Record peak audit whenever there is a hold/restart to verify OR a clinically elevated peak (>=2x ULN)
-            if med.hold_dates or med.restart_dates or (uln is not None and peak_val >= 2.0 * uln):
+            # Record audit whenever there is a hold/restart to verify OR a clinically abnormal peak/nadir
+            should_record = has_holds_or_restarts or (
+                (peak_val < record_nadir_thresh) if is_nadir_lab else (uln is not None and peak_val >= 2.0 * uln)
+            )
+            if should_record:
                 peak_audits.append(
                     MedicationPeakAudit(
                         medication_name=med.canonical_name,
@@ -1295,6 +1573,35 @@ def _detect_hemolysis_pseudohyperkalemia(
     if rationale not in hemo_audit.analytical_offset_flags:
         hemo_audit.analytical_offset_flags.append(rationale)
 
+    # Also propagate hemolysis artifact notice onto same-date elevated LDH / AST (with normal ALT)
+    hemo_dates = {d1.draw_date for d1, _, _, _, _ in paired_deltas}
+    alt_audit = lab_audits.get("ALT")
+    alt_by_date = {
+        ad.draw_date: _normalize_value_to_unit("ALT", ad.value_num, ad.unit_canonical, "U/L")
+        for ad in (alt_audit.all_draws if alt_audit is not None else ())
+    }
+    for co_name, co_thresh in (("LDH", 240.0), ("AST", 40.0)):
+        co_audit = lab_audits.get(co_name)
+        if co_audit is None:
+            continue
+        for cd in co_audit.all_draws:
+            if cd.draw_date not in hemo_dates:
+                continue
+            cv = _normalize_value_to_unit(co_name, cd.value_num, cd.unit_canonical, "U/L")
+            if cv is None or cv <= co_thresh:
+                continue
+            if co_name == "AST":
+                same_alt = alt_by_date.get(cd.draw_date)
+                if same_alt is not None and same_alt > 55.0:
+                    continue
+            co_note = (
+                f"Concurrent specimen hemolysis on {cd.draw_date.isoformat()} can spuriously elevate "
+                f"{co_name} ({cv:g} U/L) via erythrocyte intracellular enzyme release."
+            )
+            co_audit.suspected_analytical_lab_offset = True
+            if co_note not in co_audit.analytical_offset_flags:
+                co_audit.analytical_offset_flags.append(co_note)
+
     return AnalyticalOffsetFinding(
         pattern="HEMOLYSIS_PSEUDOHYPERKALEMIA_OFFSET",
         suspected_analytical_lab_offset=True,
@@ -1306,6 +1613,206 @@ def _detect_hemolysis_pseudohyperkalemia(
         alternating_pattern_confirmed=len(paired_deltas) >= 2,
         rationale=rationale,
     )
+
+
+def _detect_additional_preanalytical_and_facility_offsets(
+    lab_audits: dict[str, LabSeriesAudit],
+) -> list[AnalyticalOffsetFinding]:
+    """Detect EDTA pseudothrombocytopenia, leukocytosis/thrombocytosis pseudohyperkalemia, pseudohyponatremia, and cross-lab tumor-marker shifts."""
+    extra: list[AnalyticalOffsetFinding] = []
+
+    # 1. EDTA Pseudothrombocytopenia (platelet clumping note OR <=7d jump >=75,000 /uL from <100,000 to >=150,000 /uL)
+    plt_audit = lab_audits.get("Platelets")
+    if plt_audit is not None:
+        clump_re = re.compile(
+            r"\b(?:clump\w*|edta|satellit\w*|pseudothrombocytopeni\w*|citrate\s+tube)\b",
+            re.IGNORECASE,
+        )
+        plt_pts: list[tuple[LabDraw, float, bool]] = []
+        for d in sorted(plt_audit.all_draws, key=lambda x: x.draw_date):
+            pv = _normalize_count_per_ul(d, "Platelets")
+            if pv is None:
+                continue
+            has_clump_note = bool(
+                clump_re.search(d.value_raw or "") or clump_re.search(d.abnormal_flag or "")
+            )
+            plt_pts.append((d, pv, has_clump_note))
+        clump_hits = [(d, pv) for d, pv, has_c in plt_pts if has_c and pv < 150000.0]
+        swing_dates: list[date] = []
+        for i, (d1, v1, _) in enumerate(plt_pts):
+            if v1 >= 100000.0:
+                continue
+            for d2, v2, _ in plt_pts[i + 1 :]:
+                if (d2.draw_date - d1.draw_date).days > 7:
+                    break
+                if v2 >= 150000.0 and (v2 - v1) >= 75000.0:
+                    swing_dates.extend([d1.draw_date, d2.draw_date])
+        if clump_hits or swing_dates:
+            ev_dates = sorted({*(d.draw_date for d, _ in clump_hits), *swing_dates})
+            rationale = (
+                "Suspected EDTA-dependent pseudothrombocytopenia (in vitro platelet clumping): "
+                "confirm low automated platelet counts with peripheral blood smear review and redraw "
+                "in sodium citrate or heparinized tube before holding oncology therapy."
+            )
+            plt_audit.suspected_analytical_lab_offset = True
+            if rationale not in plt_audit.analytical_offset_flags:
+                plt_audit.analytical_offset_flags.append(rationale)
+            extra.append(
+                AnalyticalOffsetFinding(
+                    pattern="EDTA_PSEUDOTHROMBOCYTOPENIA_OFFSET",
+                    suspected_analytical_lab_offset=True,
+                    analytical_offset_suspected=True,
+                    suppress_myeloma_workup=False,
+                    labs_involved=sorted({d.performing_lab for d in plt_audit.all_draws if d.performing_lab}),
+                    evidence_dates=ev_dates,
+                    max_albumin_delta_g_dl=0.0,
+                    rationale=rationale,
+                )
+            )
+
+    # 2. Extreme Leukocytosis (WBC >= 50 K/uL) or Thrombocytosis (Platelets >= 1,000,000 /uL) Pseudohyperkalemia
+    k_audit = lab_audits.get("Potassium")
+    wbc_audit = lab_audits.get("WBC")
+    if k_audit is not None and (wbc_audit is not None or plt_audit is not None):
+        ev_dates_lk: list[date] = []
+        for kd in k_audit.all_draws:
+            kv = _normalize_value_to_unit("Potassium", kd.value_num, kd.unit_canonical, "mmol/L")
+            if kv is None or kv < 5.3:
+                continue
+            extreme_wbc = any(
+                abs((wd.draw_date - kd.draw_date).days) <= 1
+                and (_normalize_value_to_unit("WBC", wd.value_num, wd.unit_canonical, "K/uL") or 0.0) >= 50.0
+                for wd in (wbc_audit.all_draws if wbc_audit is not None else ())
+            )
+            extreme_plt = any(
+                abs((pd.draw_date - kd.draw_date).days) <= 1
+                and (_normalize_count_per_ul(pd, "Platelets") or 0.0) >= 1000000.0
+                for pd in (plt_audit.all_draws if plt_audit is not None else ())
+            )
+            if extreme_wbc or extreme_plt:
+                ev_dates_lk.append(kd.draw_date)
+        if ev_dates_lk:
+            rationale = (
+                "Suspected extreme leukocytosis/thrombocytosis-associated pseudohyperkalemia "
+                "(WBC >=50 K/uL or Platelets >=1,000 K/uL with elevated K+): pneumatic-tube agitation "
+                "or serum clotting can lyse fragile cells in vitro; verify whole-blood/heparinized plasma K+ "
+                "walked manually to laboratory alongside 12-lead ECG."
+            )
+            k_audit.suspected_analytical_lab_offset = True
+            if rationale not in k_audit.analytical_offset_flags:
+                k_audit.analytical_offset_flags.append(rationale)
+            extra.append(
+                AnalyticalOffsetFinding(
+                    pattern="EXTREME_LEUKOCYTOSIS_THROMBOCYTOSIS_PSEUDOHYPERKALEMIA",
+                    suspected_analytical_lab_offset=True,
+                    analytical_offset_suspected=True,
+                    suppress_myeloma_workup=False,
+                    labs_involved=sorted({d.performing_lab for d in k_audit.all_draws if d.performing_lab}),
+                    evidence_dates=sorted(set(ev_dates_lk)),
+                    max_albumin_delta_g_dl=0.0,
+                    rationale=rationale,
+                )
+            )
+
+    # 3. Pseudohyponatremia (Na < 132 mmol/L with Total Protein >= 10 g/dL or marked hyperglycemia >= 400 mg/dL)
+    na_audit = lab_audits.get("Sodium")
+    tp_audit = lab_audits.get("Total_Protein") or lab_audits.get("Total Protein")
+    glu_audit = lab_audits.get("Glucose")
+    if na_audit is not None and (tp_audit is not None or glu_audit is not None):
+        pseudo_na_dates: list[date] = []
+        for nd in na_audit.all_draws:
+            nv = _normalize_value_to_unit("Sodium", nd.value_num, nd.unit_canonical, "mmol/L")
+            if nv is None or nv >= 132.0:
+                continue
+            high_tp = any(
+                abs((td.draw_date - nd.draw_date).days) <= 3
+                and (_normalize_protein_g_dl(td, "Total_Protein") or 0.0) >= 10.0
+                for td in (tp_audit.all_draws if tp_audit is not None else ())
+            )
+            high_glu = any(
+                abs((gd.draw_date - nd.draw_date).days) <= 1
+                and (_normalize_value_to_unit("Glucose", gd.value_num, gd.unit_canonical, "mg/dL") or 0.0) >= 400.0
+                for gd in (glu_audit.all_draws if glu_audit is not None else ())
+            )
+            if high_tp or high_glu:
+                pseudo_na_dates.append(nd.draw_date)
+        if pseudo_na_dates:
+            rationale = (
+                "Suspected pseudohyponatremia or translocational hyponatremia (Na+ <132 mmol/L paired with "
+                "Total Protein >=10 g/dL or Glucose >=400 mg/dL): confirm with direct ion-selective electrode "
+                "(blood-gas Na+), serum osmolality, and hyperglycemia-corrected sodium."
+            )
+            na_audit.suspected_analytical_lab_offset = True
+            if rationale not in na_audit.analytical_offset_flags:
+                na_audit.analytical_offset_flags.append(rationale)
+            extra.append(
+                AnalyticalOffsetFinding(
+                    pattern="PSEUDOHYPONATREMIA_HYPERPROTEINEMIA_OR_HYPERGLYCEMIA",
+                    suspected_analytical_lab_offset=True,
+                    analytical_offset_suspected=True,
+                    suppress_myeloma_workup=False,
+                    labs_involved=sorted({d.performing_lab for d in na_audit.all_draws if d.performing_lab}),
+                    evidence_dates=sorted(set(pseudo_na_dates)),
+                    max_albumin_delta_g_dl=0.0,
+                    rationale=rationale,
+                )
+            )
+
+    # 4. Cross-facility tumor-marker non-interchangeability alert
+    _tm_names = {"cea", "ca-125", "ca 125", "ca125", "ca 19-9", "ca19-9", "ca_19_9", "ca 15-3", "ca 27.29", "psa", "afp", "thyroglobulin"}
+    for key, tm_audit in lab_audits.items():
+        if tm_audit.canonical_name.strip().lower() not in _tm_names and key.strip().lower() not in _tm_names:
+            continue
+        ordered_tm = [
+            d for d in sorted(tm_audit.all_draws, key=lambda x: x.draw_date)
+            if d.value_num is not None and math.isfinite(float(d.value_num))
+        ]
+        tm_cross_dates: list[date] = []
+        tm_labs: set[str] = set()
+        for i in range(len(ordered_tm)):
+            d1 = ordered_tm[i]
+            l1 = (d1.performing_lab or "").strip()
+            hi1 = getattr(d1, "ref_high", None)
+            for d2 in ordered_tm[i + 1 :]:
+                if (d2.draw_date - d1.draw_date).days > 30:
+                    break
+                l2 = (d2.performing_lab or "").strip()
+                hi2 = getattr(d2, "ref_high", None)
+                diff_lab = bool(l1 and l2 and l1.lower() != l2.lower())
+                diff_ref = hi1 is not None and hi2 is not None and abs(float(hi1) - float(hi2)) > 1e-6
+                if not (diff_lab or diff_ref):
+                    continue
+                v1, v2 = float(d1.value_num), float(d2.value_num)  # type: ignore[arg-type]
+                denom = max(abs(v1), abs(v2), 1.0)
+                if abs(v2 - v1) / denom >= 0.25:
+                    tm_cross_dates.extend([d1.draw_date, d2.draw_date])
+                    if l1:
+                        tm_labs.add(l1)
+                    if l2:
+                        tm_labs.add(l2)
+        if tm_cross_dates:
+            rationale = (
+                f"Cross-facility / cross-platform {tm_audit.canonical_name} assay shift detected within <=30 days: "
+                "commercial tumor-marker immunoassays (e.g., Roche, Abbott, Beckman, Siemens) are not "
+                "analytically interchangeable and require same-laboratory re-baselining before inferring progression."
+            )
+            tm_audit.suspected_analytical_lab_offset = True
+            if rationale not in tm_audit.analytical_offset_flags:
+                tm_audit.analytical_offset_flags.append(rationale)
+            extra.append(
+                AnalyticalOffsetFinding(
+                    pattern=f"CROSS_FACILITY_TUMOR_MARKER_ASSAY_SHIFT:{tm_audit.canonical_name.upper()}",
+                    suspected_analytical_lab_offset=True,
+                    analytical_offset_suspected=True,
+                    suppress_myeloma_workup=False,
+                    labs_involved=sorted(tm_labs),
+                    evidence_dates=sorted(set(tm_cross_dates)),
+                    max_albumin_delta_g_dl=0.0,
+                    rationale=rationale,
+                )
+            )
+
+    return extra
 
 
 def detect_analytical_lab_offsets(
@@ -1326,6 +1833,7 @@ def detect_analytical_lab_offsets(
     hemo_finding = _detect_hemolysis_pseudohyperkalemia(lab_audits)
     if hemo_finding is not None:
         findings.append(hemo_finding)
+    findings.extend(_detect_additional_preanalytical_and_facility_offsets(lab_audits))
 
     window_days = int(cfg["window_days"])
     alb_delta_thresh = float(cfg["albumin_delta_g_dl"])
@@ -1535,15 +2043,66 @@ def _keyword_is_negated(text: str, match_start: int) -> bool:
     if _NEGATION_PREFIX_RE.search(local_prefix):
         return True
 
-    # Clause-local post-negation (e.g., "Midline shift not seen.", "Spinal cord compression ruled out.")
+    # Clause-local post-negation (e.g., "Midline shift: None.", "Herniation: No.", "Spinal cord compression ruled out.")
     post_seg = re.split(r"[.;,\n]", text[match_start : min(len(text), match_start + 80)])[0]
     return bool(
         re.search(
-            r"\b(?:is|are|was|were)?\s*(?:not\s+(?:seen|identified|present|evident|demonstrated|noted)|absent|ruled\s+out|excluded|negative)\s*$",
+            r"(?:[:=\-]\s*(?:none|no|absent|negative|nil)(?:\s+(?:seen|identified|present|evident|noted|acute))?\s*$|"
+            r"\b(?:is|are|was|were)?\s*(?:not\s+(?:seen|identified|present|evident|demonstrated|noted)|absent|ruled\s+out|excluded|negative|none)\s*$)",
             post_seg.strip(),
             re.IGNORECASE,
         )
     )
+
+
+def _is_non_emergent_radiology_context(text: str, kw: str, match_start: int, match_end: int) -> bool:
+    """Exclude benign spinal disc / abdominal hernia phrases and chronic/mild unchanged mass effect."""
+    kw_low = kw.strip().lower()
+    pre = text[max(0, match_start - 40) : match_start]
+    post = text[match_end : min(len(text), match_end + 35)]
+    if kw_low == "herniation":
+        if re.search(
+            r"\b(?:disc|disk|intervertebral|hiatal|paraesophageal|inguinal|umbilical|"
+            r"ventral|incisional|diaphragmatic|femoral|schmorl'?s?|foraminal|paracentral|"
+            r"broad[- ]based|focal\s+disc|nucleus\s+pulposus)\s+$",
+            pre,
+            re.IGNORECASE,
+        ):
+            return True
+        if re.match(
+            r"^\s+of\s+(?:the\s+)?(?:nucleus\s+pulposus|intervertebral\s+disc|disc|disk|stomach|bowel|fat)\b",
+            post,
+            re.IGNORECASE,
+        ):
+            return True
+    if kw_low == "mass effect":
+        if re.search(
+            r"\b(?:mild|minimal|slight|trace|stable|unchanged|decreased|decreasing|"
+            r"improved|improving|resolved|resolving|less)\s+(?:local\s+)?$",
+            pre,
+            re.IGNORECASE,
+        ):
+            return True
+        if re.match(
+            r"^\s+(?:is\s+|remains\s+)?(?:unchanged|stable|decreased|improved|minimal|mild)\b",
+            post,
+            re.IGNORECASE,
+        ):
+            return True
+    return False
+
+
+def _infer_alert_temporal_status(
+    alert_date: Optional[date],
+    all_draws: Sequence[LabDraw],
+    is_normal_fn: Any,
+) -> Literal["ACTIVE", "HISTORICAL_RESOLVED"]:
+    if alert_date is None or not all_draws:
+        return "ACTIVE"
+    latest_d = max(all_draws, key=lambda d: d.draw_date)
+    if (latest_d.draw_date - alert_date).days >= 14 and bool(is_normal_fn(latest_d)):
+        return "HISTORICAL_RESOLVED"
+    return "ACTIVE"
 
 
 def run_acute_red_flag_triage(
@@ -1586,10 +2145,18 @@ def run_acute_red_flag_triage(
         for d in audit.all_draws:
             val_u_l = _normalize_value_to_unit(enzyme, d.value_num, d.unit_canonical, "U/L")
             if val_u_l is not None and val_u_l >= thresh:
+                t_status = _infer_alert_temporal_status(
+                    d.draw_date,
+                    audit.all_draws,
+                    lambda ld, _e=enzyme, _t=thresh: (
+                        (_normalize_value_to_unit(_e, ld.value_num, ld.unit_canonical, "U/L") or _t) < _t
+                    ),
+                )
                 alerts.append(
                     UrgentClinicalTriageAlert(
                         category="SEVERE_TRANSAMINITIS",
                         severity="EMERGENT",
+                        temporal_status=t_status,
                         event_date=d.draw_date,
                         metric_or_keyword=enzyme,
                         observed_value=f"{val_u_l:g} {d.unit_canonical or 'U/L'} ({val_u_l / uln:.1f}x ULN)",
@@ -1602,7 +2169,7 @@ def run_acute_red_flag_triage(
                     )
                 )
 
-    # 2. Hy's Law (ALT or AST >= 3x ULN + Total Bilirubin >= 2x ULN within <=7 days)
+    # 2. Hy's Law (ALT or AST >= 3x ULN + Total Bilirubin >= 2x ULN within <=7 days + ALP < 2x ULN or R >= 5)
     tbil_audit = lab_audits.get("Total_Bilirubin") or lab_audits.get("Total Bilirubin")
     if tbil_audit is not None:
         tbil_draws: list[tuple[LabDraw, float]] = []
@@ -1628,9 +2195,9 @@ def run_acute_red_flag_triage(
                         matching_enz.append((ed, enz_u_l))
                 if matching_enz and tbil_d.draw_date not in hys_seen_dates:
                     peak_enz, peak_enz_val = max(matching_enz, key=lambda x: x[1])
-                    # Note ALP context if available (closest draw to tbil_d)
                     alp_note = ""
-                    if alp_audit is not None:
+                    cholestatic_excluded_from_hys = False
+                    if alp_audit is not None and alp_uln > 0.0:
                         near_alp = [
                             (ad, _normalize_value_to_unit("ALP", ad.value_num, ad.unit_canonical, "U/L"))
                             for ad in alp_audit.all_draws
@@ -1641,37 +2208,77 @@ def run_acute_red_flag_triage(
                         if near_alp:
                             near_alp.sort(key=lambda pair: abs((pair[0].draw_date - tbil_d.draw_date).days))
                             alp_v = float(near_alp[0][1])
+                            r_ratio = (peak_enz_val / uln) / (alp_v / alp_uln) if alp_v > 0.0 else 99.0
                             if alp_v < alp_max_mult * alp_uln:
                                 alp_note = f", ALP {alp_v:g} (<{alp_max_mult:g}x ULN hepatocellular)"
+                            elif r_ratio >= 5.0:
+                                alp_note = f", ALP {alp_v:g} (R={r_ratio:.1f} >= 5 hepatocellular pattern)"
                             else:
-                                alp_note = f", ALP {alp_v:g} (mixed/cholestatic pattern)"
+                                cholestatic_excluded_from_hys = True
+                                alp_note = f", ALP {alp_v:g} (>={alp_max_mult:g}x ULN, R={r_ratio:.1f} < 5 cholestatic/mixed)"
                     hys_seen_dates.add(tbil_d.draw_date)
-                    alerts.append(
-                        UrgentClinicalTriageAlert(
-                            category="HY_LAW_DILI",
-                            severity="EMERGENT",
-                            event_date=tbil_d.draw_date,
-                            metric_or_keyword=f"Hy's Law ({enzyme} + Total_Bilirubin)",
-                            observed_value=(
-                                f"{enzyme} {peak_enz_val:g} U/L + "
-                                f"TBIL {tbil_mg_dl:g} mg/dL{alp_note}"
-                            ),
-                            threshold_rule=(
-                                f"{enzyme} >= {hys_alt_mult:g}x ULN ({hys_alt_mult * uln:g} U/L) AND "
-                                f"Total Bilirubin >= {tbil_mult:g}x ULN ({tbil_mult * tbil_uln:g} mg/dL)"
-                            ),
-                            recommended_escalation=(
-                                "Urgent physician evaluation for potential Hy's Law drug-induced liver injury (DILI)."
-                            ),
-                            source_id=f"{peak_enz.raw_series_id}+{tbil_d.raw_series_id}",
-                        )
+                    t_status = _infer_alert_temporal_status(
+                        tbil_d.draw_date,
+                        tbil_audit.all_draws,
+                        lambda ld: (
+                            (_normalize_value_to_unit("Total_Bilirubin", ld.value_num, ld.unit_canonical, "mg/dL") or 99.0)
+                            < tbil_mult * tbil_uln
+                        ),
                     )
+                    if cholestatic_excluded_from_hys:
+                        alerts.append(
+                            UrgentClinicalTriageAlert(
+                                category="CHOLESTATIC_HEPATOBILIARY_HYPERBILIRUBINEMIA",
+                                severity="URGENT",
+                                temporal_status=t_status,
+                                event_date=tbil_d.draw_date,
+                                metric_or_keyword=f"Cholestatic/Mixed Hyperbilirubinemia ({enzyme} + Total_Bilirubin + ALP)",
+                                observed_value=(
+                                    f"{enzyme} {peak_enz_val:g} U/L + "
+                                    f"TBIL {tbil_mg_dl:g} mg/dL{alp_note}"
+                                ),
+                                threshold_rule=(
+                                    f"{enzyme} >= {hys_alt_mult:g}x ULN AND TBIL >= {tbil_mult:g}x ULN "
+                                    f"WITH ALP >= {alp_max_mult:g}x ULN and R < 5 (cholestatic exclusion of classical Hy's Law)"
+                                ),
+                                recommended_escalation=(
+                                    "Urgent hepatobiliary evaluation and biliary imaging to assess cholestatic/obstructive "
+                                    "vs. mixed liver injury."
+                                ),
+                                source_id=f"{peak_enz.raw_series_id}+{tbil_d.raw_series_id}",
+                            )
+                        )
+                    else:
+                        alerts.append(
+                            UrgentClinicalTriageAlert(
+                                category="HY_LAW_DILI",
+                                severity="EMERGENT",
+                                temporal_status=t_status,
+                                event_date=tbil_d.draw_date,
+                                metric_or_keyword=f"Hy's Law ({enzyme} + Total_Bilirubin)",
+                                observed_value=(
+                                    f"{enzyme} {peak_enz_val:g} U/L + "
+                                    f"TBIL {tbil_mg_dl:g} mg/dL{alp_note}"
+                                ),
+                                threshold_rule=(
+                                    f"{enzyme} >= {hys_alt_mult:g}x ULN ({hys_alt_mult * uln:g} U/L) AND "
+                                    f"Total Bilirubin >= {tbil_mult:g}x ULN ({tbil_mult * tbil_uln:g} mg/dL) "
+                                    f"without cholestatic ALP >= {alp_max_mult:g}x ULN (or R >= 5)"
+                                ),
+                                recommended_escalation=(
+                                    "Urgent physician evaluation for potential Hy's Law drug-induced liver injury (DILI)."
+                                ),
+                                source_id=f"{peak_enz.raw_series_id}+{tbil_d.raw_series_id}",
+                            )
+                        )
 
-    # 3. Critical electrolytes: K+, Na+, Ca
+    # 3. Critical electrolytes & metabolic/renal crises: K+, Na+, Albumin-corrected Ca, Mg, Glucose, AKI/TLS
+    custom_k_lo = bool(red_flag_config and "potassium_critical_low_mmol_l" in red_flag_config)
     k_audit = lab_audits.get("Potassium")
     if k_audit is not None:
         k_hi = float(cfg["potassium_critical_high_mmol_l"])
         k_lo = float(cfg["potassium_critical_low_mmol_l"])
+        k_g3_lo = k_lo if custom_k_lo else max(k_lo, float(cfg.get("potassium_urgent_grade3_low_mmol_l", 2.8)))
         hemo_audit = _find_hemolysis_audit(lab_audits)
         hemo_by_date: dict[date, list[LabDraw]] = {}
         if hemo_audit is not None:
@@ -1699,6 +2306,11 @@ def run_acute_red_flag_triage(
             k_val = _normalize_value_to_unit("Potassium", d.value_num, d.unit_canonical, "mmol/L")
             if k_val is None:
                 continue
+            t_status = _infer_alert_temporal_status(
+                d.draw_date,
+                k_audit.all_draws,
+                lambda ld: 3.0 <= (_normalize_value_to_unit("Potassium", ld.value_num, ld.unit_canonical, "mmol/L") or 4.0) < k_hi,
+            )
             if k_val >= k_hi:
                 if _is_resolved_hemolyzed_k(d):
                     continue
@@ -1706,6 +2318,7 @@ def run_acute_red_flag_triage(
                     UrgentClinicalTriageAlert(
                         category="CRITICAL_ELECTROLYTE",
                         severity="EMERGENT",
+                        temporal_status=t_status,
                         event_date=d.draw_date,
                         metric_or_keyword="Potassium",
                         observed_value=f"{k_val:g} {d.unit_canonical or 'mmol/L'}",
@@ -1719,11 +2332,26 @@ def run_acute_red_flag_triage(
                     UrgentClinicalTriageAlert(
                         category="CRITICAL_ELECTROLYTE",
                         severity="EMERGENT",
+                        temporal_status=t_status,
                         event_date=d.draw_date,
                         metric_or_keyword="Potassium",
                         observed_value=f"{k_val:g} {d.unit_canonical or 'mmol/L'}",
                         threshold_rule=f"K+ <= {k_lo:g} mmol/L (severe hypokalemia)",
                         recommended_escalation="Urgent clinical evaluation for severe hypokalemia and arrhythmia risk.",
+                        source_id=d.raw_series_id,
+                    )
+                )
+            elif k_val <= k_g3_lo:
+                alerts.append(
+                    UrgentClinicalTriageAlert(
+                        category="CRITICAL_ELECTROLYTE",
+                        severity="URGENT",
+                        temporal_status=t_status,
+                        event_date=d.draw_date,
+                        metric_or_keyword="Potassium",
+                        observed_value=f"{k_val:g} {d.unit_canonical or 'mmol/L'}",
+                        threshold_rule=f"K+ <= {k_g3_lo:g} mmol/L (CTCAE Grade 3 hypokalemia)",
+                        recommended_escalation="Urgent potassium/magnesium repletion review and ECG monitoring.",
                         source_id=d.raw_series_id,
                     )
                 )
@@ -1737,10 +2365,16 @@ def run_acute_red_flag_triage(
             if na_val is None:
                 continue
             if na_val <= na_lo or na_val >= na_hi:
+                t_status = _infer_alert_temporal_status(
+                    d.draw_date,
+                    na_audit.all_draws,
+                    lambda ld: na_lo < (_normalize_value_to_unit("Sodium", ld.value_num, ld.unit_canonical, "mmol/L") or 140.0) < na_hi,
+                )
                 alerts.append(
                     UrgentClinicalTriageAlert(
                         category="CRITICAL_ELECTROLYTE",
                         severity="EMERGENT",
+                        temporal_status=t_status,
                         event_date=d.draw_date,
                         metric_or_keyword="Sodium",
                         observed_value=f"{na_val:g} {d.unit_canonical or 'mmol/L'}",
@@ -1751,35 +2385,186 @@ def run_acute_red_flag_triage(
                 )
 
     ca_audit = lab_audits.get("Calcium")
+    alb_for_triage = lab_audits.get("Albumin")
     if ca_audit is not None:
         ca_hi = float(cfg["calcium_critical_high_mg_dl"])
+        ca_lo = float(cfg.get("calcium_critical_low_mg_dl", 7.0))
+        alb_draws_triage = alb_for_triage.all_draws if alb_for_triage is not None else ()
         for d in ca_audit.all_draws:
             ca_mg_dl = _normalize_value_to_unit("Calcium", d.value_num, d.unit_canonical, "mg/dL")
-            if ca_mg_dl is not None and ca_mg_dl >= ca_hi:
+            if ca_mg_dl is None:
+                continue
+            paired_alb_v = _find_paired_albumin_g_dl(d.draw_date, d.performing_lab, alb_draws_triage, window_days=3)
+            eff_ca = round(ca_mg_dl + 0.8 * (4.0 - paired_alb_v), 4) if (paired_alb_v is not None and 0.0 < paired_alb_v < 4.0) else ca_mg_dl
+            ca_obs_lbl = (
+                f"{eff_ca:g} mg/dL albumin-corrected (measured {ca_mg_dl:g} mg/dL, Alb {paired_alb_v:g} g/dL)"
+                if (paired_alb_v is not None and 0.0 < paired_alb_v < 4.0)
+                else f"{ca_mg_dl:g} mg/dL"
+            )
+            t_status = _infer_alert_temporal_status(
+                d.draw_date,
+                ca_audit.all_draws,
+                lambda ld: ca_lo < (_normalize_value_to_unit("Calcium", ld.value_num, ld.unit_canonical, "mg/dL") or 9.0) < ca_hi,
+            )
+            if eff_ca >= ca_hi:
                 alerts.append(
                     UrgentClinicalTriageAlert(
                         category="CRITICAL_ELECTROLYTE",
                         severity="EMERGENT",
+                        temporal_status=t_status,
                         event_date=d.draw_date,
                         metric_or_keyword="Calcium",
-                        observed_value=f"{ca_mg_dl:g} mg/dL",
-                        threshold_rule=f"Ca >= {ca_hi:g} mg/dL (critical hypercalcemia)",
+                        observed_value=ca_obs_lbl,
+                        threshold_rule=f"Ca (albumin-corrected) >= {ca_hi:g} mg/dL (critical hypercalcemia)",
                         recommended_escalation="Immediate clinical evaluation for severe hypercalcemia.",
                         source_id=d.raw_series_id,
                     )
                 )
+            elif eff_ca <= ca_lo:
+                alerts.append(
+                    UrgentClinicalTriageAlert(
+                        category="CRITICAL_ELECTROLYTE",
+                        severity="EMERGENT",
+                        temporal_status=t_status,
+                        event_date=d.draw_date,
+                        metric_or_keyword="Calcium",
+                        observed_value=ca_obs_lbl,
+                        threshold_rule=f"Ca (albumin-corrected) <= {ca_lo:g} mg/dL (severe hypocalcemia)",
+                        recommended_escalation="Immediate ionized calcium check, ECG QTc evaluation, and hypocalcemia management.",
+                        source_id=d.raw_series_id,
+                    )
+                )
 
-    # 4. Critical hematology: Hgb <= 7.0, Platelets <= 50 K/uL (50,000 /uL), ANC <= 0.5 K/uL (500 /uL)
+    mg_audit = lab_audits.get("Magnesium")
+    if mg_audit is not None:
+        mg_lo = float(cfg.get("magnesium_critical_low_mg_dl", 0.9))
+        for d in mg_audit.all_draws:
+            mg_val = _normalize_value_to_unit("Magnesium", d.value_num, d.unit_canonical, "mg/dL")
+            if mg_val is not None and mg_val <= mg_lo:
+                t_status = _infer_alert_temporal_status(
+                    d.draw_date,
+                    mg_audit.all_draws,
+                    lambda ld: (_normalize_value_to_unit("Magnesium", ld.value_num, ld.unit_canonical, "mg/dL") or 2.0) > mg_lo,
+                )
+                alerts.append(
+                    UrgentClinicalTriageAlert(
+                        category="CRITICAL_ELECTROLYTE",
+                        severity="EMERGENT" if mg_val < 0.7 else "URGENT",
+                        temporal_status=t_status,
+                        event_date=d.draw_date,
+                        metric_or_keyword="Magnesium",
+                        observed_value=f"{mg_val:g} mg/dL",
+                        threshold_rule=f"Mg <= {mg_lo:g} mg/dL (severe hypomagnesemia / torsades risk)",
+                        recommended_escalation="Urgent magnesium/potassium repletion review and ECG evaluation.",
+                        source_id=d.raw_series_id,
+                    )
+                )
+
+    glu_audit = lab_audits.get("Glucose")
+    if glu_audit is not None:
+        glu_lo = float(cfg.get("glucose_critical_low_mg_dl", 45.0))
+        glu_hi = float(cfg.get("glucose_critical_high_mg_dl", 450.0))
+        for d in glu_audit.all_draws:
+            glu_val = _normalize_value_to_unit("Glucose", d.value_num, d.unit_canonical, "mg/dL")
+            if glu_val is None:
+                continue
+            if glu_val <= glu_lo or glu_val >= glu_hi:
+                t_status = _infer_alert_temporal_status(
+                    d.draw_date,
+                    glu_audit.all_draws,
+                    lambda ld: glu_lo < (_normalize_value_to_unit("Glucose", ld.value_num, ld.unit_canonical, "mg/dL") or 100.0) < glu_hi,
+                )
+                alerts.append(
+                    UrgentClinicalTriageAlert(
+                        category="CRITICAL_METABOLIC_OR_RENAL",
+                        severity="EMERGENT",
+                        temporal_status=t_status,
+                        event_date=d.draw_date,
+                        metric_or_keyword="Glucose",
+                        observed_value=f"{glu_val:g} mg/dL",
+                        threshold_rule=(
+                            f"Glucose <= {glu_lo:g} mg/dL (severe hypoglycemia)"
+                            if glu_val <= glu_lo
+                            else f"Glucose >= {glu_hi:g} mg/dL (hyperglycemic crisis / DKA-HHS screen)"
+                        ),
+                        recommended_escalation="Immediate clinical evaluation for severe dysglycemia.",
+                        source_id=d.raw_series_id,
+                    )
+                )
+
+    cr_audit = lab_audits.get("Creatinine")
+    if cr_audit is not None:
+        cr_hi = float(cfg.get("creatinine_critical_high_mg_dl", 4.0))
+        for d in cr_audit.all_draws:
+            cr_val = _normalize_value_to_unit("Creatinine", d.value_num, d.unit_canonical, "mg/dL")
+            if cr_val is not None and cr_val >= cr_hi:
+                t_status = _infer_alert_temporal_status(
+                    d.draw_date,
+                    cr_audit.all_draws,
+                    lambda ld: (_normalize_value_to_unit("Creatinine", ld.value_num, ld.unit_canonical, "mg/dL") or 1.0) < cr_hi,
+                )
+                alerts.append(
+                    UrgentClinicalTriageAlert(
+                        category="CRITICAL_METABOLIC_OR_RENAL",
+                        severity="EMERGENT",
+                        temporal_status=t_status,
+                        event_date=d.draw_date,
+                        metric_or_keyword="Creatinine",
+                        observed_value=f"{cr_val:g} mg/dL",
+                        threshold_rule=f"Serum Creatinine >= {cr_hi:g} mg/dL (severe acute/chronic kidney injury)",
+                        recommended_escalation="Urgent nephrology / oncology review for severe renal dysfunction and renally cleared drug holds.",
+                        source_id=d.raw_series_id,
+                    )
+                )
+
+    ua_audit = lab_audits.get("Uric_Acid") or lab_audits.get("Uric Acid")
+    po4_audit = lab_audits.get("Phosphate") or lab_audits.get("Phosphorus")
+    if ua_audit is not None and (po4_audit is not None or k_audit is not None):
+        for ud in ua_audit.all_draws:
+            ua_val = _normalize_value_to_unit("Uric_Acid", ud.value_num, ud.unit_canonical, "mg/dL")
+            if ua_val is None or ua_val < 8.0:
+                continue
+            paired_po4 = any(
+                abs((pd.draw_date - ud.draw_date).days) <= 3
+                and (_normalize_value_to_unit("Phosphate", pd.value_num, pd.unit_canonical, "mg/dL") or 0.0) >= 4.5
+                for pd in (po4_audit.all_draws if po4_audit is not None else ())
+            )
+            paired_k_tls = any(
+                abs((kd.draw_date - ud.draw_date).days) <= 3
+                and (_normalize_value_to_unit("Potassium", kd.value_num, kd.unit_canonical, "mmol/L") or 0.0) >= 5.8
+                for kd in (k_audit.all_draws if k_audit is not None else ())
+            )
+            if paired_po4 or paired_k_tls:
+                alerts.append(
+                    UrgentClinicalTriageAlert(
+                        category="CRITICAL_METABOLIC_OR_RENAL",
+                        severity="EMERGENT",
+                        event_date=ud.draw_date,
+                        metric_or_keyword="Tumor Lysis Syndrome (Cairo-Bishop screen)",
+                        observed_value=f"Uric Acid {ua_val:g} mg/dL with concurrent hyperphosphatemia/hyperkalemia",
+                        threshold_rule="Uric Acid >= 8.0 mg/dL + Phosphate >= 4.5 mg/dL or K+ >= 5.8 mmol/L within <=3d",
+                        recommended_escalation="Immediate oncology evaluation for laboratory/clinical Tumor Lysis Syndrome.",
+                        source_id=ud.raw_series_id,
+                    )
+                )
+
+    # 4. Critical hematology: Hgb <= 7.0, Platelets <= 20K (EMERGENT) / <= 50K (URGENT Grade 3), ANC <= 500 /uL
     hgb_audit = lab_audits.get("Hemoglobin")
     if hgb_audit is not None:
         hgb_lo = float(cfg["hemoglobin_critical_low_g_dl"])
         for d in hgb_audit.all_draws:
             val_g_dl = _normalize_value_to_unit("Hemoglobin", d.value_num, d.unit_canonical, "g/dL")
             if val_g_dl is not None and val_g_dl <= hgb_lo:
+                t_status = _infer_alert_temporal_status(
+                    d.draw_date,
+                    hgb_audit.all_draws,
+                    lambda ld: (_normalize_value_to_unit("Hemoglobin", ld.value_num, ld.unit_canonical, "g/dL") or 12.0) > hgb_lo,
+                )
                 alerts.append(
                     UrgentClinicalTriageAlert(
                         category="CRITICAL_HEMATOLOGY",
                         severity="EMERGENT",
+                        temporal_status=t_status,
                         event_date=d.draw_date,
                         metric_or_keyword="Hemoglobin",
                         observed_value=f"{val_g_dl:g} g/dL",
@@ -1789,20 +2574,29 @@ def run_acute_red_flag_triage(
                     )
                 )
 
+    custom_plt_lo = bool(red_flag_config and "platelets_critical_low_per_ul" in red_flag_config)
     plt_audit = lab_audits.get("Platelets")
     if plt_audit is not None:
         plt_lo = float(cfg["platelets_critical_low_per_ul"])
+        plt_g3_lo = plt_lo if custom_plt_lo else max(plt_lo, float(cfg.get("platelets_urgent_grade3_low_per_ul", 50000.0)))
         for d in plt_audit.all_draws:
             val_ul = _normalize_count_per_ul(d, "Platelets")
-            if val_ul is not None and val_ul <= plt_lo:
+            if val_ul is not None and val_ul <= plt_g3_lo:
+                t_status = _infer_alert_temporal_status(
+                    d.draw_date,
+                    plt_audit.all_draws,
+                    lambda ld: (_normalize_count_per_ul(ld, "Platelets") or 150000.0) > plt_g3_lo,
+                )
+                eff_thresh = plt_lo if val_ul <= plt_lo else plt_g3_lo
                 alerts.append(
                     UrgentClinicalTriageAlert(
                         category="CRITICAL_HEMATOLOGY",
-                        severity="EMERGENT" if val_ul <= 20000.0 else "URGENT",
+                        severity="EMERGENT" if val_ul <= min(plt_lo, 20000.0) else "URGENT",
+                        temporal_status=t_status,
                         event_date=d.draw_date,
                         metric_or_keyword="Platelets",
                         observed_value=f"{val_ul:g} /uL ({val_ul / 1000.0:g} K/uL)",
-                        threshold_rule=f"Platelets <= {plt_lo / 1000.0:g} K/uL ({plt_lo:g} /uL)",
+                        threshold_rule=f"Platelets <= {eff_thresh / 1000.0:g} K/uL ({eff_thresh:g} /uL)",
                         recommended_escalation="Urgent physician review for significant thrombocytopenia and bleeding precautions.",
                         source_id=d.raw_series_id,
                     )
@@ -1814,10 +2608,16 @@ def run_acute_red_flag_triage(
         for d in anc_audit.all_draws:
             val_ul = _normalize_count_per_ul(d, "ANC")
             if val_ul is not None and val_ul <= anc_lo:
+                t_status = _infer_alert_temporal_status(
+                    d.draw_date,
+                    anc_audit.all_draws,
+                    lambda ld: (_normalize_count_per_ul(ld, "ANC") or 2000.0) > anc_lo,
+                )
                 alerts.append(
                     UrgentClinicalTriageAlert(
                         category="CRITICAL_HEMATOLOGY",
                         severity="EMERGENT",
+                        temporal_status=t_status,
                         event_date=d.draw_date,
                         metric_or_keyword="ANC",
                         observed_value=f"{val_ul:g} /uL ({val_ul / 1000.0:g} K/uL)",
@@ -1827,7 +2627,7 @@ def run_acute_red_flag_triage(
                     )
                 )
 
-    # 5. Emergent radiology keywords (negation-aware)
+    # 5. Emergent radiology keywords (negation-aware + benign disc/hernia & chronic mass-effect exclusions)
     rad_items: list[tuple[str, Optional[date], str]] = list(radiology_texts)
     for finding in clinical_findings:
         if finding.category in {"IMAGING", "DONOR_UPDATE"}:
@@ -1844,6 +2644,8 @@ def run_acute_red_flag_triage(
             pat = re.compile(rf"\b{re.escape(kw)}\b", re.IGNORECASE)
             for m in pat.finditer(text):
                 if _keyword_is_negated(text, m.start()):
+                    continue
+                if _is_non_emergent_radiology_context(text, kw, m.start(), m.end()):
                     continue
                 if any(m.start() < ce and m.end() > cs for cs, ce in claimed_spans):
                     continue
@@ -1900,9 +2702,15 @@ def index_immunomonitoring_assays(
             )
 
         si_val = _coerce_optional_float(rec.get("stimulation_index"))
-        if si_val is None:
-            raise ValueError(f"Invalid stimulation_index in immunomonitoring record {idx}: {rec.get('stimulation_index')!r}")
+        if si_val is None or si_val < 0.0:
+            raise ValueError(
+                f"Invalid non-negative stimulation_index in immunomonitoring record {idx}: {rec.get('stimulation_index')!r}"
+            )
         nc_val = _coerce_optional_float(rec.get("normal_cutoff")) if rec.get("normal_cutoff") is not None else None
+        if nc_val is not None and nc_val < 0.0:
+            raise ValueError(
+                f"Invalid non-negative normal_cutoff in immunomonitoring record {idx}: {rec.get('normal_cutoff')!r}"
+            )
         indexed.append(
             ImmunomonitoringAssayRecord(
                 assay_date=assay_date_val,
@@ -1937,10 +2745,7 @@ def run_lab_forensics(
         else dict(normalized_labs)
     )
 
-    earliest_med_start: Optional[date] = None
-    start_dates = [m.start_date for m in medications if m.start_date is not None]
-    if start_dates:
-        earliest_med_start = min(start_dates)
+    earliest_med_start = _infer_oncology_treatment_start_date(medications)
 
     audits_by_name: dict[str, LabSeriesAudit] = {}
     for canon_name in sorted(series_map):
@@ -2272,8 +3077,17 @@ def harmonize_raw_lab_series(
             at = r["at"]
             yr = at[:4] if len(at) >= 4 else "unknown"
             by_year_rows.setdefault(yr, []).append(r)
+
+        digit_years = sorted(yr for yr in by_year_rows if yr.isdigit())
+        recent_cutoff_yr = (
+            digit_years[-2]
+            if len(digit_years) >= 2
+            else (digit_years[0] if digit_years else "0000")
+        )
+        for r in ordered:
+            at = r["at"]
             tag = f"{at}:{r['value']}" + (f"({r['flag']})" if r.get("flag") else "")
-            if at >= "2025-01-01":
+            if at[:4] >= recent_cutoff_yr:
                 recent_draws.append(tag)
             latest_str = tag
 
@@ -2288,7 +3102,7 @@ def harmonize_raw_lab_series(
             by_year_summary[yr] = f"{min(y_nums):g}-{max(y_nums):g}(n={len(y_nums)})"
             span = _format_month_span([r["at"] for r in y_rows if r["number"] is not None])
             span_suffix = f", {span}" if span else ""
-            if yr >= "2025" and yr.isdigit():
+            if yr.isdigit():
                 explicit_year_fields[f"full_year_{yr}"] = (
                     f"{min(y_nums):g}-{max(y_nums):g} (n={len(y_nums)}{span_suffix})"
                 )
@@ -2305,7 +3119,7 @@ def harmonize_raw_lab_series(
             if early_nums and late_nums and yr.isdigit():
                 sub_windows_summary[f"{yr}_jan_jul"] = f"{min(early_nums):g}-{max(early_nums):g} (n={len(early_nums)})"
                 sub_windows_summary[f"{yr}_aug_dec"] = f"{min(late_nums):g}-{max(late_nums):g} (n={len(late_nums)})"
-                if yr >= "2025":
+                if yr >= recent_cutoff_yr:
                     explicit_year_fields[f"recent_aug_dec_{yr}"] = (
                         f"{min(late_nums):g}-{max(late_nums):g} (n={len(late_nums)})"
                     )
@@ -2345,6 +3159,7 @@ def harmonize_raw_lab_series(
             if offset_hint:
                 entry["cross_lab_offset_hint"] = offset_hint
         if recent_draws:
+            entry["recent_draws"] = recent_draws
             entry["draws_2025_2026"] = recent_draws
         elif latest_str:
             entry["latest"] = latest_str
@@ -2375,6 +3190,19 @@ CTCAE_SUPPORTED_ANALYTES: tuple[str, ...] = (
     "TSH",
 )
 
+CTCAE_EXTENDED_ANALYTES: tuple[str, ...] = (
+    "Albumin",
+    "WBC",
+    "ALC",
+    "Lipase",
+    "Phosphate",
+)
+
+CTCAE_ALL_ANALYTES: tuple[str, ...] = (
+    *CTCAE_SUPPORTED_ANALYTES,
+    *CTCAE_EXTENDED_ANALYTES,
+)
+
 # Default CTCAE reference bounds (LLN, ULN) in canonical CTCAE units when per-draw bounds are absent.
 # Separate from DEFAULT_REFERENCE_BOUNDS to guarantee zero regression on existing normality tests.
 CTCAE_DEFAULT_BOUNDS: dict[str, tuple[Optional[float], Optional[float], str]] = {
@@ -2392,6 +3220,11 @@ CTCAE_DEFAULT_BOUNDS: dict[str, tuple[Optional[float], Optional[float], str]] = 
     "Magnesium": (1.7, 2.4, "mg/dL"),
     "Glucose": (70.0, 100.0, "mg/dL"),
     "TSH": (0.4, 4.5, "mIU/L"),
+    "Albumin": (3.5, 5.0, "g/dL"),
+    "WBC": (3.8, 10.8, "K/uL"),
+    "ALC": (1.0, 4.8, "K/uL"),
+    "Lipase": (0.0, 60.0, "U/L"),
+    "Phosphate": (2.5, 4.5, "mg/dL"),
 }
 
 _CTCAE_ANALYTE_ALIASES: dict[str, str] = {
@@ -2439,20 +3272,54 @@ _CTCAE_ANALYTE_ALIASES: dict[str, str] = {
     "na+": "Sodium",
     "calcium": "Calcium",
     "calcium, serum": "Calcium",
+    "calcium, total": "Calcium",
+    "total calcium": "Calcium",
     "calcium (ca)": "Calcium",
     "ca": "Calcium",
     "magnesium": "Magnesium",
     "magnesium, serum": "Magnesium",
+    "magnesium, plasma": "Magnesium",
     "magnesium (mg)": "Magnesium",
     "mg": "Magnesium",
+    "mg2+": "Magnesium",
     "glucose": "Glucose",
     "glucose, serum": "Glucose",
+    "glucose, plasma": "Glucose",
+    "glucose, fasting": "Glucose",
+    "glucose, random": "Glucose",
     "fasting glucose": "Glucose",
+    "random glucose": "Glucose",
+    "non-fasting glucose": "Glucose",
     "blood glucose": "Glucose",
     "serum glucose": "Glucose",
+    "plasma glucose": "Glucose",
     "tsh": "TSH",
     "thyroid stimulating hormone": "TSH",
     "thyrotropin": "TSH",
+    "tsh, ultrasensitive": "TSH",
+    "tsh, 3rd generation": "TSH",
+    "tsh, high sensitivity": "TSH",
+    "albumin": "Albumin",
+    "albumin, serum": "Albumin",
+    "serum albumin": "Albumin",
+    "alb": "Albumin",
+    "wbc": "WBC",
+    "wbc count": "WBC",
+    "white blood cell count": "WBC",
+    "leukocytes": "WBC",
+    "alc": "ALC",
+    "absolute lymphocyte count": "ALC",
+    "lymphocytes, absolute": "ALC",
+    "absolute lymphocytes": "ALC",
+    "lipase": "Lipase",
+    "lipase, serum": "Lipase",
+    "serum lipase": "Lipase",
+    "phosphate": "Phosphate",
+    "phosphate, serum": "Phosphate",
+    "phosphorus": "Phosphate",
+    "phosphorus, serum": "Phosphate",
+    "inorganic phosphorus": "Phosphate",
+    "po4": "Phosphate",
 }
 
 # Built-in fallback tables mirroring config/oncology_multiomic.yaml
@@ -2547,6 +3414,46 @@ DEFAULT_GASTRIC_PH_DEPENDENT_DRUGS: dict[str, dict[str, Any]] = {
         "mechanism": "Capmatinib demonstrates pH-dependent aqueous solubility in vitro, with modest exposure reduction observed with chronic PPI therapy.",
         "spacing_guidance": "Consider oncology pharmacist medication reconciliation to confirm acid-suppressant necessity and monitor clinical response/tolerability.",
     },
+    "selpercatinib": {
+        "aliases": ["selpercatinib", "retevmo"],
+        "ppi_severity": "HIGH",
+        "h2ra_severity": "MODERATE",
+        "antacid_severity": "MODERATE",
+        "mechanism": "Gastric pH elevation markedly lowers fasting selpercatinib solubility and systemic AUC/Cmax.",
+        "spacing_guidance": "FDA label discusses taking selpercatinib with food if a PPI cannot be avoided, or spacing selpercatinib 2 hours before / 10 hours after an H2RA and 2 hours from local antacids; review with oncology pharmacist.",
+    },
+    "nilotinib": {
+        "aliases": ["nilotinib", "tasigna"],
+        "ppi_severity": "HIGH",
+        "h2ra_severity": "MODERATE",
+        "antacid_severity": "MODERATE",
+        "mechanism": "PPIs reduce nilotinib absorption (AUC ~34%, Cmax ~27% decrease) via sustained gastric pH elevation.",
+        "spacing_guidance": "FDA labeling notes avoiding concurrent PPIs; discuss H2RA (~10h before / ~2h after nilotinib) or antacid (~2h spacing) options with the oncology pharmacist.",
+    },
+    "pexidartinib": {
+        "aliases": ["pexidartinib", "turalio"],
+        "ppi_severity": "HIGH",
+        "h2ra_severity": "MODERATE",
+        "antacid_severity": "MODERATE",
+        "mechanism": "PPIs decrease pexidartinib AUC ~50% and Cmax ~55% due to pH-dependent solubility.",
+        "spacing_guidance": "Discuss avoiding PPIs with oncology pharmacist; local antacids (+/-2h spacing) or H2RAs (2h before or 10h after) are discussed in labeling.",
+    },
+    "belumosudil": {
+        "aliases": ["belumosudil", "rezurock"],
+        "ppi_severity": "HIGH",
+        "h2ra_severity": "MODERATE",
+        "antacid_severity": "LOW",
+        "mechanism": "Rabeprazole/omeprazole co-administration reduces belumosudil AUC by ~80% at standard once-daily dosing.",
+        "spacing_guidance": "FDA label discusses twice-daily belumosudil dose adjustment during unavoidable PPI co-administration; review dosing with the oncology pharmacist.",
+    },
+    "lapatinib": {
+        "aliases": ["lapatinib", "tykerb"],
+        "ppi_severity": "MODERATE",
+        "h2ra_severity": "MODERATE",
+        "antacid_severity": "LOW",
+        "mechanism": "Esomeprazole decreases lapatinib bioavailability by ~26% via reduced gastric dissolution.",
+        "spacing_guidance": "Review chronic acid-suppressant necessity with the oncology pharmacist.",
+    },
 }
 
 DEFAULT_ACID_REDUCING_AGENTS: dict[str, dict[str, list[str]]] = {
@@ -2557,18 +3464,21 @@ DEFAULT_ACID_REDUCING_AGENTS: dict[str, dict[str, list[str]]] = {
         "lansoprazole": ["lansoprazole", "prevacid"],
         "rabeprazole": ["rabeprazole", "aciphex"],
         "dexlansoprazole": ["dexlansoprazole", "dexilant"],
+        "vonoprazan": ["vonoprazan", "voquezna"],
     },
     "h2ras": {
         "famotidine": ["famotidine", "pepcid"],
         "cimetidine": ["cimetidine", "tagamet"],
         "nizatidine": ["nizatidine", "axid"],
+        "ranitidine": ["ranitidine", "zantac"],
     },
     "antacids": {
         "calcium_carbonate": ["calcium carbonate", "rolaids"],
         "aluminum_hydroxide": ["aluminum hydroxide", "alternagel", "amphojel"],
         "magnesium_hydroxide": ["magnesium hydroxide", "milk of magnesia"],
+        "sodium_bicarbonate": ["sodium bicarbonate"],
         "tums": ["tums"],
-        "maalox": ["maalox", "mylanta"],
+        "maalox": ["maalox", "mylanta", "gaviscon"],
     },
 }
 
@@ -2579,15 +3489,25 @@ DEFAULT_QTC_PROLONGING_DRUGS: dict[str, dict[str, dict[str, Any]]] = {
         "nilotinib": {"role": "oncology", "aliases": ["nilotinib", "tasigna"]},
         "vandetanib": {"role": "oncology", "aliases": ["vandetanib", "caprelsa"]},
         "arsenic_trioxide": {"role": "oncology", "aliases": ["arsenic trioxide", "trisenox"]},
+        "quizartinib": {"role": "oncology", "aliases": ["quizartinib", "vanflyta"]},
+        "toremifene": {"role": "oncology", "aliases": ["toremifene", "fareston"]},
+        "adagrasib": {"role": "oncology", "aliases": ["adagrasib", "krazati"]},
+        "ceritinib": {"role": "oncology", "aliases": ["ceritinib", "zykadia"]},
+        "gilteritinib": {"role": "oncology", "aliases": ["gilteritinib", "xospata"]},
+        "panobinostat": {"role": "oncology", "aliases": ["panobinostat", "farydak"]},
+        "revumenib": {"role": "oncology", "aliases": ["revumenib", "revuforj"]},
         "ondansetron": {"role": "supportive", "aliases": ["ondansetron", "zofran"]},
         "fluconazole": {"role": "supportive", "aliases": ["fluconazole", "diflucan"]},
         "levofloxacin": {"role": "supportive", "aliases": ["levofloxacin", "levaquin"]},
         "moxifloxacin": {"role": "supportive", "aliases": ["moxifloxacin", "avelox"]},
         "ciprofloxacin": {"role": "supportive", "aliases": ["ciprofloxacin", "cipro"]},
         "azithromycin": {"role": "supportive", "aliases": ["azithromycin", "zithromax", "z-pak"]},
+        "clarithromycin": {"role": "supportive", "aliases": ["clarithromycin", "biaxin"]},
+        "erythromycin": {"role": "supportive", "aliases": ["erythromycin"]},
         "citalopram": {"role": "supportive", "aliases": ["citalopram", "celexa"]},
         "escitalopram": {"role": "supportive", "aliases": ["escitalopram", "lexapro"]},
         "haloperidol": {"role": "supportive", "aliases": ["haloperidol", "haldol"]},
+        "prochlorperazine": {"role": "supportive", "aliases": ["prochlorperazine", "compazine"]},
         "methadone": {"role": "supportive", "aliases": ["methadone", "dolophine"]},
         "amiodarone": {"role": "supportive", "aliases": ["amiodarone", "pacerone", "cordarone"]},
     },
@@ -2599,9 +3519,25 @@ DEFAULT_QTC_PROLONGING_DRUGS: dict[str, dict[str, dict[str, Any]]] = {
         "crizotinib": {"role": "oncology", "aliases": ["crizotinib", "xalkori"]},
         "vemurafenib": {"role": "oncology", "aliases": ["vemurafenib", "zelboraf"]},
         "selpercatinib": {"role": "oncology", "aliases": ["selpercatinib", "retevmo"]},
+        "cabozantinib": {"role": "oncology", "aliases": ["cabozantinib", "cabometyx", "cometriq"]},
+        "pazopanib": {"role": "oncology", "aliases": ["pazopanib", "votrient"]},
+        "sorafenib": {"role": "oncology", "aliases": ["sorafenib", "nexavar"]},
+        "lapatinib": {"role": "oncology", "aliases": ["lapatinib", "tykerb"]},
+        "vorinostat": {"role": "oncology", "aliases": ["vorinostat", "zolinza"]},
+        "romidepsin": {"role": "oncology", "aliases": ["romidepsin", "istodax"]},
+        "leuprolide": {"role": "oncology", "aliases": ["leuprolide", "lupron", "eligard"]},
+        "degarelix": {"role": "oncology", "aliases": ["degarelix", "firmagon"]},
+        "relugolix": {"role": "oncology", "aliases": ["relugolix", "orgovyx"]},
         "granisetron": {"role": "supportive", "aliases": ["granisetron", "kytril", "sancuso"]},
         "voriconazole": {"role": "supportive", "aliases": ["voriconazole", "vfend"]},
         "posaconazole": {"role": "supportive", "aliases": ["posaconazole", "noxafil"]},
+        "itraconazole": {"role": "supportive", "aliases": ["itraconazole", "sporanox"]},
+        "olanzapine": {"role": "supportive", "aliases": ["olanzapine", "zyprexa"]},
+        "quetiapine": {"role": "supportive", "aliases": ["quetiapine", "seroquel"]},
+        "metoclopramide": {"role": "supportive", "aliases": ["metoclopramide", "reglan"]},
+        "hydroxyzine": {"role": "supportive", "aliases": ["hydroxyzine", "atarax", "vistaril"]},
+        "amitriptyline": {"role": "supportive", "aliases": ["amitriptyline", "elavil"]},
+        "trazodone": {"role": "supportive", "aliases": ["trazodone", "desyrel"]},
     },
 }
 
@@ -2682,6 +3618,7 @@ DEFAULT_HERBAL_OTC_INTERFERENCES: dict[str, dict[str, Any]] = {
         "flag_code": "BIOTIN_IMMUNOASSAY_INTERFERENCE",
         "severity": "HIGH",
         "min_dose_mg": 5.0,
+        "moderate_min_dose_mg": 1.0,
         "aliases": [
             "biotin",
             "vitamin b7",
@@ -2690,9 +3627,65 @@ DEFAULT_HERBAL_OTC_INTERFERENCES: dict[str, dict[str, Any]] = {
             "hair skin nails",
             "hair, skin, and nails",
         ],
-        "affected_immunoassays": ["TSH", "Free T4", "Troponin", "PSA", "CEA", "CA-125"],
-        "mechanism": "High-dose biotin (>=5 mg/day) interferes with streptavidin-biotin clinical immunoassays, causing falsely low TSH/Troponin or falsely elevated Free T4 and distorting tumor markers (PSA, CEA, CA-125).",
-        "discussion_cue": "High-dose biotin (>=5 mg/day) can distort streptavidin-biotin immunoassays (including TSH, Free T4, Troponin, PSA, CEA, and CA-125); consider discussing biotin dose verification and pre-draw washout timing with the clinical team and laboratory.",
+        "affected_immunoassays": [
+            "TSH",
+            "Free T4",
+            "Free T3",
+            "Troponin",
+            "PSA",
+            "CEA",
+            "CA-125",
+            "CA 19-9",
+            "CA 15-3",
+            "CA 27.29",
+            "AFP",
+            "beta-hCG",
+            "Thyroglobulin",
+            "Cortisol",
+            "ACTH",
+            "PTH",
+        ],
+        "mechanism": "Pharmacologic biotin (>=1-5 mg/day, especially with reduced renal clearance) interferes with streptavidin-biotin clinical immunoassays, causing falsely low TSH/Troponin or falsely elevated Free T4/T3 and distorting tumor markers (PSA, CEA, CA-125, CA 19-9, CA 15-3, AFP, Thyroglobulin).",
+        "discussion_cue": "Pharmacologic biotin (>=1-5 mg/day) can distort streptavidin-biotin immunoassays (including TSH, Free T4, Troponin, PSA, CEA, CA-125, CA 19-9, CA 15-3, AFP, and Thyroglobulin); consider discussing biotin dose verification and pre-draw washout timing with the clinical team and laboratory.",
+    },
+    "cannabidiol_cbd": {
+        "flag_code": "CANNABINOID_CYP3A4_CYP2C19_UGT_INHIBITION",
+        "severity": "MODERATE",
+        "aliases": [
+            "cannabidiol",
+            "cbd oil",
+            "cbd tincture",
+            "cbd gummy",
+            "cbd gummies",
+            "cbd capsule",
+            "cbd supplement",
+            "epidiolex",
+            "medical cannabis extract",
+        ],
+        "mechanism": "Cannabidiol inhibits CYP3A4, CYP2C19, UGT1A9/2B7, and BCRP/P-gp, potentially increasing systemic exposure and hepatotoxicity risk of oral TKIs and chemotherapeutics.",
+        "discussion_cue": "Cannabidiol (CBD) and concentrated cannabis extracts can inhibit CYP3A4/CYP2C19/UGT enzymes and efflux transporters, potentially altering oral anticancer drug exposure and liver enzyme profiles; consider reviewing supplement use with the oncology pharmacist.",
+    },
+    "nsaid_antifolate_clearance": {
+        "flag_code": "NSAID_ANTIFOLATE_RENAL_CLEARANCE_INTERACTION",
+        "severity": "HIGH",
+        "interacting_oncology_drugs": ["pemetrexed", "alimta", "methotrexate", "trexall"],
+        "aliases": [
+            "ibuprofen",
+            "advil",
+            "motrin",
+            "naproxen",
+            "aleve",
+            "ketorolac",
+            "toradol",
+            "meloxicam",
+            "mobic",
+            "diclofenac",
+            "indomethacin",
+            "celecoxib",
+            "celebrex",
+        ],
+        "mechanism": "NSAIDs reduce renal tubular secretion (OAT3) and glomerular filtration of pemetrexed and methotrexate, markedly increasing myelosuppression, mucositis, and nephrotoxicity risk.",
+        "discussion_cue": "Concurrent NSAIDs can impair renal tubular clearance of pemetrexed or methotrexate and elevate severe myelosuppression risk; consider reviewing peri-infusion NSAID hold timing with the oncology pharmacist.",
     },
 }
 
@@ -2705,11 +3698,15 @@ DEFAULT_PRETREATMENT_SAFETY_SCREENINGS: dict[str, dict[str, Any]] = {
             "HBsAg": ["hbsag", "hepatitis b surface antigen", "hep b surface ag"],
             "anti-HBc": ["anti-hbc", "hbcab", "hepatitis b core antibody", "hep b core ab"],
             "anti-HBs": ["anti-hbs", "hbsab", "hepatitis b surface antibody", "hep b surface ab"],
+            "HCV Ab": ["hcv ab", "anti-hcv", "hepatitis c antibody", "hep c ab", "hcv rna"],
+            "HIV Ag/Ab": ["hiv ag/ab", "hiv-1/2", "hiv 1/2", "hiv screen", "hiv antibody"],
         },
         "trigger_drugs": [
             "rituximab",
             "obinutuzumab",
             "ofatumumab",
+            "daratumumab",
+            "isatuximab",
             "teclistamab",
             "elranatamab",
             "epcoritamab",
@@ -2724,7 +3721,29 @@ DEFAULT_PRETREATMENT_SAFETY_SCREENINGS: dict[str, dict[str, Any]] = {
             "brexucabtagene",
             "idecabtagene",
             "ciltacabtagene",
+            "pembrolizumab",
+            "nivolumab",
+            "ipilimumab",
+            "atezolizumab",
+            "durvalumab",
+            "cemiplimab",
+            "dostarlimab",
+            "avelumab",
+            "relatlimab",
+            "ibrutinib",
+            "acalabrutinib",
+            "zanubrutinib",
+            "pirtobrutinib",
+            "imatinib",
+            "dasatinib",
+            "nilotinib",
+            "bosutinib",
+            "ponatinib",
+            "bortezomib",
+            "carfilzomib",
+            "venetoclax",
             "doxorubicin",
+            "liposomal doxorubicin",
             "epirubicin",
             "daunorubicin",
             "idarubicin",
@@ -2733,6 +3752,7 @@ DEFAULT_PRETREATMENT_SAFETY_SCREENINGS: dict[str, dict[str, Any]] = {
             "carboplatin",
             "oxaliplatin",
             "paclitaxel",
+            "nab-paclitaxel",
             "docetaxel",
             "gemcitabine",
             "etoposide",
@@ -2748,26 +3768,29 @@ DEFAULT_PRETREATMENT_SAFETY_SCREENINGS: dict[str, dict[str, Any]] = {
             "ifosfamide",
             "melphalan",
         ],
-        "discussion_cue": "ASCO/NCCN guidelines recommend baseline HBV serology (HBsAg, anti-HBc, anti-HBs; plus HCV/HIV screening as clinically indicated) prior to anti-CD20, anti-BCMA/CD19 bispecific/CAR-T, anthracycline, or cytotoxic systemic therapy to prevent fatal viral reactivation; confirm baseline results with the oncology care team.",
+        "discussion_cue": "ASCO/NCCN guidelines recommend universal baseline HBV serology (HBsAg, anti-HBc, anti-HBs; plus HCV/HIV screening as clinically indicated) prior to anti-CD20/anti-CD38, bispecific/CAR-T, immune checkpoint inhibitor, BTK/BCR-ABL TKI, anthracycline, or cytotoxic systemic therapy to prevent viral reactivation; confirm baseline results with the oncology care team.",
     },
     "cardiac_lvef_ecg": {
         "guideline_authority": "ASCO/NCCN/ESC Cardio-Oncology",
         "required_tests": ["LVEF (ECHO/MUGA)", "12-lead ECG"],
         "documentation_patterns": {
-            "LVEF (ECHO/MUGA)": ["lvef", "echocardiogram", "transthoracic echo", "tte", "echo", "muga"],
-            "12-lead ECG": ["12-lead ecg", "ecg", "ekg", "electrocardiogram", "baseline qtc", "qtc"],
+            "LVEF (ECHO/MUGA)": ["lvef", "echocardiogram", "transthoracic echo", "cardiac echo", "2d echo", "doppler echo", "tte", "muga", "ejection fraction"],
+            "12-lead ECG": ["12-lead ecg", "ecg", "ekg", "electrocardiogram", "baseline qtc"],
         },
         "trigger_drugs": [
             "doxorubicin",
+            "liposomal doxorubicin",
             "epirubicin",
             "daunorubicin",
             "idarubicin",
             "trastuzumab",
             "trastuzumab deruxtecan",
+            "trastuzumab_deruxtecan",
             "t-dxd",
             "enhertu",
             "pertuzumab",
             "ado-trastuzumab emtansine",
+            "ado_trastuzumab_emtansine",
             "t-dm1",
             "sunitinib",
             "pazopanib",
@@ -2778,8 +3801,11 @@ DEFAULT_PRETREATMENT_SAFETY_SCREENINGS: dict[str, dict[str, Any]] = {
             "zanubrutinib",
             "osimertinib",
             "ribociclib",
+            "nilotinib",
+            "vandetanib",
+            "quizartinib",
         ],
-        "discussion_cue": "Cardio-oncology and NCCN/ASCO guidelines recommend baseline cardiac LVEF assessment (ECHO/MUGA) and 12-lead ECG prior to anthracyclines, HER2-directed agents, VEGF TKIs, BTK inhibitors, osimertinib, or ribociclib; verify baseline cardiac workup with the oncology care team.",
+        "discussion_cue": "Cardio-oncology and NCCN/ASCO guidelines recommend baseline cardiac LVEF assessment (ECHO/MUGA) and 12-lead ECG prior to anthracyclines, HER2-directed agents, VEGF TKIs, BTK inhibitors, osimertinib, ribociclib, or high-QTc-risk TKIs; verify baseline cardiac workup with the oncology care team.",
     },
     "pulmonary_ild_screening": {
         "guideline_authority": "NCCN/FDA Label",
@@ -2797,9 +3823,11 @@ DEFAULT_PRETREATMENT_SAFETY_SCREENINGS: dict[str, dict[str, Any]] = {
         },
         "trigger_drugs": [
             "trastuzumab deruxtecan",
+            "trastuzumab_deruxtecan",
             "t-dxd",
             "enhertu",
             "datopotamab deruxtecan",
+            "datopotamab_deruxtecan",
             "dato-dxd",
             "nivolumab",
             "pembrolizumab",
@@ -2813,8 +3841,9 @@ DEFAULT_PRETREATMENT_SAFETY_SCREENINGS: dict[str, dict[str, Any]] = {
             "osimertinib",
             "brigatinib",
             "lorlatinib",
+            "bleomycin",
         ],
-        "discussion_cue": "ADCs (T-DXd, Dato-DXd), immune checkpoint inhibitors, and EGFR/ALK TKIs carry clinically significant ILD/pneumonitis risk; confirm baseline chest CT/HRCT, PFTs/DLCO where indicated, and proactive pulmonary symptom reporting plan with the oncology care team.",
+        "discussion_cue": "ADCs (T-DXd, Dato-DXd), immune checkpoint inhibitors, bleomycin, and EGFR/ALK TKIs carry clinically significant ILD/pneumonitis risk; confirm baseline chest CT/HRCT, PFTs/DLCO where indicated, and proactive pulmonary symptom reporting plan with the oncology care team.",
     },
     "endocrine_glucose_baseline": {
         "guideline_authority": "ASCO/NCCN",
@@ -2847,14 +3876,14 @@ DEFAULT_PRETREATMENT_SAFETY_SCREENINGS: dict[str, dict[str, Any]] = {
             "DPYD": {
                 "required_tests": ["DPYD genotyping"],
                 "documentation_patterns": {"DPYD genotyping": ["dpyd", "dihydropyrimidine dehydrogenase"]},
-                "trigger_drugs": ["fluorouracil", "5-fu", "5-fluorouracil", "capecitabine", "xeloda"],
-                "discussion_cue": "CPIC Level A guidance supports pre-treatment DPYD pharmacogenomic testing prior to fluoropyrimidines (5-FU/capecitabine) to identify deficiency linked to severe or fatal toxicity; discuss DPYD status with the oncology team and pharmacist.",
+                "trigger_drugs": ["fluorouracil", "5-fu", "5-fluorouracil", "capecitabine", "xeloda", "tegafur"],
+                "discussion_cue": "CPIC Level A guidance supports pre-treatment DPYD pharmacogenomic testing prior to fluoropyrimidines (5-FU/capecitabine/tegafur) to identify deficiency linked to severe or fatal toxicity; discuss DPYD status with the oncology team and pharmacist.",
             },
             "UGT1A1": {
                 "required_tests": ["UGT1A1 genotyping"],
                 "documentation_patterns": {"UGT1A1 genotyping": ["ugt1a1", "ugt1a1*28", "ugt1a1*6"]},
-                "trigger_drugs": ["irinotecan", "camptosar", "onivyde", "sacituzumab govitecan", "trodelvy"],
-                "discussion_cue": "CPIC/FDA labeling highlights UGT1A1 (*28/*6) pharmacogenomic status prior to irinotecan or sacituzumab govitecan due to elevated severe neutropenia and diarrhea risk; discuss UGT1A1 testing with the oncology team.",
+                "trigger_drugs": ["irinotecan", "camptosar", "liposomal irinotecan", "liposomal_irinotecan", "nal-iri", "onivyde", "sacituzumab govitecan", "sacituzumab_govitecan", "trodelvy"],
+                "discussion_cue": "CPIC/FDA labeling highlights UGT1A1 (*28/*6) pharmacogenomic status prior to irinotecan, liposomal irinotecan, or sacituzumab govitecan due to elevated severe neutropenia and diarrhea risk; discuss UGT1A1 testing with the oncology team.",
             },
             "TPMT_NUDT15": {
                 "required_tests": ["TPMT genotyping", "NUDT15 genotyping"],
@@ -2868,8 +3897,8 @@ DEFAULT_PRETREATMENT_SAFETY_SCREENINGS: dict[str, dict[str, Any]] = {
             "G6PD": {
                 "required_tests": ["G6PD screening"],
                 "documentation_patterns": {"G6PD screening": ["g6pd", "glucose-6-phosphate dehydrogenase"]},
-                "trigger_drugs": ["rasburicase", "elitek"],
-                "discussion_cue": "FDA boxed warning and CPIC Level A guidance recommend G6PD deficiency screening prior to rasburicase due to risk of severe acute hemolysis and methemoglobinemia; confirm G6PD status with the care team.",
+                "trigger_drugs": ["rasburicase", "elitek", "dapsone"],
+                "discussion_cue": "FDA boxed warning and CPIC Level A guidance recommend G6PD deficiency screening prior to rasburicase or dapsone due to risk of severe acute hemolysis and methemoglobinemia; confirm G6PD status with the care team.",
             },
         },
     },
@@ -3093,6 +4122,7 @@ class CtcaeLabGradeRecord(BaseModel):
     draw_date: Optional[date] = None
     measured_value: float
     effective_value: float
+    comparator: Optional[str] = None
     unit_canonical: str
     direction: Literal["NORMAL", "HIGH", "LOW"]
     ctcae_term: str
@@ -3103,6 +4133,9 @@ class CtcaeLabGradeRecord(BaseModel):
     ref_source: Literal["per_draw", "default"]
     used_albumin_correction: bool = False
     paired_albumin_g_dl: Optional[float] = None
+    biochemical_screen_only: bool = False
+    official_ctcae_v5_biochemical_grade: Optional[int] = Field(default=None, ge=0, le=4)
+    pre_analytical_artifact_suspected: bool = False
     threshold_rule: str
     clinical_note: str = ""
     source_id: Optional[str] = None
@@ -3159,6 +4192,18 @@ class CockcroftGaultResult(BaseModel):
     serum_cr_mg_dl: float = Field(gt=0.0)
     crcl_ml_min: float = Field(gt=0.0)
     renal_band: Literal["NORMAL_OR_G1", "MILD_G2", "MODERATE_G3", "SEVERE_G4", "KIDNEY_FAILURE_G5"]
+    height_cm: Optional[float] = Field(default=None, gt=0.0)
+    bmi_kg_m2: Optional[float] = Field(default=None, gt=0.0)
+    ibw_kg: Optional[float] = Field(default=None, gt=0.0)
+    adjbw_0_4_kg: Optional[float] = Field(default=None, gt=0.0)
+    crcl_tbw_ml_min: Optional[float] = Field(default=None, gt=0.0)
+    crcl_ibw_ml_min: Optional[float] = Field(default=None, gt=0.0)
+    crcl_adjbw_0_4_ml_min: Optional[float] = Field(default=None, gt=0.0)
+    recommended_weight_basis: Literal["TBW", "IBW", "ADJBW_0_4"] = "TBW"
+    recommended_dosing_weight_kg: Optional[float] = Field(default=None, gt=0.0)
+    recommended_dosing_crcl_ml_min: Optional[float] = Field(default=None, gt=0.0)
+    ckd_epi_2021_egfr_ml_min_173m2: Optional[float] = Field(default=None, gt=0.0)
+    ckd_epi_2021_deindexed_ml_min: Optional[float] = Field(default=None, gt=0.0)
     flags: list[str] = Field(default_factory=list)
     discussion_cue: str
 
@@ -3232,6 +4277,12 @@ class ChildPughResult(BaseModel):
     component_points: dict[str, int]
     total_score: int = Field(ge=5, le=15)
     child_pugh_class: Literal["A", "B", "C"]
+    subjective_components_unverified: bool = False
+    min_possible_score: Optional[int] = Field(default=None, ge=5, le=15)
+    max_possible_score: Optional[int] = Field(default=None, ge=5, le=15)
+    min_possible_class: Optional[Literal["A", "B", "C"]] = None
+    max_possible_class: Optional[Literal["A", "B", "C"]] = None
+    flags: list[str] = Field(default_factory=list)
     discussion_cue: str
 
 
@@ -3296,6 +4347,7 @@ class QtcBurdenAssessment(BaseModel):
     total_qtc_agents: int = Field(default=0, ge=0)
     potassium_meq_l: Optional[float] = None
     magnesium_mg_dl: Optional[float] = None
+    corrected_calcium_mg_dl: Optional[float] = None
     baseline_qtc_ms: Optional[float] = None
     electrolyte_amplifiers: list[str] = Field(default_factory=list)
     risk_level: Literal["LOW", "MODERATE", "HIGH", "CRITICAL"] = "LOW"
@@ -3330,6 +4382,8 @@ class PretreatmentScreeningAuditItem(BaseModel):
     required_tests: list[str]
     documented_tests: list[str] = Field(default_factory=list)
     missing_tests: list[str] = Field(default_factory=list)
+    optional_recommended_tests: list[str] = Field(default_factory=list)
+    optional_missing_tests: list[str] = Field(default_factory=list)
     status: Literal["DOCUMENTED", "PARTIALLY_DOCUMENTED", "MISSING_BASELINE_SCREENING"]
     severity: Literal["HIGH", "MODERATE", "INFO"]
     discussion_cue: str
@@ -3460,6 +4514,32 @@ def _normalize_ctcae_value(
             return val
         return None
 
+    if canonical_analyte == "Albumin":
+        if u_low in {"g/dl", "gm/dl", "g/100ml"}:
+            return val
+        if u_low in {"g/l", "gm/l"}:
+            return round(val / 10.0, 4)
+        return None
+
+    if canonical_analyte in {"WBC", "ALC"}:
+        if u_low in _THOUSAND_COUNT_UNITS:
+            return val
+        if u_low in {"/ul", "cells/ul", "cells/mm3", "/mm3", "/mm^3", "/cmm", "1/ul", "10^6/l"}:
+            return round(val / 1000.0, 4)
+        return None
+
+    if canonical_analyte == "Lipase":
+        if u_low in {"u/l", "iu/l", "units/l"}:
+            return val
+        return None
+
+    if canonical_analyte == "Phosphate":
+        if u_low in {"mg/dl", "mg/100ml"}:
+            return val
+        if u_low in {"mmol/l", "mmol/liter"}:
+            return round(val * 3.097, 4)
+        return None
+
     return _normalize_value_to_unit(canonical_analyte, val, raw_unit, target_unit)
 
 
@@ -3480,9 +4560,21 @@ def _normalize_ctcae_bound(
     return _normalize_ctcae_value(canonical_analyte, val, raw_unit)
 
 
+def _extract_leading_comparator(raw_str: str) -> tuple[Optional[str], Optional[float]]:
+    m = re.match(r"^\s*([<>]=?|≤|≥)\s*([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\b", raw_str or "")
+    if not m:
+        return None, None
+    comp = m.group(1)
+    if comp == "≤":
+        comp = "<="
+    elif comp == "≥":
+        comp = ">="
+    return comp, _coerce_optional_float(m.group(2).replace(",", ""))
+
+
 def grade_ctcae_lab_draw(
     analyte: str,
-    draw_or_value: LabDraw | Mapping[str, Any] | float | int,
+    draw_or_value: LabDraw | Mapping[str, Any] | float | int | str,
     *,
     unit: Optional[str] = None,
     draw_date: Optional[date] = None,
@@ -3490,13 +4582,15 @@ def grade_ctcae_lab_draw(
     ref_high: Optional[float] = None,
     albumin_g_dl: Optional[float] = None,
     baseline_value: Optional[float] = None,
+    comparator: Optional[str] = None,
+    cap_biochemical_tsh_grade: bool = False,
     source_id: Optional[str] = None,
 ) -> Optional[CtcaeLabGradeRecord]:
-    """Deterministically grade a single lab draw under CTCAE v5.0/v6.0 across 14 core analytes.
+    """Deterministically grade a single lab draw under CTCAE v5.0/v6.0 across 19 analytes.
 
     Honors per-draw reference ULN/LLN first when present; uses clean clinical defaults otherwise.
     For Calcium, automatically computes and grades albumin-corrected calcium when paired
-    ``albumin_g_dl < 4.0 g/dL`` is supplied.
+    ``albumin_g_dl < 4.0 g/dL`` is supplied. Honors ``>`` / ``<`` comparators at CTCAE cutoffs.
     """
     canon = _resolve_ctcae_analyte(analyte)
     if canon is None:
@@ -3509,9 +4603,21 @@ def grade_ctcae_lab_draw(
     inferred_high = ref_high
     inferred_alb = albumin_g_dl
     inferred_src = source_id
+    inferred_comp = comparator
+    pre_analytical_suspected = False
 
     if isinstance(draw_or_value, LabDraw):
         raw_val = draw_or_value.value_num
+        if inferred_comp is None:
+            inferred_comp = getattr(draw_or_value, "comparator", None)
+        if inferred_comp is None and draw_or_value.value_raw:
+            c_parsed, n_parsed = _extract_leading_comparator(draw_or_value.value_raw)
+            if c_parsed:
+                inferred_comp = c_parsed
+                if raw_val is None:
+                    raw_val = n_parsed
+        if canon == "Potassium" and re.search(r"\bhemoly", f"{draw_or_value.value_raw} {draw_or_value.abnormal_flag or ''}", re.IGNORECASE):
+            pre_analytical_suspected = True
         if inferred_unit is None:
             inferred_unit = draw_or_value.unit_canonical
         if inferred_date is None:
@@ -3533,6 +4639,13 @@ def grade_ctcae_lab_draw(
                 else draw_or_value.get("value")
             )
         )
+        if inferred_comp is None and draw_or_value.get("comparator"):
+            inferred_comp = str(draw_or_value["comparator"]).strip()
+        if isinstance(raw_val, str) and any(raw_val.lstrip().startswith(p) for p in ("<", ">", "≤", "≥")):
+            c_parsed, n_parsed = _extract_leading_comparator(raw_val)
+            if c_parsed and n_parsed is not None:
+                inferred_comp = inferred_comp or c_parsed
+                raw_val = n_parsed
         if inferred_unit is None:
             inferred_unit = str(
                 draw_or_value.get("unit_canonical") or draw_or_value.get("unit") or ""
@@ -3553,8 +4666,18 @@ def grade_ctcae_lab_draw(
             inferred_high = d_hi
         if inferred_alb is None and draw_or_value.get("albumin_g_dl") is not None:
             inferred_alb = _coerce_optional_float(draw_or_value.get("albumin_g_dl"))
+    elif isinstance(draw_or_value, str):
+        c_parsed, n_parsed = _extract_leading_comparator(draw_or_value)
+        if c_parsed and n_parsed is not None:
+            inferred_comp = inferred_comp or c_parsed
+            raw_val = n_parsed
+        else:
+            raw_val = draw_or_value
     else:
         raw_val = draw_or_value
+
+    if inferred_comp not in {"<", "<=", ">", ">="}:
+        inferred_comp = None
 
     val_num = _coerce_optional_float(raw_val)
     if val_num is None or val_num < 0.0:
@@ -3565,6 +4688,9 @@ def grade_ctcae_lab_draw(
         return None
 
     def_lln, def_uln, target_unit = CTCAE_DEFAULT_BOUNDS[canon]
+    # Distinguish random / non-fasting glucose ULN (140 mg/dL) from fasting glucose (100 mg/dL)
+    if canon == "Glucose" and re.search(r"\b(?:random|non[- ]?fasting)\b", analyte or "", re.IGNORECASE):
+        def_uln = 140.0
     conv_low = _normalize_ctcae_bound(canon, _coerce_optional_float(inferred_low), inferred_unit)
     conv_high = _normalize_ctcae_bound(canon, _coerce_optional_float(inferred_high), inferred_unit)
 
@@ -3598,6 +4724,13 @@ def grade_ctcae_lab_draw(
                         f"corrected Ca {eff_val:g} mg/dL (albumin {alb_clean:g} g/dL)."
                     )
 
+    # Apply tiny epsilon shift ONLY for strict inequality comparators (e.g. ">7.0" -> > 7.0 Grade 4; "<500" -> < 500 Grade 4)
+    cmp_val = eff_val
+    if inferred_comp == ">":
+        cmp_val = eff_val + 1e-4 * max(1.0, eff_val)
+    elif inferred_comp == "<":
+        cmp_val = max(0.0, eff_val - 1e-4 * max(1.0, eff_val))
+
     base_val_norm: Optional[float] = None
     if baseline_value is not None:
         base_val_norm = _normalize_ctcae_value(canon, _coerce_optional_float(baseline_value), inferred_unit)
@@ -3606,60 +4739,62 @@ def grade_ctcae_lab_draw(
     direction: Literal["NORMAL", "HIGH", "LOW"] = "NORMAL"
     ctcae_term = f"{canon}: within reference limits"
     threshold_rule = "Within reference limits (Grade 0)"
+    biochemical_screen_only = False
+    official_v5_biochem_grade: Optional[int] = None
 
     if canon == "ANC":
         assert lln is not None
-        if eff_val < 500.0:
+        if cmp_val < 500.0:
             grade, direction = 4, "LOW"
             ctcae_term = "Neutrophil count decreased"
             threshold_rule = "ANC < 500 /uL (CTCAE Grade 4)"
-        elif eff_val < 1000.0:
+        elif cmp_val < 1000.0:
             grade, direction = 3, "LOW"
             ctcae_term = "Neutrophil count decreased"
             threshold_rule = "500 <= ANC < 1000 /uL (CTCAE Grade 3)"
-        elif eff_val < 1500.0:
+        elif cmp_val < 1500.0:
             grade, direction = 2, "LOW"
             ctcae_term = "Neutrophil count decreased"
             threshold_rule = "1000 <= ANC < 1500 /uL (CTCAE Grade 2)"
-        elif eff_val < lln:
+        elif cmp_val < lln:
             grade, direction = 1, "LOW"
             ctcae_term = "Neutrophil count decreased"
             threshold_rule = f"1500 <= ANC < LLN ({lln:g} /uL) (CTCAE Grade 1)"
 
     elif canon == "Platelets":
         assert lln is not None
-        if eff_val < 25000.0:
+        if cmp_val < 25000.0:
             grade, direction = 4, "LOW"
             ctcae_term = "Platelet count decreased"
             threshold_rule = "Platelets < 25,000 /uL (CTCAE Grade 4)"
-        elif eff_val < 50000.0:
+        elif cmp_val < 50000.0:
             grade, direction = 3, "LOW"
             ctcae_term = "Platelet count decreased"
             threshold_rule = "25,000 <= Platelets < 50,000 /uL (CTCAE Grade 3)"
-        elif eff_val < 75000.0:
+        elif cmp_val < 75000.0:
             grade, direction = 2, "LOW"
             ctcae_term = "Platelet count decreased"
             threshold_rule = "50,000 <= Platelets < 75,000 /uL (CTCAE Grade 2)"
-        elif eff_val < lln:
+        elif cmp_val < lln:
             grade, direction = 1, "LOW"
             ctcae_term = "Platelet count decreased"
             threshold_rule = f"75,000 <= Platelets < LLN ({lln:g} /uL) (CTCAE Grade 1)"
 
     elif canon == "Hemoglobin":
         assert lln is not None
-        if eff_val < 8.0:
+        if cmp_val < 8.0:
             grade, direction = 3, "LOW"
             ctcae_term = "Anemia"
             threshold_rule = "Hgb < 8.0 g/dL (CTCAE Grade 3; Grade 4 is clinical life-threatening status)"
-            if eff_val < 6.5:
+            if cmp_val < 6.5:
                 clinical_note = (
                     "Severe anemia (<6.5 g/dL); CTCAE Grade 4 depends on life-threatening hemodynamic status."
                 )
-        elif eff_val < 10.0:
+        elif cmp_val < 10.0:
             grade, direction = 2, "LOW"
             ctcae_term = "Anemia"
             threshold_rule = "8.0 <= Hgb < 10.0 g/dL (CTCAE Grade 2)"
-        elif eff_val < lln:
+        elif cmp_val < lln:
             grade, direction = 1, "LOW"
             ctcae_term = "Anemia"
             threshold_rule = f"10.0 <= Hgb < LLN ({lln:g} g/dL) (CTCAE Grade 1)"
@@ -3668,7 +4803,7 @@ def grade_ctcae_lab_draw(
         assert uln is not None and uln > 0.0
         term = "Alanine aminotransferase increased" if canon == "ALT" else "Aspartate aminotransferase increased"
         if base_val_norm is not None and base_val_norm > uln:
-            ratio = eff_val / base_val_norm
+            ratio = cmp_val / base_val_norm
             if ratio > 20.0:
                 grade, direction, ctcae_term = 4, "HIGH", term
                 threshold_rule = f"{canon} > 20.0x abnormal baseline ({base_val_norm:g} U/L) (CTCAE Grade 4)"
@@ -3681,8 +4816,8 @@ def grade_ctcae_lab_draw(
             elif ratio >= 1.5:
                 grade, direction, ctcae_term = 1, "HIGH", term
                 threshold_rule = f"{canon} 1.5-3.0x abnormal baseline ({base_val_norm:g} U/L) (CTCAE Grade 1)"
-        elif eff_val > uln:
-            ratio = eff_val / uln
+        elif cmp_val > uln:
+            ratio = cmp_val / uln
             if ratio > 20.0:
                 grade, direction, ctcae_term = 4, "HIGH", term
                 threshold_rule = f"{canon} > 20.0x ULN ({uln:g} U/L) (CTCAE Grade 4)"
@@ -3698,9 +4833,24 @@ def grade_ctcae_lab_draw(
 
     elif canon == "ALP":
         assert uln is not None and uln > 0.0
-        if eff_val > uln:
-            ratio = eff_val / uln
-            ctcae_term = "Alkaline phosphatase increased"
+        term = "Alkaline phosphatase increased"
+        if base_val_norm is not None and base_val_norm > uln:
+            ratio = cmp_val / base_val_norm
+            if ratio > 20.0:
+                grade, direction, ctcae_term = 4, "HIGH", term
+                threshold_rule = f"ALP > 20.0x abnormal baseline ({base_val_norm:g} U/L) (CTCAE Grade 4)"
+            elif ratio > 5.0:
+                grade, direction, ctcae_term = 3, "HIGH", term
+                threshold_rule = f"ALP > 5.0-20.0x abnormal baseline ({base_val_norm:g} U/L) (CTCAE Grade 3)"
+            elif ratio > 2.5:
+                grade, direction, ctcae_term = 2, "HIGH", term
+                threshold_rule = f"ALP > 2.5-5.0x abnormal baseline ({base_val_norm:g} U/L) (CTCAE Grade 2)"
+            elif ratio >= 2.0:
+                grade, direction, ctcae_term = 1, "HIGH", term
+                threshold_rule = f"ALP 2.0-2.5x abnormal baseline ({base_val_norm:g} U/L) (CTCAE Grade 1)"
+        elif cmp_val > uln:
+            ratio = cmp_val / uln
+            ctcae_term = term
             direction = "HIGH"
             if ratio > 20.0:
                 grade = 4
@@ -3717,9 +4867,24 @@ def grade_ctcae_lab_draw(
 
     elif canon == "Total_Bilirubin":
         assert uln is not None and uln > 0.0
-        if eff_val > uln:
-            ratio = eff_val / uln
-            ctcae_term = "Blood bilirubin increased"
+        term = "Blood bilirubin increased"
+        if base_val_norm is not None and base_val_norm > uln:
+            ratio = cmp_val / base_val_norm
+            if ratio > 10.0:
+                grade, direction, ctcae_term = 4, "HIGH", term
+                threshold_rule = f"TBIL > 10.0x abnormal baseline ({base_val_norm:g} mg/dL) (CTCAE Grade 4)"
+            elif ratio > 3.0:
+                grade, direction, ctcae_term = 3, "HIGH", term
+                threshold_rule = f"TBIL > 3.0-10.0x abnormal baseline ({base_val_norm:g} mg/dL) (CTCAE Grade 3)"
+            elif ratio > 1.5:
+                grade, direction, ctcae_term = 2, "HIGH", term
+                threshold_rule = f"TBIL > 1.5-3.0x abnormal baseline ({base_val_norm:g} mg/dL) (CTCAE Grade 2)"
+            elif ratio > 1.0:
+                grade, direction, ctcae_term = 1, "HIGH", term
+                threshold_rule = f"TBIL > 1.0-1.5x abnormal baseline ({base_val_norm:g} mg/dL) (CTCAE Grade 1)"
+        elif cmp_val > uln:
+            ratio = cmp_val / uln
+            ctcae_term = term
             direction = "HIGH"
             if ratio > 10.0:
                 grade = 4
@@ -3738,8 +4903,8 @@ def grade_ctcae_lab_draw(
         assert uln is not None and uln > 0.0
         uln_grade = 0
         uln_rule = ""
-        if eff_val > uln:
-            ratio = eff_val / uln
+        if cmp_val > uln:
+            ratio = cmp_val / uln
             if ratio > 6.0:
                 uln_grade = 4
                 uln_rule = f"Creatinine > 6.0x ULN ({uln:g} mg/dL) (CTCAE Grade 4)"
@@ -3756,7 +4921,7 @@ def grade_ctcae_lab_draw(
         base_grade = 0
         base_rule = ""
         if base_val_norm is not None and base_val_norm > 0.0:
-            b_ratio = eff_val / base_val_norm
+            b_ratio = cmp_val / base_val_norm
             if b_ratio > 3.0:
                 base_grade = 3
                 base_rule = f"Creatinine > 3.0x baseline ({base_val_norm:g} mg/dL) (CTCAE Grade 3)"
@@ -3774,28 +4939,28 @@ def grade_ctcae_lab_draw(
 
     elif canon == "Potassium":
         assert lln is not None and uln is not None
-        if eff_val > uln:
+        if cmp_val > uln:
             direction = "HIGH"
             ctcae_term = "Hyperkalemia"
-            if eff_val > 7.0:
+            if cmp_val > 7.0:
                 grade = 4
                 threshold_rule = "K+ > 7.0 mmol/L (CTCAE Grade 4)"
-            elif eff_val > 6.0:
+            elif cmp_val > 6.0:
                 grade = 3
                 threshold_rule = "6.0 < K+ <= 7.0 mmol/L (CTCAE Grade 3)"
-            elif eff_val > 5.5:
+            elif cmp_val > 5.5:
                 grade = 2
                 threshold_rule = "5.5 < K+ <= 6.0 mmol/L (CTCAE Grade 2)"
             else:
                 grade = 1
                 threshold_rule = f"ULN ({uln:g}) < K+ <= 5.5 mmol/L (CTCAE Grade 1)"
-        elif eff_val < lln:
+        elif cmp_val < lln:
             direction = "LOW"
             ctcae_term = "Hypokalemia"
-            if eff_val < 2.5:
+            if cmp_val < 2.5:
                 grade = 4
                 threshold_rule = "K+ < 2.5 mmol/L (CTCAE Grade 4)"
-            elif eff_val < 3.0:
+            elif cmp_val < 3.0:
                 grade = 3
                 threshold_rule = "2.5 <= K+ < 3.0 mmol/L (CTCAE Grade 3)"
             else:
@@ -3804,31 +4969,31 @@ def grade_ctcae_lab_draw(
 
     elif canon == "Sodium":
         assert lln is not None and uln is not None
-        if eff_val > uln:
+        if cmp_val > uln:
             direction = "HIGH"
             ctcae_term = "Hypernatremia"
-            if eff_val > 160.0:
+            if cmp_val > 160.0:
                 grade = 4
                 threshold_rule = "Na+ > 160 mmol/L (CTCAE Grade 4)"
-            elif eff_val > 155.0:
+            elif cmp_val > 155.0:
                 grade = 3
                 threshold_rule = "155 < Na+ <= 160 mmol/L (CTCAE Grade 3)"
-            elif eff_val > 150.0:
+            elif cmp_val > 150.0:
                 grade = 2
                 threshold_rule = "150 < Na+ <= 155 mmol/L (CTCAE Grade 2)"
             else:
                 grade = 1
                 threshold_rule = f"ULN ({uln:g}) < Na+ <= 150 mmol/L (CTCAE Grade 1)"
-        elif eff_val < lln:
+        elif cmp_val < lln:
             direction = "LOW"
             ctcae_term = "Hyponatremia"
-            if eff_val < 120.0:
+            if cmp_val < 120.0:
                 grade = 4
                 threshold_rule = "Na+ < 120 mmol/L (CTCAE Grade 4)"
-            elif eff_val < 125.0:
+            elif cmp_val < 125.0:
                 grade = 3
                 threshold_rule = "120 <= Na+ < 125 mmol/L (CTCAE Grade 3)"
-            elif eff_val < 130.0:
+            elif cmp_val < 130.0:
                 grade = 2
                 threshold_rule = "125 <= Na+ < 130 mmol/L (CTCAE Grade 2 asymptomatic; Grade 3 if symptomatic)"
             else:
@@ -3838,31 +5003,31 @@ def grade_ctcae_lab_draw(
     elif canon == "Calcium":
         assert lln is not None and uln is not None
         ca_label = "Corrected Ca" if used_alb_corr else "Serum Ca"
-        if eff_val > uln:
+        if cmp_val > uln:
             direction = "HIGH"
             ctcae_term = "Hypercalcemia"
-            if eff_val > 13.5:
+            if cmp_val > 13.5:
                 grade = 4
                 threshold_rule = f"{ca_label} > 13.5 mg/dL (CTCAE Grade 4)"
-            elif eff_val > 12.5:
+            elif cmp_val > 12.5:
                 grade = 3
                 threshold_rule = f"12.5 < {ca_label} <= 13.5 mg/dL (CTCAE Grade 3)"
-            elif eff_val > 11.5:
+            elif cmp_val > 11.5:
                 grade = 2
                 threshold_rule = f"11.5 < {ca_label} <= 12.5 mg/dL (CTCAE Grade 2)"
             else:
                 grade = 1
                 threshold_rule = f"ULN ({uln:g}) < {ca_label} <= 11.5 mg/dL (CTCAE Grade 1)"
-        elif eff_val < lln:
+        elif cmp_val < lln:
             direction = "LOW"
             ctcae_term = "Hypocalcemia"
-            if eff_val < 6.0:
+            if cmp_val < 6.0:
                 grade = 4
                 threshold_rule = f"{ca_label} < 6.0 mg/dL (CTCAE Grade 4)"
-            elif eff_val < 7.0:
+            elif cmp_val < 7.0:
                 grade = 3
                 threshold_rule = f"6.0 <= {ca_label} < 7.0 mg/dL (CTCAE Grade 3)"
-            elif eff_val < 8.0:
+            elif cmp_val < 8.0:
                 grade = 2
                 threshold_rule = f"7.0 <= {ca_label} < 8.0 mg/dL (CTCAE Grade 2)"
             else:
@@ -3871,28 +5036,28 @@ def grade_ctcae_lab_draw(
 
     elif canon == "Magnesium":
         assert lln is not None and uln is not None
-        if eff_val > uln:
+        if cmp_val > uln:
             direction = "HIGH"
             ctcae_term = "Hypermagnesemia"
-            if eff_val > 8.0:
+            if cmp_val > 8.0:
                 grade = 4
                 threshold_rule = "Mg > 8.0 mg/dL (CTCAE Grade 4)"
-            elif eff_val > 3.0:
+            elif cmp_val > 3.0:
                 grade = 3
                 threshold_rule = "3.0 < Mg <= 8.0 mg/dL (CTCAE Grade 3; CTCAE has no Grade 2 hypermagnesemia)"
             else:
                 grade = 1
                 threshold_rule = f"ULN ({uln:g}) < Mg <= 3.0 mg/dL (CTCAE Grade 1)"
-        elif eff_val < lln:
+        elif cmp_val < lln:
             direction = "LOW"
             ctcae_term = "Hypomagnesemia"
-            if eff_val < 0.7:
+            if cmp_val < 0.7:
                 grade = 4
                 threshold_rule = "Mg < 0.7 mg/dL (CTCAE Grade 4)"
-            elif eff_val < 0.9:
+            elif cmp_val < 0.9:
                 grade = 3
                 threshold_rule = "0.7 <= Mg < 0.9 mg/dL (CTCAE Grade 3)"
-            elif eff_val < 1.2:
+            elif cmp_val < 1.2:
                 grade = 2
                 threshold_rule = "0.9 <= Mg < 1.2 mg/dL (CTCAE Grade 2)"
             else:
@@ -3901,16 +5066,16 @@ def grade_ctcae_lab_draw(
 
     elif canon == "Glucose":
         assert lln is not None and uln is not None
-        if eff_val > uln:
+        if cmp_val > uln:
             direction = "HIGH"
             ctcae_term = "Hyperglycemia"
-            if eff_val > 500.0:
+            if cmp_val > 500.0:
                 grade = 4
                 threshold_rule = "Glucose > 500 mg/dL (CTCAE lab Grade 4)"
-            elif eff_val > 250.0:
+            elif cmp_val > 250.0:
                 grade = 3
                 threshold_rule = "250 < Glucose <= 500 mg/dL (CTCAE lab Grade 3)"
-            elif eff_val > 160.0:
+            elif cmp_val > 160.0:
                 grade = 2
                 threshold_rule = "160 < Glucose <= 250 mg/dL (CTCAE lab Grade 2)"
             else:
@@ -3920,16 +5085,16 @@ def grade_ctcae_lab_draw(
                 "Lab-threshold hyperglycemia screen (CTCAE/SOLAR-1); final clinical CTCAE grade also "
                 "incorporates fasting status, ketoacidosis, and clinical intervention."
             )
-        elif eff_val < lln:
+        elif cmp_val < lln:
             direction = "LOW"
             ctcae_term = "Hypoglycemia"
-            if eff_val < 30.0:
+            if cmp_val < 30.0:
                 grade = 4
                 threshold_rule = "Glucose < 30 mg/dL (CTCAE Grade 4)"
-            elif eff_val < 40.0:
+            elif cmp_val < 40.0:
                 grade = 3
                 threshold_rule = "30 <= Glucose < 40 mg/dL (CTCAE Grade 3)"
-            elif eff_val < 55.0:
+            elif cmp_val < 55.0:
                 grade = 2
                 threshold_rule = "40 <= Glucose < 55 mg/dL (CTCAE Grade 2)"
             else:
@@ -3938,40 +5103,149 @@ def grade_ctcae_lab_draw(
 
     elif canon == "TSH":
         assert lln is not None and uln is not None
-        if eff_val > uln:
+        biochemical_screen_only = True
+        official_v5_biochem_grade = 0
+        if cmp_val > uln:
             direction = "HIGH"
-            ctcae_term = "TSH elevated (hypothyroidism screen)"
-            if eff_val > 20.0:
-                grade = 3
-                threshold_rule = f"TSH > 20.0 mIU/L (marked biochemical elevation; ULN {uln:g})"
-            elif eff_val > 10.0:
-                grade = 2
-                threshold_rule = f"10.0 < TSH <= 20.0 mIU/L (overt biochemical elevation; ULN {uln:g})"
+            official_v5_biochem_grade = 1
+            if cap_biochemical_tsh_grade:
+                ctcae_term = "Blood TSH increased"
+                grade = 2 if cmp_val > 10.0 else 1
+                threshold_rule = (
+                    f"TSH > 10.0 mIU/L (official CTCAE v5.0 biochemical-only cap Grade <=2; ULN {uln:g})"
+                    if cmp_val > 10.0
+                    else f"ULN ({uln:g}) < TSH <= 10.0 mIU/L (CTCAE v5.0 Grade 1 Blood TSH increased)"
+                )
             else:
-                grade = 1
-                threshold_rule = f"ULN ({uln:g}) < TSH <= 10.0 mIU/L (mild/subclinical biochemical elevation)"
+                ctcae_term = "TSH elevated (hypothyroidism screen)"
+                if cmp_val > 20.0:
+                    grade = 3
+                    threshold_rule = f"TSH > 20.0 mIU/L (marked biochemical elevation; ULN {uln:g})"
+                elif cmp_val > 10.0:
+                    grade = 2
+                    threshold_rule = f"10.0 < TSH <= 20.0 mIU/L (overt biochemical elevation; ULN {uln:g})"
+                else:
+                    grade = 1
+                    threshold_rule = f"ULN ({uln:g}) < TSH <= 10.0 mIU/L (mild/subclinical biochemical elevation)"
             clinical_note = (
-                "Biochemical TSH screen; correlate with Free T4 and clinical symptoms for final CTCAE hypothyroidism grade."
+                "Biochemical TSH screen (official CTCAE v5.0 'Blood TSH increased' is Grade 1 biochemical; "
+                "Grades 2-4 'Hypothyroidism' require clinical symptom/ADL assessment alongside Free T4)."
             )
-        elif eff_val < lln:
+        elif cmp_val < lln:
             direction = "LOW"
             ctcae_term = "TSH suppressed (hyperthyroidism / thyroiditis screen)"
-            if eff_val < 0.1:
+            if cmp_val < 0.1:
                 grade = 2
+                official_v5_biochem_grade = 2
                 threshold_rule = f"TSH < 0.1 mIU/L (markedly suppressed; LLN {lln:g})"
             else:
                 grade = 1
+                official_v5_biochem_grade = 1
                 threshold_rule = f"0.1 <= TSH < LLN ({lln:g} mIU/L) (mildly suppressed)"
             clinical_note = (
                 "Biochemical suppressed TSH screen; correlate with Free T4/T3, ICI biphasic thyroiditis, "
                 "and potential high-dose biotin immunoassay interference."
             )
 
+    elif canon == "Albumin":
+        assert lln is not None
+        if cmp_val < lln:
+            direction = "LOW"
+            ctcae_term = "Hypoalbuminemia"
+            if cmp_val < 2.0:
+                grade = 3
+                threshold_rule = "Albumin < 2.0 g/dL (CTCAE Grade 3; Grade 4 requires life-threatening consequences)"
+            elif cmp_val < 3.0:
+                grade = 2
+                threshold_rule = "2.0 <= Albumin < 3.0 g/dL (CTCAE Grade 2)"
+            else:
+                grade = 1
+                threshold_rule = f"3.0 <= Albumin < LLN ({lln:g} g/dL) (CTCAE Grade 1)"
+
+    elif canon == "WBC":
+        assert lln is not None
+        if cmp_val < lln:
+            direction = "LOW"
+            ctcae_term = "White blood cell decreased"
+            if cmp_val < 1.0:
+                grade = 4
+                threshold_rule = "WBC < 1.0 K/uL (CTCAE Grade 4)"
+            elif cmp_val < 2.0:
+                grade = 3
+                threshold_rule = "1.0 <= WBC < 2.0 K/uL (CTCAE Grade 3)"
+            elif cmp_val < 3.0:
+                grade = 2
+                threshold_rule = "2.0 <= WBC < 3.0 K/uL (CTCAE Grade 2)"
+            else:
+                grade = 1
+                threshold_rule = f"3.0 <= WBC < LLN ({lln:g} K/uL) (CTCAE Grade 1)"
+        elif cmp_val > 100.0:
+            direction = "HIGH"
+            ctcae_term = "Leukocytosis"
+            grade = 3
+            threshold_rule = "WBC > 100.0 K/uL (CTCAE v5.0 Grade 3 leukocytosis)"
+
+    elif canon == "ALC":
+        assert lln is not None
+        if cmp_val < lln:
+            direction = "LOW"
+            ctcae_term = "Lymphocyte count decreased"
+            if cmp_val < 0.2:
+                grade = 4
+                threshold_rule = "ALC < 0.2 K/uL (<200 /uL) (CTCAE Grade 4)"
+            elif cmp_val < 0.5:
+                grade = 3
+                threshold_rule = "0.2 <= ALC < 0.5 K/uL (200-499 /uL) (CTCAE Grade 3)"
+            elif cmp_val < 0.8:
+                grade = 2
+                threshold_rule = "0.5 <= ALC < 0.8 K/uL (500-799 /uL) (CTCAE Grade 2)"
+            else:
+                grade = 1
+                threshold_rule = f"0.8 <= ALC < LLN ({lln:g} K/uL) (CTCAE Grade 1)"
+
+    elif canon == "Lipase":
+        assert uln is not None and uln > 0.0
+        if cmp_val > uln:
+            ratio = cmp_val / uln
+            direction = "HIGH"
+            ctcae_term = "Lipase increased"
+            if ratio > 5.0:
+                grade = 4
+                threshold_rule = f"Lipase > 5.0x ULN ({uln:g} U/L) (CTCAE Grade 4)"
+            elif ratio > 2.0:
+                grade = 3
+                threshold_rule = f"Lipase > 2.0-5.0x ULN ({uln:g} U/L) (CTCAE Grade 3; Grade 2 if asymptomatic without pancreatitis)"
+            elif ratio > 1.5:
+                grade = 2
+                threshold_rule = f"Lipase > 1.5-2.0x ULN ({uln:g} U/L) (CTCAE Grade 2)"
+            else:
+                grade = 1
+                threshold_rule = f"Lipase > ULN ({uln:g} U/L) to 1.5x ULN (CTCAE Grade 1)"
+
+    elif canon == "Phosphate":
+        assert lln is not None
+        if cmp_val < lln:
+            direction = "LOW"
+            ctcae_term = "Hypophosphatemia"
+            if cmp_val < 1.0:
+                grade = 4
+                threshold_rule = "Phosphate < 1.0 mg/dL (<0.3 mmol/L) (CTCAE Grade 4)"
+            elif cmp_val < 2.0:
+                grade = 3
+                threshold_rule = "1.0 <= Phosphate < 2.0 mg/dL (0.3-<0.6 mmol/L) (CTCAE Grade 3)"
+            elif cmp_val < 2.5:
+                grade = 2
+                threshold_rule = "2.0 <= Phosphate < 2.5 mg/dL (0.6-<0.8 mmol/L) (CTCAE Grade 2)"
+            else:
+                grade = 1
+                threshold_rule = f"2.5 <= Phosphate < LLN ({lln:g} mg/dL) (CTCAE Grade 1)"
+
     return CtcaeLabGradeRecord(
         analyte=canon,
         draw_date=inferred_date,
         measured_value=round(measured, 4),
         effective_value=round(eff_val, 4),
+        comparator=inferred_comp,
         unit_canonical=target_unit,
         direction=direction,
         ctcae_term=ctcae_term,
@@ -3981,6 +5255,9 @@ def grade_ctcae_lab_draw(
         ref_source=ref_source,
         used_albumin_correction=used_alb_corr,
         paired_albumin_g_dl=paired_alb_clean,
+        biochemical_screen_only=biochemical_screen_only,
+        official_ctcae_v5_biochemical_grade=official_v5_biochem_grade,
+        pre_analytical_artifact_suspected=pre_analytical_suspected,
         threshold_rule=threshold_rule,
         clinical_note=clinical_note,
         source_id=inferred_src,
@@ -4038,6 +5315,7 @@ def grade_ctcae_lab_series(
     draw_ref_bounds: Optional[Mapping[Any, tuple[Optional[float], Optional[float]]]] = None,
     albumin_pairing_window_days: int = 3,
     baseline_value: Optional[float] = None,
+    cap_biochemical_tsh_grade: bool = False,
 ) -> Optional[CtcaeSeriesSummary]:
     """Deterministically CTCAE-grade every numeric draw in a serial lab series."""
     if isinstance(series, LabSeriesAudit):
@@ -4085,7 +5363,7 @@ def grade_ctcae_lab_series(
             )
 
         rec = grade_ctcae_lab_draw(
-            canon,
+            raw_analyte if canon == "Glucose" else canon,
             d,
             unit=d_unit,
             draw_date=d_date,
@@ -4093,6 +5371,7 @@ def grade_ctcae_lab_series(
             ref_high=hi,
             albumin_g_dl=paired_alb,
             baseline_value=baseline_value,
+            cap_biochemical_tsh_grade=cap_biochemical_tsh_grade,
         )
         if rec is not None:
             graded.append(rec)
@@ -4112,7 +5391,7 @@ def grade_ctcae_lab_series(
             draw_grades=[],
         )
 
-    def _ctcae_extremity(rec: CtcaeDrawGrade) -> float:
+    def _ctcae_extremity(rec: CtcaeLabGradeRecord) -> float:
         if rec.direction == "HIGH":
             return float(rec.effective_value)
         if rec.direction == "LOW":
@@ -4142,13 +5421,21 @@ def grade_ctcae_all_series(
     draw_ref_bounds: Optional[Mapping[Any, tuple[Optional[float], Optional[float]]]] = None,
     albumin_pairing_window_days: int = 3,
     baseline_values: Optional[Mapping[str, float]] = None,
+    cap_biochemical_tsh_grade: bool = False,
 ) -> dict[str, CtcaeSeriesSummary]:
     """CTCAE-grade all supported analytes in a lab audit panel, auto-pairing Albumin for Calcium."""
     audit_list = list(lab_audits.values()) if isinstance(lab_audits, Mapping) else list(lab_audits)
     albumin_draws: list[LabDraw] = []
+    hemo_draws: list[LabDraw] = []
     for audit in audit_list:
-        if audit.canonical_name.strip().lower() in {"albumin", "alb"}:
+        cname_low = audit.canonical_name.strip().lower()
+        if cname_low in {"albumin", "alb"}:
             albumin_draws.extend(audit.all_draws)
+        elif "hemolysis" in cname_low:
+            hemo_draws.extend(audit.all_draws)
+    hemo_by_dt: dict[date, list[LabDraw]] = {}
+    for hd in hemo_draws:
+        hemo_by_dt.setdefault(hd.draw_date, []).append(hd)
 
     summaries: dict[str, CtcaeSeriesSummary] = {}
     for audit in audit_list:
@@ -4166,8 +5453,17 @@ def grade_ctcae_all_series(
             draw_ref_bounds=draw_ref_bounds,
             albumin_pairing_window_days=albumin_pairing_window_days,
             baseline_value=base_val,
+            cap_biochemical_tsh_grade=cap_biochemical_tsh_grade,
         )
         if summary is not None:
+            if canon == "Potassium" and hemo_by_dt:
+                for rec in summary.draw_grades:
+                    if rec.draw_date is not None and any(_is_hemolyzed_draw(h) for h in hemo_by_dt.get(rec.draw_date, ())):
+                        rec.pre_analytical_artifact_suspected = True
+                        if "HEMOLYSIS_ARTIFACT_SUSPECTED" not in rec.clinical_note:
+                            rec.clinical_note = (
+                                f"{rec.clinical_note} HEMOLYSIS_ARTIFACT_SUSPECTED: paired hemolysis index abnormal on {rec.draw_date.isoformat()}."
+                            ).strip()
             summaries[canon] = summary
     return summaries
 
@@ -4200,6 +5496,7 @@ def compute_albumin_corrected_calcium(
     calcium_unit: str = "mg/dL",
     albumin_unit: str = "g/dL",
     draw_date: Optional[date] = None,
+    bcp_offset_active: bool = False,
 ) -> CorrectedCalciumResult:
     """Compute Payne albumin-corrected calcium: Ca_corr = Ca + 0.8 * (4.0 - Albumin) when Albumin < 4.0 g/dL."""
     ca_raw = _require_positive_finite("calcium_mg_dl", calcium_mg_dl)
@@ -4255,6 +5552,13 @@ def compute_albumin_corrected_calcium(
             f"{ca_norm:.2f} mg/dL, albumin {alb_norm:.2f} g/dL)."
         )
 
+    if alb_norm < 2.5 or bcp_offset_active:
+        flags.append("IONIZED_CALCIUM_CONFIRMATION_RECOMMENDED")
+        cue += (
+            " Note: linear Payne albumin correction can over-correct in severe hypoalbuminemia (<2.5 g/dL) "
+            "or cross-lab BCP/BCG albumin assay shifts; direct ionized calcium confirmation is recommended."
+        )
+
     return CorrectedCalciumResult(
         measured_calcium_mg_dl=round(ca_norm, 4),
         albumin_g_dl=round(alb_norm, 4),
@@ -4269,6 +5573,22 @@ def compute_albumin_corrected_calcium(
     )
 
 
+def _compute_ckd_epi_2021_egfr(age_years: float, serum_cr_mg_dl: float, sex_norm: Literal["female", "male"]) -> float:
+    """Compute race-free 2021 CKD-EPI Creatinine eGFR (mL/min/1.73m^2; Inker et al., NEJM 2021)."""
+    if sex_norm == "female":
+        kappa, alpha, sex_mult = 0.7, -0.241, 1.012
+    else:
+        kappa, alpha, sex_mult = 0.9, -0.302, 1.0
+    ratio = serum_cr_mg_dl / kappa
+    return (
+        142.0
+        * (min(ratio, 1.0) ** alpha)
+        * (max(ratio, 1.0) ** -1.200)
+        * (0.9938 ** age_years)
+        * sex_mult
+    )
+
+
 def compute_cockcroft_gault_crcl(
     age_years: float,
     weight_kg: float,
@@ -4276,8 +5596,9 @@ def compute_cockcroft_gault_crcl(
     sex: str,
     *,
     serum_cr_unit: str = "mg/dL",
+    height_cm: Optional[float] = None,
 ) -> CockcroftGaultResult:
-    """Compute Cockcroft-Gault Creatinine Clearance (mL/min), rejecting non-positive/nonsense inputs."""
+    """Compute Cockcroft-Gault Creatinine Clearance (mL/min) plus Devine IBW/AdjBW_0.4 and 2021 CKD-EPI eGFR."""
     age = _require_positive_finite("age_years", age_years)
     if age >= 140.0:
         raise ValueError(f"age_years must be < 140 for Cockcroft-Gault, got {age_years!r}")
@@ -4300,26 +5621,85 @@ def compute_cockcroft_gault_crcl(
     crcl = ((140.0 - age) * wt) / (72.0 * cr) * sex_factor
     crcl_r = round(crcl, 4)
 
-    if crcl >= 90.0:
+    ht_clean: Optional[float] = None
+    bmi_r: Optional[float] = None
+    ibw_r: Optional[float] = None
+    adjbw_r: Optional[float] = None
+    crcl_ibw_r: Optional[float] = None
+    crcl_adjbw_r: Optional[float] = None
+    rec_basis: Literal["TBW", "IBW", "ADJBW_0_4"] = "TBW"
+    rec_wt_r: float = round(wt, 4)
+    rec_crcl_r: float = crcl_r
+    ckd_epi_r: Optional[float] = None
+    ckd_epi_deidx_r: Optional[float] = None
+
+    if age >= 18.0:
+        ckd_epi_r = round(_compute_ckd_epi_2021_egfr(age, cr, sex_norm), 4)
+
+    if height_cm is not None:
+        ht_cand = _coerce_optional_float(height_cm)
+        if ht_cand is not None and 30.0 <= ht_cand <= 260.0:
+            ht_clean = round(ht_cand, 2)
+            bmi_val = wt / ((ht_cand / 100.0) ** 2)
+            bmi_r = round(bmi_val, 2)
+            ht_in = ht_cand / 2.54
+            base_ibw = 50.0 if sex_norm == "male" else 45.5
+            ibw_val = max(20.0, base_ibw + 2.3 * (ht_in - 60.0))
+            adjbw_val = ibw_val + 0.4 * (wt - ibw_val) if wt > ibw_val else wt
+            ibw_r = round(ibw_val, 4)
+            adjbw_r = round(adjbw_val, 4)
+            crcl_ibw_r = round(((140.0 - age) * ibw_val) / (72.0 * cr) * sex_factor, 4)
+            crcl_adjbw_r = round(((140.0 - age) * adjbw_val) / (72.0 * cr) * sex_factor, 4)
+            if wt < ibw_val:
+                rec_basis = "TBW"
+                rec_wt_r = round(wt, 4)
+                rec_crcl_r = crcl_r
+            elif wt >= 1.20 * ibw_val:
+                rec_basis = "ADJBW_0_4"
+                rec_wt_r = adjbw_r
+                rec_crcl_r = crcl_adjbw_r
+            else:
+                rec_basis = "IBW"
+                rec_wt_r = ibw_r
+                rec_crcl_r = crcl_ibw_r
+            if ckd_epi_r is not None:
+                bsa_val = math.sqrt((ht_cand * wt) / 3600.0)
+                ckd_epi_deidx_r = round(ckd_epi_r * (bsa_val / 1.73), 4)
+
+    eff_for_band = rec_crcl_r if ht_clean is not None else crcl
+    if eff_for_band >= 90.0:
         band: Literal["NORMAL_OR_G1", "MILD_G2", "MODERATE_G3", "SEVERE_G4", "KIDNEY_FAILURE_G5"] = "NORMAL_OR_G1"
-    elif crcl >= 60.0:
+    elif eff_for_band >= 60.0:
         band = "MILD_G2"
-    elif crcl >= 30.0:
+    elif eff_for_band >= 30.0:
         band = "MODERATE_G3"
-    elif crcl >= 15.0:
+    elif eff_for_band >= 15.0:
         band = "SEVERE_G4"
     else:
         band = "KIDNEY_FAILURE_G5"
 
     flags: list[str] = []
-    if crcl < 60.0:
+    if min(crcl, eff_for_band) < 60.0:
         flags.append("RENAL_DOSE_ADJUSTMENT_REVIEW")
     if age >= 65.0 and cr < 0.7:
         flags.append("LOW_SCR_ELDERLY_CAUTION")
+    if age >= 18.0 and cr < 0.6:
+        flags.append("LOW_SCR_SARCOPENIA_CAUTION")
+    if rec_basis == "ADJBW_0_4":
+        flags.append("OBESITY_ADJBW_0_4_RECOMMENDED")
+
+    wt_detail = ""
+    if ht_clean is not None and ibw_r is not None and crcl_ibw_r is not None and crcl_adjbw_r is not None:
+        wt_detail = (
+            f"; TBW CrCl {crcl_r:.1f} mL/min, IBW CrCl {crcl_ibw_r:.1f} mL/min, AdjBW_0.4 CrCl {crcl_adjbw_r:.1f} mL/min "
+            f"[recommended {rec_basis}: {rec_crcl_r:.1f} mL/min]"
+        )
+        if ckd_epi_r is not None and ckd_epi_deidx_r is not None:
+            wt_detail += f"; 2021 CKD-EPI eGFR {ckd_epi_r:.1f} mL/min/1.73m^2 (BSA-deindexed {ckd_epi_deidx_r:.1f} mL/min)"
 
     cue = (
-        f"Estimated Cockcroft-Gault CrCl is {crcl_r:.1f} mL/min ({band}; age {age:g}y, {sex_norm}, "
-        f"weight {wt:g} kg, SCr {cr:g} mg/dL); consider reviewing renally cleared anticancer and supportive "
+        f"Estimated Cockcroft-Gault CrCl is {rec_crcl_r:.1f} mL/min ({band}; age {age:g}y, {sex_norm}, "
+        f"weight {wt:g} kg, SCr {cr:g} mg/dL{wt_detail}); consider reviewing renally cleared anticancer and supportive "
         "dosing (and ideal vs. adjusted body weight conventions) with the oncology pharmacist."
     )
     return CockcroftGaultResult(
@@ -4328,8 +5708,20 @@ def compute_cockcroft_gault_crcl(
         sex=sex_norm,
         sex_factor=sex_factor,
         serum_cr_mg_dl=round(cr, 4),
-        crcl_ml_min=crcl_r,
+        crcl_ml_min=rec_crcl_r,
         renal_band=band,
+        height_cm=ht_clean,
+        bmi_kg_m2=bmi_r,
+        ibw_kg=ibw_r,
+        adjbw_0_4_kg=adjbw_r,
+        crcl_tbw_ml_min=crcl_r,
+        crcl_ibw_ml_min=crcl_ibw_r,
+        crcl_adjbw_0_4_ml_min=crcl_adjbw_r,
+        recommended_weight_basis=rec_basis,
+        recommended_dosing_weight_kg=rec_wt_r,
+        recommended_dosing_crcl_ml_min=rec_crcl_r,
+        ckd_epi_2021_egfr_ml_min_173m2=ckd_epi_r,
+        ckd_epi_2021_deindexed_ml_min=ckd_epi_deidx_r,
         flags=flags,
         discussion_cue=cue,
     )
@@ -4339,6 +5731,12 @@ def compute_mosteller_bsa(height_cm: float, weight_kg: float) -> MostellerBsaRes
     """Compute Mosteller Body Surface Area (m^2): sqrt((height_cm * weight_kg) / 3600.0)."""
     ht = _require_positive_finite("height_cm", height_cm)
     wt = _require_positive_finite("weight_kg", weight_kg)
+    if ht < 30.0 or ht > 260.0:
+        raise ValueError(
+            f"height_cm={ht!r} is outside plausible human centimeter range [30, 260] (check for meters-as-cm unit error)"
+        )
+    if wt < 1.0 or wt > 500.0:
+        raise ValueError(f"weight_kg={wt!r} is outside plausible human kilogram range [1, 500]")
     bsa = math.sqrt((ht * wt) / 3600.0)
     bsa_r = round(bsa, 4)
 
@@ -4443,6 +5841,10 @@ def compute_nci_odwg_hepatic_group(
     tbil_uln_mg_dl: float = 1.2,
     ast_uln_u_l: float = 40.0,
     tbil_unit: str = "mg/dL",
+    alt_u_l: Optional[float] = None,
+    alt_uln_u_l: float = 55.0,
+    alp_u_l: Optional[float] = None,
+    alp_uln_u_l: float = 120.0,
 ) -> NciOdwgHepaticResult:
     """Classify hepatic dysfunction using exact NCI Organ Dysfunction Working Group (NCI-ODWG) criteria."""
     tbil_raw = _require_non_negative_finite("total_bilirubin_mg_dl", total_bilirubin_mg_dl)
@@ -4467,6 +5869,14 @@ def compute_nci_odwg_hepatic_group(
         group = "NORMAL"
 
     flags = [] if group == "NORMAL" else [f"NCI_ODWG_HEPATIC_{group}"]
+    isolated_tbil = (
+        1.0 < tbil_ratio <= 3.5
+        and ast_ratio <= 1.0
+        and (alt_u_l is None or alt_u_l <= alt_uln_u_l)
+        and (alp_u_l is None or alp_u_l <= alp_uln_u_l)
+    )
+    if isolated_tbil:
+        flags.append("GILBERT_SYNDROME_UNCONJUGATED_BILIRUBIN_CHECK")
     cue = (
         f"NCI-ODWG hepatic dysfunction category is {group} "
         f"(TBIL {tbil:g} mg/dL = {tbil_ratio:.2f}x ULN, AST {ast:g} U/L = {ast_ratio:.2f}x ULN); "
@@ -4475,6 +5885,11 @@ def compute_nci_odwg_hepatic_group(
         if group != "NORMAL"
         else f"NCI-ODWG hepatic function is NORMAL (TBIL {tbil:g} mg/dL <= ULN {tbil_uln:g}, AST {ast:g} U/L <= ULN {ast_uln:g})."
     )
+    if isolated_tbil:
+        cue += (
+            " Note: isolated hyperbilirubinemia with normal transaminases/ALP may reflect unconjugated "
+            "hyperbilirubinemia (e.g., Gilbert syndrome / UGT1A1*28); consider direct vs. indirect bilirubin fractionation."
+        )
     return NciOdwgHepaticResult(
         total_bilirubin_mg_dl=round(tbil, 4),
         tbil_uln_mg_dl=tbil_uln,
@@ -4488,6 +5903,10 @@ def compute_nci_odwg_hepatic_group(
     )
 
 
+def _child_pugh_class_for_score(score: int) -> Literal["A", "B", "C"]:
+    return "A" if score <= 6 else ("B" if score <= 9 else "C")
+
+
 def compute_child_pugh_score(
     total_bilirubin_mg_dl: float,
     albumin_g_dl: float,
@@ -4495,10 +5914,12 @@ def compute_child_pugh_score(
     *,
     ascites: Literal["none", "mild_moderate", "severe"] = "none",
     encephalopathy: Literal["none", "grade_1_2", "grade_3_4"] = "none",
+    ascites_documented: bool = True,
+    encephalopathy_documented: bool = True,
     tbil_unit: str = "mg/dL",
     albumin_unit: str = "g/dL",
 ) -> ChildPughResult:
-    """Compute Child-Pugh hepatic impairment score (5-15) and Class (A/B/C)."""
+    """Compute Child-Pugh hepatic impairment score (5-15) and Class (A/B/C), flagging unverified subjective components."""
     tbil_raw = _require_non_negative_finite("total_bilirubin_mg_dl", total_bilirubin_mg_dl)
     alb_raw = _require_positive_finite("albumin_g_dl", albumin_g_dl)
     inr_val = _require_positive_finite("inr", inr)
@@ -4524,13 +5945,32 @@ def compute_child_pugh_score(
     enc_pts = enc_map[encephalopathy]
 
     total = bili_pts + alb_pts + inr_pts + asc_pts + enc_pts
-    cp_class: Literal["A", "B", "C"] = "A" if total <= 6 else ("B" if total <= 9 else "C")
+    cp_class = _child_pugh_class_for_score(total)
 
-    cue = (
-        f"Child-Pugh score is {total} (Class {cp_class}; TBIL {tbil:g} mg/dL, Albumin {alb:g} g/dL, "
-        f"INR {inr_val:g}, ascites={ascites}, encephalopathy={encephalopathy}); confirm hepatic dosing "
-        "criteria and whether underlying cirrhosis is present with the oncology care team."
-    )
+    unverified = (not ascites_documented) or (not encephalopathy_documented)
+    min_asc = asc_pts if ascites_documented else 1
+    max_asc = asc_pts if ascites_documented else 3
+    min_enc = enc_pts if encephalopathy_documented else 1
+    max_enc = enc_pts if encephalopathy_documented else 3
+    min_score = bili_pts + alb_pts + inr_pts + min_asc + min_enc
+    max_score = bili_pts + alb_pts + inr_pts + max_asc + max_enc
+    min_cls = _child_pugh_class_for_score(min_score)
+    max_cls = _child_pugh_class_for_score(max_score)
+    flags: list[str] = []
+    if unverified:
+        flags.append("SUBJECTIVE_COMPONENTS_UNVERIFIED")
+        cue = (
+            f"Objective Child-Pugh floor score is {total} (Class {cp_class}; possible range {min_score}-{max_score}, "
+            f"Class {min_cls}-{max_cls} pending clinical verification of undocumented subjective ascites/encephalopathy; "
+            f"TBIL {tbil:g} mg/dL, Albumin {alb:g} g/dL, INR {inr_val:g}); confirm cirrhosis status and clinical "
+            "ascites/encephalopathy grading with the oncology care team."
+        )
+    else:
+        cue = (
+            f"Child-Pugh score is {total} (Class {cp_class}; TBIL {tbil:g} mg/dL, Albumin {alb:g} g/dL, "
+            f"INR {inr_val:g}, ascites={ascites}, encephalopathy={encephalopathy}); confirm hepatic dosing "
+            "criteria and whether underlying cirrhosis is present with the oncology care team."
+        )
     return ChildPughResult(
         total_bilirubin_mg_dl=round(tbil, 4),
         albumin_g_dl=round(alb, 4),
@@ -4546,6 +5986,12 @@ def compute_child_pugh_score(
         },
         total_score=total,
         child_pugh_class=cp_class,
+        subjective_components_unverified=unverified,
+        min_possible_score=min_score,
+        max_possible_score=max_score,
+        min_possible_class=min_cls,
+        max_possible_class=max_cls,
+        flags=flags,
         discussion_cue=cue,
     )
 
@@ -4739,8 +6185,20 @@ def detect_steroid_induced_lab_effects(
     steroid_windows: list[tuple[str, Optional[date], Optional[date]]] = []
     matched_steroids: list[str] = []
 
+    _NON_SYSTEMIC_STEROID_ROUTE_RE = re.compile(
+        r"\b(?:topical|cream|ointment|lotion|foam|shampoo|ophthalmic|eye\s+drops?|otic|ear\s+drops?|"
+        r"inhaled|inhaler|nebuliz\w*|intranasal|nasal\s+spray|suppository|enema|rectal)\b",
+        re.IGNORECASE,
+    )
+    _EXPLICIT_SYSTEMIC_ROUTE_RE = re.compile(
+        r"\b(?:po|oral|tablet|capsule|iv|intravenous|im|intramuscular|subcutaneous|sc|sq)\b",
+        re.IGNORECASE,
+    )
+
     for m in norm_meds:
         st = m["search_text"]
+        if _NON_SYSTEMIC_STEROID_ROUTE_RE.search(st) and not _EXPLICIT_SYSTEMIC_ROUTE_RE.search(st):
+            continue
         for canon_steroid, aliases in _SYSTEMIC_STEROID_ALIASES.items():
             if any(_term_boundary_match(st, a) for a in aliases):
                 steroid_windows.append((canon_steroid, m["start_date"], m["end_date"]))
@@ -4853,7 +6311,7 @@ def detect_gastric_ph_tki_interactions(
     acid_agents: Mapping[str, Mapping[str, Any]] = cfg["acid_reducing_agents"]
     norm_meds = _normalize_med_entries(medications)
 
-    matched_tkis: list[tuple[str, Mapping[str, Any], str]] = []
+    matched_tkis: list[tuple[str, Mapping[str, Any], str, Optional[date], Optional[date]]] = []
     seen_tkis: set[str] = set()
     for m in norm_meds:
         st = m["search_text"]
@@ -4879,7 +6337,7 @@ def detect_gastric_ph_tki_interactions(
                         break
                 if drug_key not in seen_tkis:
                     seen_tkis.add(drug_key)
-                    matched_tkis.append((drug_key, spec, m["display_name"]))
+                    matched_tkis.append((drug_key, spec, m["display_name"], m["start_date"], m["end_date"]))
                 if drug_key == "acalabrutinib_capsule":
                     break
 
@@ -4891,7 +6349,7 @@ def detect_gastric_ph_tki_interactions(
         "h2ras": "h2ra",
         "antacids": "antacid",
     }
-    matched_aras: list[tuple[str, Literal["ppi", "h2ra", "antacid"]]] = []
+    matched_aras: list[tuple[str, Literal["ppi", "h2ra", "antacid"], Optional[date], Optional[date]]] = []
     seen_aras: set[tuple[str, str]] = set()
 
     for m in norm_meds:
@@ -4906,7 +6364,7 @@ def detect_gastric_ph_tki_interactions(
                     dedup_key = (ara_name, ara_class)
                     if dedup_key not in seen_aras:
                         seen_aras.add(dedup_key)
-                        matched_aras.append((ara_name, ara_class))
+                        matched_aras.append((ara_name, ara_class, m["start_date"], m["end_date"]))
                     # Avoid double-counting tums under both calcium_carbonate and tums
                     if ara_class == "antacid":
                         break
@@ -4915,11 +6373,16 @@ def detect_gastric_ph_tki_interactions(
         return []
 
     findings: list[GastricPhInteractionFinding] = []
-    for drug_key, spec, _ in matched_tkis:
+    for drug_key, spec, _, tki_start, tki_end in matched_tkis:
         mechanism = str(spec.get("mechanism") or "Gastric-pH-dependent solubility reduction.")
         spacing = str(spec.get("spacing_guidance") or "Discuss acid-suppressant spacing or alternatives with the oncology pharmacist.")
         form_caveat = bool(spec.get("formulation_specific", False))
-        for ara_name, ara_class in matched_aras:
+        for ara_name, ara_class, ara_start, ara_end in matched_aras:
+            # Skip strictly non-overlapping intervals (e.g. PPI stopped/held before TKI started)
+            if tki_start is not None and ara_end is not None and ara_end < tki_start:
+                continue
+            if ara_start is not None and tki_end is not None and tki_end < ara_start:
+                continue
             sev_key = f"{ara_class}_severity"
             raw_sev = str(spec.get(sev_key) or ("HIGH" if ara_class == "ppi" else "MODERATE")).upper()
             sev: Literal["HIGH", "MODERATE", "LOW"] = (
@@ -4955,9 +6418,10 @@ def detect_cumulative_qtc_burden(
     magnesium_mg_dl: Optional[float] = None,
     qtc_ms: Optional[float] = None,
     *,
+    corrected_calcium_mg_dl: Optional[float] = None,
     config_path: Optional[Path | str] = None,
 ) -> QtcBurdenAssessment:
-    """Assess cumulative QTc-prolongation burden across oncology/supportive drugs, electrolytes, and ECG."""
+    """Assess cumulative QTc-prolongation burden across oncology/supportive drugs, electrolytes, CYP3A4 PK+PD, and ECG."""
     cfg = load_pharmacy_safety_config(config_path)
     qtc_cfg: Mapping[str, Mapping[str, Mapping[str, Any]]] = cfg["qtc_prolonging_drugs"]
     norm_meds = _normalize_med_entries(medications)
@@ -4986,6 +6450,7 @@ def detect_cumulative_qtc_burden(
 
     k_val = _coerce_optional_float(potassium_meq_l)
     mg_val = _coerce_optional_float(magnesium_mg_dl)
+    ca_val = _coerce_optional_float(corrected_calcium_mg_dl)
     qtc_val = _coerce_optional_float(qtc_ms)
 
     amplifiers: list[str] = []
@@ -5004,6 +6469,10 @@ def detect_cumulative_qtc_burden(
     elif mg_val is not None and mg_val < 2.0 and total_agents >= 1:
         amplifiers.append(f"BORDERLINE_LOW_MG (Mg {mg_val:g} mg/dL < 2.0 cardio-oncology target)")
 
+    if ca_val is not None and ca_val < 8.5:
+        amplifiers.append(f"HYPOCALCEMIA (Ca {ca_val:g} mg/dL < 8.5)")
+        flags.append("QTC_AMPLIFIER_HYPOCALCEMIA")
+
     if qtc_val is not None:
         if qtc_val >= 500.0:
             flags.append("QTC_GE_500_MS")
@@ -5015,11 +6484,31 @@ def detect_cumulative_qtc_burden(
     if total_agents >= 2:
         flags.append("CUMULATIVE_QTC_POLYPHARMACY")
 
-    has_severe_elec = (k_val is not None and k_val < 3.5) or (mg_val is not None and mg_val < 1.7)
+    _STRONG_CYP3A4_INHIBITOR_QTC_DRUGS = {
+        "voriconazole", "posaconazole", "itraconazole", "clarithromycin", "erythromycin",
+    }
+    _CYP3A4_SUBSTRATE_ONCO_QTC_DRUGS = {
+        "ribociclib", "nilotinib", "ivosidenib", "quizartinib", "vandetanib",
+        "ceritinib", "osimertinib", "encorafenib", "sunitinib", "crizotinib",
+        "gilteritinib", "adagrasib", "selpercatinib", "pazopanib", "cabozantinib", "lapatinib",
+    }
+    all_matched_qtc = set(known_drugs) | set(cond_drugs)
+    has_pk_pd_cyp3a4_dual = bool(all_matched_qtc & _STRONG_CYP3A4_INHIBITOR_QTC_DRUGS) and bool(
+        all_matched_qtc & _CYP3A4_SUBSTRATE_ONCO_QTC_DRUGS
+    )
+    if has_pk_pd_cyp3a4_dual:
+        flags.append("QTC_PK_CYP3A4_DUAL_AMPLIFICATION")
+
+    has_severe_elec = (
+        (k_val is not None and k_val < 3.5)
+        or (mg_val is not None and mg_val < 1.7)
+        or (ca_val is not None and ca_val < 8.0)
+    )
     if (
         (qtc_val is not None and qtc_val >= 500.0)
         or (len(known_drugs) >= 2 and has_severe_elec)
         or (len(known_drugs) >= 1 and qtc_val is not None and qtc_val >= 480.0)
+        or has_pk_pd_cyp3a4_dual
     ):
         risk: Literal["LOW", "MODERATE", "HIGH", "CRITICAL"] = "CRITICAL"
     elif (
@@ -5069,6 +6558,7 @@ def detect_cumulative_qtc_burden(
         total_qtc_agents=total_agents,
         potassium_meq_l=k_val,
         magnesium_mg_dl=mg_val,
+        corrected_calcium_mg_dl=ca_val,
         baseline_qtc_ms=qtc_val,
         electrolyte_amplifiers=amplifiers,
         risk_level=risk,
@@ -5119,9 +6609,10 @@ def detect_herbal_otc_interferences(
     active_radiotherapy: bool = False,
     lab_analytes_present: Optional[Sequence[str]] = None,
     *,
+    crcl_ml_min: Optional[float] = None,
     config_path: Optional[Path | str] = None,
 ) -> list[HerbalOtcInterferenceFinding]:
-    """Detect St. John's Wort, grapefruit, EGCG/bortezomib, RT antioxidants, and high-dose biotin interferences."""
+    """Detect St. John's Wort, grapefruit, EGCG/bortezomib, RT antioxidants, CBD, NSAIDs+antifolates, and biotin interferences."""
     cfg = load_pharmacy_safety_config(config_path)
     herbal_cfg: Mapping[str, Mapping[str, Any]] = cfg["herbal_otc_interferences"]
     norm_items = _normalize_med_entries(medications_and_supplements)
@@ -5168,6 +6659,7 @@ def detect_herbal_otc_interferences(
 
         if cat_key == "high_dose_biotin":
             min_mg = float(spec.get("min_dose_mg", 5.0))
+            mod_min_mg = float(spec.get("moderate_min_dose_mg", 1.0))
             best_entry: Optional[dict[str, Any]] = None
             best_dose: Optional[float] = None
             best_is_high = False
@@ -5176,34 +6668,58 @@ def detect_herbal_otc_interferences(
                 cand_is_high = bool(
                     re.search(r"\b(?:high[-\s]?dose|megadose|hair[\s,]+skin)\b", cand_item["search_text"])
                 )
-                if cand_dose is not None and cand_dose < min_mg and not cand_is_high:
+                if cand_dose is not None and cand_dose < mod_min_mg and not cand_is_high:
                     continue
-                if cand_dose is not None and cand_dose >= min_mg:
+                if cand_dose is not None and cand_dose >= mod_min_mg:
                     if best_dose is None or cand_dose > best_dose:
-                        best_entry, best_dose, best_is_high = cand_item, cand_dose, True
+                        best_entry, best_dose, best_is_high = (
+                            cand_item,
+                            cand_dose,
+                            cand_is_high or (cand_dose >= min_mg),
+                        )
                 elif best_entry is None:
                     best_entry, best_dose, best_is_high = cand_item, cand_dose, cand_is_high
             if best_entry is None:
-                # All matching entries were explicitly low-dose biotin (e.g. 30 mcg multivitamin)
+                # All matching entries were explicitly low-dose nutritional biotin (e.g. 30 mcg multivitamin)
                 continue
             matched_entry = best_entry
             parsed_dose_mg = best_dose
             is_explicit_high = best_is_high
+            renal_accum = crcl_ml_min is not None and crcl_ml_min < 60.0
             if parsed_dose_mg is None and not is_explicit_high:
                 severity = "MODERATE"
                 cue = (
                     f"Biotin supplement noted ({matched_entry['display_name']}) without documented daily dose; "
-                    f"confirm whether dose is >={min_mg:g} mg/day (which can distort streptavidin-biotin "
-                    "immunoassays including TSH, Free T4, Troponin, PSA, CEA, and CA-125) with the oncology pharmacist."
+                    f"confirm whether dose is >={mod_min_mg:g}-{min_mg:g} mg/day (which can distort streptavidin-biotin "
+                    "immunoassays including TSH, Free T4, Troponin, PSA, CEA, CA-125, CA 19-9, CA 15-3, AFP, and Thyroglobulin) "
+                    "with the oncology pharmacist."
+                )
+            elif parsed_dose_mg is not None and parsed_dose_mg < min_mg and not is_explicit_high:
+                severity = "HIGH" if renal_accum else "MODERATE"
+                cue = (
+                    f"Moderate-dose biotin ({parsed_dose_mg:g} mg/day"
+                    + (f" with reduced CrCl {crcl_ml_min:.1f} mL/min increasing plasma biotin retention" if renal_accum else "")
+                    + ") can distort sensitive streptavidin-biotin immunoassays (notably high-sensitivity Troponin, TSH, and Free T4); "
+                    "consider pre-draw biotin washout review with the clinical team and laboratory."
                 )
             target_assays = [str(a) for a in (spec.get("affected_immunoassays") or [])]
             _assay_alias_map: dict[str, tuple[str, ...]] = {
                 "tsh": ("tsh", "thyroid stimulating hormone", "thyrotropin"),
-                "free t4": ("free t4", "ft4", "free thyroxine"),
-                "troponin": ("troponin", "troponin i", "troponin t", "hs-troponin", "hs-ctni", "hs-ctnt", "ctni", "ctnt"),
+                "free t4": ("free t4", "free_t4", "ft4", "free thyroxine"),
+                "free t3": ("free t3", "free_t3", "ft3", "free triiodothyronine"),
+                "troponin": ("troponin", "troponin i", "troponin t", "hs-troponin", "hs-tni", "hs-tnt", "hs-ctni", "hs-ctnt", "ctni", "ctnt"),
                 "psa": ("psa", "prostate specific antigen", "prostate-specific antigen"),
                 "cea": ("cea", "carcinoembryonic antigen"),
-                "ca-125": ("ca-125", "ca 125", "ca125"),
+                "ca-125": ("ca-125", "ca 125", "ca125", "ca_125"),
+                "ca 19-9": ("ca 19-9", "ca19-9", "ca_19_9"),
+                "ca 15-3": ("ca 15-3", "ca15-3", "ca_15_3"),
+                "ca 27.29": ("ca 27.29", "ca27.29", "ca 27-29"),
+                "afp": ("afp", "alpha-fetoprotein", "alpha fetoprotein"),
+                "beta-hcg": ("beta-hcg", "bhcg", "hcg"),
+                "thyroglobulin": ("thyroglobulin",),
+                "cortisol": ("cortisol", "am cortisol", "morning cortisol"),
+                "acth": ("acth", "adrenocorticotropic hormone"),
+                "pth": ("pth", "parathyroid hormone"),
             }
             if labs_present:
                 for assay in target_assays:
@@ -5217,6 +6733,25 @@ def detect_herbal_otc_interferences(
                     cue += f" At-risk immunoassays present in record: {', '.join(affected_labs)}."
             else:
                 affected_labs = target_assays
+
+        elif cat_key == "nsaid_antifolate_clearance":
+            interacting_list = [str(d).lower() for d in (spec.get("interacting_oncology_drugs") or ["pemetrexed", "methotrexate"])]
+            for item in norm_items:
+                for af_drug in interacting_list:
+                    if _term_boundary_match(item["search_text"], af_drug):
+                        canon_af = "pemetrexed" if af_drug in {"pemetrexed", "alimta"} else (
+                            "methotrexate" if af_drug in {"methotrexate", "trexall"} else af_drug
+                        )
+                        if canon_af not in paired_onco:
+                            paired_onco.append(canon_af)
+            if not paired_onco:
+                # Only emit NSAID renal-clearance interaction when pemetrexed or methotrexate is co-administered
+                continue
+            severity = "HIGH"
+            cue = (
+                f"Concurrent {matched_entry['display_name']} with {', '.join(paired_onco)}: {mechanism} "
+                "Consider reviewing peri-infusion NSAID hold windows with the oncology pharmacist."
+            )
 
         elif cat_key == "egcg_green_tea_extract":
             interacting_list = [str(d).lower() for d in (spec.get("interacting_oncology_drugs") or ["bortezomib"])]
@@ -5238,7 +6773,7 @@ def detect_herbal_otc_interferences(
                     "oncology pharmacist and care team."
                 )
 
-        elif cat_key in {"st_johns_wort", "grapefruit_seville_orange"}:
+        elif cat_key in {"st_johns_wort", "grapefruit_seville_orange", "cannabidiol_cbd"}:
             paired_onco = list(present_cyp3a4_onco)
             if paired_onco:
                 cue += f" Potentially affected co-administered oncology agents: {', '.join(paired_onco)}."
@@ -5325,6 +6860,17 @@ def _is_test_documented(
                 suffix = notes_low[m.end() : min(clause_end, m.end() + 80)]
                 if _SCREENING_NEGATION_RE.search(prefix) or _SCREENING_POST_NEGATION_RE.search(suffix):
                     continue
+                # Guard against MRI pulse-sequence terms ("gradient echo", "spin echo", "echo planar") matching cardiac ECHO
+                if p == "echo":
+                    if re.search(r"\b(?:gradient|spin|planar|field|recall|multi[- ]?)\s*$", prefix) or re.match(
+                        r"^\s*(?:planar|time|train|sequence)\b", suffix
+                    ):
+                        continue
+                # Guard against bare "qtc" in DDI risk prose ("monitor for QTc prolongation") without an ECG or numeric ms measurement
+                if p == "qtc":
+                    clause_full = f"{prefix}qtc{suffix}"
+                    if not re.search(r"\b(?:\d{3}\s*ms|ecg|ekg|electrocardiogram|baseline\s+qtc)\b", clause_full):
+                        continue
                 return True
 
     return False
@@ -5354,6 +6900,7 @@ def audit_pretreatment_safety_screenings(
         required_tests: Sequence[str],
         doc_patterns: Mapping[str, Sequence[str]],
         base_cue: str,
+        optional_tests: Sequence[str] = (),
     ) -> None:
         triggered_by: list[str] = []
         for m in norm_meds:
@@ -5374,6 +6921,12 @@ def audit_pretreatment_safety_screenings(
             else:
                 missing.append(req)
 
+        opt_missing: list[str] = []
+        for opt_t in optional_tests:
+            opt_pats = doc_patterns.get(opt_t) or [opt_t]
+            if not _is_test_documented(opt_t, opt_pats, documented_screenings, lab_analytes_present, clinical_notes_text):
+                opt_missing.append(opt_t)
+
         if not missing:
             status: Literal["DOCUMENTED", "PARTIALLY_DOCUMENTED", "MISSING_BASELINE_SCREENING"] = "DOCUMENTED"
             sev: Literal["HIGH", "MODERATE", "INFO"] = "INFO"
@@ -5381,6 +6934,8 @@ def audit_pretreatment_safety_screenings(
                 f"Baseline {category_id} screening ({', '.join(documented)}) documented for "
                 f"{', '.join(triggered_by)}."
             )
+            if opt_missing:
+                cue += f" Optional recommended viral screening to confirm if clinically indicated: {', '.join(opt_missing)}."
         elif documented:
             status = "PARTIALLY_DOCUMENTED"
             sev = "MODERATE"
@@ -5404,6 +6959,8 @@ def audit_pretreatment_safety_screenings(
                 required_tests=list(required_tests),
                 documented_tests=documented,
                 missing_tests=missing,
+                optional_recommended_tests=list(optional_tests),
+                optional_missing_tests=opt_missing,
                 status=status,
                 severity=sev,
                 discussion_cue=cue,
@@ -5426,6 +6983,7 @@ def audit_pretreatment_safety_screenings(
             required_tests=list(rule.get("required_tests") or []),
             doc_patterns=rule.get("documentation_patterns") or {},
             base_cue=str(rule.get("discussion_cue") or ""),
+            optional_tests=list(rule.get("optional_recommended_tests") or []),
         )
 
     cpic_rule = rules.get("cpic_level_a_pgx")
@@ -5489,13 +7047,55 @@ def run_oncology_pharmacy_and_calculator_forensics(
 
     demo = dict(patient_demographics or {})
 
-    # 1. CTCAE auto-grading across all 14 supported analytes
-    ctcae_series = grade_ctcae_all_series(audits_map, draw_ref_bounds=draw_ref_bounds)
+    # Auto-derive pre-treatment baseline values for relative-to-baseline CTCAE rules (ALT, AST, ALP, TBIL, Creatinine)
+    med_timeline_objs = [m for m in medications if isinstance(m, MedicationTimelineEntry)]
+    tx_anchor_dt = _infer_oncology_treatment_start_date(med_timeline_objs)
+    if tx_anchor_dt is None:
+        norm_for_tx = _normalize_med_entries(medications, include_completed=True)
+        cand_starts = [m["start_date"] for m in norm_for_tx if m["start_date"] is not None]
+        tx_anchor_dt = min(cand_starts) if cand_starts else None
+
+    auto_baseline_values: dict[str, float] = {}
+    if isinstance(demo.get("baseline_values"), Mapping):
+        for bk, bv in demo["baseline_values"].items():
+            fv = _coerce_optional_float(bv)
+            if fv is not None:
+                auto_baseline_values[str(bk)] = fv
+    if tx_anchor_dt is not None:
+        for b_analyte in ("ALT", "AST", "ALP", "Total_Bilirubin", "Creatinine"):
+            if b_analyte in auto_baseline_values:
+                continue
+            b_aud = _lookup_audit_case_insensitive(audits_map, (b_analyte, b_analyte.replace("_", " ")))
+            if b_aud is None:
+                continue
+            pre_pts = [
+                (d.draw_date, _normalize_ctcae_value(b_analyte, d.value_num, d.unit_canonical))
+                for d in b_aud.all_draws
+                if d.draw_date <= tx_anchor_dt
+            ]
+            pre_pts = [(dt, v) for dt, v in pre_pts if v is not None]
+            if pre_pts:
+                strict_pre = [(dt, v) for dt, v in pre_pts if dt < tx_anchor_dt]
+                chosen_pool = strict_pre if strict_pre else pre_pts
+                chosen_pool.sort(key=lambda pair: pair[0])
+                auto_baseline_values[b_analyte] = chosen_pool[-1][1]
+
+    # 1. CTCAE auto-grading across all supported & extended analytes (excluding hemolysis artifacts & biochemical-only TSH from high-grade SAE list)
+    ctcae_series = grade_ctcae_all_series(
+        audits_map,
+        draw_ref_bounds=draw_ref_bounds,
+        baseline_values=auto_baseline_values or None,
+    )
+    severe_hypothyroid_clinical = bool(
+        re.search(r"\b(?:myxedema|severe\s+hypothyroidism|hypothyroid\s+coma)\b", clinical_notes_text or "", re.IGNORECASE)
+    )
     ctcae_high_grade = [
         rec
         for summary in ctcae_series.values()
         for rec in summary.draw_grades
         if rec.grade >= 3
+        and not rec.pre_analytical_artifact_suspected
+        and (not rec.biochemical_screen_only or severe_hypothyroid_clinical)
     ]
     ctcae_high_grade.sort(key=lambda r: (r.draw_date or date.min, -r.grade, r.analyte))
 
@@ -5503,6 +7103,7 @@ def run_oncology_pharmacy_and_calculator_forensics(
     corr_ca_series: list[CorrectedCalciumResult] = []
     ca_audit = _lookup_audit_case_insensitive(audits_map, ("Calcium", "Calcium, Serum"))
     alb_audit = _lookup_audit_case_insensitive(audits_map, ("Albumin", "Albumin, Serum"))
+    bcp_active = bool(alb_audit is not None and alb_audit.suspected_analytical_lab_offset)
     if ca_audit is not None and alb_audit is not None:
         for d in sorted(ca_audit.all_draws, key=lambda x: x.draw_date):
             ca_mg = _normalize_ctcae_value("Calcium", d.value_num, d.unit_canonical)
@@ -5523,11 +7124,12 @@ def run_oncology_pharmacy_and_calculator_forensics(
                     calcium_lln_mg_dl=lo_n,
                     calcium_uln_mg_dl=hi_n,
                     draw_date=d.draw_date,
+                    bcp_offset_active=bcp_active,
                 )
             )
     corrected_ca = corr_ca_series[-1] if corr_ca_series else None
 
-    # 3. Cockcroft-Gault CrCl & Mosteller BSA
+    # 3. Cockcroft-Gault CrCl (with Devine IBW/AdjBW_0.4 + 2021 CKD-EPI when height_cm is known) & Mosteller BSA
     crcl_res: Optional[CockcroftGaultResult] = None
     latest_cr = _latest_normalized_lab(audits_map, ("Creatinine", "Creatinine, Serum", "Cr"), "Creatinine")
     cr_for_cg = latest_cr[1] if latest_cr is not None else _coerce_optional_float(demo.get("serum_cr_mg_dl"))
@@ -5547,6 +7149,7 @@ def run_oncology_pharmacy_and_calculator_forensics(
                 weight_kg=demo_wt,
                 serum_cr_mg_dl=float(cr_for_cg),
                 sex=str(demo["sex"]),
+                height_cm=demo_ht,
             )
         except ValueError:
             crcl_res = None
@@ -5561,7 +7164,7 @@ def run_oncology_pharmacy_and_calculator_forensics(
         except ValueError:
             bsa_res = None
 
-    # 4. Carboplatin Calvert AUC checks
+    # 4. Carboplatin Calvert AUC checks (uses recommended IBW/AdjBW_0.4 CrCl when explicit gfr_ml_min is omitted)
     calvert_checks: list[CarboplatinCalvertResult] = []
     for order in carboplatin_orders:
         if not isinstance(order, Mapping):
@@ -5569,7 +7172,7 @@ def run_oncology_pharmacy_and_calculator_forensics(
         t_auc = _coerce_optional_float(order.get("target_auc"))
         gfr = _coerce_optional_float(order.get("gfr_ml_min"))
         if gfr is None and crcl_res is not None:
-            gfr = crcl_res.crcl_ml_min
+            gfr = crcl_res.recommended_dosing_crcl_ml_min or crcl_res.crcl_ml_min
         if gfr is None:
             gfr = _coerce_optional_float(demo.get("gfr_ml_min"))
         if t_auc is None or gfr is None:
@@ -5591,21 +7194,37 @@ def run_oncology_pharmacy_and_calculator_forensics(
         except ValueError:
             continue
 
-    # 5. NCI-ODWG Hepatic Dysfunction & optional Child-Pugh
+    # 5. NCI-ODWG Hepatic Dysfunction & Child-Pugh (pulling per-draw ULNs, lab INR, and subjective verification status)
     odwg_res: Optional[NciOdwgHepaticResult] = None
+    tbil_audit_for_hep = _lookup_audit_case_insensitive(
+        audits_map, ("Total_Bilirubin", "Total Bilirubin", "TBIL")
+    )
+    ast_audit_for_hep = _lookup_audit_case_insensitive(audits_map, ("AST", "AST (SGOT)"))
     latest_tbil = _latest_normalized_lab(
         audits_map, ("Total_Bilirubin", "Total Bilirubin", "TBIL"), "Total_Bilirubin"
     )
     latest_ast = _latest_normalized_lab(audits_map, ("AST", "AST (SGOT)"), "AST")
+    latest_alt_hep = _latest_normalized_lab(audits_map, ("ALT", "ALT (SGPT)"), "ALT")
+    latest_alp_hep = _latest_normalized_lab(audits_map, ("ALP", "Alkaline Phosphatase"), "ALP")
     if latest_tbil is not None and latest_ast is not None:
         tbil_uln = _coerce_optional_float(demo.get("tbil_uln_mg_dl"))
+        if tbil_uln is None and tbil_audit_for_hep is not None and tbil_audit_for_hep.all_draws:
+            last_tb_d = max(tbil_audit_for_hep.all_draws, key=lambda d: d.draw_date)
+            _, tb_hi = _lookup_draw_ref_bounds(last_tb_d, draw_ref_bounds)
+            tbil_uln = _normalize_ctcae_bound("Total_Bilirubin", tb_hi, last_tb_d.unit_canonical)
         ast_uln = _coerce_optional_float(demo.get("ast_uln_u_l"))
+        if ast_uln is None and ast_audit_for_hep is not None and ast_audit_for_hep.all_draws:
+            last_ast_d = max(ast_audit_for_hep.all_draws, key=lambda d: d.draw_date)
+            _, ast_hi = _lookup_draw_ref_bounds(last_ast_d, draw_ref_bounds)
+            ast_uln = _normalize_ctcae_bound("AST", ast_hi, last_ast_d.unit_canonical)
         try:
             odwg_res = compute_nci_odwg_hepatic_group(
                 total_bilirubin_mg_dl=latest_tbil[1],
                 ast_u_l=latest_ast[1],
-                tbil_uln_mg_dl=1.2 if tbil_uln is None else tbil_uln,
-                ast_uln_u_l=40.0 if ast_uln is None else ast_uln,
+                tbil_uln_mg_dl=1.2 if (tbil_uln is None or tbil_uln <= 0.0) else tbil_uln,
+                ast_uln_u_l=40.0 if (ast_uln is None or ast_uln <= 0.0) else ast_uln,
+                alt_u_l=latest_alt_hep[1] if latest_alt_hep is not None else None,
+                alp_u_l=latest_alp_hep[1] if latest_alp_hep is not None else None,
             )
         except ValueError:
             odwg_res = None
@@ -5622,7 +7241,20 @@ def run_oncology_pharmacy_and_calculator_forensics(
             alb_pts.sort(key=lambda pair: pair[0])
             latest_alb = alb_pts[-1][1]
     inr_val = _coerce_optional_float(demo.get("inr"))
+    if inr_val is None:
+        inr_audit = _lookup_audit_case_insensitive(audits_map, ("INR", "International Normalized Ratio", "PT-INR"))
+        if inr_audit is not None:
+            inr_pts = [
+                (d.draw_date, float(d.value_num))
+                for d in inr_audit.all_draws
+                if d.value_num is not None and math.isfinite(float(d.value_num)) and float(d.value_num) > 0.0
+            ]
+            if inr_pts:
+                inr_pts.sort(key=lambda pair: pair[0])
+                inr_val = inr_pts[-1][1]
     if latest_tbil is not None and latest_alb is not None and inr_val is not None and inr_val > 0.0:
+        asc_doc = "ascites" in demo and demo.get("ascites") is not None
+        enc_doc = "encephalopathy" in demo and demo.get("encephalopathy") is not None
         try:
             cp_res = compute_child_pugh_score(
                 total_bilirubin_mg_dl=latest_tbil[1],
@@ -5630,6 +7262,8 @@ def run_oncology_pharmacy_and_calculator_forensics(
                 inr=inr_val,
                 ascites=demo.get("ascites") or "none",
                 encephalopathy=demo.get("encephalopathy") or "none",
+                ascites_documented=asc_doc,
+                encephalopathy_documented=enc_doc,
             )
         except ValueError:
             cp_res = None
@@ -5648,11 +7282,17 @@ def run_oncology_pharmacy_and_calculator_forensics(
     latest_k = _latest_normalized_lab(audits_map, ("Potassium", "Potassium, Serum", "K+"), "Potassium")
     latest_mg = _latest_normalized_lab(audits_map, ("Magnesium", "Magnesium, Serum", "Mg"), "Magnesium")
     eff_qtc_ms = baseline_qtc_ms if baseline_qtc_ms is not None else _coerce_optional_float(demo.get("baseline_qtc_ms"))
+    eff_corr_ca = corrected_ca.corrected_calcium_mg_dl if corrected_ca is not None else (
+        _latest_normalized_lab(audits_map, ("Calcium", "Calcium, Serum"), "Calcium")[1]
+        if _latest_normalized_lab(audits_map, ("Calcium", "Calcium, Serum"), "Calcium") is not None
+        else None
+    )
     qtc_assessment = detect_cumulative_qtc_burden(
         medications,
         potassium_meq_l=latest_k[1] if latest_k is not None else None,
         magnesium_mg_dl=latest_mg[1] if latest_mg is not None else None,
         qtc_ms=eff_qtc_ms,
+        corrected_calcium_mg_dl=eff_corr_ca,
         config_path=config_path,
     )
 
@@ -5662,6 +7302,7 @@ def run_oncology_pharmacy_and_calculator_forensics(
         combined_meds_supps,
         active_radiotherapy=active_radiotherapy,
         lab_analytes_present=lab_names_present,
+        crcl_ml_min=(crcl_res.recommended_dosing_crcl_ml_min or crcl_res.crcl_ml_min) if crcl_res is not None else None,
         config_path=config_path,
     )
     screening_audits = audit_pretreatment_safety_screenings(
@@ -5709,9 +7350,13 @@ def run_oncology_pharmacy_and_calculator_forensics(
             _add_flag(f)
         if odwg_res.odwg_group != "NORMAL":
             _add_cue(odwg_res.discussion_cue)
-    if cp_res is not None and cp_res.child_pugh_class in {"B", "C"}:
-        _add_flag(f"CHILD_PUGH_CLASS_{cp_res.child_pugh_class}")
-        _add_cue(cp_res.discussion_cue)
+    if cp_res is not None:
+        for f in cp_res.flags:
+            _add_flag(f)
+        if cp_res.child_pugh_class in {"B", "C"} or cp_res.subjective_components_unverified:
+            if cp_res.child_pugh_class in {"B", "C"}:
+                _add_flag(f"CHILD_PUGH_CLASS_{cp_res.child_pugh_class}")
+            _add_cue(cp_res.discussion_cue)
     if alp_hint is not None:
         _add_flag(alp_hint.flag_code)
         _add_cue(alp_hint.discussion_cue)

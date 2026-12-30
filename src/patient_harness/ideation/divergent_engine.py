@@ -140,8 +140,9 @@ CLINICAL_COVERAGE_DOMAINS: dict[str, dict[str, Any]] = {
         "title": "Pathology, Grading & Molecular Classifier Discordance",
         "default_lane": "LANE4_ASSAY_MONITORING",
         "prompt_guidance": (
-            "Flag borderline histologic grades, discordant RNA/IHC/CNV/epigenetic classifiers, or "
-            "isoform-level exon silencing -> evaluate WHO-recognized orthogonal archival classifiers."
+            "Flag borderline grades, discordant RNA/IHC/CNV/epigenetic classifiers, exon silencing, "
+            "or liquid-vs-tissue discordance (CNS BBB non-shedder negative cfDNA/MCED false negatives "
+            "& ctDNA CHIP) -> evaluate WHO orthogonal archival classifiers or progression re-biopsy."
         ),
     },
     "DOMAIN3_ACTIVE_TREATMENT_SAFETY": {
@@ -149,10 +150,9 @@ CLINICAL_COVERAGE_DOMAINS: dict[str, dict[str, Any]] = {
         "title": "Per-Active-Treatment Safety, Toxicity & Durability Audit",
         "default_lane": "LANE1_SOC_AUDIT",
         "prompt_guidance": (
-            "Loop explicitly over EVERY entry in treatments[] (not just primary SoC!). For each "
-            "ongoing/investigational/personalized therapy, check: (i) hypersensitivity or organ "
-            "toxicity -> specialty co-management referral & supervised premedication (never "
-            "stop-treatment directives); (ii) stale PD/immunomonitoring assays -> re-testing; "
+            "Loop over EVERY entry in treatments[] (not just primary SoC!). Check: (i) hypersensitivity, "
+            "organ/HFA-ICOS cardio-oncology or CNS seizure/steroid toxicity -> specialty co-management "
+            "& premedication (never stop directives); (ii) stale PD/immunomonitoring -> re-testing; "
             "(iii) batch/sequence QA if synthetic/personalized."
         ),
     },
@@ -161,9 +161,9 @@ CLINICAL_COVERAGE_DOMAINS: dict[str, dict[str, Any]] = {
         "title": "Biomarker-to-Contingency-Trial Readiness & Archival Tissue Pre-Screening",
         "default_lane": "LANE2_TRIAL_REPURPOSING",
         "prompt_guidance": (
-            "Rank expressed surface/molecular targets vs normal-tissue fold-change, discard silent or "
-            "terminated leads, verify archival FFPE availability, and check EVERY inclusion/"
-            "exclusion criterion against prior therapies and host constraints."
+            "Rank expressed targets vs normal-tissue fold-change, discard silent/terminated leads, "
+            "verify archival FFPE vs fresh progression biopsy (adjudicating ctDNA non-shedders & "
+            "clonal evolution), and check EVERY inclusion/exclusion against prior therapies & host."
         ),
     },
     "DOMAIN5_GERMLINE_PGX_MED_SAFETY": {
@@ -171,9 +171,9 @@ CLINICAL_COVERAGE_DOMAINS: dict[str, dict[str, Any]] = {
         "title": "Host Germline, PGx & Medication-Safety Reconciliation",
         "default_lane": "LANE1_SOC_AUDIT",
         "prompt_guidance": (
-            "Cross-check automated germline/PGx flags against raw sequencing MAPQ/indels/paralog "
-            "cross-mapping/ref-minor alleles, ClinVar Expert Panel adjudications, FDA clinical vs "
-            "in vitro DDI sections, and comorbidity labs (lipids, cardiac, hepatic, renal) & cross-lab offsets."
+            "Cross-check germline/PGx flags vs raw MAPQ/indels/paralog/ref-minor alleles, ClinVar "
+            "Expert Panel calls, FDA clinical vs in vitro DDIs (incl. CYP3A4 teratogen hormonal "
+            "contraceptive failure), and comorbidity labs & cross-lab offsets."
         ),
     },
     "DOMAIN6_LOCOREGIONAL_STAGING_MDTB": {
@@ -181,11 +181,9 @@ CLINICAL_COVERAGE_DOMAINS: dict[str, dict[str, Any]] = {
         "title": "Locoregional, Surgical, Radiation & Staging MDTB Audit",
         "default_lane": "LANE4_ASSAY_MONITORING",
         "prompt_guidance": (
-            "Evaluate surgical resectability/conversion surgery/prior R0-R2 margins; oligometastatic "
-            "or oligoprogressive SBRT/SRS/ablation consolidation; prior RT dose/field/OAR "
-            "re-irradiation safety; formal response criteria (RECIST 1.1/iRECIST iUPD->iCPD/RANO 2.0/"
-            "Lugano/PCWG3) & hyperprogression vs pseudoprogression; missing staging scans; "
-            "subspecialty outside pathology/radiology re-review triggers."
+            "Evaluate surgical resectability/conversion/R0-R2 margins; oligometastatic/oligoprogressive "
+            "SBRT/SRS/ablation; prior RT dose/OAR re-irradiation safety; RECIST 1.1/iRECIST (iUPD->iCPD)/RANO 2.0/"
+            "Lugano/PCWG3 & hyper- vs pseudoprogression; missing staging scans; outside pathology re-review."
         ),
     },
     "DOMAIN7_SUPPORTIVE_WHOLE_PATIENT_CARE": {
@@ -193,10 +191,10 @@ CLINICAL_COVERAGE_DOMAINS: dict[str, dict[str, Any]] = {
         "title": "Supportive Oncology, Safety Screening & Whole-Patient Care",
         "default_lane": "LANE1_SOC_AUDIT",
         "prompt_guidance": (
-            "Audit pre-treatment safety screening gaps (HBV/HCV/HIV, LVEF/ECG, ADC/ICI ILD "
-            "PFTs/HRCT, DPYD/UGT1A1); early concurrent palliative care, pain/CIPN/cachexia/Khorana "
-            "VTE; bone health & ONJ dental clearance; geriatric assessment (G8/CARG for age >=65); "
-            "oncofertility; hereditary cascade testing & second-primary surveillance (e.g., LFS whole-body MRI)."
+            "Audit safety screening (HBV/HCV/HIV, HFA-ICOS cardio-oncology LVEF/ECG/troponin/anthracycline "
+            "dose, ADC/ICI ILD, DPYD/UGT1A1); palliative care, pain/CIPN/cachexia/Khorana VTE, CNS seizure/"
+            "driving/steroid-sparing & survivorship; bone/ONJ; geriatric G8/CARG (>=65); AYA oncofertility, "
+            "non-hormonal contraception & PGT-M; hereditary cascade testing & LFS surveillance."
         ),
     },
 }
@@ -452,6 +450,10 @@ class LaneIdeationOutput(BaseModel):
     board_comments: list[dict[str, str]] = Field(default_factory=list)
     treatment_votes: list[dict[str, str]] = Field(default_factory=list)
     token_usage: dict[str, dict[str, int]] = Field(default_factory=dict)
+    domain_coverage_complete: bool = True
+    missing_coverage_domains: list[str] = Field(default_factory=list)
+    domain_coverage_retry_needed: bool = False
+    domain_coverage_diagnostics: list[dict[str, str]] = Field(default_factory=list)
 
 
 def canonicalize_contract_lane(lane: str) -> ContractLane:
@@ -676,6 +678,65 @@ def _merge_domain_coverage(
                 no_gap_rationale=" | ".join(rationales) if rationales else None,
             )
     return merged
+
+
+def validate_7domain_coverage_completeness(
+    domain_coverage: Sequence[DomainCoverageEntry] | Mapping[str, DomainCoverageEntry],
+    *,
+    required_domains: Sequence[str] = ALL_7_CLINICAL_COVERAGE_DOMAINS,
+) -> tuple[bool, list[str], list[dict[str, str]]]:
+    """Deterministically verify that every required clinical coverage domain is accounted for.
+
+    A domain is accounted for iff it carries `>= 1` non-empty `proposal_ids` OR a non-empty
+    `no_gap_rationale`. Returns `(is_complete, missing_domain_ids, repair_diagnostics)`.
+    """
+    by_dom: dict[str, DomainCoverageEntry] = {}
+    if isinstance(domain_coverage, Mapping):
+        for k, entry in domain_coverage.items():
+            dom_norm = _normalize_coverage_domain(k)
+            key = dom_norm.value if dom_norm is not None else str(k)
+            by_dom[key] = entry
+    else:
+        for entry in domain_coverage:
+            key = entry.domain_id.value if isinstance(entry.domain_id, ClinicalCoverageDomain) else str(entry.domain_id)
+            by_dom[key] = entry
+
+    missing: list[str] = []
+    diagnostics: list[dict[str, str]] = []
+    for dom_id in required_domains:
+        entry = by_dom.get(dom_id)
+        has_proposals = bool(entry and any(str(pid).strip() for pid in entry.proposal_ids))
+        has_rationale = bool(entry and entry.no_gap_rationale and entry.no_gap_rationale.strip())
+        if not (has_proposals or has_rationale):
+            missing.append(dom_id)
+            reason = (
+                f"7-Domain MDTB Coverage Incomplete: {dom_id} omitted from domain_coverage"
+                if entry is None
+                else f"7-Domain MDTB Coverage Incomplete: {dom_id} lacks both proposal_ids and no_gap_rationale"
+            )
+            diagnostics.append(
+                {
+                    "domain_id": dom_id,
+                    "field_path": f"/domain_coverage/{dom_id}",
+                    "taxonomy_code": "SCHEMA_VIOLATION",
+                    "reason": reason,
+                }
+            )
+    return (len(missing) == 0), missing, diagnostics
+
+
+def validate_multi_lane_7domain_coverage(
+    lane_outputs: Mapping[Any, LaneIdeationOutput] | Sequence[LaneIdeationOutput],
+    *,
+    required_domains: Sequence[str] = ALL_7_CLINICAL_COVERAGE_DOMAINS,
+) -> tuple[bool, list[str], list[dict[str, str]]]:
+    """Verify aggregate 7-domain coverage across all Stage 4 lanes."""
+    outputs = list(lane_outputs.values()) if isinstance(lane_outputs, Mapping) else list(lane_outputs)
+    per_lane: dict[str, Sequence[DomainCoverageEntry]] = {
+        f"lane_{idx}": list(out.domain_coverage.values()) for idx, out in enumerate(outputs)
+    }
+    merged = _merge_domain_coverage(per_lane)
+    return validate_7domain_coverage_completeness(merged, required_domains=required_domains)
 
 
 def _parse_sentence_id_token(raw_val: Any) -> Optional[int]:
@@ -1360,9 +1421,20 @@ class DivergentIdeationEngine:
             ).strip().upper()
             if target_channel not in {"CHANNEL_A_CLINICAL", "CHANNEL_B_FRONTIER_QUARANTINE"}:
                 target_channel = "CHANNEL_B_FRONTIER_QUARANTINE"
-            # Enforce epistemic quarantine cleanly when model mislabels TIER_3/4 or E2_PRIOR_NEGATIVE_TRIAL outside LANE1 into Channel A
-            if ep_tier in {EpistemicTier.TIER_3_RESEARCH_PIPELINE, EpistemicTier.TIER_4_IN_SILICO} or (
-                ev_stratum == EvidenceStratum.E2_PRIOR_NEGATIVE_TRIAL and item_lane != "LANE1_SOC_AUDIT"
+            # Enforce epistemic quarantine cleanly when model mislabels TIER_3/4, E3, T4 (outside active-therapy LANE1 QA), or E2_PRIOR_NEGATIVE_TRIAL outside LANE1 into Channel A
+            prop_text_probe = f"{item.get('title', '')} {item.get('summary', '')}"
+            is_active_t4_qa = item_lane == "LANE1_SOC_AUDIT" and bool(
+                re.search(
+                    r"\b(?:gmp\b|certificate\s+of\s+analysis|\bcoa\b|lot[- ]specific|already[- ]administered|administered\s+through|currently\s+receiving|active\s+therapy|ongoing\s+therapy|vaccine\s+dose)\b",
+                    prop_text_probe,
+                    re.IGNORECASE,
+                )
+            )
+            if (
+                ep_tier in {EpistemicTier.TIER_3_RESEARCH_PIPELINE, EpistemicTier.TIER_4_IN_SILICO}
+                or ev_stratum == EvidenceStratum.E3_NOVEL_MECHANISTIC_FRONTIER
+                or (acc_tier == AccessTier.T4_EXPANDED_ACCESS_OR_N_OF_1_FRONTIER and not is_active_t4_qa)
+                or (ev_stratum == EvidenceStratum.E2_PRIOR_NEGATIVE_TRIAL and item_lane != "LANE1_SOC_AUDIT")
             ):
                 target_channel = "CHANNEL_B_FRONTIER_QUARANTINE"
 
@@ -1835,6 +1907,9 @@ class DivergentIdeationEngine:
             if rat:
                 rationales[fam.value] = rat
 
+        merged_cov = _merge_domain_coverage(domain_cov_by_family)
+        cov_complete, missing_doms, cov_diags = validate_7domain_coverage_completeness(merged_cov)
+
         return LaneIdeationOutput(
             case_id=case_id,
             lane=lane,
@@ -1845,7 +1920,7 @@ class DivergentIdeationEngine:
             ruled_out=all_ruled_out,
             rejected_proposals=all_rejected,
             artifact_and_trap_veto_list=all_vetoes,
-            domain_coverage=_merge_domain_coverage(domain_cov_by_family),
+            domain_coverage=merged_cov,
             domain_coverage_by_family=domain_cov_by_family,
             asymmetric_roles=roles_used,
             zero_survivor_honesty=(len(all_proposals) == 0),
@@ -1854,6 +1929,10 @@ class DivergentIdeationEngine:
             board_comments=all_board_comments,
             treatment_votes=all_treatment_votes,
             token_usage=token_usage_by_family,
+            domain_coverage_complete=cov_complete,
+            missing_coverage_domains=missing_doms,
+            domain_coverage_retry_needed=not cov_complete,
+            domain_coverage_diagnostics=cov_diags,
         )
 
     def run_all_lanes(

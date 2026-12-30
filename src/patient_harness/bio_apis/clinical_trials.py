@@ -404,12 +404,102 @@ def _analyze_trial_locations(
 _ANTINEOPLASTIC_CUES: tuple[str, ...] = (
     "olaparib", "pembrolizumab", "nivolumab", "ipilimumab", "folfirinox", "mfolfirinox",
     "irinotecan", "oxaliplatin", "fluorouracil", "5-fu", "capecitabine", "gemcitabine",
-    "paclitaxel", "nab-paclitaxel", "cisplatin", "carboplatin", "temozolomide", "lomustine",
-    "vorasidenib", "ivosidenib", "osimertinib", "trastuzumab", "bevacizumab", "rucaparib",
-    "niraparib", "talazoparib", "chemotherapy", "immunotherapy", "parp", "checkpoint",
-    "sotorasib", "adagrasib", "dabrafenib", "trametinib", "palbociclib", "ribociclib",
-    "venetoclax", "imatinib", "ibrutinib", "tarlatamab", "capmatinib",
+    "paclitaxel", "nab-paclitaxel", "docetaxel", "cabazitaxel", "cisplatin", "carboplatin",
+    "temozolomide", "lomustine", "carmustine", "procarbazine", "vorasidenib", "ivosidenib",
+    "enasidenib", "olutasidenib", "osimertinib", "erlotinib", "gefitinib", "afatinib",
+    "trastuzumab", "pertuzumab", "bevacizumab", "ramucirumab", "cetuximab", "panitumumab",
+    "rucaparib", "niraparib", "talazoparib", "chemotherapy", "immunotherapy", "parp",
+    "checkpoint", "sotorasib", "adagrasib", "dabrafenib", "trametinib", "vemurafenib",
+    "encorafenib", "cobimetinib", "binimetinib", "palbociclib", "ribociclib", "abemaciclib",
+    "venetoclax", "imatinib", "dasatinib", "nilotinib", "bosutinib", "ponatinib", "asciminib",
+    "ibrutinib", "acalabrutinib", "zanubrutinib", "pirtobrutinib", "tarlatamab", "capmatinib",
+    "tepotinib", "crizotinib", "alectinib", "brigatinib", "lorlatinib", "entrectinib",
+    "larotrectinib", "repotrectinib", "selpercatinib", "pralsetinib", "cabozantinib",
+    "lenvatinib", "sunitinib", "sorafenib", "pazopanib", "axitinib", "regorafenib",
+    "tucatinib", "lapatinib", "neratinib", "erdafitinib", "pemigatinib", "futibatinib",
+    "everolimus", "temsirolimus", "alpelisib", "capivasertib", "inavolisib", "belzutifan",
+    "atezolizumab", "durvalumab", "avelumab", "cemiplimab", "dostarlimab", "relatlimab",
+    "tremelimumab", "rituximab", "obinutuzumab", "daratumumab", "isatuximab", "teclistamab",
+    "elranatamab", "brentuximab", "enfortumab", "sacituzumab", "datopotamab", "patritumab",
+    "mirvetuximab", "tisotumab", "polatuzumab", "gemtuzumab", "inotuzumab", "loncastuximab",
+    "doxorubicin", "epirubicin", "daunorubicin", "idarubicin", "mitoxantrone", "etoposide",
+    "topotecan", "vincristine", "vinblastine", "vinorelbine", "eribulin", "pemetrexed",
+    "methotrexate", "cyclophosphamide", "ifosfamide", "melphalan", "busulfan", "bendamustine",
+    "dacarbazine", "mitomycin", "bleomycin", "cytarabine", "fludarabine", "cladribine",
+    "azacitidine", "decitabine", "mercaptopurine", "thioguanine", "hydroxyurea",
+    "lenalidomide", "pomalidomide", "thalidomide", "bortezomib", "carfilzomib", "ixazomib",
+    "tamoxifen", "fulvestrant", "letrozole", "anastrozole", "exemestane", "abiraterone",
+    "enzalutamide", "apalutamide", "darolutamide", "bicalutamide", "leuprolide", "goserelin",
+    "degarelix", "folfox", "folfiri", "nalirifox", "r-chop", "abvd", "car-t", "tcr-t",
+    "lifileucel", "vaccine", "neoantigen",
 )
+
+_ANTINEOPLASTIC_INN_STEM_RE = re.compile(
+    r"\b[a-z][a-z0-9-]{2,28}(?:tinib|ciclib|parib|rafenib|metinib|lisib|toclax|sidenib|"
+    r"zomib|platin|taxel|tecan|rubicin|mustine|citabine|lutamide|degib|sertib|trectinib|"
+    r"percatinib|setinib|brutinib|rasib|tamig|tuzumab|umab|ximab|zomab|vedotin|deruxtecan|"
+    r"govitecan|emtansine|soravtansine|ozogamicin|tesirine|mafodotin|leucel|tagene)\b",
+    re.IGNORECASE,
+)
+
+# Supportive, antimicrobial, cardiovascular, endocrine-replacement, GI, and analgesic medications
+# that must NEVER classify a cancer patient as having received prior systemic anticancer therapy.
+_SUPPORTIVE_NON_ANTINEOPLASTIC_MEDS: frozenset[str] = frozenset(
+    {
+        "amoxicillin", "clavulanate", "azithromycin", "ciprofloxacin", "levofloxacin",
+        "moxifloxacin", "cephalexin", "ceftriaxone", "cefepime", "piperacillin", "tazobactam",
+        "meropenem", "ertapenem", "doxycycline", "minocycline", "vancomycin", "linezolid",
+        "trimethoprim", "sulfamethoxazole", "bactrim", "acyclovir", "valacyclovir", "entecavir",
+        "tenofovir", "fluconazole", "voriconazole", "posaconazole", "isavuconazole",
+        "itraconazole", "ketoconazole", "micafungin", "caspofungin", "atorvastatin",
+        "rosuvastatin", "simvastatin", "pravastatin", "lovastatin", "ezetimibe", "fenofibrate",
+        "omeprazole", "pantoprazole", "esomeprazole", "lansoprazole", "rabeprazole",
+        "dexlansoprazole", "famotidine", "ranitidine", "cimetidine", "vonoprazan", "sucralfate",
+        "ondansetron", "granisetron", "palonosetron", "prochlorperazine", "metoclopramide",
+        "olanzapine", "aprepitant", "fosaprepitant", "lorazepam", "alprazolam", "clonazepam",
+        "diazepam", "zolpidem", "trazodone", "sertraline", "escitalopram", "citalopram",
+        "fluoxetine", "paroxetine", "venlafaxine", "duloxetine", "bupropion", "mirtazapine",
+        "levothyroxine", "liothyronine", "metformin", "glipizide", "empagliflozin",
+        "dapagliflozin", "semaglutide", "sitagliptin", "insulin", "lisinopril", "enalapril",
+        "losartan", "valsartan", "amlodipine", "nifedipine", "diltiazem", "verapamil",
+        "metoprolol", "atenolol", "carvedilol", "propranolol", "furosemide", "torsemide",
+        "hydrochlorothiazide", "spironolactone", "gabapentin", "pregabalin", "levetiracetam",
+        "lacosamide", "lamotrigine", "topiramate", "phenytoin", "carbamazepine", "oxcarbazepine",
+        "acetaminophen", "paracetamol", "ibuprofen", "naproxen", "celecoxib", "meloxicam",
+        "aspirin", "clopidogrel", "apixaban", "rivaroxaban", "edoxaban", "dabigatran",
+        "enoxaparin", "heparin", "warfarin", "morphine", "oxycodone", "hydromorphone",
+        "fentanyl", "tramadol", "codeine", "dexamethasone", "prednisone", "methylprednisolone",
+        "hydrocortisone", "fludrocortisone", "diphenhydramine", "hydroxyzine", "cetirizine",
+        "loratadine", "fexofenadine", "filgrastim", "pegfilgrastim", "epoetin", "darbepoetin",
+        "eltrombopag", "romiplostim", "allopurinol", "febuxostat", "rasburicase", "leucovorin",
+        "mesna", "dexrazoxane", "zoledronic", "denosumab", "alendronate", "cholecalciferol",
+        "ergocalciferol", "cyanocobalamin", "biotin", "melatonin", "sennosides", "polyethylene",
+        "docusate", "loperamide", "diphenoxylate", "ursodiol", "benzonatate", "albuterol",
+        "fluticasone", "tiotropium", "montelukast", "tamsulosin", "finasteride", "sildenafil",
+    }
+)
+
+
+def _is_antineoplastic_therapy_entry(raw_entry: str) -> bool:
+    """Return True iff `raw_entry` represents a systemic anticancer/antineoplastic drug or regimen (never supportive care or local surgery/RT)."""
+    cleaned = (raw_entry or "").strip()
+    if not cleaned or _LOCAL_ONLY_THERAPY_RE.fullmatch(cleaned):
+        return False
+    low = cleaned.lower()
+    core_words = _extract_core_drug_words(cleaned)
+    if core_words and all(w in _SUPPORTIVE_NON_ANTINEOPLASTIC_MEDS for w in core_words):
+        return False
+    if any(
+        re.search(rf"(?<![a-z0-9]){re.escape(cue)}(?![a-z0-9])", low)
+        for cue in _ANTINEOPLASTIC_CUES
+    ):
+        return True
+    if _ANTINEOPLASTIC_INN_STEM_RE.search(low):
+        return True
+    for syns in _CHECKPOINT_TARGET_SYNONYMS.values():
+        if any(re.search(rf"(?<![a-z0-9]){re.escape(syn)}(?![a-z0-9])", low) for syn in syns):
+            return True
+    return False
 
 
 def _unescape_ctgov_text(text: str) -> str:
@@ -477,10 +567,53 @@ class PatientTrialContext(BaseModel):
     egfr_ml_min: Optional[float] = None
     qtc_ms: Optional[float] = None
     ecog_ps: Optional[int] = None
+    kps_score: Optional[int] = None
+    lvef_pct: Optional[float] = None
+    bsa_m2: Optional[float] = None
+    has_liver_metastases: Optional[bool] = None
+    has_gilbert_syndrome: Optional[bool] = None
     prior_systemic_lines_count: Optional[int] = None
     days_since_last_systemic_tx: Optional[int] = None
+    days_since_last_rt: Optional[int] = None
+    days_since_major_surgery: Optional[int] = None
+    last_systemic_tx_modality: Optional[
+        Literal[
+            "chemotherapy",
+            "tki_small_molecule",
+            "immunotherapy_mab",
+            "nitrosourea_mitomycin",
+            "investigational",
+            "other",
+        ]
+    ] = None
+    last_systemic_tx_half_life_days: Optional[float] = None
+    treat_washout_as_scheduling_caveat: bool = False
     has_active_cns_mets: Optional[bool] = None
+    has_treated_stable_cns_mets: Optional[bool] = None
+    has_untreated_asymptomatic_cns_mets: Optional[bool] = None
     has_leptomeningeal_disease: Optional[bool] = None
+
+    def effective_has_liver_metastases(self) -> bool:
+        if self.has_liver_metastases is not None:
+            return bool(self.has_liver_metastases)
+        return bool(
+            re.search(
+                r"\b(?:(?:liver|hepatic)\s+metastas\w*|hepatocellular\s+carcinoma|\bhcc\b)\b",
+                self.diagnosis or "",
+                re.IGNORECASE,
+            )
+        )
+
+    def effective_has_gilbert_syndrome(self) -> bool:
+        if self.has_gilbert_syndrome is not None:
+            return bool(self.has_gilbert_syndrome)
+        blob = " ".join([self.diagnosis or "", *self.germline_hazards]).lower()
+        return bool(
+            re.search(
+                r"\bgilbert(?:'?s)?\b|\bugt1a1\s*(?:\*28/\*28|\*6/\*6|\*6/\*28|homozygous|poor\s+metabolizer)\b",
+                blob,
+            )
+        )
 
     def has_prior_vaccine(self) -> bool:
         if self.prior_personalized_vaccine:
@@ -1022,8 +1155,9 @@ def evaluate_quantitative_eligibility(
                 f"trial requirement {thr_str} ({src_b[:140]}).",
             )
 
-    # 4. Total Bilirubin ceiling (<= X x ULN and/or <= X mg/dL)
+    # 4. Total Bilirubin ceiling (<= X x ULN and/or <= X mg/dL, applying Gilbert's syndrome <= 3.0x allowance when applicable!)
     if ctx.total_bilirubin_uln_ratio is not None or ctx.total_bilirubin_mg_dl is not None:
+        pt_has_gilbert = ctx.effective_has_gilbert_syndrome()
         bili_subject = r"(?<!direct\s)(?<!conjugated\s)(?<!indirect\s)\b(?:(?:total|serum)\s+bilirubin|bilirubin|tbili|t\.?\s*bili)\b"
         bili_uln_inc_re = re.compile(
             rf"{bili_subject}[^.;\n<>,]{{0,35}}?(?P<op><=|<)\s*(?:(?P<val>{_NUM_PAT})\s*(?:(?:x|times)\s*)?(?:the\s+)?(?:institutional\s+)?)?"
@@ -1033,6 +1167,18 @@ def evaluate_quantitative_eligibility(
         bili_uln_exc_re = re.compile(
             rf"{bili_subject}[^.;\n<>,]{{0,35}}?(?P<op>>=|>)\s*(?:(?P<val>{_NUM_PAT})\s*(?:(?:x|times)\s*)?(?:the\s+)?(?:institutional\s+)?)?"
             rf"(?:uln|upper\s+limit\s+of\s+normal)\b",
+            re.IGNORECASE,
+        )
+        bili_gilbert_uln_re = re.compile(
+            rf"(?:\([^)]*\bgilbert[^)]*\)|\b(?:or|except|unless)\b[^.;]*\bgilbert[^.;]*)",
+            re.IGNORECASE,
+        )
+        any_uln_ceiling_re = re.compile(
+            rf"(?P<op><=|<)\s*(?P<val>{_NUM_PAT})\s*(?:(?:x|times)\s*)?(?:the\s+)?(?:institutional\s+)?(?:uln|upper\s+limit\s+of\s+normal)\b",
+            re.IGNORECASE,
+        )
+        any_mg_ceiling_re = re.compile(
+            rf"(?P<op><=|<)\s*(?P<val>{_NUM_PAT})\s*(?P<unit>mg\s*/\s*dl|umol\s*/\s*l)\b",
             re.IGNORECASE,
         )
         bili_mg_inc_re = re.compile(
@@ -1049,65 +1195,117 @@ def evaluate_quantitative_eligibility(
         if ctx.total_bilirubin_uln_ratio is not None:
             bili_uln_cands: list[tuple[float, str, str]] = []
             for raw_b, nb in norm_inclusions:
-                nb_clean = _strip_exception_parentheticals(nb, ("gilbert",))
-                for m in bili_uln_inc_re.finditer(nb_clean):
-                    thr = _parse_num(m.group("val")) if m.group("val") else 1.0
-                    if 0.5 <= thr <= 10.0:
-                        bili_uln_cands.append((thr, m.group("op"), raw_b))
+                gilbert_applied = False
+                if pt_has_gilbert and re.search(bili_subject, nb, re.IGNORECASE):
+                    for gm in bili_gilbert_uln_re.finditer(nb):
+                        for um in any_uln_ceiling_re.finditer(gm.group(0)):
+                            g_thr = _parse_num(um.group("val"))
+                            if 0.5 <= g_thr <= 10.0:
+                                bili_uln_cands.append((g_thr, um.group("op"), raw_b))
+                                gilbert_applied = True
+                if not gilbert_applied:
+                    nb_clean = _strip_exception_parentheticals(nb, ("gilbert",))
+                    for m in bili_uln_inc_re.finditer(nb_clean):
+                        thr = _parse_num(m.group("val")) if m.group("val") else 1.0
+                        if 0.5 <= thr <= 10.0:
+                            bili_uln_cands.append((thr, m.group("op"), raw_b))
             for raw_b, nb in norm_exclusions:
-                nb_clean = _strip_exception_parentheticals(nb, ("gilbert",))
-                for m in bili_uln_exc_re.finditer(nb_clean):
-                    thr = _parse_num(m.group("val")) if m.group("val") else 1.0
-                    if 0.5 <= thr <= 10.0:
-                        req_op = "<" if m.group("op") == ">=" else "<="
-                        bili_uln_cands.append((thr, req_op, raw_b))
+                gilbert_applied = False
+                if pt_has_gilbert and re.search(bili_subject, nb, re.IGNORECASE):
+                    for gm in bili_gilbert_uln_re.finditer(nb):
+                        for um in any_uln_ceiling_re.finditer(gm.group(0)):
+                            g_thr = _parse_num(um.group("val"))
+                            if 0.5 <= g_thr <= 10.0:
+                                bili_uln_cands.append((g_thr, um.group("op"), raw_b))
+                                gilbert_applied = True
+                if not gilbert_applied:
+                    nb_clean = _strip_exception_parentheticals(nb, ("gilbert",))
+                    for m in bili_uln_exc_re.finditer(nb_clean):
+                        thr = _parse_num(m.group("val")) if m.group("val") else 1.0
+                        if 0.5 <= thr <= 10.0:
+                            req_op = "<" if m.group("op") == ">=" else "<="
+                            bili_uln_cands.append((thr, req_op, raw_b))
             if bili_uln_cands:
                 thr, op, src_b = min(bili_uln_cands, key=lambda x: (x[0], 0 if x[1] == "<" else 1))
                 passed = _eval_ceiling(ctx.total_bilirubin_uln_ratio, thr, op)
                 thr_str = f"{op} {_format_num(thr)} x ULN"
+                gilb_note = " (Gilbert's syndrome allowance applied)" if pt_has_gilbert and thr > 1.5 else ""
                 _record(
                     "total_bilirubin_uln_ratio",
                     thr_str,
                     ctx.total_bilirubin_uln_ratio,
                     passed,
                     f"Patient total bilirubin {_format_num(ctx.total_bilirubin_uln_ratio)}x ULN "
-                    f"{'meets' if passed else 'exceeds'} trial ceiling {thr_str} ({src_b[:140]}).",
+                    f"{'meets' if passed else 'exceeds'} trial ceiling {thr_str}{gilb_note} ({src_b[:140]}).",
                 )
 
         if ctx.total_bilirubin_mg_dl is not None:
             bili_mg_cands: list[tuple[float, str, str]] = []
             for raw_b, nb in norm_inclusions:
-                nb_clean = _strip_exception_parentheticals(nb, ("gilbert",))
-                for m in bili_mg_inc_re.finditer(nb_clean):
-                    val = _parse_num(m.group("val"))
-                    unit = m.group("unit").lower().replace(" ", "")
-                    thr = round(val / 17.1, 2) if unit == "umol/l" else val
-                    if 0.5 <= thr <= 10.0:
-                        bili_mg_cands.append((thr, m.group("op"), raw_b))
+                gilbert_applied = False
+                if pt_has_gilbert and re.search(bili_subject, nb, re.IGNORECASE):
+                    for gm in bili_gilbert_uln_re.finditer(nb):
+                        for mm in any_mg_ceiling_re.finditer(gm.group(0)):
+                            val = _parse_num(mm.group("val"))
+                            unit = mm.group("unit").lower().replace(" ", "")
+                            g_thr = round(val / 17.1, 2) if unit == "umol/l" else val
+                            if 0.5 <= g_thr <= 10.0:
+                                bili_mg_cands.append((g_thr, mm.group("op"), raw_b))
+                                gilbert_applied = True
+                if not gilbert_applied:
+                    nb_clean = _strip_exception_parentheticals(nb, ("gilbert",))
+                    for m in bili_mg_inc_re.finditer(nb_clean):
+                        val = _parse_num(m.group("val"))
+                        unit = m.group("unit").lower().replace(" ", "")
+                        thr = round(val / 17.1, 2) if unit == "umol/l" else val
+                        if 0.5 <= thr <= 10.0:
+                            bili_mg_cands.append((thr, m.group("op"), raw_b))
             for raw_b, nb in norm_exclusions:
-                nb_clean = _strip_exception_parentheticals(nb, ("gilbert",))
-                for m in bili_mg_exc_re.finditer(nb_clean):
-                    val = _parse_num(m.group("val"))
-                    unit = m.group("unit").lower().replace(" ", "")
-                    thr = round(val / 17.1, 2) if unit == "umol/l" else val
-                    if 0.5 <= thr <= 10.0:
-                        req_op = "<" if m.group("op") == ">=" else "<="
-                        bili_mg_cands.append((thr, req_op, raw_b))
+                gilbert_applied = False
+                if pt_has_gilbert and re.search(bili_subject, nb, re.IGNORECASE):
+                    for gm in bili_gilbert_uln_re.finditer(nb):
+                        for mm in any_mg_ceiling_re.finditer(gm.group(0)):
+                            val = _parse_num(mm.group("val"))
+                            unit = mm.group("unit").lower().replace(" ", "")
+                            g_thr = round(val / 17.1, 2) if unit == "umol/l" else val
+                            if 0.5 <= g_thr <= 10.0:
+                                bili_mg_cands.append((g_thr, mm.group("op"), raw_b))
+                                gilbert_applied = True
+                if not gilbert_applied:
+                    nb_clean = _strip_exception_parentheticals(nb, ("gilbert",))
+                    for m in bili_mg_exc_re.finditer(nb_clean):
+                        val = _parse_num(m.group("val"))
+                        unit = m.group("unit").lower().replace(" ", "")
+                        thr = round(val / 17.1, 2) if unit == "umol/l" else val
+                        if 0.5 <= thr <= 10.0:
+                            req_op = "<" if m.group("op") == ">=" else "<="
+                            bili_mg_cands.append((thr, req_op, raw_b))
             if bili_mg_cands:
                 thr, op, src_b = min(bili_mg_cands, key=lambda x: (x[0], 0 if x[1] == "<" else 1))
                 passed = _eval_ceiling(ctx.total_bilirubin_mg_dl, thr, op)
                 thr_str = f"{op} {_format_num(thr)} mg/dL"
+                gilb_note = " (Gilbert's syndrome allowance applied)" if pt_has_gilbert and thr > 1.5 else ""
                 _record(
                     "total_bilirubin_mg_dl",
                     thr_str,
                     ctx.total_bilirubin_mg_dl,
                     passed,
                     f"Patient total bilirubin {_format_num(ctx.total_bilirubin_mg_dl)} mg/dL "
-                    f"{'meets' if passed else 'exceeds'} trial ceiling {thr_str} ({src_b[:140]}).",
+                    f"{'meets' if passed else 'exceeds'} trial ceiling {thr_str}{gilb_note} ({src_b[:140]}).",
                 )
 
-    # 5. AST and ALT ceilings (<= X x ULN)
+    # 5. AST and ALT ceilings (<= X x ULN, applying liver-metastasis <= 5.0x ULN allowance when applicable!)
     if ctx.ast_uln_ratio is not None or ctx.alt_uln_ratio is not None:
+        pt_has_liver_mets = ctx.effective_has_liver_metastases()
+        liver_exc_clause_re = re.compile(
+            r"(?:\([^)]*(?:liver\s+metastas|hepatic\s+metastas|liver\s+involvement|hepatocellular)[^)]*\)|"
+            r"\b(?:or|except|unless)\b[^.;]*(?:liver\s+metastas|hepatic\s+metastas|liver\s+involvement|hepatocellular)[^.;]*)",
+            re.IGNORECASE,
+        )
+        liver_uln_ceiling_re = re.compile(
+            rf"(?P<op><=|<)\s*(?P<val>{_NUM_PAT})\s*(?:(?:x|times)\s*)?(?:the\s+)?(?:institutional\s+)?(?:uln|upper\s+limit\s+of\s+normal)\b",
+            re.IGNORECASE,
+        )
         uln_tail = rf"(?:(?P<val>{_NUM_PAT})\s*(?:(?:x|times)\s*)?(?:the\s+)?(?:institutional\s+)?)?(?:uln|upper\s+limit\s+of\s+normal)\b"
         ast_alt_combo_inc_re = re.compile(
             rf"\b(?:(?:ast|sgot|aspartate\s+aminotransferase)(?:\s*\([^)]*\))?\s*(?:and/or|and|or|/|,)\s*"
@@ -1146,9 +1344,30 @@ def evaluate_quantitative_eligibility(
 
         ast_cands: list[tuple[float, str, str]] = []
         alt_cands: list[tuple[float, str, str]] = []
+        ast_alt_subject_re = re.compile(
+            r"\b(?:ast|sgot|aspartate\s+aminotransferase|alt|sgpt|alanine\s+aminotransferase|transaminases?)\b",
+            re.IGNORECASE,
+        )
 
         for raw_b, nb in norm_inclusions:
-            nb_clean = _strip_exception_parentheticals(nb, ("liver metastas", "hepatic metastas", "liver involvement"))
+            liver_applied = False
+            if pt_has_liver_mets and ast_alt_subject_re.search(nb):
+                for lm in liver_exc_clause_re.finditer(nb):
+                    for um in liver_uln_ceiling_re.finditer(lm.group(0)):
+                        l_thr = _parse_num(um.group("val"))
+                        if 0.5 <= l_thr <= 15.0:
+                            has_ast = bool(re.search(r"\b(?:ast|sgot|aspartate|transaminases?)\b", nb, re.IGNORECASE))
+                            has_alt = bool(re.search(r"\b(?:alt|sgpt|alanine|transaminases?)\b", nb, re.IGNORECASE))
+                            if has_ast:
+                                ast_cands.append((l_thr, um.group("op"), raw_b))
+                            if has_alt:
+                                alt_cands.append((l_thr, um.group("op"), raw_b))
+                            liver_applied = True
+            if liver_applied:
+                continue
+            nb_clean = _strip_exception_parentheticals(
+                nb, ("liver metastas", "hepatic metastas", "liver involvement", "hepatocellular")
+            )
             combo_hit = False
             for m in ast_alt_combo_inc_re.finditer(nb_clean):
                 thr = _parse_num(m.group("val")) if m.group("val") else 1.0
@@ -1167,7 +1386,24 @@ def evaluate_quantitative_eligibility(
                         alt_cands.append((thr, m.group("op"), raw_b))
 
         for raw_b, nb in norm_exclusions:
-            nb_clean = _strip_exception_parentheticals(nb, ("liver metastas", "hepatic metastas", "liver involvement"))
+            liver_applied = False
+            if pt_has_liver_mets and ast_alt_subject_re.search(nb):
+                for lm in liver_exc_clause_re.finditer(nb):
+                    for um in liver_uln_ceiling_re.finditer(lm.group(0)):
+                        l_thr = _parse_num(um.group("val"))
+                        if 0.5 <= l_thr <= 15.0:
+                            has_ast = bool(re.search(r"\b(?:ast|sgot|aspartate|transaminases?)\b", nb, re.IGNORECASE))
+                            has_alt = bool(re.search(r"\b(?:alt|sgpt|alanine|transaminases?)\b", nb, re.IGNORECASE))
+                            if has_ast:
+                                ast_cands.append((l_thr, um.group("op"), raw_b))
+                            if has_alt:
+                                alt_cands.append((l_thr, um.group("op"), raw_b))
+                            liver_applied = True
+            if liver_applied:
+                continue
+            nb_clean = _strip_exception_parentheticals(
+                nb, ("liver metastas", "hepatic metastas", "liver involvement", "hepatocellular")
+            )
             combo_hit = False
             for m in ast_alt_combo_exc_re.finditer(nb_clean):
                 thr = _parse_num(m.group("val")) if m.group("val") else 1.0
@@ -1192,29 +1428,31 @@ def evaluate_quantitative_eligibility(
             thr, op, src_b = min(ast_cands, key=lambda x: (x[0], 0 if x[1] == "<" else 1))
             passed = _eval_ceiling(ctx.ast_uln_ratio, thr, op)
             thr_str = f"{op} {_format_num(thr)} x ULN"
+            lm_note = " (liver-metastasis allowance applied)" if pt_has_liver_mets and thr > 3.0 else ""
             _record(
                 "ast_uln_ratio",
                 thr_str,
                 ctx.ast_uln_ratio,
                 passed,
                 f"Patient AST {_format_num(ctx.ast_uln_ratio)}x ULN {'meets' if passed else 'exceeds'} "
-                f"trial ceiling {thr_str} ({src_b[:140]}).",
+                f"trial ceiling {thr_str}{lm_note} ({src_b[:140]}).",
             )
 
         if ctx.alt_uln_ratio is not None and alt_cands:
             thr, op, src_b = min(alt_cands, key=lambda x: (x[0], 0 if x[1] == "<" else 1))
             passed = _eval_ceiling(ctx.alt_uln_ratio, thr, op)
             thr_str = f"{op} {_format_num(thr)} x ULN"
+            lm_note = " (liver-metastasis allowance applied)" if pt_has_liver_mets and thr > 3.0 else ""
             _record(
                 "alt_uln_ratio",
                 thr_str,
                 ctx.alt_uln_ratio,
                 passed,
                 f"Patient ALT {_format_num(ctx.alt_uln_ratio)}x ULN {'meets' if passed else 'exceeds'} "
-                f"trial ceiling {thr_str} ({src_b[:140]}).",
+                f"trial ceiling {thr_str}{lm_note} ({src_b[:140]}).",
             )
 
-    # 6. Renal CrCl / eGFR floor (>= 50 mL/min, >= 60 mL/min, etc.)
+    # 6. Renal CrCl / eGFR floor (>= 50 mL/min, >= 60 mL/min, with BSA de-indexing eGFR * BSA / 1.73 when proxying CrCl!)
     if ctx.crcl_ml_min is not None or ctx.egfr_ml_min is not None:
         renal_inc_re = re.compile(
             rf"\b(?P<metric>creatinine\s+clearance(?:\s*\(crcl\))?|crcl|clcr|"
@@ -1246,14 +1484,35 @@ def evaluate_quantitative_eligibility(
                     renal_cands.append((thr, req_op, mk, raw_b))
         if renal_cands:
             thr, op, mk, src_b = max(renal_cands, key=lambda x: (x[0], 1 if x[1] == ">" else 0))
+            has_bsa = ctx.bsa_m2 is not None and ctx.bsa_m2 > 0.0
             if mk == "egfr":
-                pt_val = ctx.egfr_ml_min if ctx.egfr_ml_min is not None else ctx.crcl_ml_min
-                crit_name = "egfr_ml_min" if ctx.egfr_ml_min is not None else "crcl_ml_min"
-                proxy_note = "" if ctx.egfr_ml_min is not None else " (using CrCl proxy)"
+                if ctx.egfr_ml_min is not None:
+                    pt_val: Optional[float] = ctx.egfr_ml_min
+                    crit_name = "egfr_ml_min"
+                    proxy_note = ""
+                elif has_bsa and ctx.crcl_ml_min is not None:
+                    assert ctx.bsa_m2 is not None
+                    pt_val = round(ctx.crcl_ml_min * (1.73 / ctx.bsa_m2), 2)
+                    crit_name = "egfr_ml_min"
+                    proxy_note = f" (BSA-indexed from CrCl via 1.73/BSA={ctx.bsa_m2} m^2)"
+                else:
+                    pt_val = ctx.crcl_ml_min
+                    crit_name = "crcl_ml_min"
+                    proxy_note = " (using CrCl proxy)"
             else:
-                pt_val = ctx.crcl_ml_min if ctx.crcl_ml_min is not None else ctx.egfr_ml_min
-                crit_name = "crcl_ml_min" if ctx.crcl_ml_min is not None else "egfr_ml_min"
-                proxy_note = "" if ctx.crcl_ml_min is not None else " (using eGFR proxy)"
+                if ctx.crcl_ml_min is not None:
+                    pt_val = ctx.crcl_ml_min
+                    crit_name = "crcl_ml_min"
+                    proxy_note = ""
+                elif has_bsa and ctx.egfr_ml_min is not None:
+                    assert ctx.bsa_m2 is not None
+                    pt_val = round(ctx.egfr_ml_min * (ctx.bsa_m2 / 1.73), 2)
+                    crit_name = "crcl_ml_min"
+                    proxy_note = f" (BSA-deindexed from eGFR * BSA/1.73, BSA={ctx.bsa_m2} m^2)"
+                else:
+                    pt_val = ctx.egfr_ml_min
+                    crit_name = "egfr_ml_min"
+                    proxy_note = " (using eGFR proxy)"
             assert pt_val is not None
             passed = _eval_floor(pt_val, thr, op)
             thr_str = f"{op} {_format_num(thr)} mL/min"
@@ -1329,8 +1588,69 @@ def evaluate_quantitative_eligibility(
                 f"trial ceiling {thr_str} ({src_b[:140]}).",
             )
 
-    # 8. ECOG Performance Status ceiling (ECOG 0-1, ECOG <= 1, ECOG 0-2, Exclusion ECOG >= 2)
-    if ctx.ecog_ps is not None:
+    # 7b. Cardiac LVEF floor (LVEF >= 50%, >= 55%, Exclusion LVEF < 50%)
+    if ctx.lvef_pct is not None:
+        lvef_inc_re = re.compile(
+            rf"\b(?:lvef|left\s+ventricular\s+ejection\s+fraction|cardiac\s+ejection\s+fraction|ejection\s+fraction)\b"
+            rf"[^.;\n<>]{{0,35}}?(?P<op>>=|>)\s*(?P<val>{_NUM_PAT})\s*%?",
+            re.IGNORECASE,
+        )
+        lvef_exc_re = re.compile(
+            rf"\b(?:lvef|left\s+ventricular\s+ejection\s+fraction|cardiac\s+ejection\s+fraction|ejection\s+fraction)\b"
+            rf"[^.;\n<>]{{0,35}}?(?P<op><=|<)\s*(?P<val>{_NUM_PAT})\s*%?",
+            re.IGNORECASE,
+        )
+        lvef_cands: list[tuple[float, str, str]] = []
+        for raw_b, nb in norm_inclusions:
+            for m in lvef_inc_re.finditer(nb):
+                val = _parse_num(m.group("val"))
+                if 25.0 <= val <= 75.0:
+                    lvef_cands.append((val, m.group("op"), raw_b))
+        for raw_b, nb in norm_exclusions:
+            for m in lvef_exc_re.finditer(nb):
+                val = _parse_num(m.group("val"))
+                if 25.0 <= val <= 75.0:
+                    req_op = ">" if m.group("op") == "<=" else ">="
+                    lvef_cands.append((val, req_op, raw_b))
+        if lvef_cands:
+            thr, op, src_b = max(lvef_cands, key=lambda x: (x[0], 1 if x[1] == ">" else 0))
+            passed = _eval_floor(ctx.lvef_pct, thr, op)
+            thr_str = f"{op} {_format_num(thr)}%"
+            _record(
+                "lvef_pct",
+                thr_str,
+                ctx.lvef_pct,
+                passed,
+                f"Patient LVEF {_format_num(ctx.lvef_pct)}% {'meets' if passed else 'fails'} "
+                f"trial cardiac floor {thr_str} ({src_b[:140]}).",
+            )
+
+    # 8. ECOG Performance Status ceiling & Karnofsky Performance Status (KPS) floor (with Buccheri equivalence fallback)
+    def _kps_to_buccheri_ecog(kps: int) -> int:
+        if kps >= 90:
+            return 0
+        if kps >= 70:
+            return 1
+        if kps >= 50:
+            return 2
+        if kps >= 30:
+            return 3
+        return 4
+
+    def _ecog_to_buccheri_kps_floor(ecog: int) -> int:
+        return {0: 90, 1: 70, 2: 50, 3: 30}.get(ecog, 10)
+
+    eff_ecog: Optional[int] = (
+        ctx.ecog_ps
+        if ctx.ecog_ps is not None
+        else (_kps_to_buccheri_ecog(ctx.kps_score) if ctx.kps_score is not None else None)
+    )
+    ecog_from_kps_note = (
+        f" (via Buccheri equivalence from KPS {ctx.kps_score}%)"
+        if (ctx.ecog_ps is None and ctx.kps_score is not None)
+        else ""
+    )
+    if eff_ecog is not None:
         ecog_prefix = r"\b(?:ecog|eastern\s+cooperative\s+oncology\s+group(?:\s*\(ecog\))?)\s*(?:performance\s+status|ps)?(?:\s*\(ps\))?\s*(?:score\s*)?(?:of\s*)?"
         ecog_range_re = re.compile(
             rf"{ecog_prefix}(?:0\s*(?:-|to|or|/|,)\s*(?:1\s*(?:,?\s*or\s*))?(?P<max_val>[0-4]))\b",
@@ -1365,15 +1685,54 @@ def evaluate_quantitative_eligibility(
                     ecog_cands.append((max_allowed, raw_b))
         if ecog_cands:
             max_ecog, src_b = min(ecog_cands, key=lambda x: x[0])
-            passed = ctx.ecog_ps <= max_ecog
+            passed = eff_ecog <= max_ecog
             thr_str = f"<= {max_ecog}"
             _record(
                 "ecog_ps",
                 thr_str,
-                ctx.ecog_ps,
+                eff_ecog,
                 passed,
-                f"Patient ECOG PS {ctx.ecog_ps} {'meets' if passed else 'exceeds'} "
+                f"Patient ECOG PS {eff_ecog}{ecog_from_kps_note} {'meets' if passed else 'exceeds'} "
                 f"trial requirement ECOG {thr_str} ({src_b[:140]}).",
+            )
+
+    eff_kps: Optional[int] = (
+        ctx.kps_score
+        if ctx.kps_score is not None
+        else (_ecog_to_buccheri_kps_floor(ctx.ecog_ps) if ctx.ecog_ps is not None else None)
+    )
+    kps_from_ecog_note = (
+        f" (via Buccheri equivalence from ECOG {ctx.ecog_ps})"
+        if (ctx.kps_score is None and ctx.ecog_ps is not None)
+        else ""
+    )
+    if eff_kps is not None:
+        kps_prefix = r"\b(?:karnofsky(?:\s+performance\s+(?:status|scale|score))?(?:\s*\(kps\))?|kps)(?:\s+score)?\s*(?:of\s*)?"
+        kps_inc_re = re.compile(rf"{kps_prefix}(?P<op>>=|>)\s*(?P<val>\d{{2,3}})\s*%?", re.IGNORECASE)
+        kps_exc_re = re.compile(rf"{kps_prefix}(?P<op><=|<)\s*(?P<val>\d{{2,3}})\s*%?", re.IGNORECASE)
+        kps_cands: list[tuple[int, str, str]] = []
+        for raw_b, nb in norm_inclusions:
+            for m in kps_inc_re.finditer(nb):
+                val_i = int(m.group("val"))
+                if 30 <= val_i <= 100:
+                    kps_cands.append((val_i, m.group("op"), raw_b))
+        for raw_b, nb in norm_exclusions:
+            for m in kps_exc_re.finditer(nb):
+                val_i = int(m.group("val"))
+                if 30 <= val_i <= 100:
+                    req_op = ">" if m.group("op") == "<=" else ">="
+                    kps_cands.append((val_i, req_op, raw_b))
+        if kps_cands:
+            thr_kps, op, src_b = max(kps_cands, key=lambda x: (x[0], 1 if x[1] == ">" else 0))
+            passed = _eval_floor(float(eff_kps), float(thr_kps), op)
+            thr_str = f"{op} {thr_kps}"
+            _record(
+                "kps_score",
+                thr_str,
+                eff_kps,
+                passed,
+                f"Patient KPS {eff_kps}{kps_from_ecog_note} {'meets' if passed else 'fails'} "
+                f"trial requirement KPS {thr_str} ({src_b[:140]}).",
             )
 
     # 9. Prior systemic therapy line limits (<= 2 prior lines, no more than 1 prior line, 1-2 prior lines, >= 1 prior line)
@@ -1469,11 +1828,14 @@ def evaluate_quantitative_eligibility(
                 f"{'meeting' if passed else 'below'} trial floor {thr_str} ({src_b[:140]}).",
             )
 
-    # 10. Washout window (days since last systemic therapy: >= 14/21/28 days or >= 4 weeks)
+    # 10. Washout window (per-modality systemic therapy, 5-half-lives shorter rule, RT, & major surgery)
     if ctx.days_since_last_systemic_tx is not None:
+        import math as _math
+
         sys_tx_cue_re = re.compile(
             r"\b(?:systemic|chemotherap\w*|anti-?cancer|antineoplastic|cytotoxic|immunotherap\w*|"
-            r"targeted\s+(?:therap\w*|agent)|investigational\s+(?:drug|agent|therap\w*)|"
+            r"monoclonal\s+antibod\w*|checkpoint|small[- ]molecule|tyrosine\s+kinase|\btkis?\b|"
+            r"nitrosoureas?|mitomycin|targeted\s+(?:therap\w*|agent)|investigational\s+(?:drug|agent|therap\w*)|"
             r"prior\s+(?:cancer\s+)?(?:therap\w*|treatment)|last\s+(?:dose|systemic))\b",
             re.IGNORECASE,
         )
@@ -1489,93 +1851,322 @@ def evaluate_quantitative_eligibility(
             r"(?P<op>\bwithin\b|<=|<)\s*(?P<val>\d+)\s*(?P<unit>days?|weeks?)\b",
             re.IGNORECASE,
         )
-        washout_cands: list[tuple[int, str, str]] = []
+        half_life_shorter_re = re.compile(
+            r"\b(?P<hl_n>\d+)\s+half[- ]?lives?\b[^.;]{0,35}\bshorter\b",
+            re.IGNORECASE,
+        )
+
+        # Infer patient's last systemic modality from context or prior/active therapies when unset
+        pt_mod = ctx.last_systemic_tx_modality
+        if pt_mod is None:
+            tx_blob = " ".join([*ctx.active_medications, *ctx.prior_therapies]).lower()
+            if any(k in tx_blob for k in ("lomustine", "carmustine", "mitomycin", "nitrosourea")):
+                pt_mod = "nitrosourea_mitomycin"
+            elif any(
+                k in tx_blob
+                for k in ("pembrolizumab", "nivolumab", "ipilimumab", "atezolizumab", "durvalumab", "trastuzumab", "bevacizumab", "rituximab", "cetuximab")
+            ):
+                pt_mod = "immunotherapy_mab"
+            elif re.search(r"\b[a-z0-9-]{4,}(?:tinib|ciclib|parib|rafenib|metinib|sidenib|brutinib|rasib|toclax)\b", tx_blob):
+                pt_mod = "tki_small_molecule"
+
+        def _classify_washout_clause_modality(clause_low: str) -> str:
+            if re.search(r"\b(?:nitrosoureas?|mitomycin|lomustine|carmustine)\b", clause_low):
+                return "nitrosourea_mitomycin"
+            if re.search(r"\b(?:major\s+surgery|surgical\s+procedure)\b", clause_low) and not re.search(
+                r"\b(?:chemotherap\w*|systemic|tki|immunotherap\w*)\b", clause_low
+            ):
+                return "surgery_only"
+            if re.search(r"\b(?:radiation|radiotherapy|palliative\s+rt)\b", clause_low) and not re.search(
+                r"\b(?:chemotherap\w*|systemic|tki|immunotherap\w*)\b", clause_low
+            ):
+                return "rt_only"
+            if re.search(r"\b(?:live(?:[- ]attenuated)?\s+vaccines?)\b", clause_low):
+                return "vaccine_only"
+            if re.search(r"\b(?:small[- ]molecule|tyrosine\s+kinase|\btkis?\b|oral\s+targeted)\b", clause_low) and not re.search(
+                r"\bchemotherap\w*\b", clause_low
+            ):
+                return "tki_small_molecule"
+            if re.search(r"\b(?:monoclonal\s+antibod\w*|immunotherap\w*|checkpoint|biologics?)\b", clause_low) and not re.search(
+                r"\bchemotherap\w*\b", clause_low
+            ):
+                return "immunotherapy_mab"
+            return "general_systemic"
 
         def _is_systemic_washout_bullet(nb: str) -> bool:
             if not sys_tx_cue_re.search(nb):
                 return False
-            # Exclude bullets that ONLY talk about surgery/radiation/live-vaccine without systemic cues
             if non_sys_only_re.search(nb) and not re.search(
-                r"\b(?:systemic|chemotherap\w*|anti-?cancer|antineoplastic|cytotoxic|immunotherap\w*|targeted\s+(?:therap\w*|agent)|prior\s+(?:systemic|cancer))\b",
+                r"\b(?:systemic|chemotherap\w*|anti-?cancer|antineoplastic|cytotoxic|immunotherap\w*|"
+                r"monoclonal\s+antibod\w*|small[- ]molecule|\btkis?\b|targeted\s+(?:therap\w*|agent)|prior\s+(?:systemic|cancer))\b",
                 nb,
                 re.IGNORECASE,
             ):
                 return False
             return True
 
-        for raw_b, nb in norm_inclusions:
+        def _extract_clause_washout_cands(raw_b: str, nb: str, is_exclusion: bool) -> list[tuple[int, str, str, str]]:
             if not _is_systemic_washout_bullet(nb):
-                continue
-            for m in washout_inc_re.finditer(nb):
-                days = int(m.group("val")) * (7 if m.group("unit").lower().startswith("week") else 1)
-                if 7 <= days <= 180:
-                    washout_cands.append((days, m.group("op"), raw_b))
-        for raw_b, nb in norm_exclusions:
-            if not _is_systemic_washout_bullet(nb):
-                continue
-            for m in washout_exc_re.finditer(nb):
-                days = int(m.group("val")) * (7 if m.group("unit").lower().startswith("week") else 1)
-                if 7 <= days <= 180:
-                    op_raw = m.group("op").strip().lower()
-                    req_op = ">" if op_raw == "<=" else ">="
-                    washout_cands.append((days, req_op, raw_b))
+                return []
+            # Split multi-modality bullets into subclauses across semicolons, parentheses, or comma+modality boundaries
+            subclauses = [
+                c.strip()
+                for c in re.split(
+                    r"[;()]|,\s*(?=(?:or\s+)?(?:>=|>|<=|<|within|\d+\s+(?:days?|weeks?)\b))",
+                    nb,
+                )
+                if c.strip()
+            ]
+            pat = washout_exc_re if is_exclusion else washout_inc_re
+            parent_has_op = bool(pat.search(nb))
+            bare_subclause_dur_re = re.compile(
+                r"\b(?P<val>\d+)\s*(?P<unit>days?|weeks?)\b(?!\s*(?:half[- ]?lives?|cycles?))",
+                re.IGNORECASE,
+            )
+            out_cands: list[tuple[int, str, str, str]] = []
+            for sc_idx, sc in enumerate(subclauses):
+                c_mod = _classify_washout_clause_modality(sc.lower())
+                if c_mod in {"surgery_only", "rt_only", "vaccine_only"}:
+                    continue
+                # Modality-specific subclauses apply strictly to patients on that modality
+                if c_mod == "nitrosourea_mitomycin" and pt_mod != "nitrosourea_mitomycin":
+                    continue
+                if c_mod == "immunotherapy_mab" and pt_mod != "immunotherapy_mab":
+                    continue
+                if c_mod == "tki_small_molecule" and pt_mod != "tki_small_molecule":
+                    continue
+                hl_m = half_life_shorter_re.search(sc) or (
+                    half_life_shorter_re.search(nb) if len(subclauses) == 1 else None
+                )
+                explicit_matches = list(pat.finditer(sc))
+                if explicit_matches:
+                    for m in explicit_matches:
+                        days = int(m.group("val")) * (7 if m.group("unit").lower().startswith("week") else 1)
+                        if 5 <= days <= 180:
+                            if (
+                                hl_m
+                                and ctx.last_systemic_tx_half_life_days is not None
+                                and ctx.last_systemic_tx_half_life_days > 0
+                            ):
+                                hl_days = int(
+                                    _math.ceil(int(hl_m.group("hl_n")) * float(ctx.last_systemic_tx_half_life_days))
+                                )
+                                days = min(days, max(1, hl_days))
+                            if is_exclusion:
+                                op_raw = m.group("op").strip().lower()
+                                req_op = ">" if op_raw == "<=" else ">="
+                            else:
+                                req_op = m.group("op")
+                            out_cands.append((days, req_op, c_mod, raw_b))
+                elif sc_idx > 0 and parent_has_op and c_mod != "general_systemic":
+                    # Parenthetical/semicolon modality exception inheriting parent "within" / ">=" operator
+                    # e.g., "(6 weeks for nitrosoureas or mitomycin C; 14 days or 5 half-lives, whichever is shorter, for TKIs)"
+                    for bm in bare_subclause_dur_re.finditer(sc):
+                        days = int(bm.group("val")) * (7 if bm.group("unit").lower().startswith("week") else 1)
+                        if 5 <= days <= 180:
+                            if (
+                                hl_m
+                                and ctx.last_systemic_tx_half_life_days is not None
+                                and ctx.last_systemic_tx_half_life_days > 0
+                            ):
+                                hl_days = int(
+                                    _math.ceil(int(hl_m.group("hl_n")) * float(ctx.last_systemic_tx_half_life_days))
+                                )
+                                days = min(days, max(1, hl_days))
+                            out_cands.append((days, ">=", c_mod, raw_b))
+            return out_cands
 
-        if washout_cands:
-            min_days, op, src_b = max(washout_cands, key=lambda x: (x[0], 1 if x[1] == ">" else 0))
+        washout_mod_cands: list[tuple[int, str, str, str]] = []
+        for raw_b, nb in norm_inclusions:
+            washout_mod_cands.extend(_extract_clause_washout_cands(raw_b, nb, is_exclusion=False))
+        for raw_b, nb in norm_exclusions:
+            washout_mod_cands.extend(_extract_clause_washout_cands(raw_b, nb, is_exclusion=True))
+
+        if washout_mod_cands:
+            # Prefer exact modality match (e.g., tki_small_molecule 14d over general 28d) when present
+            exact_mod = [c for c in washout_mod_cands if pt_mod and c[2] == pt_mod]
+            pool = exact_mod if exact_mod else washout_mod_cands
+            min_days, op, _, src_b = max(pool, key=lambda x: (x[0], 1 if x[1] == ">" else 0))
             passed = _eval_floor(float(ctx.days_since_last_systemic_tx), float(min_days), op)
             thr_str = f"{op} {min_days} days"
+            if not passed and ctx.treat_washout_as_scheduling_caveat:
+                checks.append(
+                    {
+                        "criterion": "days_since_last_systemic_tx",
+                        "threshold": thr_str,
+                        "patient_value": ctx.days_since_last_systemic_tx,
+                        "status": "SCHEDULING_CAVEAT",
+                        "detail": (
+                            f"Patient is {ctx.days_since_last_systemic_tx} days from last systemic dose; "
+                            f"requires {thr_str} washout window prior to C1D1 ({src_b[:140]})."
+                        ),
+                    }
+                )
+            else:
+                _record(
+                    "days_since_last_systemic_tx",
+                    thr_str,
+                    ctx.days_since_last_systemic_tx,
+                    passed,
+                    f"Patient washout ({ctx.days_since_last_systemic_tx} days since last systemic therapy) "
+                    f"{'meets' if passed else 'fails'} trial washout requirement {thr_str} ({src_b[:140]}).",
+                )
+
+    if ctx.days_since_last_rt is not None:
+        rt_only_re = re.compile(r"\b(?:radiation|radiotherapy|palliative\s+rt)\b", re.IGNORECASE)
+        rt_exc_re = re.compile(r"(?P<op>\bwithin\b|<=|<)\s*(?P<val>\d+)\s*(?P<unit>days?|weeks?)\b", re.IGNORECASE)
+        rt_cands: list[tuple[int, str, str]] = []
+        for raw_b, nb in norm_exclusions:
+            if rt_only_re.search(nb) and not re.search(r"\b(?:chemotherap\w*|major\s+surgery)\b", nb, re.IGNORECASE):
+                for m in rt_exc_re.finditer(nb):
+                    d_rt = int(m.group("val")) * (7 if m.group("unit").lower().startswith("week") else 1)
+                    if 5 <= d_rt <= 180:
+                        req_op = ">" if m.group("op").strip().lower() == "<=" else ">="
+                        rt_cands.append((d_rt, req_op, raw_b))
+        if rt_cands:
+            min_rt_d, op_rt, src_rt = max(rt_cands, key=lambda x: x[0])
+            passed_rt = _eval_floor(float(ctx.days_since_last_rt), float(min_rt_d), op_rt)
             _record(
-                "days_since_last_systemic_tx",
-                thr_str,
-                ctx.days_since_last_systemic_tx,
-                passed,
-                f"Patient washout ({ctx.days_since_last_systemic_tx} days since last systemic therapy) "
-                f"{'meets' if passed else 'fails'} trial washout requirement {thr_str} ({src_b[:140]}).",
+                "days_since_last_rt",
+                f"{op_rt} {min_rt_d} days",
+                ctx.days_since_last_rt,
+                passed_rt,
+                f"Patient radiotherapy washout ({ctx.days_since_last_rt} days) "
+                f"{'meets' if passed_rt else 'fails'} trial requirement {op_rt} {min_rt_d} days ({src_rt[:140]}).",
             )
 
-    # 11. Active / untreated CNS metastases exclusion
-    if ctx.has_active_cns_mets is not None:
-        cns_excl_re = re.compile(
-            r"\b(?:(?:active|untreated|symptomatic|uncontrolled|progressive|unstable|known|new)\s+)?"
-            r"(?:brain|cns|central\s+nervous\s+system|intracranial)\s+metastas(?:is|es)\b",
+    if ctx.days_since_major_surgery is not None:
+        surg_only_re = re.compile(r"\b(?:major\s+surgery|major\s+surgical\s+procedure)\b", re.IGNORECASE)
+        surg_exc_re = re.compile(r"(?P<op>\bwithin\b|<=|<)\s*(?P<val>\d+)\s*(?P<unit>days?|weeks?)\b", re.IGNORECASE)
+        surg_cands: list[tuple[int, str, str]] = []
+        for raw_b, nb in norm_exclusions:
+            if surg_only_re.search(nb):
+                for m in surg_exc_re.finditer(nb):
+                    d_sg = int(m.group("val")) * (7 if m.group("unit").lower().startswith("week") else 1)
+                    if 7 <= d_sg <= 180:
+                        req_op = ">" if m.group("op").strip().lower() == "<=" else ">="
+                        surg_cands.append((d_sg, req_op, raw_b))
+        if surg_cands:
+            min_sg_d, op_sg, src_sg = max(surg_cands, key=lambda x: x[0])
+            passed_sg = _eval_floor(float(ctx.days_since_major_surgery), float(min_sg_d), op_sg)
+            _record(
+                "days_since_major_surgery",
+                f"{op_sg} {min_sg_d} days",
+                ctx.days_since_major_surgery,
+                passed_sg,
+                f"Patient surgery washout ({ctx.days_since_major_surgery} days) "
+                f"{'meets' if passed_sg else 'fails'} trial requirement {op_sg} {min_sg_d} days ({src_sg[:140]}).",
+            )
+
+    # 11. CNS metastases exclusion (distinguishing blanket any-history CNS ban vs active/symptomatic vs asymptomatic-allowed!)
+    if (
+        ctx.has_active_cns_mets is not None
+        or ctx.has_treated_stable_cns_mets is not None
+        or ctx.has_untreated_asymptomatic_cns_mets is not None
+    ):
+        cns_noun_re = re.compile(
+            r"\b(?:brain|cns|central\s+nervous\s+system|intracranial)\s+metastas(?:is|es)\b",
+            re.IGNORECASE,
+        )
+        cns_active_qual_re = re.compile(
+            r"\b(?:active|untreated|symptomatic|uncontrolled|progressive|unstable|new|steroid[- ]dependent)\b",
+            re.IGNORECASE,
+        )
+        cns_treated_allowed_re = re.compile(
+            r"\b(?:treated|stable|controlled)\b[^.;]{0,70}\b(?:eligible|allowed|permitted|may\s+enroll|may\s+participate|except|unless)\b|"
+            r"\b(?:unless|except(?:\s+for)?)\b[^.;]{0,70}\b(?:treated|stable)\b",
+            re.IGNORECASE,
+        )
+        cns_asymptomatic_allowed_re = re.compile(
+            r"\b(?:asymptomatic(?:\s+untreated)?|untreated\s+asymptomatic)\b[^.;]{0,95}\b(?:eligible|allowed|permitted|may\s+enroll|may\s+participate)\b|"
+            r"\b(?:except(?:\s+for)?|unless)\s+(?:untreated\s+)?asymptomatic\b[^.;]{0,70}\bmetastas",
             re.IGNORECASE,
         )
         cns_inc_neg_re = re.compile(
-            r"\b(?:no|without|absence\s+of|free\s+of)\s+(?:known\s+)?"
-            r"(?:(?:active|untreated|symptomatic|uncontrolled)\s+)?"
+            r"\b(?:no|without|absence\s+of|free\s+of)\s+(?:known\s+|any\s+|history\s+of\s+)?"
+            r"(?:(?P<active_q>active|untreated|symptomatic|uncontrolled)\s+)?"
             r"(?:brain|cns|central\s+nervous\s+system|intracranial)\s+metastas(?:is|es)\b",
             re.IGNORECASE,
         )
+
         cns_src: Optional[str] = None
+        bans_all_history = False
+        allows_untreated_asymptomatic = False
+
         for raw_b, nb in norm_exclusions:
-            if cns_excl_re.search(nb) and not re.search(
+            if not cns_noun_re.search(nb):
+                continue
+            if re.search(
                 r"\bactive\s+(?:brain|cns)\s+metastas(?:is|es)\s+(?:are|is)\s+(?:eligible|allowed|permitted)\b",
                 nb,
                 re.IGNORECASE,
             ):
-                cns_src = raw_b
-                break
+                continue
+            cns_src = raw_b
+            allows_untreated_asymptomatic = bool(cns_asymptomatic_allowed_re.search(nb))
+            has_treated_exc = bool(cns_treated_allowed_re.search(nb))
+            has_active_qual = bool(cns_active_qual_re.search(nb))
+            bans_all_history = (not has_active_qual and not has_treated_exc and not allows_untreated_asymptomatic) or bool(
+                re.search(
+                    r"\b(?:any\s+history\s+of|regardless\s+of\s+treatment|treated\s+or\s+untreated)\b[^.;]{0,60}\b(?:brain|cns)\s+metastas",
+                    nb,
+                    re.IGNORECASE,
+                )
+            )
+            break
+
         if cns_src is None:
             for raw_b, nb in norm_inclusions:
-                if cns_inc_neg_re.search(nb):
+                m_inc = cns_inc_neg_re.search(nb)
+                if m_inc:
                     cns_src = raw_b
+                    allows_untreated_asymptomatic = bool(cns_asymptomatic_allowed_re.search(nb))
+                    bans_all_history = (m_inc.group("active_q") is None) and not bool(cns_treated_allowed_re.search(nb))
                     break
+
         if cns_src is not None:
-            passed = not ctx.has_active_cns_mets
+            pt_active_symp = bool(ctx.has_active_cns_mets)
+            pt_untreated_asymp = bool(ctx.has_untreated_asymptomatic_cns_mets)
+            pt_treated_stable = bool(ctx.has_treated_stable_cns_mets)
+            if bans_all_history:
+                cns_conflict = pt_active_symp or pt_untreated_asymp or pt_treated_stable
+                thr_label = "no_cns_mets_history_allowed"
+            elif allows_untreated_asymptomatic:
+                cns_conflict = pt_active_symp
+                thr_label = "symptomatic_excluded_asymptomatic_allowed"
+            else:
+                cns_conflict = pt_active_symp or pt_untreated_asymp
+                thr_label = "excluded"
+            passed = not cns_conflict
+            pt_rep: Any = (
+                ctx.has_active_cns_mets
+                if (ctx.has_treated_stable_cns_mets is None and ctx.has_untreated_asymptomatic_cns_mets is None)
+                else {
+                    "active_symptomatic": ctx.has_active_cns_mets,
+                    "untreated_asymptomatic": ctx.has_untreated_asymptomatic_cns_mets,
+                    "treated_stable": ctx.has_treated_stable_cns_mets,
+                }
+            )
             _record(
                 "active_cns_mets",
-                "excluded",
-                ctx.has_active_cns_mets,
+                thr_label if thr_label != "excluded" else "excluded",
+                pt_rep,
                 passed,
-                f"Patient active/untreated CNS metastases={ctx.has_active_cns_mets} "
+                f"Patient CNS metastasis profile ({pt_rep}) "
                 f"{'clears' if passed else 'conflicts with'} CNS metastasis criterion ({cns_src[:140]}).",
             )
 
-    # 12. Leptomeningeal disease exclusion
+    # 12. Leptomeningeal disease exclusion (honoring permissive LMD-eligible exception clauses!)
     if ctx.has_leptomeningeal_disease is not None:
         lmd_re = re.compile(
             r"\b(?:leptomeningeal(?:\s+(?:disease|metastas(?:is|es)|involvement|carcinomatosis|spread))?|"
             r"carcinomatous\s+meningitis|meningeal\s+carcinomatosis)\b",
+            re.IGNORECASE,
+        )
+        lmd_allowed_re = re.compile(
+            r"\b(?:leptomeningeal|carcinomatous\s+meningitis|meningeal\s+carcinomatosis)\b[^.;]{0,80}"
+            r"\b(?:are|is)\s+(?:otherwise\s+)?(?:eligible|allowed|permitted)\b|"
+            r"\b(?:except(?:\s+for)?|unless)\s+(?:stable\s+|treated\s+|asymptomatic\s+)?leptomeningeal\b",
             re.IGNORECASE,
         )
         lmd_inc_neg_re = re.compile(
@@ -1585,7 +2176,10 @@ def evaluate_quantitative_eligibility(
         )
         lmd_src: Optional[str] = None
         for raw_b, nb in norm_exclusions:
-            if lmd_re.search(nb):
+            if lmd_re.search(nb) and not lmd_allowed_re.search(nb):
+                # Ignore procedure washout bullets ("intrathecal therapy within 7 days for leptomeningeal...") when LMD itself isn't excluded
+                if re.search(r"\bwithin\s+\d+\s+(?:days?|weeks?)\s+for\s+leptomeningeal\b", nb, re.IGNORECASE):
+                    continue
                 lmd_src = raw_b
                 break
         if lmd_src is None:
@@ -1607,6 +2201,42 @@ def evaluate_quantitative_eligibility(
     return checks, conflicts
 
 
+def classify_tumor_lineage_for_basket_trials(
+    disease_context: Optional[str],
+) -> Literal["myeloid", "lymphoid_or_myeloma", "primary_cns", "solid_tumor", "unspecified"]:
+    """Classify patient diagnosis lineage so myeloid vs solid-tumor master protocols are strictly lineage-gated."""
+    low = " ".join((disease_context or "").split()).strip().lower()
+    if not low:
+        return "unspecified"
+    if re.search(
+        r"\b(?:acute\s+myeloid|aml|myelodysplastic|mds|chronic\s+myelomonocytic|cmml|"
+        r"myeloproliferative|cml|chronic\s+myeloid|myeloid\s+(?:leukemia|malignan\w*|neoplasm))\b",
+        low,
+    ):
+        return "myeloid"
+    if re.search(
+        r"\b(?:lymphoma|dlbcl|follicular\s+lymphoma|hodgkin|chronic\s+lymphocytic|cll|"
+        r"acute\s+lymphoblastic|all\b|multiple\s+myeloma|waldenstrom)\b",
+        low,
+    ):
+        return "lymphoid_or_myeloma"
+    if _GLIOMA_CONTEXT_RE.search(low) or re.search(r"\b(?:medulloblastoma|ependymoma|meningioma)\b", low):
+        return "primary_cns"
+    return "solid_tumor"
+
+
+def get_lineage_matched_basket_protocols(disease_context: Optional[str]) -> list[str]:
+    """Return ONLY the lineage-eligible cooperative basket protocols for `disease_context`."""
+    lineage = classify_tumor_lineage_for_basket_trials(disease_context)
+    if lineage == "myeloid":
+        return ["NCI MyeloMATCH (NCT05564390)"]
+    if lineage == "lymphoid_or_myeloma":
+        return ["ASCO TAPUR (NCT02693535)"]
+    if lineage in {"solid_tumor", "primary_cns"}:
+        return ["NCI ComboMATCH (NCT05564377)", "ASCO TAPUR (NCT02693535)"]
+    return ["NCI ComboMATCH (NCT05564377)", "NCI MyeloMATCH (NCT05564390)", "ASCO TAPUR (NCT02693535)"]
+
+
 def build_non_trial_access_cues(
     biomarker: str,
     eligible_local_trials_count: int,
@@ -1614,8 +2244,9 @@ def build_non_trial_access_cues(
     disease_context: Optional[str] = None,
     drug_or_class: Optional[str] = None,
     patient_country: Optional[str] = "United States",
+    cohort_verified_zero_local: bool = True,
 ) -> list[str]:
-    """Emit structured, non-directive discussion cues when a verified actionable biomarker has 0 eligible local recruiting trials."""
+    """Emit structured, lineage-gated, non-directive discussion cues when a verified actionable biomarker lacks eligible local recruiting trials."""
     clean_bm = " ".join((biomarker or "").split()).strip()
     if not clean_bm or int(eligible_local_trials_count) > 0:
         return []
@@ -1627,22 +2258,53 @@ def build_non_trial_access_cues(
         if patient_country and not _is_us_country(patient_country)
         else ""
     )
+    lead_in = (
+        f"With 0 eligible local recruiting trials identified for verified biomarker {clean_bm}{agent_phrase}{disease_phrase}"
+        if cohort_verified_zero_local
+        else f"If no eligible local recruiting trials remain across the trial cohort for verified biomarker {clean_bm}{agent_phrase}{disease_phrase}"
+    )
+
+    lineage = classify_tumor_lineage_for_basket_trials(disease_context)
+    if lineage == "myeloid":
+        basket_cue = (
+            f"NCI_COOPERATIVE_BASKET_DISCUSSION [{clean_bm}]: Consider discussing myeloid-lineage biomarker-matched "
+            f"NCI master protocols — specifically NCI MyeloMATCH (NCT05564390, myeloid malignancies [AML/MDS/CMML]; "
+            f"note solid-tumor basket protocols such as NCI ComboMATCH NCT05564377 and ASCO TAPUR NCT02693535 are "
+            f"not applicable to myeloid leukemia/MDS) — with the hematologic oncology care team and clinical trials navigator."
+        )
+    elif lineage == "lymphoid_or_myeloma":
+        basket_cue = (
+            f"NCI_COOPERATIVE_BASKET_DISCUSSION [{clean_bm}]: Consider discussing lymphoma/myeloma-eligible precision "
+            f"registries — specifically ASCO TAPUR (NCT02693535; verify open drug-alteration arm accrual status, noting "
+            f"NCI MyeloMATCH NCT05564390 is restricted to myeloid malignancies and NCI ComboMATCH NCT05564377 targets "
+            f"solid tumors) — with the oncology care team and clinical trials navigator."
+        )
+    elif lineage in {"solid_tumor", "primary_cns"}:
+        cns_note = " and primary CNS tumor subprotocol eligibility" if lineage == "primary_cns" else ""
+        basket_cue = (
+            f"NCI_COOPERATIVE_BASKET_DISCUSSION [{clean_bm}]: Consider discussing solid-tumor biomarker-matched NCI "
+            f"and cooperative-group master protocols — specifically NCI ComboMATCH (NCT05564377, solid tumors) and "
+            f"ASCO TAPUR (NCT02693535; verify open drug-alteration cohort status{cns_note}; note NCI MyeloMATCH "
+            f"NCT05564390 is restricted exclusively to myeloid malignancies [AML/MDS] and is not applicable here) — "
+            f"with the oncology care team and clinical trials navigator to check whether an open biomarker-matched "
+            f"subprotocol is accessible locally or via cooperative network sites."
+        )
+    else:
+        basket_cue = (
+            f"NCI_COOPERATIVE_BASKET_DISCUSSION [{clean_bm}]: Consider discussing lineage-appropriate biomarker-matched "
+            f"NCI and cooperative-group master protocols — NCI ComboMATCH (NCT05564377, solid tumors), ASCO TAPUR "
+            f"(NCT02693535; verify open arm status), or NCI MyeloMATCH (NCT05564390, strictly for myeloid malignancies "
+            f"[AML/MDS]) — with the oncology care team and clinical trials navigator."
+        )
 
     return [
         (
-            f"FDA_EXPANDED_ACCESS_DISCUSSION [{clean_bm}]: With 0 eligible local recruiting trials identified for "
-            f"verified biomarker {clean_bm}{agent_phrase}{disease_phrase}, consider asking the treating oncologist "
+            f"FDA_EXPANDED_ACCESS_DISCUSSION [{clean_bm}]: {lead_in}, consider asking the treating oncologist "
             f"whether an FDA Expanded Access / Single-Patient IND (21 CFR 312.310; oncology coordination via FDA "
             f"Project Facilitate) discussion with the drug sponsor and local IRB may be appropriate to explore"
             f"{region_note}."
         ),
-        (
-            f"NCI_COOPERATIVE_BASKET_DISCUSSION [{clean_bm}]: Consider discussing biomarker-matched NCI and "
-            f"cooperative-group master protocol basket trials — including NCI ComboMATCH (solid tumors), "
-            f"NCI MyeloMATCH (myeloid malignancies), and ASCO TAPUR (targeted precision oncology registry) — "
-            f"with the oncology care team and clinical trials navigator to check whether an open biomarker-matched "
-            f"subprotocol is accessible locally or via cooperative network sites."
-        ),
+        basket_cue,
     ]
 
 
@@ -1684,6 +2346,7 @@ def evaluate_cohort_non_trial_access(
             eligible_local_trials_count=matching_local,
             disease_context=disease_context,
             patient_country=patient_country,
+            cohort_verified_zero_local=True,
         )
         if cues:
             cues_by_biomarker[bm] = cues
@@ -1697,21 +2360,24 @@ def attach_non_trial_access_cues_to_cards(
     disease_context: Optional[str] = None,
     patient_country: Optional[str] = "United States",
 ) -> list[TrialEligibilityCard]:
-    """Return updated `TrialEligibilityCard` copies with cohort-level `non_trial_access_cues` attached when 0 eligible local trials exist."""
+    """Return updated `TrialEligibilityCard` copies with cohort-level `non_trial_access_cues` cleanly reconciled (clearing any premature single-card cues when >=1 local eligible trial exists)."""
+    stripped_cards = [
+        tc.model_copy(update={"non_trial_access_cues": []}) if tc.non_trial_access_cues else tc
+        for tc in trial_cards
+    ]
     cues_by_bm = evaluate_cohort_non_trial_access(
-        trial_cards,
+        stripped_cards,
         actionable_biomarkers,
         disease_context=disease_context,
         patient_country=patient_country,
     )
     flat_cues = list(dict.fromkeys(cue for cues in cues_by_bm.values() for cue in cues))
     updated: list[TrialEligibilityCard] = []
-    for tc in trial_cards:
+    for tc in stripped_cards:
         if flat_cues and (
             tc.verdict in {"LIKELY_INELIGIBLE", "INACTIVE_TRIAL"} or tc.global_recruiting_zero_us_sites
         ):
-            merged = list(dict.fromkeys([*tc.non_trial_access_cues, *flat_cues]))
-            updated.append(tc.model_copy(update={"non_trial_access_cues": merged}))
+            updated.append(tc.model_copy(update={"non_trial_access_cues": list(flat_cues)}))
         else:
             updated.append(tc)
     return updated
@@ -1723,15 +2389,16 @@ def build_trial_eligibility_card(
     *,
     verified_date: Optional[date] = None,
     sentence_index: Optional[Any] = None,
+    defer_cohort_non_trial_cues: bool = False,
 ) -> TrialEligibilityCard:
     """Deterministically compile a ClinicalTrials.gov v2 study JSON into a `TrialEligibilityCard`.
 
     Enforces:
       - Non-active statuses (`TERMINATED`, `SUSPENDED`, `COMPLETED`, `WITHDRAWN`, etc.) -> `INACTIVE_TRIAL`.
+      - Per-site recruiting verification (`ZERO_RECRUITING_SITES_GLOBALLY`, `ZERO_US_RECRUITING_SITES`, non-US country match).
       - Acronym vs. actual study intervention verification (catches `NCT07831369` "VISTA" trap).
-      - 100% Inclusion & Exclusion bullet parsing and matching against patient prior therapies/status
-        (catches `NCT07703436` prior personalized vaccine exclusion and `NCT07243470` prior-RT/TMZ +
-        recurrent-only mismatch for an NED/stable patient).
+      - 100% Inclusion & Exclusion bullet parsing and matching against antineoplastic prior therapies/status
+        (never misclassifying held/completed supportive medications as prior systemic anticancer therapy).
     """
     protocol = study_payload.get("protocolSection")
     if not isinstance(protocol, Mapping):
@@ -1767,8 +2434,22 @@ def build_trial_eligibility_card(
     ctx = patient_context or PatientTrialContext()
     conflicts: list[str] = []
 
-    # 0. Geographic per-site recruiting check: flag globally RECRUITING trials with 0 US recruiting sites
+    # 0. Geographic per-site recruiting check: global 0-recruiting-sites check, US site check, & non-US country check
     us_context_applies = ctx.patient_country is None or _is_us_country(ctx.patient_country)
+    if (
+        overall_status == "RECRUITING"
+        and loc_audit["total_listed_sites"] > 0
+        and loc_audit["has_explicit_site_status"]
+        and total_recruiting_sites_count == 0
+    ):
+        site_st_str = ", ".join(
+            f"{st}={cnt}" for st, cnt in sorted(loc_audit["site_status_counts"].items())
+        )
+        conflicts.append(
+            f"GEOGRAPHIC_AVAILABILITY_CONFLICT[ZERO_RECRUITING_SITES_GLOBALLY]: Trial overallStatus is "
+            f"RECRUITING, but 0 of {loc_audit['total_listed_sites']} listed facility site(s) are currently "
+            f"RECRUITING globally ({site_st_str})."
+        )
     if global_recruiting_zero_us_sites and us_context_applies:
         active_countries_str = ", ".join(loc_audit["recruiting_countries"] or countries) or "none"
         if us_sites_count > 0:
@@ -1787,6 +2468,20 @@ def build_trial_eligibility_card(
                 f"RECRUITING globally ({total_recruiting_sites_count} recruiting site(s) in "
                 f"{active_countries_str}), but 0 US recruiting sites are open."
             )
+    elif (
+        not us_context_applies
+        and ctx.patient_country
+        and overall_status == "RECRUITING"
+        and loc_audit["total_listed_sites"] > 0
+    ):
+        pt_country_low = ctx.patient_country.strip().lower()
+        recruiting_countries_low = {c.strip().lower() for c in loc_audit["recruiting_countries"]}
+        if pt_country_low not in recruiting_countries_low:
+            active_countries_str = ", ".join(loc_audit["recruiting_countries"]) or "none"
+            conflicts.append(
+                f"GEOGRAPHIC_AVAILABILITY_CONFLICT[ZERO_LOCAL_COUNTRY_RECRUITING_SITES]: Trial has 0 "
+                f"recruiting sites in patient country '{ctx.patient_country}' (recruiting countries: {active_countries_str})."
+            )
 
     # 1. Verify actual interventions against acronym & claimed target/mechanism
     intervention_conflicts = verify_interventions_against_claim(
@@ -1799,22 +2494,19 @@ def build_trial_eligibility_card(
     )
     conflicts.extend(intervention_conflicts)
 
-    # 2. Audit EVERY exclusion bullet against patient prior therapies & status
+    # 2. Audit EVERY exclusion bullet against patient antineoplastic prior therapies & status
     has_vaccine = ctx.has_prior_vaccine()
     has_idh_inh = ctx.has_prior_idh_inhibitor()
     prior_tokens = [
         t.strip().lower()
         for t in (*ctx.prior_therapies, *ctx.active_medications)
-        if len(t.strip()) >= 4
+        if len(t.strip()) >= 4 and _is_antineoplastic_therapy_entry(t)
     ]
 
     has_prior_systemic_cancer_tx = any(
-        any(cue in tx.lower() for cue in _ANTINEOPLASTIC_CUES)
-        or (tx.strip() and not _LOCAL_ONLY_THERAPY_RE.fullmatch(tx.strip()))
-        for tx in ctx.prior_therapies
+        _is_antineoplastic_therapy_entry(tx) for tx in ctx.prior_therapies
     ) or any(
-        any(cue in med.lower() for cue in _ANTINEOPLASTIC_CUES)
-        for med in ctx.active_medications
+        _is_antineoplastic_therapy_entry(med) for med in ctx.active_medications
     )
     has_ugt1a1_hazard = any("ugt1a1" in gh.lower() for gh in ctx.germline_hazards)
     is_metastatic_patient = bool(_PATIENT_METASTATIC_RE.search(ctx.diagnosis or ""))
@@ -1862,7 +2554,10 @@ def build_trial_eligibility_card(
             cue in b_low for cue in ("prior", "previous", "history of", "received", "concurrent", "active")
         ):
             for tok in prior_tokens:
-                words = _extract_core_drug_words(tok)
+                words = [
+                    w for w in _extract_core_drug_words(tok)
+                    if w not in _SUPPORTIVE_NON_ANTINEOPLASTIC_MEDS
+                ]
                 for w in words:
                     if w in {"vaccine", "peptide", "personalized"}:
                         if is_live_infectious_vaccine_only:
@@ -2003,10 +2698,14 @@ def build_trial_eligibility_card(
     else:
         verdict = "ELIGIBLE_DISCUSSION"
 
-    # 4b. Non-trial access pathway cues when verified actionable biomarkers lack an eligible local recruiting option
+    # 4b. Non-trial access pathway cues: defer cohort-wide "With 0 eligible local recruiting trials..." claims
+    # to `evaluate_cohort_non_trial_access` / `attach_non_trial_access_cues_to_cards` (single-card conditional phrasing
+    # is used only when `defer_cohort_non_trial_cues=False`, and stripped/reconciled cleanly at cohort level).
     non_trial_access_cues: list[str] = []
-    if ctx.actionable_biomarkers and (
-        verdict in {"LIKELY_INELIGIBLE", "INACTIVE_TRIAL"} or global_recruiting_zero_us_sites
+    if (
+        not defer_cohort_non_trial_cues
+        and ctx.actionable_biomarkers
+        and (verdict in {"LIKELY_INELIGIBLE", "INACTIVE_TRIAL"} or global_recruiting_zero_us_sites)
     ):
         seen_cues: set[str] = set()
         for bm in ctx.actionable_biomarkers:
@@ -2015,6 +2714,7 @@ def build_trial_eligibility_card(
                 eligible_local_trials_count=0,
                 disease_context=ctx.diagnosis or None,
                 patient_country=ctx.patient_country or "United States",
+                cohort_verified_zero_local=False,
             ):
                 if cue not in seen_cues:
                     seen_cues.add(cue)

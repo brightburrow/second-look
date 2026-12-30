@@ -46,6 +46,9 @@
 {% if pg.organ_ddi_germline_collisions %}
   - Safety / DDI / Germline Caveats: {{ pg.organ_ddi_germline_collisions | join('; ') }}
 {% endif %}
+{% if pg.pk_ungrounded_pharmacist_review %}
+  - Clinical Pharmacist PK Caveat: Human unbound fraction (`fu,p`) or plasma `Cmax` requires clinical-pharmacist pharmacokinetic verification prior to any off-label discussion.
+{% endif %}
 {% if pg.component_gates %}
   - **Component Gates:**
 {% for cg in pg.component_gates %}
@@ -118,6 +121,14 @@ Zero frontier hypotheses survived quantitative pharmacology and epistemic quaran
 {% endfor %}
 {% else %}
 - No inactive or ineligible trials logged.
+{% endif %}
+{% if non_trial_access_rows %}
+
+### Lineage-Appropriate Non-Trial & Expanded-Access Pathways
+
+{% for row in non_trial_access_rows %}
+- **{{ row.scope }}:** {{ row.cues | join('; ') }}
+{% endfor %}
 {% endif %}
 
 {% if ledger.transcriptome_targets %}

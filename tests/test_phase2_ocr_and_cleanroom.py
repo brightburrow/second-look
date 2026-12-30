@@ -440,7 +440,7 @@ def test_pdf_ocr_tesseract_cli_invocation_max_pages_and_timeout(
     for cmd in seen_cmds:
         assert cmd[0] == "tesseract"
         assert cmd[1].endswith(".png")
-        assert cmd[2:] == ["stdout", "--psm", "6"]
+        assert cmd[2:] == ["stdout", "--psm", "3", "tsv"]
     assert any("max_pages=2" in w for w in res.warnings)
 
     # Timeout handling must fail gracefully with warning instead of crashing

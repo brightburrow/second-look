@@ -10,6 +10,7 @@
   "min_delta_junction": 0.30,
   "nmd_last_exon_boundary_nt": 55,
   "gnomad_rare_max_pop_af": 0.0001,
+  "gnomad_rare_recessive_max_pop_af": 0.005,
   "lcl_expressed_min_tpm": 5.0,
   "lcl_expressed_min_abs_score": 0.20,
   "cage_rnaseq_uncoupling_min_cage": 0.35,
@@ -31,7 +32,11 @@
     ],
     "conservation_only_features": [
       "CACTUS_241_WAY",
-      "PHASTCONS_470_WAY"
+      "PHASTCONS_470_WAY",
+      "PHYLOP_241_WAY",
+      "PHYLOP_447_WAY",
+      "PHYLOP_100_WAY",
+      "PHYLOP"
     ],
     "negative_control_classes": [
       "uorf",
@@ -57,6 +62,10 @@
   "lcl_ontology_ids": [
     "EFO:0002784",
     "EFO:0000572"
+  ],
+  "additional_lcl_ontology_ids": [
+    "EFO:0005292",
+    "CLO:0009318"
   ],
   "aso_oligo_length_nt": 20,
   "aso_gc_min": 0.40,

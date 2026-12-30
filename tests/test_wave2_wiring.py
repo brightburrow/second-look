@@ -480,6 +480,8 @@ def _build_unified_wave2_transport(
                         ]
                     },
                 )
+            if path.startswith("/sequence/region/human/7:140753336..140753336"):
+                return httpx.Response(200, json={"seq": "A", "id": "chromosome:GRCh38:7:140753336:140753336:1"})
             return httpx.Response(200, json={"mappings": []})
 
         # 5. cBioPortal REST
@@ -1094,7 +1096,7 @@ def test_pipeline_stage2b_ensembl_liftover_fallback_live_vs_offline(
         assert out_live.verified_variants[0].grch38_coord == "chr7:140753336:A>T"
         assert out_live.verified_variants[0].ref_base_verified is True
         assert ctx_live.live_bio_audit["liftover_ensembl_mapped"] == [
-            {"source": "7:140453136:A>T", "target": "chr7:140753336:A>T"}
+            {"source": "7:140453136:A>T", "target": "chr7:140753336:A>T", "ref_base_verified": True}
         ]
         assert any(r["host"] == "rest.ensembl.org" and "/map/human/GRCh37/" in r["path"] for r in req_log)
     finally:

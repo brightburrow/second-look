@@ -1430,6 +1430,28 @@ def test_wave2_live_harness_wiring_stage4_autotrigger_timeout_stage6a_and_submis
             {
                 "triangle_public_json": synthetic_tri,
                 "enable_live_ideation": True,
+                "source_documents": {
+                    "PMID:40480654": "Localized cutaneous urticaria during personalized peptide vaccination was managed with supervised premedication (PMID:40480654).",
+                    "PMID:39572850": "Archival FFPE immunohistochemistry panel (10-slide assay, 10 days turnaround) where 0% tumor staining excludes bispecific trial enrollment (PMID:39572850).",
+                },
+                "bib_entries": [
+                    {
+                        "cite_key": "vance2026supervised",
+                        "pmid": "40480654",
+                        "title": "Supervised premedication management of localized peptide vaccine urticaria.",
+                        "authors": ["Vance M", "Chen L"],
+                        "journal": "Neuro-Oncology Practice",
+                        "year": 2026,
+                    },
+                    {
+                        "cite_key": "keller2025archival",
+                        "pmid": "39572850",
+                        "title": "Archival FFPE surface target immunohistochemistry for glioma bispecific trial screening.",
+                        "authors": ["Keller R", "Patel S"],
+                        "journal": "Clinical Cancer Research",
+                        "year": 2025,
+                    },
+                ],
                 "raw_trial_studies": [
                     {
                         "protocolSection": {

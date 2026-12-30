@@ -188,29 +188,11 @@ def merge_manifest_digests(
             root_basename_digests[scoped_key] = digest_info
 
 
-def extract_pdf_with_density(
+def _extract_pdf_pages_and_sparse_indices(
     pdf_path: Path | str,
-    *,
-    min_chars_per_page: Optional[float] = None,
-    enable_ocr: bool = False,
-    ocr_backend: Optional[OcrBackend] = None,
-    ocr_dpi: int = DEFAULT_OCR_DPI,
-    ocr_max_pages: int = DEFAULT_OCR_MAX_PAGES,
-    ocr_timeout_s: float = DEFAULT_OCR_TIMEOUT_S,
-) -> tuple[str, int, float, bool]:
-    """Extract PDF text using PyMuPDF and flag sparse/scanned PDFs (`chars_per_page < threshold`).
-
-    When ``enable_ocr=True`` and embedded text density is below ``min_chars_per_page``,
-    automatically invokes Stage 1B ``run_pdf_ocr`` (using ``ocr_backend`` or local
-    ``tesseract``) and upgrades the returned text/density if OCR recovers more text.
-
-    Returns `(text, page_count, chars_per_page, ocr_fallback_required)`.
-    """
-    threshold = (
-        float(min_chars_per_page)
-        if min_chars_per_page is not None
-        else load_sparse_pdf_threshold()
-    )
+    threshold: float,
+) -> tuple[list[str], int, list[int]]:
+    """Extract per-page text via PyMuPDF and return ``(page_texts, page_count, sparse_page_indices)``."""
     try:
         import pymupdf as _pdf_mod  # type: ignore[import-untyped]
     except ImportError:
@@ -223,23 +205,72 @@ def extract_pdf_with_density(
         for page in doc:
             page_texts.append(page.get_text("text") or "")
 
+    sparse_indices = [
+        idx
+        for idx, ptxt in enumerate(page_texts)
+        if len("".join(ptxt.split())) < threshold
+    ]
+    return page_texts, page_count, sparse_indices
+
+
+def extract_pdf_with_density(
+    pdf_path: Path | str,
+    *,
+    min_chars_per_page: Optional[float] = None,
+    enable_ocr: bool = False,
+    ocr_backend: Optional[OcrBackend] = None,
+    ocr_dpi: int = DEFAULT_OCR_DPI,
+    ocr_max_pages: int = DEFAULT_OCR_MAX_PAGES,
+    ocr_timeout_s: float = DEFAULT_OCR_TIMEOUT_S,
+) -> tuple[str, int, float, bool]:
+    """Extract PDF text using PyMuPDF and flag sparse/scanned PDFs per page (`non_ws_chars < threshold`).
+
+    When ``enable_ocr=True`` and one or more pages have embedded text density below
+    ``min_chars_per_page``, automatically invokes Stage 1B ``run_pdf_ocr`` ONLY on the
+    sparse pages (preserving dense digital pages untouched) and splices recovered OCR text in.
+
+    Returns `(text, page_count, chars_per_page, ocr_fallback_required)`.
+    """
+    threshold = (
+        float(min_chars_per_page)
+        if min_chars_per_page is not None
+        else load_sparse_pdf_threshold()
+    )
+    path = Path(pdf_path)
+    page_texts, page_count, sparse_indices = _extract_pdf_pages_and_sparse_indices(path, threshold)
+
     full_text = "\n".join(page_texts)
     non_ws_chars = len("".join(full_text.split()))
     chars_per_page = (non_ws_chars / page_count) if page_count > 0 else 0.0
-    ocr_required = page_count == 0 or chars_per_page < threshold
+    ocr_required = page_count == 0 or bool(sparse_indices)
 
-    if ocr_required and enable_ocr and page_count > 0:
+    if ocr_required and enable_ocr and page_count > 0 and sparse_indices:
         ocr_res = run_pdf_ocr(
             path,
             dpi=ocr_dpi,
             max_pages=ocr_max_pages,
+            page_indices=sparse_indices,
             ocr_backend=ocr_backend,
             timeout_s=ocr_timeout_s,
         )
-        if ocr_res.ocr_applied and ocr_res.chars_per_page_after_ocr > chars_per_page:
-            full_text = ocr_res.extracted_text
-            chars_per_page = ocr_res.chars_per_page_after_ocr
-            ocr_required = page_count == 0 or chars_per_page < threshold
+        if ocr_res.ocr_applied:
+            spliced = False
+            for idx in sparse_indices:
+                pnum = idx + 1
+                cand = ocr_res.page_texts.get(pnum, "")
+                if len("".join(cand.split())) > len("".join(page_texts[idx].split())):
+                    page_texts[idx] = cand
+                    spliced = True
+            if spliced:
+                full_text = "\n".join(page_texts)
+                non_ws_chars = len("".join(full_text.split()))
+                chars_per_page = (non_ws_chars / page_count) if page_count > 0 else 0.0
+                remaining_sparse = [
+                    idx
+                    for idx, ptxt in enumerate(page_texts)
+                    if len("".join(ptxt.split())) < threshold
+                ]
+                ocr_required = page_count == 0 or bool(remaining_sparse)
 
     return full_text, page_count, round(chars_per_page, 2), ocr_required
 
@@ -291,6 +322,7 @@ class ClinicalFolderIngestionResult(BaseModel):
     ccda_allergies: list[dict[str, Any]] = Field(default_factory=list)
     ccda_procedures: list[dict[str, Any]] = Field(default_factory=list)
     ccda_vitals: list[dict[str, Any]] = Field(default_factory=list)
+    ccda_patient_demographics: dict[str, Any] = Field(default_factory=dict)
     latest_vitals: dict[str, Any] = Field(default_factory=dict)
     dicom_imaging_timeline: list[dict[str, Any]] = Field(default_factory=list)
     dicom_comparability_hints: list[dict[str, Any]] = Field(default_factory=list)
@@ -443,6 +475,7 @@ def ingest_clinical_folder(
     ccda_allergies: list[dict[str, Any]] = []
     ccda_procedures: list[dict[str, Any]] = []
     ccda_vitals: list[dict[str, Any]] = []
+    ccda_patient_demographics: dict[str, Any] = {}
     latest_vitals: dict[str, Any] = {}
     latest_vital_dates: dict[str, str] = {}
     dicom_raw_records: list[DicomMetadataRecord] = []
@@ -471,8 +504,12 @@ def ingest_clinical_folder(
         if chk_status != "UNCHECKED":
             raw_archives_md5_verified[rel] = chk_status
             if chk_status == "FAIL":
+                if is_clinical_candidate and not counted_in_docs_total:
+                    docs_total += 1
+                    counted_in_docs_total = True
                 checksum_failures.append(rel)
                 unread_items.append(f"checksum_fail:{rel}")
+                continue
 
         if not is_clinical_candidate:
             # Track non-clinical companion files (e.g., BAM/VCF) in checksum map if checked, else unread
@@ -531,6 +568,9 @@ def ingest_clinical_folder(
                 ccda_allergies.extend(ccda_res.allergies)
                 ccda_procedures.extend(ccda_res.procedures)
                 ccda_vitals.extend(ccda_res.vitals)
+                for dk, dv in getattr(ccda_res, "patient_demographics", {}).items():
+                    if dv is not None and dk not in ccda_patient_demographics:
+                        ccda_patient_demographics[dk] = dv
                 for v in ccda_res.vitals:
                     ckey = v.get("canonical_key")
                     cval = v.get("canonical_value")
@@ -565,9 +605,13 @@ def ingest_clinical_folder(
             file_sha = compute_sha256(fpath)
             file_md5 = compute_md5(fpath)
             if suffix == ".pdf":
-                text, page_count, cpp, ocr_req = extract_pdf_with_density(
-                    fpath, min_chars_per_page=sparse_threshold, enable_ocr=False
+                page_texts, page_count, sparse_indices = _extract_pdf_pages_and_sparse_indices(
+                    fpath, sparse_threshold
                 )
+                text = "\n".join(page_texts)
+                non_ws_total = len("".join(text.split()))
+                cpp = round((non_ws_total / page_count) if page_count > 0 else 0.0, 2)
+                ocr_req = page_count == 0 or bool(sparse_indices)
                 modalities_seen.add("clinical_pdf")
                 doc_ocr_applied = False
                 doc_ocr_engine: Optional[OcrEngine] = None
@@ -577,6 +621,7 @@ def ingest_clinical_folder(
                         fpath,
                         dpi=ocr_dpi,
                         max_pages=ocr_max_pages,
+                        page_indices=sparse_indices if page_count > 0 else None,
                         ocr_backend=ocr_backend,
                         timeout_s=ocr_timeout_s,
                     )
@@ -585,12 +630,29 @@ def ingest_clinical_folder(
                     doc_ocr_warnings = list(ocr_res.warnings)
                     for warning in ocr_res.warnings:
                         ocr_warnings.append(f"{rel}: {warning}")
-                    if ocr_res.ocr_applied and ocr_res.chars_per_page_after_ocr > cpp:
-                        text = ocr_res.extracted_text
-                        cpp = ocr_res.chars_per_page_after_ocr
+                    if ocr_res.pages_truncated > 0 and ocr_res.unprocessed_page_range:
+                        unread_items.append(
+                            f"pdf_ocr_page_cap:{rel}:pages_{ocr_res.unprocessed_page_range}"
+                        )
+                    spliced = False
+                    if ocr_res.ocr_applied and page_count > 0:
+                        for idx in sparse_indices:
+                            pnum = idx + 1
+                            cand = ocr_res.page_texts.get(pnum, "")
+                            if len("".join(cand.split())) > len("".join(page_texts[idx].split())):
+                                page_texts[idx] = cand
+                                spliced = True
+                    if spliced:
+                        text = "\n".join(page_texts)
+                        cpp = round(len("".join(text.split())) / page_count, 2)
                         doc_ocr_applied = True
                         ocr_applied_files.append(rel)
-                        ocr_req = page_count == 0 or cpp < sparse_threshold
+                        remaining_sparse = [
+                            idx
+                            for idx, ptxt in enumerate(page_texts)
+                            if len("".join(ptxt.split())) < sparse_threshold
+                        ]
+                        ocr_req = page_count == 0 or bool(remaining_sparse)
                         if not ocr_req:
                             fallback_mappings[rel] = (
                                 f"ocr_applied:{ocr_res.ocr_engine}:chars_per_page={cpp}"
@@ -825,6 +887,7 @@ def ingest_clinical_folder(
         ccda_allergies=ccda_allergies,
         ccda_procedures=ccda_procedures,
         ccda_vitals=ccda_vitals,
+        ccda_patient_demographics=ccda_patient_demographics,
         latest_vitals=latest_vitals,
         dicom_imaging_timeline=dicom_imaging_timeline,
         dicom_comparability_hints=dicom_comparability_hints,

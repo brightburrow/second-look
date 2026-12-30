@@ -182,13 +182,51 @@ def wrap_untrusted_source(text: str, *, source_label: str = "THIRD_PARTY_AGENT_C
     return f"<<<UNTRUSTED_SOURCE source={safe_label}>>>\n{sanitized}\n{UNTRUSTED_END}"
 
 
+def assert_private_case_cloud_transmission_allowed(
+    policy_mode: str | CasePolicyMode,
+    *,
+    hipaa_baa_confirmed: bool = False,
+    target: str = "external_cloud",
+    payload_deidentified: bool = False,
+) -> None:
+    """Enforce HIPAA Safe Harbor / BAA rules before transmitting PRIVATE_CASE patient data externally."""
+    mode = parse_policy_mode(policy_mode)
+    if mode != CasePolicyMode.PRIVATE_CASE:
+        return
+    clean_target = (target or "external_cloud").strip()
+    if clean_target.lower() in {"colab", "google_colab", "compute:colab"}:
+        raise PolicyViolationError(
+            "PRIVATE_CASE strictly forbids ComputeBackend.COLAB remote execution (consumer Colab lacks HIPAA BAA coverage); "
+            "use --compute local (or --compute gcp-batch with --hipaa-baa-confirmed)."
+        )
+    if not hipaa_baa_confirmed and not payload_deidentified:
+        raise PolicyViolationError(
+            f"PRIVATE_CASE forbids transmitting unredacted patient data to external cloud target {clean_target!r} "
+            "without --hipaa-baa-confirmed or HIPAA Safe Harbor de-identification."
+        )
+
+
 def validate_compute_backend(
     backend: str | ComputeBackend,
     *,
     colab_gpu: str = "none",
+    policy_mode: str | CasePolicyMode | None = None,
+    hipaa_baa_confirmed: bool = False,
 ) -> tuple[ComputeBackend, str | None]:
-    """Validate --compute backend and --colab-gpu whitelist ('none' omits --gpu flag)."""
+    """Validate --compute backend, --colab-gpu whitelist, and PRIVATE_CASE HIPAA compute isolation."""
     resolved = backend if isinstance(backend, ComputeBackend) else ComputeBackend(backend)
+    if policy_mode is not None:
+        mode = parse_policy_mode(policy_mode)
+        if mode == CasePolicyMode.PRIVATE_CASE:
+            if resolved == ComputeBackend.COLAB:
+                raise PolicyViolationError(
+                    "PRIVATE_CASE forbids ComputeBackend.COLAB remote execution; "
+                    "use --compute local (or --compute gcp-batch with --hipaa-baa-confirmed)."
+                )
+            if resolved == ComputeBackend.GCP_BATCH and not hipaa_baa_confirmed:
+                raise PolicyViolationError(
+                    "PRIVATE_CASE with --compute gcp-batch requires --hipaa-baa-confirmed."
+                )
     if colab_gpu not in HARNESS_COLAB_GPU_CHOICES:
         raise ValueError(
             f"Invalid --colab-gpu {colab_gpu!r}; allowed choices: {HARNESS_COLAB_GPU_CHOICES}"

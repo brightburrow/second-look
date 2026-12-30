@@ -76,6 +76,26 @@
 | {{ row.parameter | md_cell }} | {{ row.value | md_cell }} | {{ row.context | md_cell }} |
 {% endfor %}
 {% endif %}
+{% if stage2a_pharmacy_alert_rows or medication_peak_audit_rows %}
+
+### Stage 2A Oncology Pharmacy & Medication-Window Alerts
+{% if stage2a_pharmacy_alert_rows %}
+
+| Category | Alert / Finding | Clinical Context |
+|---|---|---|
+{% for row in stage2a_pharmacy_alert_rows %}
+| {{ row.category | md_cell }} | {{ row.alert | md_cell }} | {{ row.context | md_cell }} |
+{% endfor %}
+{% endif %}
+{% if medication_peak_audit_rows %}
+
+| Medication Window | Peak Laboratory Observation | Window Context |
+|---|---|---|
+{% for row in medication_peak_audit_rows %}
+| {{ row.medication | md_cell }} | {{ row.peak_summary | md_cell }} | {{ row.window | md_cell }} |
+{% endfor %}
+{% endif %}
+{% endif %}
 {% if swimmer_timeline_rel_path %}
 
 ### Master Oncology Swimmer Timeline
@@ -174,8 +194,8 @@ No immediate clinical-action changes were surfaced beyond standard-of-care revie
 ---
 
 ## Longitudinal Laboratory Audit & Analytical Offset Check
-
-{% for lab in ledger.lab_audits %}
+{% if primary_clinical_labs %}
+{% for lab in primary_clinical_labs %}
 ### {{ lab.canonical_name | pretty_label }} ({{ lab.unit_canonical }}) — {{ lab.merged_series_count }} merged series
 
 {% for year, stats in lab.by_year | dictsort %}
@@ -193,16 +213,37 @@ No immediate clinical-action changes were surfaced beyond standard-of-care revie
 
 {% endfor %}
 {% endif %}
+{% if qualitative_lab_rows %}
+### Qualitative Molecular, Serology & Special-Assay Results
+
+| Assay / Marker | Latest Recorded Result | Draw Date(s) | Draws |
+|---|---|---|---:|
+{% for qrow in qualitative_lab_rows %}
+| {{ qrow.name | md_cell }} | {{ qrow.latest_value | md_cell }} | {{ qrow.dates | md_cell }} | {{ qrow.count }} |
+{% endfor %}
+
+{% endif %}
+{% if supplementary_normal_lab_rows %}
+### Supplementary Routine Series Within Reference Limits ({{ supplementary_normal_lab_rows | length }} analytes)
+
+| Analyte | Observed Range | Years Covered | Draws |
+|---|---|---|---:|
+{% for srow in supplementary_normal_lab_rows %}
+| {{ srow.name | md_cell }} | {{ srow.range_str | md_cell }} | {{ srow.years | md_cell }} | {{ srow.count }} |
+{% endfor %}
+
+{% endif %}
+{% endif %}
 
 {% if clinical_variants %}
 ---
 
 ## Verified Somatic & Germline Variants
 
-| Gene | Origin | HGVS c. | HGVS p. | GRCh38 Coordinate | Filter | ClinVar / gnomAD | Verdict |
-|---|---|---|---|---|---|---|---|
+| Gene | Origin | HGVS c. | HGVS p. | GRCh38 Coordinate | Filter | Actionability Tiers | ClinVar / gnomAD | Verdict |
+|---|---|---|---|---|---|---|---|---|
 {% for var in clinical_variants %}
-| {{ var.gene | md_cell }} | {{ var.origin | md_cell }} | {{ var.hgvs_c | md_cell }} | {{ (var.hgvs_p or 'N/A') | md_cell }} | {{ var.grch38_coord | md_cell }} | {{ var.caller_filter | md_cell }} | {{ ((var.clinvar_sig or 'Not listed') ~ (' (' ~ var.gnomad_dataset ~ ')' if var.gnomad_dataset else '')) | md_cell }} | {{ var.verdict | md_cell }} |
+| {{ var.gene | md_cell }} | {{ var.origin | md_cell }} | {{ var.hgvs_c | md_cell }} | {{ (var.hgvs_p or 'N/A') | md_cell }} | {{ var.grch38_coord | md_cell }} | {{ var.caller_filter | md_cell }} | {{ format_variant_tiers(var, ledger.oncokb_enabled) | md_cell }} | {{ ((var.clinvar_sig or 'Not listed') ~ (' (' ~ var.gnomad_dataset ~ ')' if var.gnomad_dataset else '')) | md_cell }} | {{ var.verdict | md_cell }} |
 {% endfor %}
 {% endif %}
 

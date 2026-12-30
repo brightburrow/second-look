@@ -112,11 +112,113 @@ DEFAULT_LAB_SYNONYMS: dict[str, dict[str, Any]] = {
     },
     "Calcium": {
         "unit_canonical": "mg/dL",
-        "aliases": ["Calcium", "Calcium, Serum", "Ca"],
+        "aliases": ["Calcium", "Calcium, Serum", "Calcium, Total", "Total Calcium", "Ca"],
+    },
+    "Magnesium": {
+        "unit_canonical": "mg/dL",
+        "aliases": ["Magnesium", "Magnesium, Serum", "Magnesium, Plasma", "Mg", "Mg2+"],
+    },
+    "Phosphate": {
+        "unit_canonical": "mg/dL",
+        "aliases": [
+            "Phosphate",
+            "Phosphorus",
+            "Phosphorus, Serum",
+            "Phosphate, Serum",
+            "Inorganic Phosphorus",
+            "PO4",
+        ],
+    },
+    "Glucose": {
+        "unit_canonical": "mg/dL",
+        "aliases": [
+            "Glucose",
+            "Blood Glucose",
+            "Serum Glucose",
+            "Plasma Glucose",
+            "Fasting Glucose",
+            "Random Glucose",
+            "Glucose, Serum",
+            "Glucose, Plasma",
+            "Glucose, Fasting",
+            "Glucose, Random",
+        ],
+    },
+    "TSH": {
+        "unit_canonical": "mIU/L",
+        "aliases": [
+            "TSH",
+            "Thyroid Stimulating Hormone",
+            "Thyrotropin",
+            "TSH, Ultrasensitive",
+            "TSH, 3rd Generation",
+            "TSH, High Sensitivity",
+        ],
+    },
+    "Free_T4": {
+        "unit_canonical": "ng/dL",
+        "aliases": [
+            "Free T4",
+            "FT4",
+            "Free Thyroxine",
+            "Thyroxine, Free",
+            "T4, Free",
+        ],
+    },
+    "INR": {
+        "unit_canonical": "ratio",
+        "aliases": ["INR", "International Normalized Ratio", "PT-INR", "PT/INR"],
+    },
+    "GGT": {
+        "unit_canonical": "U/L",
+        "aliases": [
+            "GGT",
+            "Gamma-Glutamyl Transferase",
+            "Gamma Glutamyl Transferase",
+            "Gamma-GT",
+            "GGTP",
+        ],
+    },
+    "Uric_Acid": {
+        "unit_canonical": "mg/dL",
+        "aliases": ["Uric Acid", "Uric Acid, Serum", "Urate", "Serum Urate"],
+    },
+    "Lipase": {
+        "unit_canonical": "U/L",
+        "aliases": ["Lipase", "Lipase, Serum", "Serum Lipase"],
+    },
+    "Cortisol": {
+        "unit_canonical": "ug/dL",
+        "aliases": [
+            "Cortisol",
+            "Cortisol, Serum",
+            "Cortisol, AM",
+            "AM Cortisol",
+            "Morning Cortisol",
+            "Cortisol, Total",
+        ],
+    },
+    "Troponin": {
+        "unit_canonical": "ng/L",
+        "aliases": [
+            "Troponin",
+            "Troponin I",
+            "Troponin T",
+            "High-Sensitivity Troponin I",
+            "High-Sensitivity Troponin T",
+            "hs-TnI",
+            "hs-TnT",
+            "cTnI",
+            "cTnT",
+        ],
+    },
+    "ALC": {
+        "unit_canonical": "K/uL",
+        "aliases": ["ALC", "Absolute Lymphocyte Count", "Lymphocytes, Absolute"],
     },
     "LDH": {
         "unit_canonical": "U/L",
-        "aliases": ["LDH", "Lactate Dehydrogenase"],
+        "aliases": ["LDH", "Lactate Dehydrogenase", "LD"],
     },
 }
 
@@ -127,6 +229,84 @@ DEFAULT_MEDICATION_ALIASES: dict[str, tuple[str, ...]] = {
         "neoantigen peptide vaccine",
         "personalized cancer vaccine",
         "neoantigen vaccine",
+    ),
+    "trastuzumab_deruxtecan": (
+        "fam-trastuzumab deruxtecan-nxki",
+        "fam-trastuzumab deruxtecan",
+        "trastuzumab deruxtecan",
+        "enhertu",
+        "t-dxd",
+        "ds-8201a",
+    ),
+    "ado_trastuzumab_emtansine": (
+        "ado-trastuzumab emtansine",
+        "trastuzumab emtansine",
+        "kadcyla",
+        "t-dm1",
+    ),
+    "sacituzumab_govitecan": (
+        "sacituzumab govitecan-hziy",
+        "sacituzumab govitecan",
+        "trodelvy",
+        "immu-132",
+    ),
+    "datopotamab_deruxtecan": (
+        "datopotamab deruxtecan-dlnk",
+        "datopotamab deruxtecan",
+        "datroway",
+        "dato-dxd",
+    ),
+    "patritumab_deruxtecan": (
+        "patritumab deruxtecan",
+        "her3-dxd",
+    ),
+    "enfortumab_vedotin": (
+        "enfortumab vedotin-ejfv",
+        "enfortumab vedotin",
+        "padcev",
+    ),
+    "tisotumab_vedotin": (
+        "tisotumab vedotin-tftv",
+        "tisotumab vedotin",
+        "tivdak",
+    ),
+    "brentuximab_vedotin": (
+        "brentuximab vedotin",
+        "adcetris",
+    ),
+    "polatuzumab_vedotin": (
+        "polatuzumab vedotin-piiq",
+        "polatuzumab vedotin",
+        "polivy",
+    ),
+    "mirvetuximab_soravtansine": (
+        "mirvetuximab soravtansine-gynx",
+        "mirvetuximab soravtansine",
+        "elahere",
+    ),
+    "loncastuximab_tesirine": (
+        "loncastuximab tesirine-lpyl",
+        "loncastuximab tesirine",
+        "zynlonta",
+    ),
+    "nab_paclitaxel": (
+        "nanoparticle albumin-bound paclitaxel",
+        "albumin-bound paclitaxel",
+        "paclitaxel protein-bound",
+        "nab-paclitaxel",
+        "abraxane",
+    ),
+    "liposomal_doxorubicin": (
+        "pegylated liposomal doxorubicin",
+        "liposomal doxorubicin",
+        "doxil",
+        "caelyx",
+    ),
+    "liposomal_irinotecan": (
+        "irinotecan liposome",
+        "liposomal irinotecan",
+        "nal-iri",
+        "onivyde",
     ),
     "vorasidenib": ("vorasidenib", "voranigo", "ag-881", "ag881"),
     "ivosidenib": ("ivosidenib", "tibsovo", "ag-120"),
@@ -180,18 +360,20 @@ _LAB_PROVENANCE_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 _NUMERIC_EXTRACT_RE = re.compile(
-    r"^\s*([<>]=?\s*|[~≈]\s*)?([+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+(?!\s*/\s*(?:uL|µL|μL|mm\^?3|cmm|L|liter)\b))?)"
-    r"(?=$|\s|[()\[\]%,;/+]|(?:U/L|IU/L|Units/L|g/dL|gm/dL|g/L|gm/L|mg/dL|mg/L|mmol/L|umol/L|µmol/L|μmol/L|mcmol/L|mEq/L|K/uL|x?10[\^*ex(]|e\+?\d+\s*/\s*(?:uL|µL|μL|mm\^?3|cmm|L|liter)|/uL|mL/min|H|HH|L|LL)\b)",
+    r"^\s*([<>]=?\s*|[≤≥]\s*|[~≈]\s*)?([+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+(?!\s*/\s*(?:uL|µL|μL|mm\^?3|cmm|L|liter)\b))?)"
+    r"(?=$|\s|[()\[\]%,;/+]|(?:U/L|IU/L|Units/L|ukat/L|µkat/L|μkat/L|g/dL|gm/dL|g/L|gm/L|mg/dL|mg/L|ug/dL|µg/dL|mcg/dL|ug/L|ng/dL|ng/mL|ng/L|pg/mL|mmol/L|umol/L|µmol/L|μmol/L|mcmol/L|nmol/L|pmol/L|mEq/L|mIU/L|uIU/mL|µIU/mL|mU/L|K/uL|x?10[\^*ex(]|e\+?\d+\s*/\s*(?:uL|µL|μL|mm\^?3|cmm|L|liter)|/uL|mL/min|H|HH|L|LL)\b)",
     re.IGNORECASE,
 )
 _EMBEDDED_UNIT_RE = re.compile(
     r"(?<![A-Za-z_])("
     r"mL/min/1\.73m2|mL/min|"
-    r"(?:micromoles|micromol|umol|µmol|μmol|mcmol)/(?:L|liter)|"
+    r"(?:micromoles|micromol|umol|µmol|μmol|mcmol|nmol|pmol)/(?:L|liter)|"
+    r"(?:ukat|µkat|μkat|mckat)/(?:L|liter)|"
     r"(?:x?10(?:\^|\*|e|x|\()?\+?[369]\)?|e\+?[369])\s*/\s*(?:uL|µL|μL|mm\^?3|cmm|L|liter)|"
     r"(?:cells|thousand|thou|K|1)/(?:uL|µL|μL|mm\^?3|cmm)|"
-    r"(?:Units|IU|U)/(?:L|liter)|"
-    r"(?:mg|gm|g)/(?:100mL|dL|L|liter)|"
+    r"(?:mIU|mU|Units|IU|U)/(?:L|liter|mL)|"
+    r"(?:uIU|µIU|μIU)/mL|"
+    r"(?:mg|gm|g|ug|µg|μg|mcg|ng|pg)/(?:100mL|dL|mL|L|liter)|"
     r"(?:mmol|mEq)/(?:L|liter)|"
     r"/(?:uL|µL|μL|mm\^?3|cmm)"
     r")(?![A-Za-z0-9_])",
@@ -315,39 +497,80 @@ def _extract_performing_lab_from_value(value_raw_str: str) -> Optional[str]:
 
 
 def parse_lab_date(raw_date: date | datetime | str) -> date:
-    """Parse ISO or common US clinical date strings into `datetime.date`."""
+    """Parse ISO, US, or international clinical date strings into `datetime.date`."""
     if isinstance(raw_date, datetime):
         return raw_date.date()
     if isinstance(raw_date, date):
         return raw_date
-    text = str(raw_date).strip()
+    raw_text = re.sub(r"\s+", " ", str(raw_date).strip())
+    if not raw_text:
+        raise ValueError("Empty date string")
+    text = raw_text
     if re.match(r"^\d{4}-\d{2}-\d{2}[Tt]", text):
         text = text[:10]
-    elif "T" in text:
+    elif "T" in text and re.match(r"^\d{4}-\d{2}-\d{2}T", text):
         text = text.split("T", 1)[0]
-    if " " in text and len(text.split(" ", 1)[0]) >= 8:
-        text = text.split(" ", 1)[0]
-    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%m-%d-%Y"):
+    else:
+        # Strip trailing clock time (e.g. "15-Mar-2026 08:30", "2026/03/15 14:22:00Z")
+        text = re.sub(
+            r"\s+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*[AP]M)?(?:Z|[+-]\d{2}:?\d{2})?$",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        ).strip()
+
+    for fmt in (
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%m/%d/%Y",
+        "%m-%d-%Y",
+        "%d-%b-%Y",
+        "%d %b %Y",
+        "%d/%b/%Y",
+        "%d-%B-%Y",
+        "%d %B %Y",
+        "%b %d, %Y",
+        "%b %d %Y",
+        "%B %d, %Y",
+        "%B %d %Y",
+        "%Y%m%d",
+    ):
         try:
             return datetime.strptime(text, fmt).date()
         except ValueError:
             continue
+
+    # Unambiguous international DD/MM/YYYY or DD-MM-YYYY where day > 12
+    dmy_m = re.match(r"^(\d{1,2})([/\-.])(\d{1,2})\2(\d{4})$", text)
+    if dmy_m and int(dmy_m.group(1)) > 12:
+        return date(int(dmy_m.group(4)), int(dmy_m.group(3)), int(dmy_m.group(1)))
+
     return date.fromisoformat(text)
 
 
-def parse_raw_lab_value(value_raw: Any) -> tuple[str, Optional[float], Optional[str]]:
-    """Extract `(value_raw_str, value_num, embedded_abnormal_flag)` from a raw EHR lab value."""
+def parse_raw_lab_value_with_comparator(
+    value_raw: Any,
+) -> tuple[str, Optional[float], Optional[str], Optional[str]]:
+    """Extract `(value_raw_str, value_num, embedded_abnormal_flag, comparator)` from a raw EHR lab value."""
     if isinstance(value_raw, (int, float)) and not isinstance(value_raw, bool):
         fval = float(value_raw)
-        return str(value_raw), (fval if math.isfinite(fval) else None), None
+        return str(value_raw), (fval if math.isfinite(fval) else None), None, None
     raw_str = "" if value_raw is None else str(value_raw).strip()
     if not raw_str:
-        return "", None, None
+        return "", None, None, None
 
     num_val: Optional[float] = None
     flag: Optional[str] = None
+    comparator: Optional[str] = None
     m = _NUMERIC_EXTRACT_RE.match(raw_str)
     if m:
+        prefix = (m.group(1) or "").strip()
+        if prefix in {"<", "<=", ">", ">="}:
+            comparator = prefix
+        elif prefix == "≤":
+            comparator = "<="
+        elif prefix == "≥":
+            comparator = ">="
         try:
             parsed = float(m.group(2).replace(",", ""))
             num_val = parsed if math.isfinite(parsed) else None
@@ -366,6 +589,12 @@ def parse_raw_lab_value(value_raw: Any) -> tuple[str, Optional[float], Optional[
     elif raw_str.upper() in {"H", "HH", "L", "LL", "HIGH", "LOW", "CRIT", "CRITICAL", "ABNORMAL"}:
         flag = raw_str.upper()
 
+    return raw_str, num_val, flag, comparator
+
+
+def parse_raw_lab_value(value_raw: Any) -> tuple[str, Optional[float], Optional[str]]:
+    """Extract `(value_raw_str, value_num, embedded_abnormal_flag)` from a raw EHR lab value."""
+    raw_str, num_val, flag, _ = parse_raw_lab_value_with_comparator(value_raw)
     return raw_str, num_val, flag
 
 
@@ -374,19 +603,25 @@ def normalize_unit_and_value(
     value_num: Optional[float],
     raw_unit: Optional[str],
     canonical_unit: str,
+    *,
+    ref_high: Optional[float] = None,
 ) -> tuple[Optional[float], str]:
     """Normalize a clinical lab unit & numeric value to the canonical unit."""
     unit_in = (raw_unit or "").strip()
     if not canonical_unit:
         return value_num, unit_in
     if not unit_in:
-        if (
-            canonical_name == "Platelets"
-            and canonical_unit.lower().replace(" ", "") == "/ul"
-            and value_num is not None
-            and 0.0 < value_num < 2000.0
-        ):
-            return round(value_num * 1000.0, 4), canonical_unit
+        c_clean = canonical_unit.lower().replace(" ", "")
+        if canonical_name == "Platelets" and c_clean == "/ul" and value_num is not None:
+            if ref_high is not None and math.isfinite(ref_high) and ref_high > 0.0:
+                if ref_high < 1000.0:
+                    return round(value_num * 1000.0, 4), canonical_unit
+                return value_num, canonical_unit
+            if 0.0 < value_num < 1000.0:
+                return round(value_num * 1000.0, 4), canonical_unit
+        if canonical_name == "ANC" and c_clean == "/ul" and value_num is not None:
+            if ref_high is not None and math.isfinite(ref_high) and 0.0 < ref_high <= 50.0:
+                return round(value_num * 1000.0, 4), canonical_unit
         return value_num, canonical_unit
 
     u_low = (
@@ -403,9 +638,12 @@ def normalize_unit_and_value(
     if u_low == c_low:
         return value_num, canonical_unit
 
-    # Enzyme activity U/L
-    if c_low == "u/l" and u_low in {"iu/l", "units/l", "u/l", "iu/liter"}:
-        return value_num, canonical_unit
+    # Enzyme activity U/L <-> IU/L, Units/L, ukat/L (1 ukat/L = 60 U/L for LDH/GGT/Lipase)
+    if c_low == "u/l":
+        if u_low in {"iu/l", "units/l", "u/l", "iu/liter"}:
+            return value_num, canonical_unit
+        if u_low in {"ukat/l", "ukatal/l", "mckat/l"} and canonical_name in {"LDH", "GGT", "Lipase"}:
+            return (round(value_num * 60.0, 4) if value_num is not None else None), canonical_unit
 
     # Concentration g/dL <-> g/L
     if c_low == "g/dl":
@@ -414,19 +652,59 @@ def normalize_unit_and_value(
         if u_low in {"gm/dl", "g/100ml"}:
             return value_num, canonical_unit
 
-    # Concentration mg/dL <-> mg/L, mg/100mL, umol/L (bilirubin / creatinine), or mmol/L (calcium)
+    # Concentration mg/dL <-> mg/L, mg/100mL, mmol/L, mEq/L, umol/L
     if c_low == "mg/dl":
         if u_low == "mg/100ml":
             return value_num, canonical_unit
         if u_low == "mg/l":
             return (round(value_num / 10.0, 4) if value_num is not None else None), canonical_unit
-        if u_low in {"mmol/l", "mmol/liter"} and canonical_name == "Calcium":
-            return (round(value_num * 4.008, 4) if value_num is not None else None), canonical_unit
+        if u_low in {"mmol/l", "mmol/liter"}:
+            if canonical_name == "Calcium":
+                return (round(value_num * 4.008, 4) if value_num is not None else None), canonical_unit
+            if canonical_name == "Magnesium":
+                return (round(value_num * 2.4305, 4) if value_num is not None else None), canonical_unit
+            if canonical_name == "Glucose":
+                return (round(value_num * 18.0182, 4) if value_num is not None else None), canonical_unit
+            if canonical_name == "Phosphate":
+                return (round(value_num * 3.097, 4) if value_num is not None else None), canonical_unit
+            if canonical_name == "Uric_Acid":
+                return (round(value_num * 16.81, 4) if value_num is not None else None), canonical_unit
+        if u_low == "meq/l" and canonical_name == "Magnesium":
+            return (round(value_num * 1.21525, 4) if value_num is not None else None), canonical_unit
         if u_low in {"umol/l", "micromol/l", "mcmol/l", "umol/liter", "micromoles/l"}:
             if canonical_name == "Total_Bilirubin":
                 return (round(value_num / 17.104, 4) if value_num is not None else None), canonical_unit
             if canonical_name == "Creatinine":
                 return (round(value_num / 88.4, 4) if value_num is not None else None), canonical_unit
+            if canonical_name == "Uric_Acid":
+                return (round(value_num / 59.48, 4) if value_num is not None else None), canonical_unit
+
+    # TSH: mIU/L <-> uIU/mL, mU/L
+    if c_low == "miu/l" and u_low in {"uiu/ml", "miu/ml", "mu/l", "miu/l", "iu/l"}:
+        return value_num, canonical_unit
+
+    # Free T4: ng/dL <-> pmol/L (1 ng/dL = 12.87 pmol/L), ng/L
+    if c_low == "ng/dl":
+        if u_low == "pmol/l":
+            return (round(value_num / 12.87, 4) if value_num is not None else None), canonical_unit
+        if u_low == "ng/l":
+            return (round(value_num / 10.0, 4) if value_num is not None else None), canonical_unit
+
+    # Cortisol: ug/dL <-> nmol/L (1 ug/dL = 27.59 nmol/L), mcg/dL, ug/L
+    if c_low == "ug/dl":
+        if u_low == "mcg/dl":
+            return value_num, canonical_unit
+        if u_low == "ug/l":
+            return (round(value_num / 10.0, 4) if value_num is not None else None), canonical_unit
+        if u_low == "nmol/l" and canonical_name == "Cortisol":
+            return (round(value_num / 27.59, 4) if value_num is not None else None), canonical_unit
+
+    # High-sensitivity Troponin: ng/L <-> ng/mL, ug/L, pg/mL
+    if c_low == "ng/l":
+        if u_low == "pg/ml":
+            return value_num, canonical_unit
+        if u_low in {"ng/ml", "ug/l", "mcg/l"}:
+            return (round(value_num * 1000.0, 4) if value_num is not None else None), canonical_unit
 
     # Electrolytes mmol/L <-> mEq/L
     if c_low == "mmol/l" and u_low in {"meq/l", "mmol/liter"}:
@@ -619,7 +897,19 @@ class LabNormalizer:
                 if "value_raw" in rec and rec.get("value_raw") is not None
                 else rec.get("value", rec.get("result", ""))
             )
-            value_raw_str, parsed_num, embedded_flag = parse_raw_lab_value(raw_val_field)
+            value_raw_str, parsed_num, embedded_flag, parsed_comp = parse_raw_lab_value_with_comparator(
+                raw_val_field
+            )
+            explicit_comp = str(rec.get("comparator") or "").strip()
+            if explicit_comp in {"<", "<=", ">", ">="}:
+                parsed_comp = explicit_comp
+            elif explicit_comp == "≤":
+                parsed_comp = "<="
+            elif explicit_comp == "≥":
+                parsed_comp = ">="
+            if parsed_comp and value_raw_str and not value_raw_str.lstrip().startswith(("<", ">", "≤", "≥")):
+                value_raw_str = f"{parsed_comp}{value_raw_str}"
+
             raw_val_num = rec.get("value_num")
             if raw_val_num is not None and not isinstance(raw_val_num, bool):
                 if isinstance(raw_val_num, (int, float)):
@@ -636,6 +926,28 @@ class LabNormalizer:
                         except ValueError:
                             pass
 
+            def _try_bound_float(bval: Any) -> Optional[float]:
+                if bval is None or isinstance(bval, bool):
+                    return None
+                if isinstance(bval, (int, float)):
+                    fv = float(bval)
+                    return fv if math.isfinite(fv) else None
+                bs = str(bval).strip()
+                if not bs:
+                    return None
+                try:
+                    fv = float(bs.replace(",", ""))
+                    return fv if math.isfinite(fv) else None
+                except ValueError:
+                    return None
+
+            raw_ref_low = _try_bound_float(
+                rec.get("ref_low") if rec.get("ref_low") is not None else rec.get("low")
+            )
+            raw_ref_high = _try_bound_float(
+                rec.get("ref_high") if rec.get("ref_high") is not None else rec.get("high")
+            )
+
             raw_unit = str(rec.get("unit") or rec.get("unit_canonical") or rec.get("units") or "").strip()
             if not raw_unit and parsed_num is not None and value_raw_str:
                 um = _EMBEDDED_UNIT_RE.search(value_raw_str)
@@ -650,7 +962,22 @@ class LabNormalizer:
                 parsed_num,
                 raw_unit,
                 target_unit,
+                ref_high=raw_ref_high,
             )
+            norm_ref_low: Optional[float] = None
+            norm_ref_high: Optional[float] = None
+            if raw_ref_low is not None:
+                cand_lo, conv_u_lo = normalize_unit_and_value(
+                    canonical_name, raw_ref_low, raw_unit, target_unit, ref_high=raw_ref_high
+                )
+                if conv_u_lo == norm_unit:
+                    norm_ref_low = cand_lo
+            if raw_ref_high is not None:
+                cand_hi, conv_u_hi = normalize_unit_and_value(
+                    canonical_name, raw_ref_high, raw_unit, target_unit, ref_high=raw_ref_high
+                )
+                if conv_u_hi == norm_unit:
+                    norm_ref_high = cand_hi
 
             abnormal_flag = rec.get("abnormal_flag") or rec.get("flag") or embedded_flag
             if abnormal_flag is not None:
@@ -667,15 +994,22 @@ class LabNormalizer:
             if performing_lab is None and value_raw_str:
                 performing_lab = _extract_performing_lab_from_value(value_raw_str)
 
-            draw = LabDraw(
-                draw_date=draw_date,
-                value_raw=value_raw_str or (str(norm_val) if norm_val is not None else ""),
-                value_num=norm_val,
-                unit_canonical=norm_unit,
-                abnormal_flag=abnormal_flag,
-                raw_series_id=raw_series_id or f"{raw_test}_{idx}",
-                performing_lab=performing_lab,
-            )
+            draw_kwargs: dict[str, Any] = {
+                "draw_date": draw_date,
+                "value_raw": value_raw_str or (str(norm_val) if norm_val is not None else ""),
+                "value_num": norm_val,
+                "unit_canonical": norm_unit,
+                "abnormal_flag": abnormal_flag,
+                "raw_series_id": raw_series_id or f"{raw_test}_{idx}",
+                "performing_lab": performing_lab,
+            }
+            if "comparator" in LabDraw.model_fields:
+                draw_kwargs["comparator"] = parsed_comp
+            if "ref_low" in LabDraw.model_fields:
+                draw_kwargs["ref_low"] = norm_ref_low
+            if "ref_high" in LabDraw.model_fields:
+                draw_kwargs["ref_high"] = norm_ref_high
+            draw = LabDraw(**draw_kwargs)
 
             grouped_draws.setdefault(canonical_name, []).append(draw)
             grouped_series_ids.setdefault(canonical_name, set()).add(draw.raw_series_id)
@@ -730,6 +1064,8 @@ def _deduplicate_same_day_draws(draws: Sequence[LabDraw]) -> tuple[list[LabDraw]
                 continue
             if existing.unit_canonical.strip().lower() != candidate.unit_canonical.strip().lower():
                 continue
+            if getattr(existing, "comparator", None) != getattr(candidate, "comparator", None):
+                continue
             same_value = False
             if existing.value_num is not None and candidate.value_num is not None:
                 same_value = abs(existing.value_num - candidate.value_num) <= 1e-6
@@ -749,9 +1085,17 @@ def _deduplicate_same_day_draws(draws: Sequence[LabDraw]) -> tuple[list[LabDraw]
         else:
             removed += 1
             existing = kept[matched_idx]
-            # Prefer record with performing_lab and abnormal_flag populated
-            existing_score = int(bool(existing.performing_lab)) * 2 + int(bool(existing.abnormal_flag))
-            cand_score = int(bool(candidate.performing_lab)) * 2 + int(bool(candidate.abnormal_flag))
+            # Prefer record with performing_lab, abnormal_flag, and reference bounds populated
+            existing_score = (
+                int(bool(existing.performing_lab)) * 4
+                + int(bool(existing.abnormal_flag)) * 2
+                + int(getattr(existing, "ref_high", None) is not None or getattr(existing, "ref_low", None) is not None)
+            )
+            cand_score = (
+                int(bool(candidate.performing_lab)) * 4
+                + int(bool(candidate.abnormal_flag)) * 2
+                + int(getattr(candidate, "ref_high", None) is not None or getattr(candidate, "ref_low", None) is not None)
+            )
             if cand_score > existing_score:
                 kept[matched_idx] = candidate
 
@@ -924,7 +1268,7 @@ def normalize_medications(
 
     grouped: dict[str, dict[str, Any]] = {}
 
-    for rec in raw_medications:
+    for seq_idx, rec in enumerate(raw_medications, start=1):
         raw_name = str(rec.get("name") or rec.get("canonical_name") or rec.get("medication") or "").strip()
         if not raw_name:
             continue
@@ -956,6 +1300,7 @@ def normalize_medications(
                 "restart_dates": set(),
                 "end_dates": [],
                 "statuses": set(),
+                "status_events": [],
                 "notes": [],
                 "is_redacted": is_redacted,
             },
@@ -991,6 +1336,7 @@ def normalize_medications(
         if end_dt is not None:
             bucket["end_dates"].append(end_dt)
 
+        rec_holds: list[date] = []
         raw_holds = rec.get("hold_dates") or rec.get("holdDates") or []
         if isinstance(raw_holds, (str, date, datetime)):
             raw_holds = [raw_holds]
@@ -999,7 +1345,9 @@ def normalize_medications(
                 parsed_hd = _try_med_date(hd)
                 if parsed_hd is not None:
                     bucket["hold_dates"].add(parsed_hd)
+                    rec_holds.append(parsed_hd)
 
+        rec_restarts: list[date] = []
         raw_restarts = rec.get("restart_dates") or rec.get("restartDates") or []
         if isinstance(raw_restarts, (str, date, datetime)):
             raw_restarts = [raw_restarts]
@@ -1008,20 +1356,69 @@ def normalize_medications(
                 parsed_rd = _try_med_date(rd)
                 if parsed_rd is not None:
                     bucket["restart_dates"].add(parsed_rd)
+                    rec_restarts.append(parsed_rd)
 
         status_raw = str(rec.get("status") or "").strip().upper()
+        effective_st: Optional[str] = None
         if status_raw in {"ACTIVE", "HELD", "COMPLETED", "REDACTED_PRIOR", "OFF_EHR_ACTIVE"}:
             bucket["statuses"].add(status_raw)
+            effective_st = status_raw
         elif "not in the notes" in note.lower():
             bucket["statuses"].add("OFF_EHR_ACTIVE")
+            effective_st = "OFF_EHR_ACTIVE"
+        elif end_dt is not None:
+            effective_st = "COMPLETED"
+
+        if effective_st is not None:
+            if effective_st == "COMPLETED":
+                ev_dt = end_dt or start_dt
+            elif effective_st == "HELD":
+                ev_dt = max(rec_holds) if rec_holds else (end_dt or start_dt)
+            elif effective_st in {"ACTIVE", "OFF_EHR_ACTIVE"}:
+                ev_dt = max(rec_restarts) if rec_restarts else start_dt
+            else:
+                ev_dt = end_dt or start_dt
+            bucket["status_events"].append((ev_dt, seq_idx, effective_st))
 
     entries: list[MedicationTimelineEntry] = []
     for canon in sorted(grouped):
         b = grouped[canon]
+        dated_events = [ev for ev in b["status_events"] if ev[0] is not None]
         if b["is_redacted"] or "REDACTED_PRIOR" in b["statuses"]:
             resolved_status: Any = "REDACTED_PRIOR"
+        elif dated_events:
+            dated_events.sort(key=lambda ev: (ev[0], ev[1]))
+            latest_ev_dt, _, latest_ev_st = dated_events[-1]
+            # Check if explicit hold_dates or end_dates occurred strictly after the latest dated status event
+            max_restart = max(b["restart_dates"]) if b["restart_dates"] else None
+            max_hold = max(b["hold_dates"]) if b["hold_dates"] else None
+            max_end = max(b["end_dates"]) if b["end_dates"] else None
+            resolved_status = latest_ev_st
+            if (
+                max_end is not None
+                and max_end > latest_ev_dt
+                and (max_restart is None or max_restart < max_end)
+            ):
+                resolved_status = "COMPLETED"
+            elif (
+                max_hold is not None
+                and max_hold > latest_ev_dt
+                and (max_restart is None or max_restart < max_hold)
+            ):
+                resolved_status = "HELD"
+            elif (
+                max_restart is not None
+                and max_restart > latest_ev_dt
+                and resolved_status == "HELD"
+                and (max_end is None or max_end < max_restart)
+            ):
+                resolved_status = "OFF_EHR_ACTIVE" if "OFF_EHR_ACTIVE" in b["statuses"] else "ACTIVE"
+            if resolved_status == "ACTIVE" and "OFF_EHR_ACTIVE" in b["statuses"]:
+                resolved_status = "OFF_EHR_ACTIVE"
         elif "OFF_EHR_ACTIVE" in b["statuses"]:
             resolved_status = "OFF_EHR_ACTIVE"
+        elif b["status_events"]:
+            resolved_status = b["status_events"][-1][2]
         elif "ACTIVE" in b["statuses"]:
             resolved_status = "ACTIVE"
         elif "HELD" in b["statuses"]:

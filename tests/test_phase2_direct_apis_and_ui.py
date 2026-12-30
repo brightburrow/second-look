@@ -968,15 +968,20 @@ def test_local_ui_regressions_vc01_vc04_vc12_vc30_vc31_vc36(tmp_path: Path) -> N
     assert 'value="gemini-4-neon"' in rendered
     assert "String(str ?? \"\")" in rendered
 
-    # VC-31: fallback to drafts/ when final/ exists but has zero deliverables
+    # Unverified drafts must NEVER be surfaced as finished reports by default.
     runs_dir = tmp_path / "runs_fallback"
     job_dir = runs_dir / "case_fb"
     (job_dir / "final").mkdir(parents=True)
     (job_dir / "drafts").mkdir(parents=True)
     (job_dir / "drafts" / "channel_c_patient_guide.md").write_text("# Draft Guide\n", encoding="utf-8")
     reports, artifacts = _discover_job_reports_and_artifacts("job_fb", job_dir, runs_dir)
-    assert "patient_guide" in reports
-    assert any(a["name"] == "channel_c_patient_guide.md" for a in artifacts)
+    assert reports == {}
+    assert artifacts == []
+    d_reports, d_artifacts = _discover_job_reports_and_artifacts(
+        "job_fb", job_dir, runs_dir, allow_drafts=True
+    )
+    assert "patient_guide" in d_reports
+    assert any(a["name"] == "channel_c_patient_guide.md" for a in d_artifacts)
 
     gate = threading.Event()
     seen_kwargs: list[dict[str, Any]] = []
@@ -1157,3 +1162,136 @@ def test_local_ui_debug_regressions_separator_regex_csrf_cleanup_and_symlinks(tm
             assert r_job_snap.json()["reports"] == {}
     finally:
         _stop_test_server(server, thread)
+
+
+def test_ui_blocks_unverified_drafts_and_stale_final_and_pipeline_archives_prior_final(
+    tmp_path: Path,
+) -> None:
+    from patient_harness.pipeline import PipelineHooks, run_pipeline
+    from patient_harness.ui.server import render_index_html
+
+    # HTML/JS explicitly renders an unverified-draft notice when reports_verified is False
+    html_text = render_index_html("tok_test")
+    assert "No verified final reports were published" in html_text
+    assert "unverified_drafts_available" in html_text
+
+    runs_dir = tmp_path / "runs"
+    jobs_dir = runs_dir / "_ui_jobs"
+    jobs_dir.mkdir(parents=True)
+
+    # Case 1: HALTED_ESCALATION with unverified drafts/ -> hidden from viewer & 403 on download
+    d_run = runs_dir / "halted-drafts-case"
+    (d_run / "drafts").mkdir(parents=True)
+    (d_run / "drafts" / "channel_c_patient_guide.md").write_text("# Unverified Draft\n", encoding="utf-8")
+    (jobs_dir / "halted-drafts-case.json").write_text(
+        json.dumps(
+            {
+                "job_id": "halted-drafts-case",
+                "case_id": "halted-drafts-case",
+                "status": "HALTED_ESCALATION",
+                "preflight_passed": False,
+                "error_message": "Stage 6A failed",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Case 2: FAILED re-run with stale final/ left on disk -> hidden from viewer & 403 on download
+    s_run = runs_dir / "stale-final-case"
+    (s_run / "final").mkdir(parents=True)
+    (s_run / "final" / "channel_c_patient_guide.md").write_text("# Old Verified Report\n", encoding="utf-8")
+    (jobs_dir / "stale-final-case.json").write_text(
+        json.dumps(
+            {
+                "job_id": "stale-final-case",
+                "case_id": "stale-final-case",
+                "status": "FAILED",
+                "preflight_passed": False,
+                "error_message": "Re-run crashed in Stage 2",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Case 3: COMPLETED metadata whose final/case_ledger.json records preflight passed=False -> blocked
+    p_run = runs_dir / "bad-preflight-case"
+    (p_run / "final").mkdir(parents=True)
+    (p_run / "final" / "channel_c_patient_guide.md").write_text("# Bad Report\n", encoding="utf-8")
+    (p_run / "final" / "case_ledger.json").write_text(
+        json.dumps({"preflight_report": {"passed": False}}),
+        encoding="utf-8",
+    )
+    (jobs_dir / "bad-preflight-case.json").write_text(
+        json.dumps(
+            {
+                "job_id": "bad-preflight-case",
+                "case_id": "bad-preflight-case",
+                "status": "COMPLETED",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    server, thread, base_url = _start_test_server(tmp_path)
+    try:
+        with httpx.Client(base_url=base_url, timeout=5.0) as client:
+            r1 = client.get("/api/jobs/halted-drafts-case")
+            assert r1.status_code == 200
+            j1 = r1.json()
+            assert j1["reports"] == {}
+            assert j1["artifacts"] == []
+            assert j1["reports_verified"] is False
+            assert j1["reports_source"] == "none"
+            assert j1["unverified_drafts_available"] is True
+            assert client.get("/api/jobs/halted-drafts-case/artifact/channel_c_patient_guide.md").status_code == 403
+
+            r2 = client.get("/api/jobs/stale-final-case")
+            assert r2.status_code == 200
+            j2 = r2.json()
+            assert j2["reports"] == {}
+            assert j2["artifacts"] == []
+            assert j2["reports_verified"] is False
+            assert client.get("/api/jobs/stale-final-case/artifact/channel_c_patient_guide.md").status_code == 403
+
+            r3 = client.get("/api/jobs/bad-preflight-case")
+            assert r3.status_code == 200
+            j3 = r3.json()
+            assert j3["reports"] == {}
+            assert j3["artifacts"] == []
+            assert j3["reports_verified"] is False
+            assert client.get("/api/jobs/bad-preflight-case/artifact/channel_c_patient_guide.md").status_code == 403
+    finally:
+        _stop_test_server(server, thread)
+
+    # Case 4: Pipeline non-resume re-run archives existing final/ and drafts/ before running Stage 1
+    case_id = "rerun-archive-case"
+    prior_run_dir = runs_dir / case_id
+    (prior_run_dir / "final").mkdir(parents=True)
+    (prior_run_dir / "final" / "channel_c_patient_guide.md").write_text("# Prior Sealed\n", encoding="utf-8")
+    (prior_run_dir / "drafts").mkdir(parents=True)
+    (prior_run_dir / "drafts" / "channel_c_patient_guide.md").write_text("# Prior Draft\n", encoding="utf-8")
+
+    # Minimal offline bundle + failing Stage 1 hook
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps({"case_id": case_id, "documents": []}), encoding="utf-8")
+    case_yaml = tmp_path / "case.yaml"
+    case_yaml.write_text(f"case_id: {case_id}\npolicy_mode: PRIVATE_CASE\n", encoding="utf-8")
+
+    def _fail_stage1(_cfg: Any, _bundle: Any) -> Any:
+        raise RuntimeError("Simulated Stage 1 failure on re-run")
+
+    with pytest.raises(RuntimeError, match="Simulated Stage 1 failure"):
+        run_pipeline(
+            case_yaml,
+            runs_dir=runs_dir,
+            offline_bundle_path=bundle_path,
+            resume=False,
+            hooks=PipelineHooks(stage1_ingest=_fail_stage1),
+        )
+
+    assert not (prior_run_dir / "final").exists()
+    archived_finals = list((prior_run_dir / "archive").glob("*/final/channel_c_patient_guide.md"))
+    archived_drafts = list((prior_run_dir / "archive").glob("*/drafts/channel_c_patient_guide.md"))
+    assert len(archived_finals) == 1
+    assert archived_finals[0].read_text(encoding="utf-8") == "# Prior Sealed\n"
+    assert len(archived_drafts) == 1

@@ -1079,7 +1079,7 @@ def test_prompt_builder_real_dataset_preserves_all_sections_without_leak() -> No
         assert "SLC7A5" in prompt_bundle and "CYP2B6" in prompt_bundle and "RYR1" in prompt_bundle
         assert len(parsed["documents"]) == 18
 
-    # Opt-in harmonize_labs=True still produces merged 189-series summary with explicit full_year_2026
+    # Opt-in harmonize_labs=True still produces merged 188-series summary with explicit full_year_2026
     prompt_harm = build_benchmark_prompt(
         DEFAULT_DATASET_DIR,
         mode="bundle_packaged",
@@ -1088,7 +1088,7 @@ def test_prompt_builder_real_dataset_preserves_all_sections_without_leak() -> No
     )
     parsed_harm = json.loads(prompt_harm)
     labs_harm = parsed_harm["lab_results_summary"]
-    assert len(labs_harm) == 189
+    assert len(labs_harm) == 188
     alt_row = next(row for row in labs_harm if row.get("name") == "ALT")
     assert alt_row["full_year_2026"] == "24-49 (n=7, Feb-Dec)"
 

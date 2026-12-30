@@ -62,6 +62,7 @@ DEFAULT_CALIBRATION_THRESHOLDS: dict[str, Any] = {
     "min_delta_junction": 0.30,
     "nmd_last_exon_boundary_nt": 55,
     "gnomad_rare_max_pop_af": 0.0001,
+    "gnomad_rare_recessive_max_pop_af": 0.005,
     "lcl_expressed_min_tpm": 5.0,
     "lcl_expressed_min_abs_score": 0.20,
     "cage_rnaseq_uncoupling_min_cage": 0.35,
@@ -84,6 +85,10 @@ DEFAULT_CALIBRATION_THRESHOLDS: dict[str, Any] = {
         "conservation_only_features": [
             "CACTUS_241_WAY",
             "PHASTCONS_470_WAY",
+            "PHYLOP_241_WAY",
+            "PHYLOP_447_WAY",
+            "PHYLOP_100_WAY",
+            "PHYLOP",
         ],
         "negative_control_classes": [
             "uorf",
@@ -105,6 +110,7 @@ DEFAULT_CALIBRATION_THRESHOLDS: dict[str, Any] = {
     ],
     "banned_imputation_modes": ["imputed_exploratory"],
     "lcl_ontology_ids": ["EFO:0002784", "EFO:0000572"],
+    "additional_lcl_ontology_ids": ["EFO:0005292", "CLO:0009318"],
     "aso_oligo_length_nt": 20,
     "aso_gc_min": 0.40,
     "aso_gc_max": 0.65,
@@ -125,6 +131,10 @@ _DEFAULT_LCL_TEXT_MARKERS: tuple[str, ...] = (
     "efo_0002784",
     "efo:0000572",
     "efo_0000572",
+    "efo:0005292",
+    "efo_0005292",
+    "clo:0009318",
+    "clo_0009318",
     "lymphoblastoid",
     "ebv-transformed",
     "gm12878",
@@ -218,13 +228,64 @@ def validate_grch38_snv(
     return chrom, pos, ref, alt, canonical
 
 
+def validate_grch38_variant_or_small_indel(
+    variant_grch38: str,
+    *,
+    assembly: str = "GRCh38",
+    allow_small_indels: bool = True,
+    max_indel_nt: int = 50,
+) -> tuple[str, int, str, str, str]:
+    """Validate a 1-based GRCh38 SNV or small indel (`<= max_indel_nt` A/C/G/T bases, `ref != alt`)."""
+    if not allow_small_indels:
+        return validate_grch38_snv(variant_grch38, assembly=assembly)
+    norm_asm = str(assembly).strip().lower()
+    if norm_asm not in {"grch38", "hg38"}:
+        raise ValueError(
+            f"AlphaGenome 2 funnel requires GRCh38/hg38 coordinates; rejected assembly={assembly!r}"
+        )
+    cleaned = str(variant_grch38).strip()
+    if not cleaned:
+        raise ValueError("Empty variant coordinate string")
+    if _NON_GRCH38_PREFIX_RE.match(cleaned):
+        raise ValueError(
+            f"AlphaGenome 2 funnel requires GRCh38/hg38 coordinates; rejected {variant_grch38!r}"
+        )
+    match = _GRCH38_SNV_RE.fullmatch(cleaned)
+    if not match:
+        raise ValueError(
+            f"Invalid GRCh38 variant coordinate {variant_grch38!r}; expected 'chr<N>:<pos>:<REF>><ALT>'"
+        )
+    chrom_raw, pos_str, ref_raw, alt_raw = match.groups()
+    chrom = f"chr{'M' if chrom_raw.upper() == 'MT' else chrom_raw.upper()}"
+    pos = int(pos_str)
+    if pos < 1:
+        raise ValueError(f"GRCh38 position must be 1-based (>= 1), got {pos}")
+    ref = ref_raw.upper()
+    alt = alt_raw.upper()
+    if len(ref) > max_indel_nt or len(alt) > max_indel_nt:
+        raise ValueError(
+            f"Variant allele length exceeds {max_indel_nt}-nt small-indel limit: len(ref)={len(ref)}, len(alt)={len(alt)}"
+        )
+    if not _VALID_DNA_RE.fullmatch(ref) or not _VALID_DNA_RE.fullmatch(alt):
+        raise ValueError(f"Variant alleles must contain unambiguous A/C/G/T bases; got {ref}>{alt}")
+    if ref == alt:
+        raise ValueError(f"Variant ref and alt alleles must differ ({ref} == {alt})")
+    canonical = f"{chrom}:{pos}:{ref}>{alt}"
+    return chrom, pos, ref, alt, canonical
+
+
 def build_alphagenome_atlas_variant_url(
     variant_grch38: str,
     *,
     assembly: str = "GRCh38",
+    allow_small_indels: bool = False,
 ) -> str:
     """Build clickable AlphaGenome Atlas variant URL (`https://alphagenome.google/atlas/variant/chr...-ref-alt`)."""
-    chrom, pos, ref, alt, _ = validate_grch38_snv(variant_grch38, assembly=assembly)
+    chrom, pos, ref, alt, _ = validate_grch38_variant_or_small_indel(
+        variant_grch38,
+        assembly=assembly,
+        allow_small_indels=allow_small_indels,
+    )
     return f"{ALPHAGENOME_ATLAS_VARIANT_URL_PREFIX}/{chrom}-{pos}-{ref}-{alt}"
 
 
@@ -291,8 +352,31 @@ class AlphaGenomeTrackRecord(BaseModel):
     delta_junction: Optional[float] = None
 
 
+def _max_homopolymer_run(seq: str) -> int:
+    best = 1
+    cur = 1
+    for i in range(1, len(seq)):
+        if seq[i] == seq[i - 1]:
+            cur += 1
+            if cur > best:
+                best = cur
+        else:
+            cur = 1
+    return best
+
+
+def _has_palindromic_self_dimer(seq: str, *, min_stem_nt: int = 6) -> bool:
+    n = len(seq)
+    for k in range(min_stem_nt, min(n, 10) + 1):
+        for i in range(0, n - k + 1):
+            sub = seq[i : i + k]
+            if reverse_complement_dna(sub) in seq:
+                return True
+    return False
+
+
 class AsoCandidateSpec(BaseModel):
-    """20-nt steric-blocking ASO candidate verified against poly-G and GC-content constraints."""
+    """20-nt steric-blocking ASO candidate verified against poly-G, GC-content, chemistry, and CpG constraints."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -304,6 +388,12 @@ class AsoCandidateSpec(BaseModel):
     gc_fraction: float = Field(ge=0.0, le=1.0)
     contains_poly_g: bool = False
     target_feature: str = "pseudoexon_splice_window"
+    chemistry_backbone: str = "uniform_2MOE_PS_or_PMO_steric_blocker_non_RNaseH"
+    cpg_count: int = Field(default=0, ge=0)
+    requires_5mc_cpg_modification: bool = False
+    max_homopolymer_run: int = Field(default=1, ge=1)
+    palindromic_self_dimer_risk: bool = False
+    masks_putative_branchpoint: bool = False
 
     @model_validator(mode="after")
     def enforce_aso_invariants(self) -> "AsoCandidateSpec":
@@ -313,6 +403,8 @@ class AsoCandidateSpec(BaseModel):
             )
         if reverse_complement_dna(self.target_sense_5to3) != self.sequence_5to3:
             raise ValueError("ASO sequence_5to3 must equal exact reverse complement of target_sense_5to3")
+        if "gapmer" in self.chemistry_backbone.lower():
+            raise ValueError("Steric-blocking splice-switching ASO cannot specify an RNase-H1 gapmer backbone")
         return self
 
 
@@ -330,6 +422,13 @@ class PseudoexonNmdSpec(BaseModel):
     frameshift_induced: Optional[bool] = None
     ptc_distance_upstream_last_junction_nt: Optional[int] = Field(default=None, ge=0)
     nmd_predicted: bool = False
+    aso_clinical_feasibility: Literal[
+        "ELIGIBLE_GERMLINE_SPLICE_RESCUE",
+        "INFEASIBLE_SOMATIC_SOLID_TUMOR_DELIVERY",
+        "INFEASIBLE_TUMOR_LOH_NO_RESCUE_SUBSTRATE",
+        "NOT_APPLICABLE",
+    ] = "ELIGIBLE_GERMLINE_SPLICE_RESCUE"
+    aso_feasibility_rationale: str = ""
     aso_candidates: list[AsoCandidateSpec] = Field(default_factory=list)
     aso_rejected_poly_g_count: int = Field(default=0, ge=0)
     aso_rejected_gc_count: int = Field(default=0, ge=0)
@@ -346,6 +445,18 @@ class AlphaGenomeVusCandidate(BaseModel):
     variant_grch38: str = Field(min_length=1)
     assembly: str = "GRCh38"
     gene_strand: Literal["+", "-"] = "+"
+    origin: Literal["germline", "somatic", "unknown"] = "germline"
+    inheritance_pattern: Literal[
+        "autosomal_dominant",
+        "autosomal_recessive",
+        "x_linked",
+        "somatic",
+        "unknown",
+    ] = "unknown"
+    allow_small_indels: bool = True
+    require_population_af: Optional[bool] = None
+    tumor_loh_present: bool = False
+    sequence_strand: Literal["transcript_sense", "genomic_plus"] = "transcript_sense"
     locus_category: Literal[
         "deep_intronic",
         "proximal_promoter",
@@ -405,10 +516,20 @@ class AlphaGenomeVusScreenResult(BaseModel):
     gene: str
     variant_grch38: str
     gene_strand: Literal["+", "-"]
+    origin: Literal["germline", "somatic", "unknown"] = "germline"
     locus_category: str
     atlas_url: str = ""
     status: Literal["PRIORITIZED", "MONITOR_OR_LOW_EFFECT", "REJECTED"]
     stage1_passed: bool
+    af_verified: bool = True
+    modality_classification: Optional[
+        Literal[
+            "MECHANISTIC_TRANSCRIPTIONAL_OR_SPLICE",
+            "UNASSESSABLE_TRANSLATIONAL_MODALITY",
+            "CONSERVATION_CONFOUNDED_NON_MECHANISTIC",
+        ]
+    ] = None
+    exclude_from_benign_ruled_out: bool = False
     rejection_reasons: list[str] = Field(default_factory=list)
     suite1c_conservation_confounded: bool = False
     suite1c_notes: list[str] = Field(default_factory=list)
@@ -421,7 +542,13 @@ class AlphaGenomeVusScreenResult(BaseModel):
     cage_rnaseq_uncoupled: bool = False
     calibrated_hits: list[str] = Field(default_factory=list)
     lcl_tpm: Optional[float] = Field(default=None, ge=0.0)
-    assay_route: Optional[Literal["BLOOD_LCL_RT_PCR", "MINIGENE_OR_DISEASE_TISSUE"]] = None
+    assay_route: Optional[
+        Literal[
+            "BLOOD_LCL_RT_PCR",
+            "MINIGENE_OR_DISEASE_TISSUE",
+            "TUMOR_RNA_SEQ_OR_MINIGENE",
+        ]
+    ] = None
     assay_route_rationale: str = ""
     pseudoexon_nmd_spec: Optional[PseudoexonNmdSpec] = None
     alphagenome_terms_compliant: bool = True
@@ -435,7 +562,7 @@ class AlphaGenomeVusScreenResult(BaseModel):
                 raise ValueError(
                     f"ag2_tissue_scores cannot contain imputed_exploratory track: {key!r}"
                 )
-            if _is_lcl_identifier(key, ("EFO:0002784", "EFO:0000572")):
+            if _is_lcl_identifier(key, ("EFO:0002784", "EFO:0000572", "EFO:0005292", "CLO:0009318")):
                 raise ValueError(
                     f"LCL track {key!r} must live strictly in ag2_lcl_scores, never ag2_tissue_scores"
                 )
@@ -507,11 +634,22 @@ def design_steric_blocking_asos(
     max_candidates: int = 12,
     anchor_offset: int = 0,
     target_feature: str = "pseudoexon_splice_window",
+    gene_strand: Literal["+", "-"] = "+",
+    sequence_strand: Literal["transcript_sense", "genomic_plus"] = "transcript_sense",
 ) -> tuple[list[AsoCandidateSpec], int, int]:
-    """Tile steric-blocking 20-nt ASO reverse-complement candidates filtering out poly-G and extreme GC."""
+    """Tile steric-blocking 20-nt ASO reverse-complement candidates filtering out poly-G and extreme GC.
+
+    When `sequence_strand == "genomic_plus"` and `gene_strand == "-"`, automatically reverse-complements
+    the genomic `+` sequence into 5'->3' pre-mRNA sense orientation before tiling steric blockers.
+    """
     cleaned = re.sub(r"[|\s\-]", "", target_sense_seq).upper().replace("U", "T")
     if len(cleaned) < oligo_length_nt or not _VALID_DNA_RE.fullmatch(cleaned):
         return [], 0, 0
+    if sequence_strand == "genomic_plus" and gene_strand == "-":
+        orig_len = len(cleaned)
+        cleaned = reverse_complement_dna(cleaned)
+        if anchor_offset > 0:
+            anchor_offset = max(0, orig_len - anchor_offset)
 
     ban_upper = ban_poly_g.strip().upper()
     accepted: list[AsoCandidateSpec] = []
@@ -535,6 +673,19 @@ def design_steric_blocking_asos(
             rejected_gc += 1
             continue
 
+        cpg_n = aso_seq.count("CG")
+        homo_max = _max_homopolymer_run(aso_seq)
+        self_dimer = _has_palindromic_self_dimer(aso_seq)
+        # Putative branchpoint window lies 18..35 nt upstream of cryptic AG acceptor (at `anchor_offset`)
+        bp_lo = anchor_offset - 35
+        bp_hi = anchor_offset - 18
+        overlaps_bp = (
+            anchor_offset >= 18
+            and start <= bp_hi
+            and (start + oligo_length_nt - 1) >= max(0, bp_lo)
+            and "A" in cleaned[max(0, start, bp_lo) : min(len(cleaned), start + oligo_length_nt, bp_hi + 1)]
+        )
+
         accepted.append(
             AsoCandidateSpec(
                 oligo_id=f"ASO_{start - anchor_offset:+d}_{oligo_length_nt}nt",
@@ -545,12 +696,20 @@ def design_steric_blocking_asos(
                 gc_fraction=round(gc_frac, 4),
                 contains_poly_g=False,
                 target_feature=target_feature,
+                chemistry_backbone="uniform_2MOE_PS_or_PMO_steric_blocker_non_RNaseH",
+                cpg_count=cpg_n,
+                requires_5mc_cpg_modification=cpg_n > 0,
+                max_homopolymer_run=homo_max,
+                palindromic_self_dimer_risk=self_dimer,
+                masks_putative_branchpoint=overlaps_bp,
             )
         )
 
-    # Rank deterministically by proximity to optimal 50% GC and splice-junction anchor
+    # Rank deterministically by avoiding self-dimers/long homopolymers, proximity to 50% GC, and splice-junction anchor
     accepted.sort(
         key=lambda spec: (
+            1 if spec.palindromic_self_dimer_risk else 0,
+            1 if spec.max_homopolymer_run >= 5 else 0,
             round(abs(spec.gc_fraction - 0.50), 4),
             abs(spec.offset_from_splice_site_nt),
             spec.sequence_5to3,
@@ -573,6 +732,19 @@ def _extract_ag_gt_and_target_seq(
     raw_pe = (candidate.pseudoexon_sequence or "").strip().upper().replace("U", "T")
     raw_acc = (candidate.cryptic_acceptor_seq or "").strip().upper().replace("U", "T")
     raw_don = (candidate.cryptic_donor_seq or "").strip().upper().replace("U", "T")
+    if candidate.sequence_strand == "genomic_plus" and candidate.gene_strand == "-":
+        if raw_ctx:
+            if "|" in raw_ctx:
+                ctx_parts = [p.strip() for p in raw_ctx.split("|")]
+                raw_ctx = "|".join(reverse_complement_dna(p) if p else "" for p in reversed(ctx_parts))
+            else:
+                raw_ctx = reverse_complement_dna(raw_ctx)
+        if raw_pe:
+            raw_pe = reverse_complement_dna(raw_pe)
+        if raw_acc or raw_don:
+            orig_acc, orig_don = raw_acc, raw_don
+            raw_acc = reverse_complement_dna(orig_don.replace("|", "")) if orig_don else ""
+            raw_don = reverse_complement_dna(orig_acc.replace("|", "")) if orig_acc else ""
 
     if raw_ctx and "|" in raw_ctx:
         parts = [p.strip() for p in raw_ctx.split("|")]
@@ -763,6 +935,7 @@ def _evaluate_candidate(
     scorer: Any,
     lcl_tpm_by_gene: Optional[Mapping[str, float]],
     require_non_commercial_ack: bool,
+    require_population_af: bool = False,
 ) -> AlphaGenomeVusScreenResult:
     if require_non_commercial_ack and not candidate.non_commercial_ack:
         raise PermissionError(
@@ -776,14 +949,24 @@ def _evaluate_candidate(
     suite1c_confounded = False
     strand_mismatch = False
     imputed_exploratory_found = False
+    modality_classification: Optional[
+        Literal[
+            "MECHANISTIC_TRANSCRIPTIONAL_OR_SPLICE",
+            "UNASSESSABLE_TRANSLATIONAL_MODALITY",
+            "CONSERVATION_CONFOUNDED_NON_MECHANISTIC",
+        ]
+    ] = None
+    exclude_from_benign_ruled_out = False
 
-    # --- Stage 1A: 1-based GRCh38 SNV validation ---
+    # --- Stage 1A: 1-based GRCh38 SNV / small-indel validation ---
     canonical_variant = candidate.variant_grch38
     atlas_url = ""
     snv_valid = False
     try:
-        chrom, pos, ref, alt, canonical_variant = validate_grch38_snv(
-            candidate.variant_grch38, assembly=candidate.assembly
+        chrom, pos, ref, alt, canonical_variant = validate_grch38_variant_or_small_indel(
+            candidate.variant_grch38,
+            assembly=candidate.assembly,
+            allow_small_indels=candidate.allow_small_indels,
         )
         atlas_url = f"{ALPHAGENOME_ATLAS_VARIANT_URL_PREFIX}/{chrom}-{pos}-{ref}-{alt}"
         snv_valid = True
@@ -810,14 +993,28 @@ def _evaluate_candidate(
         cons_fi.update(s_cons)
         extra_imp_flags.extend(s_imp)
 
-    # --- Stage 1B: All-ancestry rarity enforcement (`max_subpop_af < 1e-4`) ---
-    af_cutoff = float(calibration["gnomad_rare_max_pop_af"])
+    # --- Stage 1B: Inheritance-aware all-ancestry rarity enforcement & fail-closed AF check ---
+    if candidate.origin == "somatic" or candidate.inheritance_pattern == "somatic":
+        af_cutoff = 0.01  # Somatic non-coding drivers (e.g. TERT promoter) only reject common >=1% polymorphisms
+    elif candidate.inheritance_pattern == "autosomal_recessive":
+        af_cutoff = float(calibration.get("gnomad_rare_recessive_max_pop_af", 0.005))
+    else:
+        af_cutoff = float(calibration["gnomad_rare_max_pop_af"])
+
     effective_af = (
         candidate.max_subpop_af
         if candidate.max_subpop_af is not None
         else candidate.gnomad_global_af
     )
-    if effective_af is not None and effective_af >= af_cutoff:
+    eff_require_af = (
+        bool(candidate.require_population_af)
+        if candidate.require_population_af is not None
+        else bool(require_population_af)
+    )
+    af_verified = effective_af is not None or candidate.origin == "somatic"
+    if effective_af is None and eff_require_af and candidate.origin != "somatic":
+        rejection_reasons.append("STAGE1_MISSING_POP_AF_FAIL_CLOSED:population_af_required")
+    elif effective_af is not None and effective_af >= af_cutoff:
         rejection_reasons.append(
             f"STAGE1_COMMON_POP_AF:af={effective_af:.6g}>=cutoff({af_cutoff:.6g})"
         )
@@ -922,7 +1119,11 @@ def _evaluate_candidate(
             or any(tok in reg_class_low for tok in ("uorf", "ire", "iron_responsive"))
         )
         has_high_conservation_fi = any(
-            str(fk).strip().upper() in cons_features and abs(float(fv)) >= min_agg
+            (
+                str(fk).strip().upper() in cons_features
+                or str(fk).strip().upper().startswith(("PHYLOP", "PHASTCONS", "CACTUS", "GERP"))
+            )
+            and abs(float(fv)) >= min_agg
             for fk, fv in cons_fi.items()
         )
         has_high_aggregate = (
@@ -931,15 +1132,21 @@ def _evaluate_candidate(
 
         if is_uorf_or_ire and max_deconvolved_mech <= max_mech:
             suite1c_confounded = True
+            modality_classification = "UNASSESSABLE_TRANSLATIONAL_MODALITY"
+            exclude_from_benign_ruled_out = True
             label = candidate.regulatory_element_class or candidate.locus_category
             suite1c_notes.append(
-                f"Suite 1C negative-control rejection ({label}): deconvolved mechanistic tracks "
-                f"(RNA_SEQ/CAGE/SPLICE_JUNCTIONS/CHIP_TF) max={max_deconvolved_mech:.4f} <= {max_mech:.4f} "
-                f"while aggregate_score={aggregate_score} indicates conservation confounding rather than transcriptional/splice mechanism."
+                f"UNASSESSABLE_TRANSLATIONAL_MODALITY ({label}): AlphaGenome 2 scores transcription/splicing/chromatin "
+                f"rather than ribosome scanning or 5'UTR translational initiation; deconvolved mechanistic max="
+                f"{max_deconvolved_mech:.4f} <= {max_mech:.4f} with aggregate_score={aggregate_score} reflects "
+                f"conservation confounding and cannot rule out a translational mechanism as benign."
             )
-            rejection_reasons.append(f"STAGE1_SUITE1C_CONSERVATION_CONFOUNDED:{label}")
+            rejection_reasons.append(
+                f"STAGE1_SUITE1C_CONSERVATION_CONFOUNDED:UNASSESSABLE_TRANSLATIONAL_MODALITY:{label}"
+            )
         elif (has_high_aggregate or has_high_conservation_fi) and max_deconvolved_mech <= max_mech:
             suite1c_confounded = True
+            modality_classification = "CONSERVATION_CONFOUNDED_NON_MECHANISTIC"
             suite1c_notes.append(
                 f"Suite 1C aggregate-only conservation confounding flagged: aggregate/conservation signal "
                 f"(aggregate_score={aggregate_score}) lacks deconvolved RNA_SEQ/CAGE/SPLICE_JUNCTIONS/CHIP_TF "
@@ -955,10 +1162,14 @@ def _evaluate_candidate(
             gene=candidate.gene,
             variant_grch38=canonical_variant,
             gene_strand=candidate.gene_strand,
+            origin=candidate.origin,
             locus_category=candidate.locus_category,
             atlas_url=atlas_url,
             status="REJECTED",
             stage1_passed=False,
+            af_verified=af_verified,
+            modality_classification=modality_classification,
+            exclude_from_benign_ruled_out=exclude_from_benign_ruled_out,
             rejection_reasons=rejection_reasons,
             suite1c_conservation_confounded=suite1c_confounded,
             suite1c_notes=suite1c_notes,
@@ -973,10 +1184,9 @@ def _evaluate_candidate(
         )
 
     # --- Stage 2: Modality-Deconvolved Scoring, Tissue vs LCL Isolation & Blind-Spot Union Triage ---
-    lcl_ontology_ids: Sequence[str] = calibration.get("lcl_ontology_ids") or (
-        "EFO:0002784",
-        "EFO:0000572",
-    )
+    base_lcl_ids = list(calibration.get("lcl_ontology_ids") or ("EFO:0002784", "EFO:0000572"))
+    extra_lcl_ids = list(calibration.get("additional_lcl_ontology_ids") or ("EFO:0005292", "CLO:0009318"))
+    lcl_ontology_ids: Sequence[str] = tuple(dict.fromkeys([*base_lcl_ids, *extra_lcl_ids]))
     ag2_tissue_scores: dict[str, float] = {}
     ag2_lcl_scores: dict[str, float] = {}
     modality_tissue_max: dict[str, float] = {}
@@ -1046,14 +1256,10 @@ def _evaluate_candidate(
         if mod == "SPLICE_JUNCTIONS":
             lcl_delta_j_candidates.append(abs(float(val)))
 
-    delta_j_candidates = explicit_delta_j_candidates + (
-        tissue_delta_j_candidates if modality_tissue_max else lcl_delta_j_candidates
-    )
-
-    # Prefer disease-tissue modality magnitudes; fall back to any observed modality when tissue empty
-    modality_summary: dict[str, float] = (
-        dict(modality_tissue_max) if modality_tissue_max else dict(modality_any_max)
-    )
+    # Strictly require disease-tissue (or explicit non-LCL) delta_junction and modality magnitudes
+    # for PRIORITIZED triage — NEVER fall back to EBV-LCL (`modality_any_max`) when `modality_tissue_max` is empty!
+    delta_j_candidates = explicit_delta_j_candidates + tissue_delta_j_candidates
+    modality_summary: dict[str, float] = dict(modality_tissue_max)
 
     merged_splicing = max(
         modality_summary.get("MERGED_SPLICING", 0.0),
@@ -1125,19 +1331,44 @@ def _evaluate_candidate(
         if not candidate.paralog_mappability_verified:
             blind_spot_categories.append("duplicated_paralog_requires_long_read_confirmation")
 
+    lcl_only_without_tissue = (not modality_tissue_max) and bool(modality_any_max) and not explicit_delta_j_candidates
+    if lcl_only_without_tissue:
+        suite1c_notes.append(
+            "LCL_ONLY_SIGNAL_NOT_PRIORITIZED: EBV-transformed lymphoblastoid tracks alone cannot promote a VUS to PRIORITIZED without disease-tissue signal."
+        )
+    if not af_verified:
+        suite1c_notes.append(
+            "STAGE1_AF_UNVERIFIED_CAPPED_AT_MONITOR: population allele frequency was not supplied; capping at MONITOR_OR_LOW_EFFECT until gnomAD rarity is verified."
+        )
+
     status: Literal["PRIORITIZED", "MONITOR_OR_LOW_EFFECT", "REJECTED"] = (
-        "PRIORITIZED" if (calibrated_hits or blind_spot_categories) else "MONITOR_OR_LOW_EFFECT"
+        "PRIORITIZED"
+        if ((calibrated_hits or blind_spot_categories) and af_verified and not lcl_only_without_tissue)
+        else "MONITOR_OR_LOW_EFFECT"
     )
 
     # --- Stage 3A: Assay Feasibility Routing ---
     lcl_tpm = _resolve_lcl_tpm(candidate, lcl_tpm_by_gene)
     lcl_tpm_cutoff = float(calibration.get("lcl_expressed_min_tpm", 5.0))
     lcl_score_cutoff = float(calibration.get("lcl_expressed_min_abs_score", 0.20))
-    lcl_ag2_expressed = any(abs(v) >= lcl_score_cutoff for v in ag2_lcl_scores.values())
+    lcl_ag2_expressed = any(
+        _extract_modality_from_label(k) == "RNA_SEQ" and abs(v) >= lcl_score_cutoff
+        for k, v in ag2_lcl_scores.items()
+    )
 
-    if lcl_tpm is not None:
+    if candidate.origin == "somatic":
+        assay_route: Literal[
+            "BLOOD_LCL_RT_PCR",
+            "MINIGENE_OR_DISEASE_TISSUE",
+            "TUMOR_RNA_SEQ_OR_MINIGENE",
+        ] = "TUMOR_RNA_SEQ_OR_MINIGENE"
+        assay_rationale = (
+            f"Variant in {candidate.gene} is somatic; peripheral blood/LCL does not carry tumor-specific "
+            f"somatic alleles — route strictly to TUMOR_RNA_SEQ_OR_MINIGENE (tumor RNA-seq / RT-PCR or minigene reporter)."
+        )
+    elif lcl_tpm is not None:
         if lcl_tpm >= lcl_tpm_cutoff:
-            assay_route: Literal["BLOOD_LCL_RT_PCR", "MINIGENE_OR_DISEASE_TISSUE"] = "BLOOD_LCL_RT_PCR"
+            assay_route = "BLOOD_LCL_RT_PCR"
             assay_rationale = (
                 f"Gene {candidate.gene} is expressed in peripheral blood/LCL "
                 f"(LCL TPM={lcl_tpm:.2f} >= {lcl_tpm_cutoff:.1f}); route to direct BLOOD_LCL_RT_PCR."
@@ -1151,7 +1382,7 @@ def _evaluate_candidate(
     elif lcl_ag2_expressed:
         assay_route = "BLOOD_LCL_RT_PCR"
         assay_rationale = (
-            f"Observed AlphaGenome 2 LCL track signal (max |score| >= {lcl_score_cutoff:.2f}) "
+            f"Observed AlphaGenome 2 LCL RNA_SEQ track signal (max |score| >= {lcl_score_cutoff:.2f}) "
             f"supports direct BLOOD_LCL_RT_PCR for {candidate.gene}."
         )
     else:
@@ -1191,11 +1422,42 @@ def _evaluate_candidate(
         nmd_cutoff = int(calibration["nmd_last_exon_boundary_nt"])
         ptc_dist = candidate.ptc_distance_upstream_last_junction_nt
         nmd_predicted = bool(frameshift) and (ptc_dist is not None and ptc_dist > nmd_cutoff)
+        if nmd_predicted:
+            assay_rationale = (
+                f"{assay_rationale} NMD-predicted frameshift: include a cycloheximide (or puromycin) "
+                "NMD-inhibition arm during cell-based RT-PCR / RNA-seq validation so rapidly degraded "
+                "aberrant splice isoforms remain detectable."
+            )
+
+        if candidate.origin == "somatic":
+            aso_feas: Literal[
+                "ELIGIBLE_GERMLINE_SPLICE_RESCUE",
+                "INFEASIBLE_SOMATIC_SOLID_TUMOR_DELIVERY",
+                "INFEASIBLE_TUMOR_LOH_NO_RESCUE_SUBSTRATE",
+                "NOT_APPLICABLE",
+            ] = "INFEASIBLE_SOMATIC_SOLID_TUMOR_DELIVERY"
+            aso_feas_note = (
+                "Somatic alteration: steric-blocking splice-switching ASOs lack validated clonal systemic "
+                "solid-tumor delivery for tumor-suppressor restoration (research minigene tool only)."
+            )
+        elif candidate.tumor_loh_present:
+            aso_feas = "INFEASIBLE_TUMOR_LOH_NO_RESCUE_SUBSTRATE"
+            aso_feas_note = (
+                "Tumor LOH / wild-type allele loss documented: evaluate allele-specific copy state and "
+                "systemic tumor bioavailability before considering N-of-1 germline splice-rescue ASO design."
+            )
+        else:
+            aso_feas = "ELIGIBLE_GERMLINE_SPLICE_RESCUE"
+            aso_feas_note = (
+                "Germline splice-rescue candidate: require uniform 2'-MOE-PS or PMO non-RNase-H1 steric-blocking "
+                "chemistry (never RNase-H1 gapmer) with 5-methylcytosine (5-mC) on all CpG dinucleotides."
+            )
 
         aso_specs: list[AsoCandidateSpec] = []
         rej_polyg = 0
         rej_gc = 0
         if tiling_seq:
+            # `tiling_seq` was already normalized to 5'->3' pre-mRNA sense in `_extract_ag_gt_and_target_seq`
             aso_specs, rej_polyg, rej_gc = design_steric_blocking_asos(
                 tiling_seq,
                 oligo_length_nt=int(calibration.get("aso_oligo_length_nt", 20)),
@@ -1205,6 +1467,8 @@ def _evaluate_candidate(
                 max_candidates=int(calibration.get("aso_max_candidates", 12)),
                 anchor_offset=anchor_offset,
                 target_feature="cryptic_pseudoexon_ag_gt" if ag_gt_ok else "pseudoexon_splice_window",
+                gene_strand=candidate.gene_strand,
+                sequence_strand="transcript_sense",
             )
 
         spec_notes: list[str] = []
@@ -1217,6 +1481,10 @@ def _evaluate_candidate(
             spec_notes.append(
                 f"PTC distance upstream of final exon-exon junction: {ptc_dist} nt "
                 f"(NMD threshold > {nmd_cutoff} nt -> nmd_predicted={nmd_predicted})."
+            )
+        if nmd_predicted:
+            spec_notes.append(
+                "Wet-lab NMD guard: include cycloheximide / puromycin NMD inhibition to prevent false-negative RT-PCR."
             )
         if tiling_seq:
             spec_notes.append(
@@ -1236,6 +1504,8 @@ def _evaluate_candidate(
             frameshift_induced=frameshift,
             ptc_distance_upstream_last_junction_nt=ptc_dist,
             nmd_predicted=nmd_predicted,
+            aso_clinical_feasibility=aso_feas,
+            aso_feasibility_rationale=aso_feas_note,
             aso_candidates=aso_specs,
             aso_rejected_poly_g_count=rej_polyg,
             aso_rejected_gc_count=rej_gc,
@@ -1247,13 +1517,17 @@ def _evaluate_candidate(
         gene=candidate.gene,
         variant_grch38=canonical_variant,
         gene_strand=candidate.gene_strand,
+        origin=candidate.origin,
         locus_category=candidate.locus_category,
         atlas_url=atlas_url,
         status=status,
         stage1_passed=True,
-        rejection_reasons=[],
+        af_verified=af_verified,
+        modality_classification="MECHANISTIC_TRANSCRIPTIONAL_OR_SPLICE" if calibrated_hits else None,
+        exclude_from_benign_ruled_out=False,
+        rejection_reasons=suite1c_notes if False else [],
         suite1c_conservation_confounded=False,
-        suite1c_notes=[],
+        suite1c_notes=suite1c_notes,
         strand_mismatch_detected=False,
         imputed_exploratory_detected=False,
         ag2_tissue_scores=ag2_tissue_scores,
@@ -1279,6 +1553,7 @@ def run_alphagenome_vus_funnel(
     calibration_path: Optional[Path | str] = None,
     lcl_tpm_by_gene: Optional[Mapping[str, float]] = None,
     require_non_commercial_ack: bool = True,
+    require_population_af: bool = False,
 ) -> AlphaGenomeFunnelReport:
     """Execute the full 3-stage Phase 2 AlphaGenome 2 Non-Coding & Splice VUS Funnel."""
     calibration = load_calibration_thresholds(calibration_path)
@@ -1301,10 +1576,11 @@ def run_alphagenome_vus_funnel(
             scorer=scorer,
             lcl_tpm_by_gene=lcl_tpm_by_gene,
             require_non_commercial_ack=require_non_commercial_ack,
+            require_population_af=require_population_af,
         )
         results.append(res)
-        if res.assay_route in routing_counts:
-            routing_counts[res.assay_route] += 1
+        if res.assay_route is not None:
+            routing_counts[res.assay_route] = routing_counts.get(res.assay_route, 0) + 1
 
     prioritized = [r for r in results if r.status == "PRIORITIZED"]
     rejected = [r for r in results if r.status == "REJECTED"]
@@ -1352,4 +1628,5 @@ __all__ = [
     "reverse_complement_dna",
     "run_alphagenome_vus_funnel",
     "validate_grch38_snv",
+    "validate_grch38_variant_or_small_indel",
 ]

@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from patient_harness.bio_apis.clinical_trials import (
     PatientTrialContext,
+    _is_antineoplastic_therapy_entry,
     attach_non_trial_access_cues_to_cards,
     build_trial_eligibility_card,
     evaluate_cohort_non_trial_access,
@@ -41,8 +42,11 @@ from patient_harness.bio_apis.openalex_and_alphagenome import (
 from patient_harness.bio_apis.precision_oncology import (
     CPIC_LEVEL_A_FALLBACK_TABLE,
     EnsemblRestClient,
+    apply_cyp2d6_phenoconversion,
     make_ensembl_assembly_mapper,
+    make_ensembl_sequence_fetcher,
     nci_trial_to_eligibility_card,
+    translate_pgx_diplotype_to_phenotype,
 )
 from patient_harness.bio_apis.rate_limiter import BioApiClient, BioApiError
 from patient_harness.builders.figure_builder import build_swimmer_timeline_figure
@@ -57,13 +61,23 @@ from patient_harness.compute.backends import (
     discover_raw_sequencing_files,
     dispatch_stage2c_compute,
 )
+from patient_harness.compute.bam_forensics import BamLocusQuery
 from patient_harness.core.credentials import CredentialStore
 from patient_harness.core.io_utils import (
     atomic_write_json,
     workspace_lock,
 )
 from patient_harness.core.log_redactor import redact_obj, redact_text
+from patient_harness.core.phi_redactor import (
+    contains_residual_hipaa_phi,
+    derive_case_date_offset_days,
+    redact_clinical_phi,
+    redact_clinical_phi_obj,
+    restore_shifted_dates,
+    shift_dates_preserving_intervals,
+)
 from patient_harness.core.policy import (
+    assert_private_case_cloud_transmission_allowed,
     assert_triangle_publish_allowed,
     check_local_disk_preflight,
     parse_policy_mode,
@@ -83,7 +97,9 @@ from patient_harness.forensics.local_omics_forensics import (
     CnvExpressionInput,
     VaccinePeptideCandidate,
     VariantAuditCandidate,
+    audit_variant_candidate,
     candidate_from_vcf_record,
+    candidates_from_vcf_record,
     run_local_omics_forensics,
     run_wave1_omics_and_biomarker_forensics,
     scan_bam_locus_forensic_flags,
@@ -98,6 +114,7 @@ from patient_harness.gates.pharmacology_gate import (
     evaluate_biologic_mab_adc_gate,
     evaluate_combination_gate,
     evaluate_small_molecule_gate,
+    evaluate_ungrounded_pk_candidate,
     evaluate_vaccine_or_cell_therapy_gate,
 )
 from patient_harness.grounding.bibtex_builder import (
@@ -107,7 +124,11 @@ from patient_harness.grounding.bibtex_builder import (
     parse_bibtex,
     render_bibtex,
 )
-from patient_harness.grounding.ontology_tables import CPIC_PGX_TABLE
+from patient_harness.grounding.ontology_tables import (
+    CLINICAL_PARALOG_WATCHLIST,
+    CPIC_PGX_TABLE,
+    resolve_oncotree_code,
+)
 from patient_harness.grounding.sentence_index import SentenceIndex
 from patient_harness.ideation.divergent_engine import (
     ALL_7_CLINICAL_COVERAGE_DOMAINS,
@@ -128,10 +149,15 @@ from patient_harness.ideation.reconciler import (
 from patient_harness.ideation.surgical_patch import (
     PatchDiagnostic,
     SurgicalPatchEngine,
+    extract_hypothesis_semantic_anchors,
+    sync_disagreement_map_channels,
+    verify_hypothesis_semantic_anchors,
 )
 from patient_harness.ingest.clinical_folder_adapter import ingest_clinical_folder
 from patient_harness.ingest.genomics_archive_adapter import (
+    ParsedCnvRecord,
     liftover_coordinate,
+    pair_cnv_records_with_rna,
     parse_vcf_file,
     parse_vcf_text,
     scan_genomics_archive,
@@ -167,6 +193,7 @@ from patient_harness.schemas.contracts import (
     ClinicalCoverageDomain,
     ComputeBackend,
     CoverageManifest,
+    Day1FalsificationPlan,
     EpistemicTier,
     LabDraw,
     MistakeTaxonomy,
@@ -197,6 +224,7 @@ from patient_harness.submitter.transactional_poster import (
 from patient_harness.verifiers.blind_critic import (
     MAX_CRITIC_REVISION_CYCLES,
     BlindCriticResult,
+    has_multiple_model_families,
     run_blind_critic,
 )
 from patient_harness.verifiers.cleanroom_recompute import (
@@ -282,6 +310,14 @@ class _PipelineRuntimeContext:
     vitals_summary: dict[str, Any] = field(default_factory=dict)
     ingested_allergies: list[dict[str, Any]] = field(default_factory=list)
     ingested_procedures: list[dict[str, Any]] = field(default_factory=list)
+    ingested_patient_demographics: dict[str, Any] = field(default_factory=dict)
+    structured_genetic_results: list[dict[str, Any]] = field(default_factory=list)
+    scanned_cnv_records: list[Any] = field(default_factory=list)
+    known_phi_names: list[str] = field(default_factory=list)
+    preprint_doc_ids: set[str] = field(default_factory=set)
+    policy_mode: Optional[CasePolicyMode] = None
+    hipaa_baa_confirmed: bool = False
+    deidentify_cloud_prompts: bool = False
     tokens_in: int = 0
     tokens_out: int = 0
 
@@ -706,10 +742,62 @@ def _load_lcl_score_markers() -> tuple[tuple[str, ...], tuple[str, ...]]:
 
 
 _LCL_ONTOLOGY_MARKERS, _LCL_SCORE_MARKERS = _load_lcl_score_markers()
-_DEFAULT_ALPHAGENOME_ONTOLOGY_TERMS: tuple[str, ...] = (
+_CNS_ALPHAGENOME_ONTOLOGY_TERMS: tuple[str, ...] = (
     "UBERON:0000955",
     "UBERON:0001870",
 )
+_DEFAULT_ALPHAGENOME_ONTOLOGY_TERMS: tuple[str, ...] = _CNS_ALPHAGENOME_ONTOLOGY_TERMS
+_DIAGNOSIS_AG2_UBERON_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("glioma", "glioblastoma", "gbm", "astrocytoma", "oligodendroglioma", "ependymoma", "medulloblastoma", "meningioma", "brain", "cns"), ("UBERON:0000955", "UBERON:0001870")),
+    (("lung", "nsclc", "sclc", "bronch", "pulmonary", "mesothelioma"), ("UBERON:0002048",)),
+    (("breast", "tnbc", "ductal carcinoma", "lobular carcinoma"), ("UBERON:0000310",)),
+    (("colon", "rectal", "colorectal", "crc", "appendiceal"), ("UBERON:0001155", "UBERON:0000160")),
+    (("pancrea", "pdac"), ("UBERON:0001264",)),
+    (("hepat", "liver", "hcc", "cholangio", "biliary", "gallbladder"), ("UBERON:0002107",)),
+    (("ovari", "fallopian", "hgsoc", "peritoneal"), ("UBERON:0000992",)),
+    (("uter", "endometr", "cervic"), ("UBERON:0000995",)),
+    (("prostat",), ("UBERON:0002367",)),
+    (("melanoma", "skin", "cutaneous", "merkel"), ("UBERON:0002097",)),
+    (("renal", "kidney", "rcc"), ("UBERON:0002113",)),
+    (("bladder", "urothelial"), ("UBERON:0001255",)),
+    (("gastric", "stomach", "esophag", "gastroesophageal"), ("UBERON:0000945",)),
+    (("thyroid",), ("UBERON:0002046",)),
+    (("leukemia", "aml", "all", "cml", "cll", "mds", "myeloma", "lymphoma", "dlbcl", "hodgkin"), ("UBERON:0000178", "UBERON:0002371")),
+    (("sarcoma", "gist", "osteosarcoma"), ("UBERON:0001134", "UBERON:0002384")),
+)
+
+
+def _resolve_alphagenome_ontology_terms(diagnosis: Optional[str]) -> list[str]:
+    """Select diagnosis-matched UBERON ontology terms for AlphaGenome tissue tracks (never brain-only on non-CNS tumors)."""
+    low = (diagnosis or "").strip().lower()
+    if low:
+        for keywords, terms in _DIAGNOSIS_AG2_UBERON_RULES:
+            if any(kw in low for kw in keywords):
+                return list(terms)
+        return ["UBERON:0002048", "UBERON:0002107"]
+    return list(_DEFAULT_ALPHAGENOME_ONTOLOGY_TERMS)
+
+
+def _is_primary_cns_tumor(diagnosis: Optional[str]) -> bool:
+    low = (diagnosis or "").strip().lower()
+    if not low:
+        return False
+    if "metastas" in low and not any(k in low for k in ("glioma", "glioblastoma", "astrocytoma", "oligodendroglioma", "ependymoma", "medulloblastoma")):
+        return False
+    return any(
+        kw in low
+        for kw in (
+            "glioma",
+            "glioblastoma",
+            "gbm",
+            "astrocytoma",
+            "oligodendroglioma",
+            "ependymoma",
+            "medulloblastoma",
+            "diffuse midline glioma",
+            "primary cns",
+        )
+    )
 _ALLOWED_AG2_TISSUE_PREFIXES: tuple[str, ...] = (
     "uberon:",
     "efo:",
@@ -750,7 +838,9 @@ _CORE_CANONICAL_LAB_NAMES: frozenset[str] = frozenset(
         "ALT",
         "AST",
         "ALP",
+        "GGT",
         "TOTAL_BILIRUBIN",
+        "DIRECT_BILIRUBIN",
         "ALBUMIN",
         "TOTAL_PROTEIN",
         "GLOBULIN",
@@ -758,12 +848,25 @@ _CORE_CANONICAL_LAB_NAMES: frozenset[str] = frozenset(
         "HEMOGLOBIN",
         "WBC",
         "ANC",
+        "ALC",
         "PLATELETS",
         "CREATININE",
         "EGFR",
         "POTASSIUM",
         "SODIUM",
         "CALCIUM",
+        "IONIZED_CALCIUM",
+        "MAGNESIUM",
+        "PHOSPHATE",
+        "PHOSPHORUS",
+        "GLUCOSE",
+        "URIC_ACID",
+        "LIPASE",
+        "TROPONIN",
+        "TSH",
+        "FREE_T4",
+        "CORTISOL",
+        "INR",
         "LDH",
     }
 )
@@ -966,11 +1069,70 @@ def _apply_model_slug_override(
             )
 
 
+def _count_authenticated_families_for_pipeline(cred_store: Optional[CredentialStore] = None) -> int:
+    """Count distinct model families authenticated via CredentialStore keys or live local CLIs."""
+    store = cred_store or CredentialStore()
+    families: set[str] = set()
+    if store.get_key("GEMINI_API_KEY") or store.get_key("GOOGLE_API_KEY"):
+        families.add("gemini")
+    if store.get_key("MOONSHOT_API_KEY") or store.get_key("KIMI_API_KEY"):
+        families.add("kimi")
+    if store.get_key("ANTHROPIC_API_KEY"):
+        families.add("claude")
+    if store.get_key("OPENAI_API_KEY"):
+        families.add("openai")
+    if not _is_no_network_mode():
+        if shutil.which("agy"):
+            families.add("gemini")
+            families.add("claude")
+        if shutil.which("kimi"):
+            families.add("kimi")
+    return len(families)
+
+
+def _sanitize_structured_bio_query(
+    query: str,
+    *,
+    known_names: Sequence[str] = (),
+) -> tuple[Optional[str], Optional[str]]:
+    """Ensure outgoing `--live-bio-pull` queries contain ONLY structured gene/variant/condition/drug tokens."""
+    cleaned = " ".join((query or "").split()).strip()
+    if not cleaned:
+        return None, "empty_query"
+    phi_categories = contains_residual_hipaa_phi(
+        cleaned,
+        known_names=known_names,
+        allow_public_board_event_dates=False,
+        preserve_terms_urls=False,
+    )
+    if phi_categories:
+        scrubbed = redact_clinical_phi(
+            cleaned,
+            known_names=known_names,
+            date_mode="redact",
+            preserve_terms_urls=False,
+        )
+        scrubbed = re.sub(r"\[REDACTED_[A-Z0-9_]+\]", " ", scrubbed)
+        scrubbed = " ".join(scrubbed.split()).strip(" ,;:-")
+        if not scrubbed or contains_residual_hipaa_phi(
+            scrubbed,
+            known_names=known_names,
+            allow_public_board_event_dates=False,
+            preserve_terms_urls=False,
+        ):
+            return None, f"blocked_residual_hipaa_phi:{','.join(phi_categories)}"
+        cleaned = scrubbed
+    words = cleaned.split()
+    if len(cleaned) > 160 or len(words) > 16:
+        return None, "blocked_unstructured_patient_prose_query"
+    return cleaned, None
+
+
 def _resolve_live_bio_fetcher(
     ctx: _PipelineRuntimeContext,
     run_dir: Optional[Path] = None,
 ) -> Optional[Any]:
-    """Return active LiveBioEvidenceFetcher (or injected mock), honoring NO_NETWORK=1 strictly."""
+    """Return active LiveBioEvidenceFetcher (or injected mock), honoring NO_NETWORK=1 and PRIVATE_CASE BAA gates."""
     if not ctx.live_bio_pull:
         return None
     if ctx.live_fetcher is not None:
@@ -981,6 +1143,14 @@ def _resolve_live_bio_fetcher(
             "NO_NETWORK=1 active without injected live_fetcher; skipped live bio-API network calls."
         )
         return None
+
+    if ctx.policy_mode is not None:
+        assert_private_case_cloud_transmission_allowed(
+            ctx.policy_mode,
+            hipaa_baa_confirmed=ctx.hipaa_baa_confirmed,
+            target="live_bio_pull",
+            payload_deidentified=ctx.deidentify_cloud_prompts,
+        )
 
     from patient_harness.bio_apis.live_fetcher import LiveBioEvidenceFetcher
 
@@ -1002,11 +1172,19 @@ def _safe_bio_query(
     force: bool = False,
     **kwargs: Any,
 ) -> Optional[dict[str, Any]]:
-    """Invoke `fetcher.query(source, query, limit=limit, **kwargs)` with dedup and redacted error handling."""
+    """Invoke `fetcher.query(source, query, limit=limit, **kwargs)` with PHI token guard, dedup, and redacted error handling."""
     src = source.strip().lower()
-    q = query.strip()
-    if not q:
+    q_safe, block_reason = _sanitize_structured_bio_query(
+        query,
+        known_names=ctx.known_phi_names,
+    )
+    if not q_safe:
+        if block_reason and block_reason != "empty_query":
+            ctx.live_bio_audit.setdefault("blocked_phi_bio_queries", []).append(
+                {"stage": stage or "live_bio", "source": src, "reason": block_reason}
+            )
         return None
+    q = q_safe
     cache_key = (src, q.lower())
     if not force and cache_key in ctx.queried_bio_keys:
         return None
@@ -1229,12 +1407,20 @@ def _canonicalize_triangle_lab_name(raw_name: str) -> str:
     return mapped if mapped is not None else cleaned
 
 
+_PROTECTED_CLINICAL_LAB_SUBTYPE_RE = re.compile(
+    r"\b(?:ionized|direct|indirect|conjugated|unconjugated|fasting|random|urine|urinary|"
+    r"free|total|corrected|troponin|lipase|phosphorus|phosphate|magnesium|uric\s+acid)\b",
+    re.IGNORECASE,
+)
+
+
 def _filter_colliding_noncore_lab_audits(audits: Sequence[Any]) -> list[Any]:
     """Drop non-core subset lab audits whose label collides as a whole-word superstring of another lab audit.
 
     Prevents derived/flow-cytometry subset headers (e.g. `% CD19+ Lymphocytes`, `Hemoglobin A1c`,
     `BUN/Creatinine Ratio`) from triggering false `DATE_WINDOW_ERROR` regex hits against core/parent labs
-    in Stage 6A prose auditing while preserving 100% of core clinical panels and offset-flagged series.
+    in Stage 6A prose auditing while preserving 100% of core clinical panels, clinical subtypes
+    (`Ionized Calcium`, `Direct Bilirubin`, `Fasting Glucose`, `Free T4`, `Urine Creatinine`), and offset-flagged series.
     """
     if len(audits) <= 1:
         return list(audits)
@@ -1244,7 +1430,18 @@ def _filter_colliding_noncore_lab_audits(audits: Sequence[Any]) -> list[Any]:
     for audit in audits:
         name = audit.canonical_name
         name_up = name.upper()
-        if name_up in _CORE_CANONICAL_LAB_NAMES or audit.suspected_analytical_lab_offset:
+        name_norm = re.sub(r"[\s-]+", "_", name_up)
+        if (
+            name_up in _CORE_CANONICAL_LAB_NAMES
+            or name_norm in _CORE_CANONICAL_LAB_NAMES
+            or audit.suspected_analytical_lab_offset
+            or (
+                _PROTECTED_CLINICAL_LAB_SUBTYPE_RE.search(name)
+                and "%" not in name
+                and "ratio" not in name.lower()
+                and "a1c" not in name.lower()
+            )
+        ):
             kept.append(audit)
             continue
 
@@ -1426,8 +1623,6 @@ def _run_default_stage1_ingest(
             if m_log2:
                 gene = m_log2.group(1).upper()
                 val = float(m_log2.group(2))
-                if gene not in ctx.genetic_markers:
-                    ctx.genetic_markers.append(gene)
                 if not has_prebuilt_ledger:
                     tk = (gene, "triangle_genetic_results", "log2_TPM")
                     if tk not in seen_tx_keys:
@@ -1441,10 +1636,14 @@ def _run_default_stage1_ingest(
                         )
                         seen_tx_keys.add(tk)
             else:
+                ctx.structured_genetic_results.append(dict(gr))
                 m_gene = _GENE_SYMBOL_PREFIX_RE.match(g_text)
                 if m_gene:
                     gene = m_gene.group(1).upper()
-                    if gene not in ctx.genetic_markers:
+                    if (
+                        not re.match(r"^\d+[pq]$", gene, re.IGNORECASE)
+                        and gene not in ctx.genetic_markers
+                    ):
                         ctx.genetic_markers.append(gene)
 
         for idx, doc in enumerate(tri_bundle.documents, start=1):
@@ -1620,6 +1819,10 @@ def _run_default_stage1_ingest(
             for ngs_item in folder_res.ngs_pdf_metadata:
                 if isinstance(ngs_item, Mapping):
                     ctx.ngs_pdf_metadata.append(dict(ngs_item))
+            if isinstance(getattr(folder_res, "ccda_patient_demographics", None), Mapping):
+                for dk, dv in folder_res.ccda_patient_demographics.items():
+                    if dv is not None and str(dk) not in ctx.ingested_patient_demographics:
+                        ctx.ingested_patient_demographics[str(dk)] = dv
     else:
         uni_sum = bundle["ingestion_summary"]
         for ocr_rel in uni_sum.get("ocr_applied_files") or ():
@@ -1711,6 +1914,20 @@ def _run_default_stage1_ingest(
             proc_dict = dict(raw_proc)
             if proc_dict not in ctx.ingested_procedures:
                 ctx.ingested_procedures.append(proc_dict)
+    if isinstance(bundle.get("patient_demographics"), Mapping):
+        for dk, dv in bundle["patient_demographics"].items():
+            if dv is not None:
+                ctx.ingested_patient_demographics.setdefault(str(dk), dv)
+    for phi_name_key in ("patient_name", "full_name", "name"):
+        for src_map in (bundle, bundle.get("patient_demographics") if isinstance(bundle.get("patient_demographics"), Mapping) else {}, patient_ctx_cfg):
+            raw_nm = src_map.get(phi_name_key) if isinstance(src_map, Mapping) else None
+            if isinstance(raw_nm, str) and len(raw_nm.strip()) >= 3 and "[" not in raw_nm:
+                nm_clean = raw_nm.strip()
+                if nm_clean not in ctx.known_phi_names:
+                    ctx.known_phi_names.append(nm_clean)
+    for raw_gr in bundle.get("genetic_results") or bundle.get("geneticResults") or ():
+        if isinstance(raw_gr, Mapping):
+            ctx.structured_genetic_results.append(dict(raw_gr))
 
     # Ingest pre-extracted clinical_docs (supports both dicts and (doc_id, text[, provenance]) tuples)
     raw_clin_docs = bundle.get("clinical_docs")
@@ -1771,7 +1988,7 @@ def _run_default_stage1_ingest(
         else:
             _append_clinical_doc("join_txt_notes", jn_text, "CLINICAL_RECORD")
 
-    # 1c. Genomics archive scanner (VCF + MD5/SHA-256 + .DS_Store exclusion)
+    # 1c. Genomics archive scanner (VCF + CNV + MD5/SHA-256 + .DS_Store exclusion)
     genomics_dir = bundle.get("genomics_dir")
     if isinstance(genomics_dir, (str, Path)) and Path(genomics_dir).is_dir():
         gen_dir_path = Path(genomics_dir)
@@ -1780,6 +1997,8 @@ def _run_default_stage1_ingest(
         for vcf_rel in gen_res.vcf_files:
             parsed_vcf = parse_vcf_file(gen_dir_path / vcf_rel)
             ctx.scanned_vcf_records.extend(parsed_vcf.variants)
+        for cnv_rec in getattr(gen_res, "parsed_cnv_records", ()) or ():
+            ctx.scanned_cnv_records.append(cnv_rec)
 
     # 1c-bis. Packaged analysis_tables_dir, raw_bam_metrics_neutral / raw_drive_manifest, and bio_cache_dir
     analysis_tables_dir = bundle.get("analysis_tables_dir")
@@ -1831,7 +2050,13 @@ def _run_default_stage1_ingest(
     )
     updated_profile_s1 = _enrich_wave3_safety_profile(
         ledger.patient_safety_profile,
-        demographics=_extract_patient_demographics(ledger, bundle, case_cfg, vitals_summary=ctx.vitals_summary),
+        demographics=_extract_patient_demographics(
+            ledger,
+            bundle,
+            case_cfg,
+            vitals_summary=ctx.vitals_summary,
+            ingested_demographics=ctx.ingested_patient_demographics,
+        ),
         vitals_summary=ctx.vitals_summary,
         pharm_dict=None,
         trusted_notes="",
@@ -1881,12 +2106,13 @@ def _build_unit_normalized_draw_ref_bounds(
 ) -> dict[Any, tuple[Optional[float], Optional[float]]]:
     """Build per-draw `(low, high)` reference bounds scaled to each analyte's canonical unit.
 
-    Keys strictly include `raw_series_id` (never bare `draw_date`) so different analytes drawn
-    on the same day never collide, while propagating bounds across synonymous series merged on
-    the exact same `(canonical_name, draw_date)` when one alias lacked reference ranges.
+    Keys include `(draw_date, raw_series_id, performing_lab)` as well as `(draw_date, raw_series_id)`
+    when unanimous, avoiding silent overwrite when cross-facility draws share `(draw_date, raw_series_id)`
+    with discordant reference ranges (where per-draw `LabDraw.ref_low`/`ref_high` governs).
     """
     bounds_map: dict[Any, tuple[Optional[float], Optional[float]]] = {}
-    canonical_day_bounds: dict[tuple[str, date], tuple[Optional[float], Optional[float]]] = {}
+    series_day_candidates: dict[tuple[date, str], set[tuple[Optional[float], Optional[float]]]] = {}
+    canonical_day_candidates: dict[tuple[str, date], set[tuple[Optional[float], Optional[float]]]] = {}
     canonical_day_series: dict[tuple[str, date], set[str]] = {}
 
     for rec in raw_labs:
@@ -1921,6 +2147,12 @@ def _build_unit_normalized_draw_ref_bounds(
             or rec.get("series")
             or raw_test
         ).strip()
+        performing_lab = str(
+            rec.get("performing_lab")
+            or rec.get("facility")
+            or rec.get("lab_facility")
+            or ""
+        ).strip()
         canonical_name, target_unit = normalizer.resolve_canonical_name(raw_test)
         raw_unit = str(rec.get("unit") or rec.get("unit_canonical") or rec.get("units") or "").strip()
         if not target_unit:
@@ -1948,16 +2180,27 @@ def _build_unit_normalized_draw_ref_bounds(
             else None
         )
         pair = (norm_lo, norm_hi)
-        bounds_map[(draw_date, raw_series_id)] = pair
-        bounds_map[(draw_date.isoformat(), raw_series_id)] = pair
-        canonical_day_bounds.setdefault((canonical_name, draw_date), pair)
+        if performing_lab:
+            bounds_map[(draw_date, raw_series_id, performing_lab)] = pair
+            bounds_map[(draw_date.isoformat(), raw_series_id, performing_lab)] = pair
+        series_day_candidates.setdefault((draw_date, raw_series_id), set()).add(pair)
+        canonical_day_candidates.setdefault((canonical_name, draw_date), set()).add(pair)
 
-    # Propagate same-day bounds to synonymous series aliases lacking bounds on the exact same day
-    for (canon, d_date), pair in canonical_day_bounds.items():
+    for (d_date, sid), pairs in series_day_candidates.items():
+        if len(pairs) == 1:
+            only_pair = next(iter(pairs))
+            bounds_map[(d_date, sid)] = only_pair
+            bounds_map[(d_date.isoformat(), sid)] = only_pair
+
+    # Propagate same-day bounds to synonymous series aliases lacking bounds ONLY when unambiguous
+    for (canon, d_date), pairs in canonical_day_candidates.items():
+        if len(pairs) != 1:
+            continue
+        only_pair = next(iter(pairs))
         for sid in canonical_day_series.get((canon, d_date), ()):
-            if (d_date, sid) not in bounds_map:
-                bounds_map[(d_date, sid)] = pair
-                bounds_map[(d_date.isoformat(), sid)] = pair
+            if (d_date, sid) not in series_day_candidates and (d_date, sid) not in bounds_map:
+                bounds_map[(d_date, sid)] = only_pair
+                bounds_map[(d_date.isoformat(), sid)] = only_pair
 
     return bounds_map
 
@@ -1998,11 +2241,27 @@ _GERMLINE_PATHOGENIC_RE = re.compile(
 )
 
 
+_QT_RAW_RECORD_RE = re.compile(
+    r"\bQT\b(?:\s+interval)?\s*(?:is|was|=|:|of)?\s*(\d{3}(?:\.\d+)?)\s*ms\b",
+    re.IGNORECASE,
+)
+_HR_RAW_RECORD_RE = re.compile(
+    r"\b(?:ventricular\s+rate|heart\s+rate|\bHR\b)\s*(?:is|was|=|:|of)?\s*(\d{2,3}(?:\.\d+)?)\s*(?:bpm|beats/min|/min)\b",
+    re.IGNORECASE,
+)
+_HYPERSENSITIVITY_NOTE_RE = re.compile(
+    r"\b(?:urticaria|hives?|hive[- ]type\s+reaction|anaphylax\w*|angioedema|hypersensitivit\w*\s+reaction|"
+    r"allergic\s+reaction|redness[,/\s]+itching(?:\s+and\s+hives)?)\b",
+    re.IGNORECASE,
+)
+
+
 def _enrich_safety_profile_from_ingested_evidence(
     profile: Optional[PatientSafetyProfile],
     lab_audits: Sequence[LabSeriesAudit],
     verified_variants: Sequence[VerifiedVariant],
     clinical_docs: Sequence[tuple[str, str, str]],
+    raw_labs: Sequence[Mapping[str, Any]] = (),
 ) -> Optional[PatientSafetyProfile]:
     """Deterministically populate empty PatientSafetyProfile fields from verified labs/variants/records."""
     if profile is None:
@@ -2048,22 +2307,142 @@ def _enrich_safety_profile_from_ingested_evidence(
         if len(hepatic_parts) >= 2:
             updates["hepatic_status_summary"] = "Latest hepatic labs: " + ", ".join(hepatic_parts) + "."
 
-    # 3. Baseline QTc from trusted clinical records
+    # 3. Baseline QTc from trusted clinical records or paired ECG QT + HR (Fridericia QTcF)
     trusted_texts = [
         txt for _, txt, prov in clinical_docs
         if prov in {"CLINICAL_RECORD", "DONOR_VERIFIED_UPDATE"} and txt
     ]
-    if profile.baseline_qtc_ms is None and trusted_texts:
+    if profile.baseline_qtc_ms is None:
+        found_qtc: Optional[float] = None
         for txt in trusted_texts:
             qm = _QTC_RECORD_RE.search(txt)
             if qm:
                 try:
                     qtc_val = float(qm.group(1))
                     if 280.0 <= qtc_val <= 700.0:
-                        updates["baseline_qtc_ms"] = qtc_val
+                        found_qtc = qtc_val
                         break
                 except ValueError:
                     pass
+        if found_qtc is None:
+            qt_by_day: dict[str, float] = {}
+            hr_by_day: dict[str, float] = {}
+            for rl in raw_labs:
+                if not isinstance(rl, Mapping):
+                    continue
+                nm = str(rl.get("test_name") or rl.get("name") or "").strip().lower()
+                dt_s = str(rl.get("draw_date") or rl.get("date") or "")[:10]
+                vnum = _safe_finite_float_opt(rl.get("value_num") if rl.get("value_num") is not None else rl.get("value"))
+                if vnum is None or not dt_s:
+                    continue
+                if re.search(r"\bqtc[bf]?\b", nm) and 280.0 <= vnum <= 700.0:
+                    found_qtc = round(vnum, 1)
+                    break
+                if re.fullmatch(r"qt(?:\s+interval)?", nm) and 250.0 <= vnum <= 650.0:
+                    qt_by_day[dt_s] = vnum
+                elif any(k in nm for k in ("ventricular rate", "heart rate", "ecg hr")) and 30.0 <= vnum <= 220.0:
+                    hr_by_day[dt_s] = vnum
+            if found_qtc is None:
+                for dt_s in sorted(set(qt_by_day.keys()) & set(hr_by_day.keys())):
+                    qt_v = qt_by_day[dt_s]
+                    hr_v = hr_by_day[dt_s]
+                    qtcf = round(qt_v / ((60.0 / hr_v) ** (1.0 / 3.0)), 1)
+                    if 280.0 <= qtcf <= 700.0:
+                        found_qtc = qtcf
+        if found_qtc is None and trusted_texts:
+            for txt in trusted_texts:
+                m_qt = _QT_RAW_RECORD_RE.search(txt)
+                m_hr = _HR_RAW_RECORD_RE.search(txt)
+                if m_qt and m_hr:
+                    qt_v = float(m_qt.group(1))
+                    hr_v = float(m_hr.group(1))
+                    if 250.0 <= qt_v <= 650.0 and 30.0 <= hr_v <= 220.0:
+                        qtcf = round(qt_v / ((60.0 / hr_v) ** (1.0 / 3.0)), 1)
+                        if 280.0 <= qtcf <= 700.0:
+                            found_qtc = qtcf
+                            break
+        if found_qtc is not None:
+            updates["baseline_qtc_ms"] = found_qtc
+
+    # 3b. HBV serology status from structured lab_audits / raw_labs (HBsAg, anti-HBc, anti-HBs)
+    if not profile.hbv_serology_status:
+        hbv_bits: list[str] = []
+        seen_hbv_labels: set[str] = set()
+        hbv_matchers: tuple[tuple[str, tuple[str, ...]], ...] = (
+            ("HBsAg", ("hepatitis b surface antigen", "hbsag")),
+            ("anti-HBc", ("hepatitis b core antibody", "anti-hbc", "hbcab")),
+            ("anti-HBs", ("hepatitis b surface antibody", "anti-hbs", "hbsab")),
+        )
+        for la in lab_audits:
+            nm_l = la.canonical_name.strip().lower()
+            for short_lbl, pats in hbv_matchers:
+                if short_lbl in seen_hbv_labels:
+                    continue
+                if any(p in nm_l for p in pats) and la.all_draws:
+                    latest_d = sorted(la.all_draws, key=lambda d: d.draw_date)[-1]
+                    v_str = str(latest_d.value_raw if latest_d.value_raw is not None else latest_d.value_num or "").strip()
+                    if v_str:
+                        unit_s = f" {latest_d.unit_canonical}" if latest_d.unit_canonical and latest_d.value_num is not None else ""
+                        hbv_bits.append(f"{short_lbl} {v_str}{unit_s}")
+                        seen_hbv_labels.add(short_lbl)
+        for rl in raw_labs:
+            if not isinstance(rl, Mapping):
+                continue
+            nm_l = str(rl.get("test_name") or rl.get("name") or "").strip().lower()
+            for short_lbl, pats in hbv_matchers:
+                if short_lbl in seen_hbv_labels:
+                    continue
+                if any(p in nm_l for p in pats):
+                    v_str = str(rl.get("value") if rl.get("value") is not None else rl.get("value_num") or "").strip()
+                    if v_str:
+                        u_str = str(rl.get("unit") or "").strip()
+                        unit_s = f" {u_str}" if u_str and rl.get("value_num") is not None else ""
+                        hbv_bits.append(f"{short_lbl} {v_str}{unit_s}")
+                        seen_hbv_labels.add(short_lbl)
+        if hbv_bits:
+            updates["hbv_serology_status"] = ", ".join(hbv_bits)
+
+    # 3c. Documented drug/vaccine hypersensitivity reactions from trusted clinical records/timeline
+    if not profile.documented_allergies_hypersensitivities and trusted_texts:
+        detected_allergies: list[str] = []
+        seen_alg_l: set[str] = set()
+        for txt in trusted_texts:
+            for sent in re.split(r"(?:\n+|(?<=[.!?])\s+)", txt):
+                s_clean = " ".join(sent.split()).strip()
+                if not s_clean or len(s_clean) > 320:
+                    continue
+                m_hyp = _HYPERSENSITIVITY_NOTE_RE.search(s_clean)
+                if not m_hyp:
+                    continue
+                prefix = re.sub(
+                    r"\[\s*not\s+shared\s*\]",
+                    "",
+                    s_clean[max(0, m_hyp.start() - 45) : m_hyp.start()],
+                    flags=re.IGNORECASE,
+                )
+                local_clause_prefix = re.split(
+                    r"[,;:]|\b(?:and|but|however|although|while|whereas)\b",
+                    prefix,
+                    flags=re.IGNORECASE,
+                )[-1]
+                if (
+                    _CLINICAL_TEXT_NEGATION_RE.search(local_clause_prefix)
+                    or "nkda" in s_clean.lower()
+                    or "no known" in s_clean.lower()
+                ):
+                    continue
+                if _TRIAL_CRITERIA_CONTEXT_RE.search(s_clean):
+                    continue
+                summary_alg = s_clean[:180]
+                if summary_alg.lower() not in seen_alg_l:
+                    seen_alg_l.add(summary_alg.lower())
+                    detected_allergies.append(summary_alg)
+                    if len(detected_allergies) >= 3:
+                        break
+            if len(detected_allergies) >= 3:
+                break
+        if detected_allergies:
+            updates["documented_allergies_hypersensitivities"] = detected_allergies
 
     # 4. Germline predisposition hazards from verified variants or confirmed clinical records
     if not profile.germline_predisposition_hazards:
@@ -2260,8 +2639,9 @@ def _extract_patient_demographics(
     case_cfg: Optional[Mapping[str, Any]],
     *,
     vitals_summary: Optional[Mapping[str, Any]] = None,
+    ingested_demographics: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Merge structured patient demographics across case_cfg, bundle, vitals, and safety-profile fields."""
+    """Merge structured patient demographics across case_cfg, bundle, C-CDA/FHIR, vitals, and safety-profile fields."""
     cfg_ctx = (
         case_cfg.get("patient_context")
         if isinstance(case_cfg, Mapping) and isinstance(case_cfg.get("patient_context"), Mapping)
@@ -2269,6 +2649,7 @@ def _extract_patient_demographics(
     )
     pt_ctx_raw = bundle.get("patient_trial_context") if isinstance(bundle.get("patient_trial_context"), Mapping) else {}
     bundle_demo = bundle.get("patient_demographics") if isinstance(bundle.get("patient_demographics"), Mapping) else {}
+    ing_demo = ingested_demographics if isinstance(ingested_demographics, Mapping) else {}
 
     demo_keys = (
         "age_years",
@@ -2299,7 +2680,7 @@ def _extract_patient_demographics(
         "has_leptomeningeal_disease",
     )
     merged: dict[str, Any] = {}
-    for src in (cfg_ctx, pt_ctx_raw, bundle, bundle_demo):
+    for src in (ing_demo, cfg_ctx, pt_ctx_raw, bundle, bundle_demo):
         if not isinstance(src, Mapping):
             continue
         for key in demo_keys:
@@ -2878,6 +3259,9 @@ _HIGH_PRIORITY_PAN_TUMOR_IDS: frozenset[str] = frozenset(
 def _build_stage2b_workup_gaps(
     wave1_omics_dict: Optional[Mapping[str, Any]],
     pan_tumor_entries: Sequence[PanTumorBiomarkerEntry] = (),
+    *,
+    tumor_type: Optional[str] = None,
+    scarce_tissue: bool = False,
 ) -> list[WorkupGapRecord]:
     """Synthesize deterministic, non-directive WorkupGapRecords from Stage 2B pre-analytical & pan-tumor gaps."""
     gaps: list[WorkupGapRecord] = []
@@ -2919,16 +3303,26 @@ def _build_stage2b_workup_gaps(
                     )
                 )
 
+    is_cns = _is_primary_cns_tumor(tumor_type)
     for entry in pan_tumor_entries:
         if entry.status not in {"NOT_TESTED", "INADEQUATE_ASSAY"}:
             continue
         bm_id = (entry.biomarker_id or entry.biomarker).strip().upper()
+        if is_cns and entry.status == "NOT_TESTED" and bm_id in {
+            "HER2_IHC_3PLUS",
+            "POLE_POLD1",
+            "NRG1_FUSIONS",
+            "HRD_BRCA1_2",
+        }:
+            continue
         status_label = "inadequate assay" if entry.status == "INADEQUATE_ASSAY" else "not tested"
         sev_bm: Literal["CRITICAL", "MAJOR", "MINOR", "INFO"] = (
             "MAJOR"
             if (entry.status == "INADEQUATE_ASSAY" or bm_id in _HIGH_PRIORITY_PAN_TUMOR_IDS)
             else "MINOR"
         )
+        if scarce_tissue and entry.status == "NOT_TESTED" and sev_bm == "MAJOR":
+            sev_bm = "MINOR"
         rationale_bm = _sanitize_non_directive_text(
             entry.result_summary or f"{entry.biomarker} status is {entry.status}."
         )
@@ -3029,6 +3423,33 @@ def _derive_ngs_pdf_stage2b_inputs(
                         "assay_type": var_assay,
                     }
                 )
+        for fus in meta.get("fusions") or ():
+            if not isinstance(fus, Mapping):
+                continue
+            fusion_label = str(fus.get("fusion") or fus.get("name") or "").strip()
+            g5 = str(fus.get("gene_5p") or fus.get("gene") or "").strip().upper()
+            g3 = str(fus.get("gene_3p") or "").strip().upper()
+            if not g5 and "-" in fusion_label:
+                g5, g3 = [p.strip().upper() for p in fusion_label.split("-", 1)]
+            for partner_g in (g5, g3):
+                if partner_g in {"NTRK1", "NTRK2", "NTRK3"} and "NTRK_FUSIONS" not in biomarkers:
+                    biomarkers["NTRK_FUSIONS"] = {"result": fusion_label or f"{partner_g} fusion", "assay": assay_label}
+                elif partner_g == "RET" and "RET_FUSIONS" not in biomarkers:
+                    biomarkers["RET_FUSIONS"] = {"result": fusion_label or "RET fusion", "assay": assay_label}
+                elif partner_g == "NRG1" and "NRG1_FUSIONS" not in biomarkers:
+                    biomarkers["NRG1_FUSIONS"] = {"result": fusion_label or "NRG1 fusion", "assay": assay_label}
+            if g5:
+                variants.append(
+                    {
+                        "gene": g5,
+                        "variant": fusion_label or f"{g5}-{g3} fusion".strip("- "),
+                        "consequence": "transcript_fusion",
+                        "assay_type": "rna_fusion" if rna_done else var_assay,
+                    }
+                )
+        pdl1 = meta.get("pdl1_status")
+        if isinstance(pdl1, Mapping) and (pdl1.get("tps_pct") is not None or pdl1.get("cps") is not None or pdl1.get("status")):
+            biomarkers.setdefault("PD_L1", dict(pdl1))
     return specimens, biomarkers, variants
 
 
@@ -3481,6 +3902,162 @@ def _resolve_stage6b_clinical_calculators(
     return items
 
 
+_ELISPOT_RAW_LAB_RE = re.compile(
+    r"^\s*(CD4\+|CD8\+)\s+T-?cell\s+response\s+to\s+([A-Za-z0-9_-]+)(?:\s+peptide\s+([A-Z]{6,40}))?\s+Stimulation\s+Index\s*$",
+    re.IGNORECASE,
+)
+_RADIOLOGY_DOC_HINT_RE = re.compile(
+    r"\b(?:mri|ct\b|pet|radiolog\w*|imaging|diagnosticreport|narrative_radiology|"
+    r"flair|contrast|enhancement|lesion|midline\s+shift|herniation|cord\s+compression|"
+    r"hemorrhage|pulmonary\s+embolism|hydrocephalus|mass\s+effect)\b",
+    re.IGNORECASE,
+)
+_CARBOPLATIN_ORDER_NOTE_RE = re.compile(
+    r"\bcarboplatin\b[^.\n]{0,90}?\bAUC\s*(\d+(?:\.\d+)?)\b[^.\n]{0,90}?\b(\d{2,4}(?:\.\d+)?)\s*mg\b"
+    r"|\bcarboplatin\b[^.\n]{0,90}?\b(\d{2,4}(?:\.\d+)?)\s*mg\b[^.\n]{0,90}?\bAUC\s*(\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_elispot_from_raw_labs(raw_labs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Auto-extract CD4+/CD8+ T-cell ELISPOT Stimulation Index (`SI`) series from `raw_labs`."""
+    extracted: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for row in raw_labs:
+        if not isinstance(row, Mapping):
+            continue
+        nm = str(row.get("test_name") or row.get("name") or "").strip()
+        if not nm:
+            continue
+        m = _ELISPOT_RAW_LAB_RE.match(nm)
+        if not m:
+            continue
+        subset = m.group(1).upper()
+        gene_tok = m.group(2).upper()
+        seq_tok = (m.group(3) or "").upper()
+        target_pep = f"{gene_tok} ({seq_tok})" if seq_tok else gene_tok
+        dt_val = row.get("draw_date") or row.get("date")
+        si_val = _safe_finite_float_opt(row.get("value_num") if row.get("value_num") is not None else row.get("value"))
+        if dt_val is None or si_val is None or si_val < 0.0:
+            continue
+        dt_str = str(dt_val)[:10]
+        key = (dt_str, target_pep, subset)
+        if key in seen:
+            continue
+        seen.add(key)
+        cutoff = _coerce_optional_ref_bound(row.get("ref_low") if row.get("ref_low") is not None else row.get("low"))
+        extracted.append(
+            {
+                "assay_date": dt_str,
+                "target_peptide": target_pep,
+                "t_cell_subset": subset,
+                "stimulation_index": si_val,
+                **({"positivity_cutoff": cutoff} if cutoff is not None and cutoff > 0 else {}),
+            }
+        )
+    return extracted
+
+
+def _hydrate_timeline_milestones_onto_ledger(
+    ledger: CaseLedger,
+    ctx: _PipelineRuntimeContext,
+) -> dict[str, Any]:
+    """Hydrate medication dose/start/hold/restart dates, surgery dates, and MRI scan dates from dated timeline entries."""
+    if not ctx.timeline_entry_dates and not ctx.clinical_docs:
+        return {}
+
+    dated_events: list[tuple[date, str]] = []
+    for at_str, words in ctx.timeline_entry_dates:
+        d_parsed = _safe_parse_optional_date(at_str)
+        if d_parsed is not None and words and words.strip():
+            dated_events.append((d_parsed, words.strip()))
+    for doc_id, txt, prov in ctx.clinical_docs:
+        if prov not in {"CLINICAL_RECORD", "DONOR_VERIFIED_UPDATE"} or not txt:
+            continue
+        m_doc_dt = re.match(r"^(\d{4}-\d{2}-\d{2})\b", doc_id.strip())
+        if m_doc_dt:
+            d_doc = _safe_parse_optional_date(m_doc_dt.group(1))
+            if d_doc is not None:
+                dated_events.append((d_doc, f"{doc_id}: {txt[:400]}"))
+
+    if not dated_events:
+        return {}
+    dated_events.sort(key=lambda pair: pair[0])
+
+    updates: dict[str, Any] = {}
+    if ledger.medications:
+        new_meds = []
+        meds_changed = False
+        for med in ledger.medications:
+            m_low = med.canonical_name.strip().lower()
+            if len(m_low) < 4:
+                new_meds.append(med)
+                continue
+            med_pat = re.compile(rf"\b{re.escape(m_low)}\b", re.IGNORECASE)
+            start_d = med.start_date
+            dose_s = med.dose_and_schedule
+            holds = list(med.hold_dates)
+            restarts = list(med.restart_dates)
+            for ev_d, ev_txt in dated_events:
+                if not med_pat.search(ev_txt):
+                    continue
+                ev_low = ev_txt.lower()
+                if not dose_s:
+                    m_dose = re.search(
+                        rf"\b{re.escape(m_low)}\b[^.\n]{{0,40}}?\b(\d+(?:\.\d+)?\s*(?:mg|mcg|g)\b(?:\s*(?:daily|once\s+daily|qd|bid|tid|weekly))?)",
+                        ev_txt,
+                        re.IGNORECASE,
+                    )
+                    if m_dose:
+                        dose_s = " ".join(m_dose.group(1).split())
+                if any(w in ev_low for w in ("started", "initiated", "began", "commenced", "first dose", "dose 1")):
+                    if start_d is None or ev_d < start_d:
+                        start_d = ev_d
+                if any(w in ev_low for w in ("held", "paused", "temporarily stopped", "interrupted", "on hold", "withheld")):
+                    if ev_d not in holds:
+                        holds.append(ev_d)
+                if any(w in ev_low for w in ("restarted", "resumed", "re-initiated", "rechallenged")):
+                    if ev_d not in restarts:
+                        restarts.append(ev_d)
+                if start_d is None and med.status in {"ACTIVE", "HELD", "COMPLETED", "OFF_EHR_ACTIVE"}:
+                    start_d = ev_d
+            holds.sort()
+            restarts.sort()
+            m_upd: dict[str, Any] = {}
+            if start_d != med.start_date and (med.end_date is None or (start_d is not None and start_d <= med.end_date)):
+                m_upd["start_date"] = start_d
+            if dose_s != med.dose_and_schedule:
+                m_upd["dose_and_schedule"] = dose_s
+            if holds != list(med.hold_dates):
+                m_upd["hold_dates"] = holds
+            if restarts != list(med.restart_dates):
+                m_upd["restart_dates"] = restarts
+            if m_upd:
+                new_meds.append(med.model_copy(update=m_upd))
+                meds_changed = True
+            else:
+                new_meds.append(med)
+        if meds_changed:
+            updates["medications"] = new_meds
+
+    existing_img_dates = {str(it.get("study_date") or "")[:10] for it in ctx.imaging_timeline if isinstance(it, Mapping)}
+    existing_proc_dates = {str(pr.get("date") or "")[:10] for pr in ctx.ingested_procedures if isinstance(pr, Mapping)}
+    for ev_d, ev_txt in dated_events:
+        d_iso = ev_d.isoformat()
+        ev_low = ev_txt.lower()
+        if d_iso not in existing_img_dates and re.search(r"\b(?:mri|pet(?:/ct)?|ct\s+(?:chest|abdomen|pelvis|brain|head))\b", ev_low):
+            mod = "MRI" if "mri" in ev_low else ("PET" if "pet" in ev_low else "CT")
+            ctx.imaging_timeline.append({"study_date": d_iso, "modality": mod, "summary": ev_txt[:120]})
+            existing_img_dates.add(d_iso)
+        if d_iso not in existing_proc_dates and re.search(r"\b(?:resection|craniotomy|biopsy|lobectomy|colectomy|nephrectomy|mastectomy|surgery)\b", ev_low):
+            m_pr = re.search(r"\b(resection|craniotomy|biopsy|lobectomy|colectomy|nephrectomy|mastectomy|surgery)\b", ev_txt, re.IGNORECASE)
+            lbl = m_pr.group(1).title() if m_pr else "Procedure"
+            ctx.ingested_procedures.append({"date": d_iso, "name": lbl})
+            existing_proc_dates.add(d_iso)
+
+    return updates
+
+
 def _run_default_stage2a_lab_forensics(
     ledger: CaseLedger,
     bundle: Mapping[str, Any],
@@ -3491,22 +4068,51 @@ def _run_default_stage2a_lab_forensics(
     run_dir: Optional[Path] = None,
 ) -> CaseLedger:
     """Real Stage 2A lab window, BCP/BCG analytical offset, immunomonitoring, red-flag & pharmacy/calculator forensics."""
+    timeline_hydration = _hydrate_timeline_milestones_onto_ledger(ledger, ctx)
+    if timeline_hydration:
+        ledger = ledger.model_copy(update=timeline_hydration)
+
     radiology_texts: list[tuple[str, Optional[date], str]] = []
+    seen_rad_ids: set[str] = set()
     for idx, item in enumerate(bundle.get("radiology_texts") or (), start=1):
         if isinstance(item, Mapping):
+            rid = str(item.get("doc_id") or f"rad_{idx}")
             radiology_texts.append(
                 (
-                    str(item.get("doc_id") or f"rad_{idx}"),
+                    rid,
                     _safe_parse_optional_date(item.get("date") or item.get("event_date")),
                     str(item.get("text") or ""),
                 )
             )
+            seen_rad_ids.add(rid)
         elif isinstance(item, (list, tuple)) and len(item) >= 3:
-            radiology_texts.append((str(item[0]), _safe_parse_optional_date(item[1]), str(item[2])))
+            rid = str(item[0])
+            radiology_texts.append((rid, _safe_parse_optional_date(item[1]), str(item[2])))
+            seen_rad_ids.add(rid)
+
+    for doc_id, txt, prov in ctx.clinical_docs:
+        if prov not in {"CLINICAL_RECORD", "DONOR_VERIFIED_UPDATE"} or not txt or doc_id in seen_rad_ids:
+            continue
+        if _RADIOLOGY_DOC_HINT_RE.search(doc_id) or _RADIOLOGY_DOC_HINT_RE.search(txt[:1500]):
+            m_dt = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", f"{doc_id} {txt[:240]}")
+            rad_dt = _safe_parse_optional_date(m_dt.group(1)) if m_dt else None
+            radiology_texts.append((doc_id, rad_dt, txt))
+            seen_rad_ids.add(doc_id)
 
     raw_immuno = [
         dict(row) for row in (bundle.get("raw_immunomonitoring") or ()) if isinstance(row, Mapping)
     ]
+    if ctx.raw_labs:
+        seen_imm_raw = {
+            (str(r.get("assay_date") or "")[:10], str(r.get("target_peptide") or "").upper(), str(r.get("t_cell_subset") or "").upper())
+            for r in raw_immuno
+        }
+        for auto_imm in _extract_elispot_from_raw_labs(ctx.raw_labs):
+            ikey = (auto_imm["assay_date"], auto_imm["target_peptide"].upper(), auto_imm["t_cell_subset"].upper())
+            if ikey not in seen_imm_raw:
+                raw_immuno.append(auto_imm)
+                seen_imm_raw.add(ikey)
+
     custom_sub_windows: Optional[dict[str, tuple[date, date]]] = None
     raw_sw = bundle.get("custom_sub_windows")
     if isinstance(raw_sw, Mapping):
@@ -3526,10 +4132,12 @@ def _run_default_stage2a_lab_forensics(
     )
 
     updated_ledger = ledger
+    all_unfiltered_audits = list(ledger.lab_audits)
     filtered_audits = list(ledger.lab_audits)
     enriched_profile = ledger.patient_safety_profile
+    med_peak_audit_dicts: list[dict[str, Any]] = list(ledger.medication_peak_audits)
 
-    if ctx.normalized_labs is not None or radiology_texts or raw_immuno:
+    if ctx.normalized_labs is not None or radiology_texts or raw_immuno or ledger.imaging_and_pathology_findings:
         norm_bundle = ctx.normalized_labs or normalizer.normalize_records([])
         report = run_lab_forensics(
             norm_bundle,
@@ -3543,13 +4151,13 @@ def _run_default_stage2a_lab_forensics(
             draw_ref_bounds=draw_ref_bounds or None,
         )
 
-        # Merge LabSeriesAudit records (prefer freshly computed audits when overlapping)
         audits_by_name = {a.canonical_name.upper(): a for a in ledger.lab_audits}
         for audit in report.lab_audits:
             audits_by_name[audit.canonical_name.upper()] = audit
-        filtered_audits = _filter_colliding_noncore_lab_audits(list(audits_by_name.values()))
+        all_unfiltered_audits = list(audits_by_name.values())
+        if report.medication_peak_audits:
+            med_peak_audit_dicts = [a.model_dump(mode="json") for a in report.medication_peak_audits]
 
-        # Merge immunomonitoring assays
         immuno = list(ledger.immunomonitoring_assays)
         seen_immuno = {(a.assay_date, a.target_peptide.upper(), a.t_cell_subset) for a in immuno}
         for rec in report.immunomonitoring_assays:
@@ -3586,10 +4194,12 @@ def _run_default_stage2a_lab_forensics(
 
         enriched_profile = _enrich_safety_profile_from_ingested_evidence(
             report.patient_safety_profile,
-            filtered_audits,
+            all_unfiltered_audits,
             ledger.verified_variants,
             ctx.clinical_docs,
+            raw_labs=ctx.raw_labs,
         ) or report.patient_safety_profile
+        filtered_audits = _filter_colliding_noncore_lab_audits(all_unfiltered_audits)
 
         updated_ledger = ledger.model_copy(
             update={
@@ -3597,10 +4207,20 @@ def _run_default_stage2a_lab_forensics(
                 "immunomonitoring_assays": immuno,
                 "patient_safety_profile": enriched_profile,
                 "ruled_out": ruled_out,
+                "medication_peak_audits": med_peak_audit_dicts,
             }
         )
+    else:
+        enriched_profile = _enrich_safety_profile_from_ingested_evidence(
+            ledger.patient_safety_profile,
+            all_unfiltered_audits,
+            ledger.verified_variants,
+            ctx.clinical_docs,
+            raw_labs=ctx.raw_labs,
+        ) or ledger.patient_safety_profile
+        if enriched_profile != ledger.patient_safety_profile:
+            updated_ledger = ledger.model_copy(update={"patient_safety_profile": enriched_profile})
 
-    # Wave 1 Stage 2A Oncology Pharmacy, CTCAE Auto-Grading & Clinical Calculators
     cfg_ctx = (
         case_cfg.get("patient_context")
         if isinstance(case_cfg, Mapping) and isinstance(case_cfg.get("patient_context"), Mapping)
@@ -3611,6 +4231,7 @@ def _run_default_stage2a_lab_forensics(
         bundle,
         case_cfg,
         vitals_summary=ctx.vitals_summary,
+        ingested_demographics=ctx.ingested_patient_demographics,
     )
     meds_for_pharmacy: list[Any] = list(updated_ledger.medications)
     for extra_med in bundle.get("extra_medications") or ():
@@ -3633,8 +4254,29 @@ def _run_default_stage2a_lab_forensics(
         else cfg_ctx.get("documented_screenings")
     )
     trusted_notes = _collect_trusted_clinical_notes_text(updated_ledger, bundle, ctx)
+    if not carboplatin_orders:
+        for med in updated_ledger.medications:
+            if "carboplatin" in med.canonical_name.lower() and med.status in {"ACTIVE", "OFF_EHR_ACTIVE"}:
+                blob_c = f"{med.canonical_name} {med.dose_and_schedule or ''} {med.source_note or ''}"
+                mc = _CARBOPLATIN_ORDER_NOTE_RE.search(blob_c) or _CARBOPLATIN_ORDER_NOTE_RE.search(trusted_notes)
+                if mc:
+                    auc_v = float(mc.group(1) or mc.group(4))
+                    mg_v = float(mc.group(2) or mc.group(3))
+                    carboplatin_orders.append({"target_auc": auc_v, "prescribed_dose_mg": mg_v})
+                    break
+
+    ref_date_s2a = (
+        _safe_parse_optional_date(bundle.get("reference_date") or cfg_ctx.get("reference_date"))
+        or updated_ledger.coverage_manifest.captured_at_utc.date()
+    )
+    ongoing_rt_course = any(
+        (r.start_date is not None and (r.end_date is None or r.end_date >= ref_date_s2a))
+        for r in updated_ledger.prior_radiation_courses
+    )
     active_radiotherapy = bool(
-        bundle.get("active_radiotherapy", False) or cfg_ctx.get("active_radiotherapy", False)
+        bundle.get("active_radiotherapy", False)
+        or cfg_ctx.get("active_radiotherapy", False)
+        or ongoing_rt_course
     )
     has_bone_metastases = bool(
         bundle.get("has_bone_metastases", False) or cfg_ctx.get("has_bone_metastases", False)
@@ -3646,7 +4288,7 @@ def _run_default_stage2a_lab_forensics(
     )
 
     pharm_report = run_oncology_pharmacy_and_calculator_forensics(
-        lab_audits=filtered_audits,
+        lab_audits=all_unfiltered_audits,
         medications=meds_for_pharmacy,
         supplements=supplements,
         patient_demographics=demographics,
@@ -3661,6 +4303,7 @@ def _run_default_stage2a_lab_forensics(
     )
     pharm_dict = pharm_report.model_dump(mode="json")
     ctx.stage2a_pharmacy_calculators = pharm_dict
+    compact_pharm = _compact_stage2a_pharmacy_summary(pharm_dict) or {}
     if run_dir is not None:
         atomic_write_json(
             run_dir / "packets" / "stage2a_pharmacy_calculators.json",
@@ -3687,6 +4330,8 @@ def _run_default_stage2a_lab_forensics(
         ingested_allergies=ctx.ingested_allergies,
     )
     s2a_ledger_updates: dict[str, Any] = {}
+    if compact_pharm:
+        s2a_ledger_updates["stage2a_pharmacy_alerts"] = compact_pharm
     if wave3_profile != updated_ledger.patient_safety_profile:
         s2a_ledger_updates["patient_safety_profile"] = wave3_profile
 
@@ -3870,49 +4515,462 @@ def _resolve_stage2b_assembly_mapper(
     return None
 
 
-def _candidate_from_vcf_with_optional_liftover(
+def _resolve_stage2b_sequence_fetcher(
+    ctx: _PipelineRuntimeContext,
+    run_dir: Optional[Path] = None,
+) -> Optional[Callable[[str, int, int], Optional[str]]]:
+    """Return optional Ensembl target-reference sequence fetcher when `live_bio_pull=True`."""
+    if not ctx.live_bio_pull:
+        return None
+    fetcher = ctx.live_fetcher
+    if fetcher is None and not _is_no_network_mode():
+        fetcher = _resolve_live_bio_fetcher(ctx, run_dir)
+    if fetcher is None:
+        return None
+    ensembl_client = getattr(fetcher, "ensembl", None)
+    if isinstance(ensembl_client, EnsemblRestClient):
+        return make_ensembl_sequence_fetcher(ensembl_client)
+    return None
+
+
+def _candidates_from_vcf_with_optional_liftover(
     rec: Any,
     assembly_mapper: Optional[Callable[[str, int, str, str], Optional[tuple[str, int, str]]]],
     ctx: _PipelineRuntimeContext,
-) -> VariantAuditCandidate:
-    """Build `VariantAuditCandidate` from VCF, falling back to live Ensembl liftover only for out-of-cache GRCh37 loci."""
-    cand = candidate_from_vcf_record(rec)
+    *,
+    target_sequence_fetcher: Optional[Callable[[str, int, int], Optional[str]]] = None,
+) -> list[VariantAuditCandidate]:
+    """Build `VariantAuditCandidate` list from VCF (splitting multi-allelic ALTs), preserving fail-closed `ref_base_verified`."""
+    cands = candidates_from_vcf_record(rec)
     if (
         getattr(rec, "genome_build", None) == "GRCh37"
-        and cand.grch38_coord.startswith("UNLIFTED_GRCh37:")
         and assembly_mapper is not None
+        and any(c.grch38_coord.startswith("UNLIFTED_GRCh37:") for c in cands)
     ):
-        try:
-            lifted = liftover_coordinate(
-                rec.chrom,
-                rec.pos,
-                rec.ref,
-                rec.alt,
-                source_build="GRCh37",
-                target_build="GRCh38",
-                assembly_mapper=assembly_mapper,
+        updated_cands: list[VariantAuditCandidate] = []
+        alts_list = getattr(rec, "alts", None) or [rec.alt]
+        for alt_idx, c in enumerate(cands):
+            if not c.grch38_coord.startswith("UNLIFTED_GRCh37:"):
+                updated_cands.append(c)
+                continue
+            alt_allele = alts_list[alt_idx] if alt_idx < len(alts_list) else rec.alt
+            try:
+                lifted = liftover_coordinate(
+                    rec.chrom,
+                    rec.pos,
+                    rec.ref,
+                    alt_allele,
+                    source_build="GRCh37",
+                    target_build="GRCh38",
+                    assembly_mapper=assembly_mapper,
+                    target_sequence_fetcher=target_sequence_fetcher,
+                    reanchor_minus_strand_indels=bool(target_sequence_fetcher is not None),
+                )
+                lifted_coord = lifted.reanchored_5prime_coord or lifted.target_coord
+                updated_cands.append(
+                    candidate_from_vcf_record(
+                        rec,
+                        alt_index=alt_idx,
+                        grch38_coord=lifted_coord,
+                        ref_base_verified=bool(lifted.ref_base_verified),
+                    )
+                )
+                ctx.live_bio_audit.setdefault("liftover_ensembl_mapped", []).append(
+                    {
+                        "source": lifted.source_coord,
+                        "target": lifted_coord,
+                        "ref_base_verified": bool(lifted.ref_base_verified),
+                    }
+                )
+                sources_set = set(ctx.live_bio_audit.get("sources_invoked") or [])
+                sources_set.add("ensembl_vep")
+                ctx.live_bio_audit["sources_invoked"] = sorted(sources_set)
+            except Exception as exc:
+                ctx.live_bio_audit.setdefault("errors", []).append(
+                    {
+                        "stage": "stage2b",
+                        "source": "ensembl_vep_liftover",
+                        "query": getattr(rec, "coord_str", str(rec)),
+                        "error": redact_text(str(exc))[:240],
+                    }
+                )
+                updated_cands.append(c)
+        return updated_cands
+    return cands
+
+
+_STRUCTURED_NON_VCF_GENE_BLOCKLIST: frozenset[str] = frozenset(
+    {
+        "MSI",
+        "MSS",
+        "TMB",
+        "PDL1",
+        "PD-L1",
+        "HRD",
+        "LOH",
+        "MGMT",
+        "IHC",
+        "FISH",
+        "HER2",
+        "ER",
+        "PR",
+        "KI67",
+        "KI-67",
+        "DNA",
+        "RNA",
+        "NGS",
+        "WGS",
+        "WES",
+    }
+)
+_HGVS_P_EXTRACT_RE = re.compile(
+    r"\b(p\.\(?[A-Za-z]{1,3}\d+[A-Za-z0-9*_=]+(?:\))?)\b"
+)
+_HGVS_C_EXTRACT_RE = re.compile(
+    r"\b(c\.[0-9+-_*]+[ACGTdelinsdup>]+)\b",
+    re.IGNORECASE,
+)
+
+
+_AA3_TO_AA1: dict[str, str] = {
+    "Ala": "A", "Arg": "R", "Asn": "N", "Asp": "D", "Cys": "C",
+    "Gln": "Q", "Glu": "E", "Gly": "G", "His": "H", "Ile": "I",
+    "Leu": "L", "Lys": "K", "Met": "M", "Phe": "F", "Pro": "P",
+    "Ser": "S", "Thr": "T", "Trp": "W", "Tyr": "Y", "Val": "V",
+    "Ter": "*",
+}
+
+
+def _normalize_hgvs_p_key(hgvs_p: Optional[str]) -> str:
+    """Normalize 3-letter/1-letter HGVS protein notation and frameshift aliases (`p.Gln144CysfsTer27` -> `p.q144fs`)."""
+    if not hgvs_p:
+        return ""
+    s = hgvs_p.strip().replace("(", "").replace(")", "")
+    for aa3, aa1 in _AA3_TO_AA1.items():
+        s = re.sub(aa3, aa1, s)
+    m_fs = re.fullmatch(r"(p\.[A-Za-z*]\d+)[A-Za-z*]?fs(?:\*?\d+)?", s, flags=re.IGNORECASE)
+    if m_fs:
+        return f"{m_fs.group(1)}fs".lower()
+    return s.lower()
+
+
+def _promote_non_vcf_clinical_variants(
+    existing_variants: Sequence[VerifiedVariant],
+    ctx: _PipelineRuntimeContext,
+    *,
+    germline_hazards: Sequence[str] = (),
+) -> list[VerifiedVariant]:
+    """Promote Tier-1 non-VCF variants from NGS PDFs, EHR `geneticResults`, and structured molecular lab results."""
+    promoted: list[VerifiedVariant] = []
+    covered_genes = {v.gene.strip().upper() for v in existing_variants}
+    seen_sigs: set[tuple[str, str]] = set()
+    for v in existing_variants:
+        vg = v.gene.strip().upper()
+        if v.hgvs_p:
+            seen_sigs.add((vg, _normalize_hgvs_p_key(v.hgvs_p)))
+        if v.hgvs_c:
+            seen_sigs.add((vg, v.hgvs_c.strip().lower()))
+
+    # Collect confirmed germline (gene, normalized_hgvs_p / hgvs_c) signatures from safety profile,
+    # structured genetic results, and clinical notes so germline hazards are NEVER mislabeled as somatic.
+    germline_sigs: set[tuple[str, str]] = set()
+
+    def _register_germline_text(raw_txt: str, gene_hint: Optional[str] = None) -> None:
+        if not raw_txt:
+            return
+        g_found = (gene_hint or "").strip().upper()
+        if not g_found:
+            mg = re.search(
+                r"\b(?:germline|hereditary)\s+(?:likely\s+pathogenic\s+|pathogenic\s+)?([A-Z][A-Z0-9-]{1,10})\b",
+                raw_txt,
+                re.IGNORECASE,
             )
-            cand = candidate_from_vcf_record(
-                rec,
-                grch38_coord=lifted.target_coord,
-                ref_base_verified=True,
+            if mg:
+                g_found = mg.group(1).upper()
+        if not g_found:
+            return
+        for mp_g in _HGVS_P_EXTRACT_RE.finditer(raw_txt):
+            pk = _normalize_hgvs_p_key(mp_g.group(1))
+            if pk:
+                germline_sigs.add((g_found, pk))
+        for mc_g in _HGVS_C_EXTRACT_RE.finditer(raw_txt):
+            germline_sigs.add((g_found, mc_g.group(1).strip().lower()))
+
+    for hz in germline_hazards:
+        _register_germline_text(str(hz))
+    for gr in ctx.structured_genetic_results:
+        g_txt = str(gr.get("text") or "").strip()
+        hist_txt = str(gr.get("history") or gr.get("interpretation") or "").strip()
+        blob = f"{g_txt} {hist_txt}".strip()
+        if re.search(r"\b(?:germline|hereditary)\b", blob, re.IGNORECASE):
+            g_sym = str(gr.get("gene") or "").strip()
+            if not g_sym and g_txt:
+                mg = _GENE_SYMBOL_PREFIX_RE.match(g_txt)
+                if mg:
+                    g_sym = mg.group(1)
+            _register_germline_text(blob, gene_hint=g_sym or None)
+    for _, doc_txt, prov in ctx.clinical_docs:
+        if prov not in {"CLINICAL_RECORD", "DONOR_VERIFIED_UPDATE"} or not doc_txt:
+            continue
+        for sent in re.split(r"(?:\n+|(?<=[.!?])\s+)", doc_txt):
+            if re.search(r"\b(?:germline|hereditary)\b", sent, re.IGNORECASE):
+                _register_germline_text(sent)
+
+    def _consider_record(
+        gene_raw: str,
+        detail_text: str,
+        *,
+        vaf_val: Optional[float] = None,
+        origin_hint: Literal["somatic", "germline", "unknown"] = "somatic",
+    ) -> None:
+        g = (gene_raw or "").strip().upper()
+        if (
+            not g
+            or len(g) < 2
+            or len(g) > 12
+            or g in _STRUCTURED_NON_VCF_GENE_BLOCKLIST
+            or re.match(r"^\d+[PQ]$", g)
+            or not re.fullmatch(r"[A-Z][A-Z0-9-]{1,11}", g)
+        ):
+            return
+        low_d = (detail_text or "").lower()
+        if any(neg in low_d for neg in ("negative", "not detected", "wild-type", "wild type", "normal", "intact", "retained", "tpm (log2)")):
+            return
+        if any(cna_tok in low_d for cna_tok in ("amplification", "copy number", "gain", "homozygous deletion")):
+            if "fusion" not in low_d:
+                return
+        mp = _HGVS_P_EXTRACT_RE.search(detail_text or "")
+        mc = _HGVS_C_EXTRACT_RE.search(detail_text or "")
+        hgvs_p = mp.group(1).replace("(", "").replace(")", "") if mp else None
+        hgvs_c = mc.group(1) if mc else None
+        if not hgvs_c:
+            if hgvs_p:
+                hgvs_c = f"clinical_report:{hgvs_p}"
+            elif "frameshift" in low_d:
+                hgvs_c = "clinical_report:frameshift"
+            elif "fusion" in low_d:
+                hgvs_c = f"clinical_report:{detail_text.strip()[:40]}"
+            elif any(k in low_d for k in ("missense", "mutation", "mutant", "loss of expression", "truncat", "splice", "positive")):
+                if g in covered_genes:
+                    return
+                hgvs_c = "clinical_report:mutation_detected"
+            else:
+                return
+        if g in covered_genes and hgvs_c in {"clinical_report:mutation_detected", "clinical_report:frameshift"}:
+            return
+        sig_p = (g, _normalize_hgvs_p_key(hgvs_p)) if hgvs_p else None
+        sig_c = (g, hgvs_c.strip().lower())
+        if (sig_p is not None and sig_p in seen_sigs) or sig_c in seen_sigs:
+            return
+        if sig_p is not None:
+            seen_sigs.add(sig_p)
+        seen_sigs.add(sig_c)
+        covered_genes.add(g)
+
+        resolved_origin: Literal["somatic", "germline", "unknown"] = origin_hint
+        if (
+            resolved_origin != "germline"
+            and (
+                re.search(r"\b(?:germline|hereditary)\b", low_d)
+                or (sig_p is not None and sig_p in germline_sigs)
+                or sig_c in germline_sigs
             )
-            ctx.live_bio_audit.setdefault("liftover_ensembl_mapped", []).append(
-                {"source": lifted.source_coord, "target": lifted.target_coord}
+        ):
+            resolved_origin = "germline"
+
+        cand = VariantAuditCandidate(
+            gene=g,
+            hgvs_c=hgvs_c,
+            hgvs_p=hgvs_p,
+            grch38_coord=f"CLINICAL_REPORT:{g}:{hgvs_p or hgvs_c}",
+            ref_base_verified=True,
+            origin=resolved_origin,
+            caller_filter="PASS",
+            consequence=(
+                "frameshift_variant"
+                if "frameshift" in low_d or (hgvs_p and "fs" in hgvs_p.lower())
+                else ("transcript_fusion" if "fusion" in low_d else ("missense_variant" if (hgvs_p or "missense" in low_d) else "coding_sequence_variant"))
+            ),
+        )
+        vv, _, _ = audit_variant_candidate(cand)
+        vv_updates: dict[str, Any] = {
+            "evidence_tier": EpistemicTier.TIER_1_CLINICAL_RECORD,
+        }
+        if vaf_val is not None:
+            vv_updates["vaf_tumor"] = vaf_val
+        if vv.verdict == "VUS_FRONTIER_CANDIDATE" and g in {"IDH1", "IDH2", "TP53", "ATRX", "BRCA1", "BRCA2", "EGFR", "ALK", "ROS1", "BRAF", "KRAS", "PIK3CA", "ERBB2", "MET", "RET"}:
+            if any(k in low_d for k in ("gain of function", "inactivating", "deleterious", "pathogenic", "frameshift", "loss of expression", "r132", "arg132", "v600", "g12", "exon 19", "l858r", "fusion")) or (hgvs_p and "fs" in hgvs_p.lower()):
+                vv_updates["verdict"] = "VERIFIED_ACTIONABLE"
+        promoted.append(vv.model_copy(update=vv_updates))
+
+    for meta in ctx.ngs_pdf_metadata:
+        if not isinstance(meta, Mapping):
+            continue
+        for vv in meta.get("variant_vafs") or ():
+            if isinstance(vv, Mapping) and vv.get("gene"):
+                v_frac = _normalize_vaf_fraction(vv.get("vaf"), vv.get("vaf_pct"))
+                _consider_record(str(vv["gene"]), str(vv.get("variant") or "mutation"), vaf_val=v_frac)
+        for fus in meta.get("fusions") or ():
+            if isinstance(fus, Mapping):
+                flbl = str(fus.get("fusion") or fus.get("name") or "").strip()
+                g5 = str(fus.get("gene_5p") or (flbl.split("-", 1)[0] if "-" in flbl else "")).strip()
+                if g5 and flbl:
+                    _consider_record(g5, f"{flbl} fusion")
+
+    for rl in ctx.raw_labs:
+        if not isinstance(rl, Mapping):
+            continue
+        nm = str(rl.get("test_name") or rl.get("name") or "").strip()
+        val_s = str(rl.get("value") if rl.get("value") is not None else "").strip()
+        if not nm:
+            continue
+        m_vaf_nm = re.match(r"^([A-Z][A-Z0-9-]{1,10})\s+(p\.[A-Za-z0-9*_]+)", nm)
+        if m_vaf_nm:
+            unit_s = str(rl.get("unit") or "").strip()
+            vnum = _safe_finite_float_opt(rl.get("value_num") if rl.get("value_num") is not None else rl.get("value"))
+            vaf_f = _normalize_vaf_fraction(None, vnum) if unit_s == "%" and vnum is not None else None
+            _consider_record(m_vaf_nm.group(1), f"{m_vaf_nm.group(2)} missense mutation", vaf_val=vaf_f)
+        elif re.fullmatch(r"[A-Z][A-Z0-9-]{1,10}", nm) and val_s and any(
+            k in val_s.lower() for k in ("p.", "c.", "mutation", "loss of expression")
+        ):
+            _consider_record(nm, val_s)
+
+    for gr in ctx.structured_genetic_results:
+        g_txt = str(gr.get("text") or "").strip()
+        hist_txt = str(gr.get("history") or gr.get("interpretation") or "").strip()
+        g_sym = str(gr.get("gene") or "").strip()
+        if not g_sym and g_txt:
+            mg = _GENE_SYMBOL_PREFIX_RE.match(g_txt)
+            if mg:
+                g_sym = mg.group(1)
+        if g_sym:
+            orig_h: Literal["somatic", "germline", "unknown"] = (
+                "germline" if re.search(r"\b(?:germline|hereditary)\b", f"{g_txt} {hist_txt}", re.IGNORECASE) else "somatic"
             )
-            sources_set = set(ctx.live_bio_audit.get("sources_invoked") or [])
-            sources_set.add("ensembl_vep")
-            ctx.live_bio_audit["sources_invoked"] = sorted(sources_set)
-        except Exception as exc:
-            ctx.live_bio_audit.setdefault("errors", []).append(
-                {
-                    "stage": "stage2b",
-                    "source": "ensembl_vep_liftover",
-                    "query": getattr(rec, "coord_str", str(rec)),
-                    "error": redact_text(str(exc))[:240],
-                }
+            _consider_record(g_sym, f"{g_txt} {hist_txt}".strip(), origin_hint=orig_h)
+
+    # Drop generic bare-gene placeholders (`hgvs_p is None`) whenever a specific variant exists for the same gene
+    genes_with_specific = {
+        v.gene.strip().upper()
+        for v in (*existing_variants, *promoted)
+        if v.hgvs_p is not None
+        or (
+            v.hgvs_c
+            and v.hgvs_c not in {"clinical_report:mutation_detected", "clinical_report:frameshift"}
+        )
+    }
+    filtered_promoted = [
+        v
+        for v in promoted
+        if not (
+            v.hgvs_p is None
+            and v.hgvs_c in {"clinical_report:mutation_detected", "clinical_report:frameshift"}
+            and v.gene.strip().upper() in genes_with_specific
+        )
+    ]
+    return filtered_promoted
+
+
+def _reconcile_pan_tumor_audit_with_structured_labs(
+    pan_tumor_audit: list[PanTumorBiomarkerEntry],
+    *,
+    ctx: _PipelineRuntimeContext,
+    trusted_notes: str,
+) -> list[PanTumorBiomarkerEntry]:
+    """Ensure structured `raw_labs`/`ngs_pdf_metadata` MSS/TMB calls never lose to unverified `(notes)` regex hits, and flag multi-report TMB discordance."""
+    structured_mss_values: list[str] = []
+    structured_tmb_values: list[float] = []
+    for rl in ctx.raw_labs:
+        if not isinstance(rl, Mapping):
+            continue
+        nm_l = str(rl.get("test_name") or rl.get("name") or "").strip().lower()
+        val_s = str(rl.get("value") if rl.get("value") is not None else rl.get("value_num") or "").strip()
+        if not nm_l or not val_s:
+            continue
+        if "microsatellite" in nm_l or nm_l == "msi":
+            if any(k in val_s.lower() for k in ("stable", "mss")) and "high" not in val_s.lower():
+                structured_mss_values.append(val_s)
+        elif "tumor mutational burden" in nm_l or nm_l in {"tmb", "tmb (mutations/mb)"}:
+            fv = _safe_finite_float_opt(rl.get("value_num") if rl.get("value_num") is not None else rl.get("value"))
+            if fv is not None and 0.0 <= fv <= 500.0:
+                structured_tmb_values.append(round(fv, 2))
+    for meta in ctx.ngs_pdf_metadata:
+        if not isinstance(meta, Mapping):
+            continue
+        fv = _safe_finite_float_opt(meta.get("tmb_mut_per_mb"))
+        if fv is not None and 0.0 <= fv <= 500.0:
+            structured_tmb_values.append(round(fv, 2))
+
+    note_tmb_values: list[float] = []
+    if trusted_notes:
+        for mt in re.finditer(r"\bTMB(?:\s*(?:is|was|=|:|of))?\s*(\d+(?:\.\d+)?)\s*(?:mut(?:ations)?\s*/\s*(?:Mb|megabase))\b", trusted_notes, re.IGNORECASE):
+            fv = _safe_finite_float_opt(mt.group(1))
+            if fv is not None and 0.0 <= fv <= 500.0:
+                note_tmb_values.append(round(fv, 2))
+
+    all_distinct_tmbs = sorted(set([*structured_tmb_values, *note_tmb_values]))
+    has_tmb_discordance = len(all_distinct_tmbs) >= 2 and (max(all_distinct_tmbs) - min(all_distinct_tmbs) >= 2.0)
+    if has_tmb_discordance:
+        tmb_list_s = " vs ".join(f"{v:g} mut/Mb" for v in all_distinct_tmbs[:4])
+        _append_unique_forensic_flag(
+            ctx.deterministic_forensic_flags,
+            {
+                "flag_code": "MULTI_REPORT_TMB_DISCORDANCE",
+                "gene": "TMB",
+                "target_entity": "TMB",
+                "locus_or_variant": tmb_list_s,
+                "severity": "MODERATE",
+                "summary": f"Multi-report TMB discordance detected across clinical assays ({tmb_list_s}); reconcile panel size/filtering before immunotherapy triage.",
+                "source": "stage2b_tmb_reconciliation",
+            },
+        )
+
+    reconciled: list[PanTumorBiomarkerEntry] = []
+    for entry in pan_tumor_audit:
+        bm_id = (entry.biomarker_id or entry.biomarker).strip().upper()
+        assay_l = (entry.assay_used or "").lower()
+        if bm_id == "MSI_H_DMMR" and structured_mss_values and ("note" in assay_l or entry.status == "TESTED_POSITIVE"):
+            if "note" in assay_l or not entry.assay_used:
+                mss_lbl = structured_mss_values[-1]
+                reconciled.append(
+                    entry.model_copy(
+                        update={
+                            "status": "TESTED_NEGATIVE",
+                            "assay_used": "structured_clinical_lab",
+                            "observed_value": mss_lbl,
+                            "result_summary": f"Structured clinical laboratory record reports {mss_lbl} (superseding unverified free-text note mention).",
+                        }
+                    )
+                )
+                continue
+        if bm_id == "TMB_H" and structured_tmb_values:
+            max_tmb = max(all_distinct_tmbs) if all_distinct_tmbs else max(structured_tmb_values)
+            tmb_obs = (
+                " vs ".join(f"{v:g} mut/Mb" for v in all_distinct_tmbs[:3])
+                if has_tmb_discordance
+                else f"{structured_tmb_values[-1]:g} mut/Mb"
             )
-    return cand
+            new_status = entry.status
+            if "note" in assay_l or entry.status == "NOT_TESTED":
+                new_status = "TESTED_POSITIVE" if max_tmb >= 10.0 else "TESTED_NEGATIVE"
+            disc_note = (
+                f" Multi-report TMB discordance ({tmb_obs}) requires assay denominator review."
+                if has_tmb_discordance
+                else ""
+            )
+            reconciled.append(
+                entry.model_copy(
+                    update={
+                        "status": new_status,
+                        "assay_used": entry.assay_used if (entry.assay_used and "note" not in assay_l) else "structured_clinical_lab",
+                        "observed_value": tmb_obs,
+                        "result_summary": f"TMB {tmb_obs} ({new_status}).{disc_note}".strip(),
+                    }
+                )
+            )
+            continue
+        reconciled.append(entry)
+    return reconciled
 
 
 def _run_default_stage2b_omics_forensics(
@@ -3920,23 +4978,39 @@ def _run_default_stage2b_omics_forensics(
     bundle: Mapping[str, Any],
     ctx: _PipelineRuntimeContext,
     *,
+    oncology_cfg_path: Optional[Path] = None,
     case_cfg: Optional[Mapping[str, Any]] = None,
     run_dir: Optional[Path] = None,
 ) -> CaseLedger:
     """Real Stage 2B VCF/Mutect2/ClinGen/CNV-vs-RNA/UniProt/BAM & Wave 1 omics/biomarker forensics."""
     _scan_runtime_bam_forensic_flags(ctx)
     assembly_mapper = _resolve_stage2b_assembly_mapper(ctx, run_dir)
+    seq_fetcher = _resolve_stage2b_sequence_fetcher(ctx, run_dir)
 
     variant_candidates: list[VariantAuditCandidate] = []
     raw_bundle_variant_dicts: list[dict[str, Any]] = []
     for rec in ctx.scanned_vcf_records:
-        variant_candidates.append(_candidate_from_vcf_with_optional_liftover(rec, assembly_mapper, ctx))
+        variant_candidates.extend(
+            _candidates_from_vcf_with_optional_liftover(
+                rec,
+                assembly_mapper,
+                ctx,
+                target_sequence_fetcher=seq_fetcher,
+            )
+        )
 
     vcf_text = bundle.get("vcf_text")
     if isinstance(vcf_text, str) and vcf_text.strip():
         parsed_vcf = parse_vcf_text(vcf_text, source_path="offline_bundle.vcf")
         for rec in parsed_vcf.variants:
-            variant_candidates.append(_candidate_from_vcf_with_optional_liftover(rec, assembly_mapper, ctx))
+            variant_candidates.extend(
+                _candidates_from_vcf_with_optional_liftover(
+                    rec,
+                    assembly_mapper,
+                    ctx,
+                    target_sequence_fetcher=seq_fetcher,
+                )
+            )
 
     for raw_v in bundle.get("variants") or ():
         if isinstance(raw_v, VariantAuditCandidate):
@@ -3966,11 +5040,17 @@ def _run_default_stage2b_omics_forensics(
                             source_build="GRCh37",
                             target_build="GRCh38",
                             assembly_mapper=assembly_mapper,
+                            target_sequence_fetcher=seq_fetcher,
+                            reanchor_minus_strand_indels=bool(seq_fetcher is not None),
                         )
-                        raw_copy["grch38_coord"] = lifted.target_coord
-                        raw_copy["ref_base_verified"] = True
+                        raw_copy["grch38_coord"] = lifted.reanchored_5prime_coord or lifted.target_coord
+                        raw_copy["ref_base_verified"] = bool(lifted.ref_base_verified)
                         ctx.live_bio_audit.setdefault("liftover_ensembl_mapped", []).append(
-                            {"source": lifted.source_coord, "target": lifted.target_coord}
+                            {
+                                "source": lifted.source_coord,
+                                "target": raw_copy["grch38_coord"],
+                                "ref_base_verified": bool(lifted.ref_base_verified),
+                            }
                         )
                         sources_set = set(ctx.live_bio_audit.get("sources_invoked") or [])
                         sources_set.add("ensembl_vep")
@@ -3992,6 +5072,24 @@ def _run_default_stage2b_omics_forensics(
         for item in (bundle.get("cnv_expression_inputs") or ())
         if isinstance(item, (CnvExpressionInput, Mapping))
     ]
+    if ctx.scanned_cnv_records and ledger.transcriptome_targets:
+        seen_cnv_genes = {c.gene.strip().upper() for c in cnv_inputs}
+        rna_tpm_map: dict[str, float] = {}
+        for tr in ledger.transcriptome_targets:
+            g_u = tr.gene.strip().upper()
+            if tr.metric_unit == "TPM":
+                rna_tpm_map[g_u] = float(tr.value)
+            elif tr.metric_unit == "log2_TPM":
+                rna_tpm_map.setdefault(g_u, round(2.0 ** float(tr.value), 4))
+            elif tr.metric_unit == "log2_TPM_plus_1":
+                rna_tpm_map.setdefault(g_u, round(max(0.0, (2.0 ** float(tr.value)) - 1.0), 4))
+        for paired_dict in pair_cnv_records_with_rna(ctx.scanned_cnv_records, rna_tpm_by_gene=rna_tpm_map):
+            if paired_dict["gene"].upper() not in seen_cnv_genes:
+                try:
+                    cnv_inputs.append(CnvExpressionInput.model_validate(paired_dict))
+                    seen_cnv_genes.add(paired_dict["gene"].upper())
+                except (ValueError, TypeError):
+                    pass
     peptide_inputs = [
         (item if isinstance(item, VaccinePeptideCandidate) else VaccinePeptideCandidate.model_validate(item))
         for item in (bundle.get("vaccine_peptides") or ())
@@ -4034,11 +5132,14 @@ def _run_default_stage2b_omics_forensics(
     updated_ledger = ledger
 
     if variant_candidates or cnv_inputs or peptide_inputs:
+        live_uniprot = _resolve_live_bio_fetcher(ctx, run_dir) if (ctx.live_bio_pull and peptide_inputs) else None
         report = run_local_omics_forensics(
             variants=variant_candidates,
             cnv_expression_inputs=cnv_inputs,
             extra_transcriptome_targets=ledger.transcriptome_targets,
             vaccine_peptides=peptide_inputs,
+            uniprot_fetcher=live_uniprot,
+            config_path=oncology_cfg_path,
         )
 
         for flg in report.deterministic_forensic_flags:
@@ -4087,6 +5188,16 @@ def _run_default_stage2b_omics_forensics(
                 "ruled_out": ruled_out,
             }
         )
+
+    # Promote structured Tier-1 non-VCF clinical variants (NGS PDFs, EHR geneticResults, pathology molecular rows)
+    non_vcf_promoted = _promote_non_vcf_clinical_variants(
+        variants,
+        ctx,
+        germline_hazards=ledger.patient_safety_profile.germline_predisposition_hazards,
+    )
+    if non_vcf_promoted:
+        variants.extend(non_vcf_promoted)
+        updated_ledger = updated_ledger.model_copy(update={"verified_variants": variants})
 
     # Wave 1 Stage 2B CHIP, ESMO Germline Conversion Triage, Pre-Analytical Adequacy & Pan-Tumor Matrix
     cfg_ctx = (
@@ -4315,10 +5426,32 @@ def _run_default_stage2b_omics_forensics(
         if len(pan_tumor_audit) != len(updated_ledger.pan_tumor_biomarker_audit):
             s2b_updates["pan_tumor_biomarker_audit"] = pan_tumor_audit
 
+    if pan_tumor_audit:
+        reconciled_pan = _reconcile_pan_tumor_audit_with_structured_labs(
+            pan_tumor_audit,
+            ctx=ctx,
+            trusted_notes=trusted_notes,
+        )
+        if reconciled_pan != list(updated_ledger.pan_tumor_biomarker_audit):
+            pan_tumor_audit = reconciled_pan
+            s2b_updates["pan_tumor_biomarker_audit"] = pan_tumor_audit
+
     # 4. Synthesize deterministic Stage 2B pre-analytical & pan-tumor WorkupGapRecords
+    pre_status = str(
+        ((wave1_omics_dict.get("preanalytical_adequacy") or {}) if isinstance(wave1_omics_dict, Mapping) else {}).get(
+            "adequacy_status"
+        )
+        or ""
+    ).upper()
+    has_scarce_tissue = pre_status in {"INADEQUATE", "SUBOPTIMAL"} or any(
+        (s.tumor_purity_pct is not None and s.tumor_purity_pct < 20.0)
+        for s in (s2b_updates.get("pathology_specimens") or updated_ledger.pathology_specimens)
+    )
     s2b_gaps = _build_stage2b_workup_gaps(
         wave1_omics_dict,
         pan_tumor_entries=pan_tumor_audit if has_omics_or_clinical_context else (),
+        tumor_type=tumor_type,
+        scarce_tissue=has_scarce_tissue,
     )
     if s2b_gaps:
         merged_s2b_gaps = _merge_workup_gaps(updated_ledger.workup_completeness_gaps, s2b_gaps)
@@ -4490,6 +5623,9 @@ def _ddi_result_richness(res: FdaDdiSeparationResult) -> int:
         len(res.clinical_pk_and_tested_negative_ddis)
         + len(res.in_vitro_enzyme_induction)
         + len(res.other_ddi_notes)
+        + len(getattr(res, "victim_ddis", ()) or ())
+        + len(getattr(res, "perpetrator_ddis", ()) or ())
+        + len(getattr(res, "transporters_flagged", ()) or ())
     )
 
 
@@ -4498,7 +5634,7 @@ def _ingest_openfda_label_payload(
     drug_name: str,
     ctx: _PipelineRuntimeContext,
 ) -> Optional[FdaDdiSeparationResult]:
-    """Parse an openFDA drug label via `parse_fda_label_ddi()`, preferring richer pre-computed `ddi_separation`."""
+    """Parse an openFDA drug label via `parse_fda_label_ddi()`, indexing DDI + Boxed Warning + Sec 1/4/5/7/8."""
     ddi_res = parse_fda_label_ddi(label_payload, drug_name=drug_name)
     raw_sep = label_payload.get("ddi_separation")
     if isinstance(raw_sep, Mapping):
@@ -4516,18 +5652,51 @@ def _ingest_openfda_label_payload(
         ctx.fda_ddi_results.append(ddi_res)
 
     doc_id = f"openfda_{_slugify_id(drug_name)}"
-    summary_parts = (
-        list(ddi_res.clinical_pk_and_tested_negative_ddis)
-        + list(ddi_res.in_vitro_enzyme_induction)
-        + list(ddi_res.other_ddi_notes)
-    )
+    summary_parts: list[str] = []
+    for part in (
+        *list(ddi_res.clinical_pk_and_tested_negative_ddis),
+        *list(getattr(ddi_res, "victim_ddis", ()) or ()),
+        *list(getattr(ddi_res, "perpetrator_ddis", ()) or ()),
+        *list(ddi_res.in_vitro_enzyme_induction),
+        *list(ddi_res.other_ddi_notes),
+    ):
+        p_clean = str(part).strip()
+        if p_clean and p_clean not in summary_parts:
+            summary_parts.append(p_clean)
+
+    # Always index Boxed Warning + Sections 1, 4, 5, 7 (gastric pH/acid-reducing), and 8 when present on payload
+    section_Source = label_payload
+    if isinstance(label_payload.get("results"), list) and label_payload["results"] and isinstance(label_payload["results"][0], Mapping):
+        section_Source = label_payload["results"][0]
+    for field_key, sec_label in (
+        ("boxed_warning", "Boxed Warning"),
+        ("indications_and_usage", "Indications and Usage (Sec 1)"),
+        ("contraindications", "Contraindications (Sec 4)"),
+        ("warnings_and_precautions", "Warnings and Precautions (Sec 5)"),
+        ("warnings", "Warnings"),
+        ("gastric_ph_acid_reducing_interactions", "Gastric pH / Acid-Reducing Agent Interactions"),
+        ("use_in_specific_populations", "Use in Specific Populations (Sec 8)"),
+        ("pregnancy", "Pregnancy / Lactation (Sec 8)"),
+        ("renal_impairment", "Renal Impairment (Sec 8)"),
+        ("hepatic_impairment", "Hepatic Impairment (Sec 8)"),
+    ):
+        val = label_payload.get(field_key) if label_payload.get(field_key) is not None else section_Source.get(field_key)
+        raw_txt = ""
+        if isinstance(val, list):
+            raw_txt = " ".join(str(x).strip() for x in val[:2] if str(x).strip())
+        elif isinstance(val, str) and val.strip():
+            raw_txt = val.strip()
+        if raw_txt:
+            clipped = " ".join(raw_txt.split())[:320]
+            summary_parts.append(_ensure_sentence_period(f"{drug_name} FDA Label {sec_label}: {clipped}"))
+
     if not summary_parts:
-        for field_key in ("drug_interactions", "clinical_pharmacology", "warnings_and_precautions", "indications_and_usage"):
-            val = label_payload.get(field_key)
+        for field_key in ("drug_interactions", "clinical_pharmacology"):
+            val = label_payload.get(field_key) if label_payload.get(field_key) is not None else section_Source.get(field_key)
             if isinstance(val, list):
-                summary_parts.extend(str(x).strip() for x in val[:2] if str(x).strip())
+                summary_parts.extend(str(x).strip()[:320] for x in val[:2] if str(x).strip())
             elif isinstance(val, str) and val.strip():
-                summary_parts.append(val.strip())
+                summary_parts.append(val.strip()[:320])
     if summary_parts and not ctx.sentence_index.has_document(doc_id):
         ctx.sentence_index.index_document(
             doc_id,
@@ -4760,28 +5929,55 @@ def _enrich_variant_from_clinvar_record(
     return var.model_copy(update=updates)
 
 
+def _infer_ag2_locus_category(hgvs_c: str, consequence: str = "") -> str:
+    h = (hgvs_c or "").strip().lower()
+    c = (consequence or "").strip().lower()
+    if "5_prime_utr" in c or re.search(r"c\.-\d+", h) or "5'utr" in h or "5utr" in h:
+        return "5prime_utr"
+    if "3_prime_utr" in c or re.search(r"c\.\*\d+", h) or "3'utr" in h or "3utr" in h:
+        return "3prime_utr"
+    if "promoter" in c or "promoter" in h:
+        return "promoter"
+    if "splice_acceptor" in c or "splice_donor" in c or re.search(r"[+-][12](?![0-9])", h):
+        return "canonical_splice"
+    if "splice_region" in c or re.search(r"[+-][3-8](?![0-9])", h):
+        return "near_splice"
+    return "deep_intronic"
+
+
 def _run_stage3a_alphagenome_vus_funnel(
     ledger: CaseLedger,
     bundle: Mapping[str, Any],
     ctx: _PipelineRuntimeContext,
     *,
     run_dir: Optional[Path] = None,
+    fetcher: Optional[Any] = None,
+    vep_meta_by_gene: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    fetched_lcl_tpm_by_gene: Optional[Mapping[str, float]] = None,
 ) -> CaseLedger:
-    """Run Phase 2 AlphaGenome 2 non-coding/splice VUS funnel when VUS candidates are supplied."""
+    """Run Phase 2 AlphaGenome 2 non-coding/splice VUS funnel after live VEP/gnomAD/GTEx enrichment."""
     raw_cands = bundle.get("alphagenome_vus_candidates")
     cands: list[Any] = list(raw_cands) if isinstance(raw_cands, list) else []
+    vep_lookup = vep_meta_by_gene or {}
 
     if not cands and bool(bundle.get("run_alphagenome_funnel")):
         for var in ledger.verified_variants:
             if not _is_alphagenome_candidate_variant(var):
                 continue
+            v_meta = vep_lookup.get(var.gene.strip().upper(), {})
+            raw_strand = str(v_meta.get("strand") or "+").strip()
+            gene_strand = "-" if raw_strand in {"-", "-1"} else "+"
+            locus_cat = _infer_ag2_locus_category(var.hgvs_c, str(v_meta.get("consequence") or ""))
+            max_af = var.gnomad_max_pop_af if var.gnomad_max_pop_af is not None else var.gnomad_af
             cands.append(
                 {
                     "candidate_id": f"{var.gene}:{var.grch38_coord}",
                     "gene": var.gene,
                     "variant_grch38": var.grch38_coord,
-                    "gene_strand": "+",
-                    "locus_category": "deep_intronic",
+                    "gene_strand": gene_strand,
+                    "locus_category": locus_cat,
+                    "origin": var.origin,
+                    **({"gnomad_max_pop_af": float(max_af)} if max_af is not None else {}),
                     "ag2_tissue_scores": dict(var.ag2_tissue_scores),
                     "ag2_lcl_scores": dict(var.ag2_lcl_scores),
                     "non_commercial_ack": True,
@@ -4792,12 +5988,47 @@ def _run_stage3a_alphagenome_vus_funnel(
         return ledger
 
     scorer = bundle.get("alphagenome_vus_scorer")
+    if scorer is None and fetcher is not None:
+        ag_client = getattr(fetcher, "alphagenome", None)
+        if callable(ag_client):
+            scorer = ag_client
+        elif hasattr(fetcher, "query") and callable(fetcher.query):
+            diag_ontologies = _resolve_alphagenome_ontology_terms(ctx.primary_condition)
+
+            def _live_ag2_scorer(cand_obj: Any) -> tuple[dict[str, float], dict[str, float]]:
+                coord_q = getattr(cand_obj, "variant_grch38", None) or (
+                    cand_obj.get("variant_grch38") if isinstance(cand_obj, Mapping) else ""
+                )
+                resp = _safe_bio_query(
+                    fetcher,
+                    ctx,
+                    "alphagenome",
+                    str(coord_q),
+                    limit=1,
+                    stage="stage3a",
+                    assembly="GRCh38",
+                    include_lcl_proxy=True,
+                    ontology_terms=diag_ontologies,
+                )
+                if not resp:
+                    return {}, {}
+                return _partition_live_alphagenome_scores(resp)
+
+            scorer = _live_ag2_scorer
+
     calibration_path = bundle.get("alphagenome_calibration_path")
-    lcl_tpm_by_gene = (
-        bundle.get("alphagenome_lcl_tpm_by_gene")
-        if isinstance(bundle.get("alphagenome_lcl_tpm_by_gene"), Mapping)
-        else None
-    )
+    merged_lcl_tpm: dict[str, float] = {}
+    if isinstance(fetched_lcl_tpm_by_gene, Mapping):
+        for gk, gv in fetched_lcl_tpm_by_gene.items():
+            fv = _safe_finite_float_opt(gv)
+            if fv is not None:
+                merged_lcl_tpm[str(gk).strip().upper()] = fv
+    if isinstance(bundle.get("alphagenome_lcl_tpm_by_gene"), Mapping):
+        for gk, gv in bundle["alphagenome_lcl_tpm_by_gene"].items():
+            fv = _safe_finite_float_opt(gv)
+            if fv is not None:
+                merged_lcl_tpm[str(gk).strip().upper()] = fv
+    lcl_tpm_by_gene = merged_lcl_tpm or None
     require_ack = bool(bundle.get("alphagenome_require_non_commercial_ack", True))
 
     ag2_report: AlphaGenomeFunnelReport = run_alphagenome_vus_funnel(
@@ -4846,6 +6077,9 @@ def _run_stage3a_alphagenome_vus_funnel(
             lcl_clean[lcl_key] = float(v)
 
         coord_key = res.variant_grch38.strip().upper()
+        res_origin: Any = getattr(res, "origin", "germline")
+        if res_origin not in {"somatic", "germline", "unknown"}:
+            res_origin = "germline"
         if coord_key in var_idx_by_coord:
             cur = variants[var_idx_by_coord[coord_key]]
             variants[var_idx_by_coord[coord_key]] = cur.model_copy(
@@ -4862,7 +6096,7 @@ def _run_stage3a_alphagenome_vus_funnel(
                     hgvs_p=None,
                     grch38_coord=res.variant_grch38,
                     ref_base_verified=True,
-                    origin="germline",
+                    origin=res_origin,
                     caller_filter="PASS",
                     ag2_tissue_scores=tissue_clean,
                     ag2_lcl_scores=lcl_clean,
@@ -4886,10 +6120,34 @@ def _run_stage3a_alphagenome_vus_funnel(
 
     seen_ro = {json.dumps(r, sort_keys=True) for r in ruled_out}
     for rej in ag2_report.rejected_candidates:
+        is_unassessable_translational = bool(
+            getattr(rej, "exclude_from_benign_ruled_out", False)
+            or getattr(rej, "modality_classification", "") == "UNASSESSABLE_TRANSLATIONAL_MODALITY"
+        )
+        rej_verdict = (
+            "UNASSESSABLE_TRANSLATIONAL_MODALITY"
+            if is_unassessable_translational
+            else "REJECTED_ALPHAGENOME_FUNNEL"
+        )
+        rej_reason = "; ".join(rej.rejection_reasons) or (
+            "5'UTR translational uORF/IRE modality is unassessable by transcriptional/splicing tracks (not benign)"
+            if is_unassessable_translational
+            else "Rejected by AlphaGenome 2 Stage 1 guard"
+        )
+        rej_doc_id = f"alphagenome_funnel_rejected:{_slugify_id(rej.candidate_id)}"
+        if not ctx.sentence_index.has_document(rej_doc_id):
+            ctx.sentence_index.index_document(
+                rej_doc_id,
+                _ensure_sentence_period(
+                    f"AlphaGenome 2 VUS funnel evaluated {rej.gene} ({rej.variant_grch38}, "
+                    f"category={rej.locus_category}) with disposition {rej_verdict}: {rej_reason}"
+                ),
+                provenance="BIO_API_GROUNDED",
+            )
         ro_entry = {
             "candidate": f"{rej.gene} {rej.variant_grch38} (AlphaGenome 2 VUS)",
-            "verdict": "REJECTED_ALPHAGENOME_FUNNEL",
-            "reason": "; ".join(rej.rejection_reasons) or "Rejected by AlphaGenome 2 Stage 1 guard",
+            "verdict": rej_verdict,
+            "reason": rej_reason,
         }
         sig = json.dumps(ro_entry, sort_keys=True)
         if sig not in seen_ro:
@@ -5017,11 +6275,19 @@ def _collect_stage3a_precision_variant_targets(
         gene = var.gene.strip().upper()
         if not gene:
             continue
-        fmt_q = _format_variant_biomarker_label(gene, var.hgvs_p) or gene
+        fmt_label = _format_variant_biomarker_label(gene, var.hgvs_p)
+        if fmt_label == gene and var.hgvs_c and not var.hgvs_c.startswith("clinical_report:"):
+            fmt_q = f"{gene} {var.hgvs_c.strip()}"
+        else:
+            fmt_q = fmt_label or gene
         vep_q = (
             var.grch38_coord.strip()
-            if var.grch38_coord and not var.grch38_coord.startswith("UNLIFTED_")
-            else (f"{gene}:{var.hgvs_c.strip()}" if var.hgvs_c and var.hgvs_c.strip() else gene)
+            if var.grch38_coord and not var.grch38_coord.startswith(("UNLIFTED_", "CLINICAL_REPORT:"))
+            else (
+                f"{gene}:{var.hgvs_c.strip()}"
+                if var.hgvs_c and var.hgvs_c.strip() and not var.hgvs_c.startswith("clinical_report:")
+                else fmt_q
+            )
         )
         prio = 0 if var.verdict == "VERIFIED_ACTIONABLE" else (1 if var.verdict == "VERIFIED_GERMLINE_HAZARD" else 2)
         if fmt_q.lower() not in seen_q:
@@ -5101,18 +6367,20 @@ def _run_default_stage3a_grounding(
             drug_name = str(payload.get("drug_name") or f"drug_{idx}")
             _ingest_openfda_label_payload(payload, drug_name, ctx)
 
-    # Phase 2 AlphaGenome 2 non-coding/splice VUS funnel (runs offline or with scorer when candidates supplied)
-    ledger = _run_stage3a_alphagenome_vus_funnel(ledger, bundle, ctx, run_dir=run_dir)
-
-    # Live Bio-API Grounding (Stage 3A): openFDA Label & FAERS, NCBI ClinVar, AlphaGenome
+    # Resolve live Bio-API fetcher BEFORE AlphaGenome 2 funnel so live VEP/gnomAD/GTEx/AG2 scorer feed into it
     fetcher = _resolve_live_bio_fetcher(ctx, run_dir)
     if fetcher is None:
+        ledger = _run_stage3a_alphagenome_vus_funnel(ledger, bundle, ctx, run_dir=run_dir)
         return ledger
 
     variants = list(ledger.verified_variants)
+    tx_targets = list(ledger.transcriptome_targets)
+    ruled_out = list(ledger.ruled_out)
     provenances = list(ledger.provenance_attributions)
+    vep_meta_by_gene: dict[str, dict[str, Any]] = {}
+    fetched_lcl_tpm_by_gene: dict[str, float] = {}
 
-    # 3A.1: Live openFDA drug labels & FAERS for patient medications
+    # 3A.1: Live openFDA drug labels & FAERS across all active oncology/Rx patient medications
     seen_faers_pts = {
         (
             str(r.get("preferred_term") or r.get("pt") or r.get("term") or "")
@@ -5123,6 +6391,10 @@ def _run_default_stage3a_grounding(
         .lower()
         for r in ctx.audited_faers
     }
+    faers_caveat_clause = (
+        "spontaneous FAERS reporting reflects disproportionality only (subject to Weber effect and "
+        "indication confounding) and does not establish incidence or causality"
+    )
     for med_name in _collect_patient_medications_for_fda(ledger, bundle):
         label_resp = _safe_bio_query(fetcher, ctx, "openfda_label", med_name, limit=1, stage="stage3a")
         if label_resp:
@@ -5134,9 +6406,8 @@ def _run_default_stage3a_grounding(
             faers_doc_id = f"openfda_faers_{_slugify_id(med_name)}"
             if contingency_rows:
                 audited = list(audit_faers_panel(contingency_rows))
-                # Keep ctx.audited_faers cleanly scoped to a single primary oncology drug's complete BH-FDR panel
-                # so Stage 6B BH-FDR monotonicity & faers_audit.png drug attribution stay 100% unambiguous,
-                # while EVERY drug's FAERS summary is still indexed into SentenceIndex!
+                # Keep ctx.audited_faers scoped to primary oncology drug's complete BH-FDR panel for Stage 6B monotonicity,
+                # while running audit_faers_panel() across ALL active oncology drugs and indexing every drug's signals!
                 if not ctx.audited_faers:
                     added_any = False
                     for term_res in audited:
@@ -5147,17 +6418,24 @@ def _run_default_stage3a_grounding(
                             added_any = True
                     if added_any and med_name not in ctx.faers_drug_names:
                         ctx.faers_drug_names.append(med_name)
+                elif _is_oncology_drug_name(med_name) and med_name not in ctx.faers_drug_names:
+                    ctx.faers_drug_names.append(med_name)
                 if not ctx.sentence_index.has_document(faers_doc_id):
-                    top_terms = ", ".join(r.preferred_term for r in audited[:5])
+                    elevated_terms = [
+                        f"{r.preferred_term} (PRR={r.prr:.2f}, q={r.bh_fdr:.3g})"
+                        for r in audited
+                        if getattr(r, "significant", False) and not getattr(r, "is_indication_or_admin_confounder", False)
+                    ][:5]
+                    top_terms = ", ".join(elevated_terms) if elevated_terms else ", ".join(r.preferred_term for r in audited[:5])
                     ctx.sentence_index.index_document(
                         faers_doc_id,
                         _ensure_sentence_period(
-                            f"openFDA FAERS pharmacovigilance audit for {med_name} evaluated {len(audited)} MedDRA terms including {top_terms}"
+                            f"openFDA FAERS pharmacovigilance audit for {med_name} evaluated {len(audited)} MedDRA terms "
+                            f"({top_terms}); {faers_caveat_clause}"
                         ),
                         provenance="BIO_API_GROUNDED",
                     )
             else:
-                # Real denominators unavailable: index raw reaction counts descriptively ONLY (never fabricate PRR/FDR!)
                 raw_top = faers_resp.get("top_reactions") or faers_resp.get("results") or []
                 desc_pairs = [
                     f"{str(it.get('term') or it.get('preferred_term') or '').strip()} (n={int(it.get('count'))})"
@@ -5165,12 +6443,14 @@ def _run_default_stage3a_grounding(
                     if isinstance(it, Mapping)
                     and str(it.get("term") or it.get("preferred_term") or "").strip()
                     and it.get("count") is not None
+                    and not bool(it.get("is_indication_or_admin_confounder", False))
                 ]
                 if desc_pairs and not ctx.sentence_index.has_document(faers_doc_id):
                     ctx.sentence_index.index_document(
                         faers_doc_id,
                         _ensure_sentence_period(
-                            f"openFDA FAERS raw reaction counts for {med_name} (descriptive only, background denominators unavailable): {', '.join(desc_pairs)}"
+                            f"openFDA FAERS raw reaction counts for {med_name} (descriptive only, background denominators unavailable; "
+                            f"{faers_caveat_clause}): {', '.join(desc_pairs)}"
                         ),
                         provenance="BIO_API_GROUNDED",
                     )
@@ -5213,6 +6493,135 @@ def _run_default_stage3a_grounding(
                     _ensure_sentence_period(sent_body),
                     provenance="BIO_API_GROUNDED",
                 )
+
+    # 3A.2b: Live gnomAD v4 population allele frequencies for GRCh38 variants
+    for v_idx, var in enumerate(variants[:6]):
+        if not var.grch38_coord or var.grch38_coord.startswith(("UNLIFTED_", "CLINICAL_REPORT:")):
+            continue
+        if var.gnomad_global_af is not None and var.gnomad_max_pop_af is not None:
+            continue
+        m_g38 = re.match(r"^(?:chr)?([0-9XYM]+):(\d+):([ACGT]+)>([ACGT]+)$", var.grch38_coord.strip(), re.IGNORECASE)
+        if not m_g38:
+            continue
+        gn_q = f"{m_g38.group(1)}-{m_g38.group(2)}-{m_g38.group(3)}-{m_g38.group(4)}"
+        gn_resp = _safe_bio_query(
+            fetcher,
+            ctx,
+            "gnomad",
+            gn_q,
+            limit=1,
+            stage="stage3a",
+            gene=var.gene,
+            hgvs_p=var.hgvs_p,
+            origin=var.origin,
+        )
+        if not gn_resp:
+            continue
+        g_af = _safe_finite_float_opt(gn_resp.get("global_af") if gn_resp.get("global_af") is not None else gn_resp.get("af"))
+        g_max = _safe_finite_float_opt(gn_resp.get("max_pop_af") if gn_resp.get("max_pop_af") is not None else g_af)
+        g_hom = _safe_nonneg_int_opt(gn_resp.get("homozygote_count"))
+        gn_upd: dict[str, Any] = {}
+        if g_af is not None and var.gnomad_global_af is None:
+            gn_upd["gnomad_global_af"] = g_af
+        if g_max is not None and var.gnomad_max_pop_af is None:
+            gn_upd["gnomad_max_pop_af"] = g_max
+        if g_hom is not None and var.gnomad_hom_count is None:
+            gn_upd["gnomad_hom_count"] = g_hom
+        if gn_upd:
+            variants[v_idx] = var.model_copy(update=gn_upd)
+        gn_doc_id = f"gnomad:{_slugify_id(f'{var.gene}_{gn_q}')}"
+        if (g_af is not None or g_max is not None) and not ctx.sentence_index.has_document(gn_doc_id):
+            ctx.sentence_index.index_document(
+                gn_doc_id,
+                _ensure_sentence_period(
+                    f"gnomAD v4 population frequency for {var.gene} ({gn_q}): "
+                    f"global_af={g_af if g_af is not None else 'N/A'}, max_pop_af={g_max if g_max is not None else 'N/A'}"
+                ),
+                provenance="BIO_API_GROUNDED",
+            )
+
+    # 3A.2c: Live GTEx normal tissue & EBV-LCL baseline expression for top transcriptome targets & VUS genes
+    gtex_genes: list[str] = []
+    for tr in sorted(tx_targets, key=lambda x: float(x.value), reverse=True)[:4]:
+        if tr.gtex_normal_brain_tpm is None or tr.gtex_normal_max_vital_organ_tpm is None:
+            if tr.gene.strip().upper() not in gtex_genes:
+                gtex_genes.append(tr.gene.strip().upper())
+    for var in variants[:4]:
+        if _is_alphagenome_candidate_variant(var) and var.gene.strip().upper() not in gtex_genes:
+            gtex_genes.append(var.gene.strip().upper())
+    for gx_gene in gtex_genes[:5]:
+        gx_resp = _safe_bio_query(fetcher, ctx, "gtex", gx_gene, limit=10, stage="stage3a")
+        if not gx_resp:
+            continue
+        lcl_v = _safe_finite_float_opt(gx_resp.get("lcl_median_tpm") if gx_resp.get("lcl_median_tpm") is not None else gx_resp.get("ebv_lcl_tpm"))
+        if lcl_v is not None:
+            fetched_lcl_tpm_by_gene[gx_gene] = lcl_v
+        brain_v = _safe_finite_float_opt(gx_resp.get("brain_median_tpm"))
+        vital_max_v = _safe_finite_float_opt(gx_resp.get("max_vital_organ_tpm"))
+        tissues_map = gx_resp.get("top_tissues") or gx_resp.get("tissues") or ()
+        if isinstance(tissues_map, list):
+            for t_row in tissues_map:
+                if not isinstance(t_row, Mapping):
+                    continue
+                t_nm = str(t_row.get("tissue") or t_row.get("tissueSiteDetailId") or "").lower()
+                t_med = _safe_finite_float_opt(t_row.get("median_tpm") if t_row.get("median_tpm") is not None else t_row.get("median"))
+                if t_med is None:
+                    continue
+                if "brain" in t_nm and (brain_v is None or t_med > brain_v):
+                    brain_v = t_med
+                if any(vo in t_nm for vo in ("heart", "lung", "liver", "kidney", "brain")) and (vital_max_v is None or t_med > vital_max_v):
+                    vital_max_v = t_med
+                if ("ebv" in t_nm or "lymphocyte" in t_nm) and gx_gene not in fetched_lcl_tpm_by_gene:
+                    fetched_lcl_tpm_by_gene[gx_gene] = t_med
+        if brain_v is not None or vital_max_v is not None:
+            for t_i, tr in enumerate(tx_targets):
+                if tr.gene.strip().upper() == gx_gene:
+                    t_upd: dict[str, Any] = {}
+                    if brain_v is not None and tr.gtex_normal_brain_tpm is None:
+                        t_upd["gtex_normal_brain_tpm"] = round(brain_v, 4)
+                    if vital_max_v is not None and tr.gtex_normal_max_vital_organ_tpm is None:
+                        t_upd["gtex_normal_max_vital_organ_tpm"] = round(vital_max_v, 4)
+                    if t_upd:
+                        tx_targets[t_i] = tr.model_copy(update=t_upd)
+        gx_doc_id = f"gtex:{_slugify_id(gx_gene)}"
+        if (brain_v is not None or vital_max_v is not None or lcl_v is not None) and not ctx.sentence_index.has_document(gx_doc_id):
+            ctx.sentence_index.index_document(
+                gx_doc_id,
+                _ensure_sentence_period(
+                    f"GTEx normal baseline expression for {gx_gene}: "
+                    f"brain_median_tpm={brain_v if brain_v is not None else 'N/A'}, "
+                    f"max_vital_organ_tpm={vital_max_v if vital_max_v is not None else 'N/A'}, "
+                    f"ebv_lcl_tpm={fetched_lcl_tpm_by_gene.get(gx_gene, 'N/A')}"
+                ),
+                provenance="BIO_API_GROUNDED",
+            )
+
+    # 3A.2d: Live UniProt canonical sequence grounding for immunomonitoring / vaccine peptide genes
+    uniprot_genes: list[str] = []
+    for pa in ctx.peptide_audits[:3]:
+        g_p = str(pa.get("gene") or "").strip().upper()
+        if g_p and g_p not in uniprot_genes:
+            uniprot_genes.append(g_p)
+    for ia in ledger.immunomonitoring_assays[:3]:
+        g_i = ia.target_peptide.split("(", 1)[0].strip().upper()
+        if g_i and re.fullmatch(r"[A-Z][A-Z0-9-]{1,10}", g_i) and g_i not in uniprot_genes:
+            uniprot_genes.append(g_i)
+    for up_gene in uniprot_genes[:3]:
+        up_resp = _safe_bio_query(fetcher, ctx, "uniprot", up_gene, limit=1, stage="stage3a")
+        if up_resp:
+            acc = str(up_resp.get("accession") or "").strip()
+            seq_len = len(str(up_resp.get("sequence") or ""))
+            up_doc_id = f"uniprot:{_slugify_id(up_gene)}"
+            if (acc or seq_len > 0) and not ctx.sentence_index.has_document(up_doc_id):
+                ctx.sentence_index.index_document(
+                    up_doc_id,
+                    _ensure_sentence_period(
+                        f"UniProt canonical protein reference for {up_gene} (accession={acc or 'N/A'}, length={seq_len} aa)"
+                    ),
+                    provenance="BIO_API_GROUNDED",
+                )
+
+    diag_ag_ontologies = _resolve_alphagenome_ontology_terms(ctx.primary_condition)
 
     # 3A.3: Live AlphaGenome for GRCh38 non-coding/splice/VUS variants
     ag_targets: list[tuple[Optional[int], str, dict[str, Any]]] = []
@@ -5260,7 +6669,7 @@ def _run_default_stage3a_grounding(
         req_ontologies = (
             list(meta["ontology_terms"])
             if isinstance(meta.get("ontology_terms"), list) and meta["ontology_terms"]
-            else list(_DEFAULT_ALPHAGENOME_ONTOLOGY_TERMS)
+            else list(diag_ag_ontologies)
         )
         ag_kwargs: dict[str, Any] = {
             "assembly": "GRCh38",
@@ -5352,9 +6761,12 @@ def _run_default_stage3a_grounding(
             f"{lbl}: {str(dm_resp.get(key)).strip()[:240]}"
             for key, lbl in (
                 ("boxed_warning", "Boxed Warning"),
-                ("contraindications", "Contraindications"),
+                ("indications_and_usage", "Indications (Sec 1)"),
+                ("contraindications", "Contraindications (Sec 4)"),
+                ("warnings_and_precautions", "Warnings and Precautions (Sec 5)"),
                 ("dosage_and_administration", "Dosage"),
-                ("drug_interactions", "Drug Interactions"),
+                ("drug_interactions", "Drug Interactions (Sec 7)"),
+                ("use_in_specific_populations", "Specific Populations (Sec 8)"),
             )
             if str(dm_resp.get(key) or "").strip()
         ]
@@ -5383,9 +6795,49 @@ def _run_default_stage3a_grounding(
                 except (ValueError, TypeError):
                     pass
 
-    # 3A.5: CPIC & ClinPGx pharmacogenomic guidelines and drug-gene annotations
+    # 3A.5: CPIC & ClinPGx pharmacogenomic guidelines with diplotype -> phenotype translation (never blind recs[0]!)
+    active_med_names_3a = [m.canonical_name for m in ledger.medications if m.status in {"ACTIVE", "OFF_EHR_ACTIVE"}]
+    pgx_summary_loaded = (
+        (ctx.analysis_tables_summary.get("loaded_summaries") or {}).get("pgx-pgx-summary-json")
+        if isinstance(ctx.analysis_tables_summary.get("loaded_summaries"), Mapping)
+        else None
+    )
     for pgx_gene, opt_drug in _collect_stage3a_pgx_targets(ledger, bundle, case_cfg, ctx, max_targets=4):
         pgx_q = f"{pgx_gene} {opt_drug}".strip() if opt_drug else pgx_gene
+        detected_pgx_alleles = [
+            v.hgvs_c
+            for v in variants
+            if v.gene.strip().upper() == pgx_gene and v.verdict not in {"FALSE_POSITIVE_ARTIFACT", "BENIGN_OR_PARALOG_FILTERED"}
+        ]
+        raw_diplotypes_map = bundle.get("pgx_diplotypes") if isinstance(bundle.get("pgx_diplotypes"), Mapping) else {}
+        explicit_dip = str(raw_diplotypes_map.get(pgx_gene) or "").strip() or None
+        if not explicit_dip and isinstance(pgx_summary_loaded, Mapping) and isinstance(pgx_summary_loaded.get("diplotypes"), Mapping):
+            explicit_dip = str(pgx_summary_loaded["diplotypes"].get(pgx_gene) or "").strip() or None
+
+        pheno_label: Optional[str] = None
+        pheno_caveats: list[str] = []
+        if explicit_dip or detected_pgx_alleles:
+            try:
+                pgx_trans = translate_pgx_diplotype_to_phenotype(
+                    pgx_gene,
+                    diplotype=explicit_dip,
+                    observed_variants=detected_pgx_alleles,
+                    concomitant_medications=active_med_names_3a,
+                )
+            except ValueError:
+                pgx_trans = None
+            if isinstance(pgx_trans, Mapping):
+                pheno_label = str(pgx_trans.get("phenotype") or "").strip() or None
+                act_score = _safe_finite_float_opt(pgx_trans.get("activity_score"))
+                if pgx_gene == "CYP2D6" and act_score is not None and active_med_names_3a:
+                    pheno_conv = apply_cyp2d6_phenoconversion(act_score, concomitant_medications=active_med_names_3a)
+                    if isinstance(pheno_conv, Mapping) and pheno_conv.get("effective_phenotype"):
+                        pheno_label = str(pheno_conv["effective_phenotype"]).strip()
+                        if pheno_conv.get("phenoconverted"):
+                            pheno_caveats.append(f"CYP2D6 phenoconversion active ({pheno_label})")
+                for cw in pgx_trans.get("warnings") or pgx_trans.get("caveats") or ():
+                    if str(cw).strip():
+                        pheno_caveats.append(str(cw).strip()[:120])
 
         cpic_resp = _safe_bio_query(fetcher, ctx, "cpic", pgx_q, limit=5, stage="stage3a")
         if cpic_resp:
@@ -5398,13 +6850,36 @@ def _run_default_stage3a_grounding(
                     drugs_str = ", ".join(
                         dict.fromkeys(str(p.get("drug") or "").strip() for p in pairs[:5] if p.get("drug"))
                     )
-                    rec_snippet = str(recs[0].get("drug_recommendation") or "").strip()[:260] if recs else ""
+                    rec_snippet = ""
+                    if recs and pheno_label and pheno_label.lower() not in {"unresolved", "unknown", "indeterminate"}:
+                        pheno_low = pheno_label.lower()
+                        matched_rec = next(
+                            (
+                                r
+                                for r in recs
+                                if pheno_low in str(r.get("phenotype") or r.get("implications") or r.get("lookupkey") or "").lower()
+                            ),
+                            None,
+                        )
+                        if matched_rec is not None:
+                            rec_snippet = f"[{pheno_label}] {str(matched_rec.get('drug_recommendation') or '').strip()[:240]}"
+                        else:
+                            rec_snippet = f"patient phenotype={pheno_label} (verify phenotype-specific CPIC dosing table)"
+                    elif recs and len(recs) == 1 and not pheno_label:
+                        rec_snippet = str(recs[0].get("drug_recommendation") or "").strip()[:240]
+                    elif recs:
+                        rec_snippet = (
+                            f"{len(recs)} phenotype-stratified CPIC dosing recommendations available "
+                            "(genotype/diplotype confirmation required before phenotype selection)"
+                        )
                     fb_tag = " (offline Level A fallback)" if cpic_resp.get("fallback_used") else ""
                     parts = [f"CPIC pharmacogenomics{fb_tag} for {pgx_gene}"]
                     if drugs_str:
                         parts.append(f"substrates: {drugs_str}")
                     if rec_snippet:
                         parts.append(rec_snippet)
+                    if pheno_caveats:
+                        parts.append("; ".join(pheno_caveats[:2]))
                     ctx.sentence_index.index_document(
                         cpic_doc_id,
                         _ensure_sentence_period("; ".join(parts)),
@@ -5443,6 +6918,12 @@ def _run_default_stage3a_grounding(
             vep_resp.get("canonical_consequence") or vep_resp.get("most_severe_consequence") or ""
         ).strip()
         tx_id = str(vep_resp.get("transcript_id") or "").strip()
+        vep_strand = str(vep_resp.get("strand") or "+").strip()
+        vep_meta_by_gene[gene] = {
+            "strand": "-" if vep_strand in {"-", "-1"} else "+",
+            "consequence": conseq,
+            "mane_select": mane_sel,
+        }
         if not (mane_sel or conseq or tx_id):
             continue
         cur_var = variants[var_idx]
@@ -5559,7 +7040,11 @@ def _run_default_stage3a_grounding(
     if not _is_oncokb_configured(fetcher):
         ctx.live_bio_audit["oncokb_skipped_no_key"] = True
     else:
+        resolved_oncotree = resolve_oncotree_code(cond_clean) or (cond_clean or None)
         for var_idx, gene, fmt_q, _ in precision_targets:
+            if fmt_q.strip().upper() == gene.strip().upper():
+                # Skip bare gene-only queries on OncoKB
+                continue
             okb_resp = _safe_bio_query(
                 fetcher,
                 ctx,
@@ -5567,7 +7052,7 @@ def _run_default_stage3a_grounding(
                 fmt_q,
                 limit=1,
                 stage="stage3a",
-                tumor_type=cond_clean or None,
+                tumor_type=resolved_oncotree,
             )
             if not okb_resp:
                 continue
@@ -5580,13 +7065,16 @@ def _run_default_stage3a_grounding(
                     cur_var = variants[var_idx]
                     hs_lvl = str(okb_resp.get("highest_sensitive_level") or "").strip()
                     hr_lvl = str(okb_resp.get("highest_resistance_level") or "").strip()
-                    chosen_lvl = (
-                        hs_lvl
-                        if hs_lvl and hs_lvl.lower() != "none"
-                        else (hr_lvl if hr_lvl and hr_lvl.lower() != "none" else None)
-                    )
+                    clean_hs = hs_lvl if hs_lvl and hs_lvl.lower() != "none" else None
+                    clean_hr = hr_lvl if hr_lvl and hr_lvl.lower() != "none" else None
+                    chosen_lvl = clean_hs or clean_hr
+                    okb_upd: dict[str, Any] = {}
                     if chosen_lvl and not cur_var.oncokb_level:
-                        variants[var_idx] = cur_var.model_copy(update={"oncokb_level": chosen_lvl})
+                        okb_upd["oncokb_level"] = chosen_lvl
+                    if clean_hr and not cur_var.oncokb_resistance_level:
+                        okb_upd["oncokb_resistance_level"] = clean_hr
+                    if okb_upd:
+                        variants[var_idx] = cur_var.model_copy(update=okb_upd)
                 okb_doc_id = f"oncokb:{_slugify_id(fmt_q)}"
                 if not ctx.sentence_index.has_document(okb_doc_id):
                     oncogenic = str(okb_resp.get("oncogenic") or "Unknown").strip()
@@ -5610,8 +7098,43 @@ def _run_default_stage3a_grounding(
                         provenance="BIO_API_GROUNDED",
                     )
 
+    # Post-Stage 3A variant re-adjudication after live ClinVar / gnomAD / CIViC / OncoKB enrichment
+    seen_ro_3a = {json.dumps(r, sort_keys=True) for r in ruled_out}
+    for v_idx, cur_v in enumerate(variants):
+        sig_low = (cur_v.clinvar_sig or "").lower()
+        if (
+            cur_v.clingen_expert_override
+            and cur_v.origin in {"germline", "unknown"}
+            and any(b in sig_low for b in ("benign", "likely benign"))
+            and cur_v.verdict != "BENIGN_OR_PARALOG_FILTERED"
+        ):
+            variants[v_idx] = cur_v.model_copy(update={"verdict": "BENIGN_OR_PARALOG_FILTERED"})
+            ro_ben = {
+                "candidate": f"{cur_v.gene} {cur_v.hgvs_c}",
+                "verdict": "CLINGEN_EXPERT_BENIGN_OVERRIDE",
+                "reason": (
+                    f"Stage 3A ClinVar Expert Panel / >=3-star Benign adjudication ({cur_v.clinvar_sig}, "
+                    f"VID {cur_v.clinvar_vid or 'N/A'}) overrides automated pathogenicity flag."
+                ),
+            }
+            ro_sig = json.dumps(ro_ben, sort_keys=True)
+            if ro_sig not in seen_ro_3a:
+                ruled_out.append(ro_ben)
+                seen_ro_3a.add(ro_sig)
+        elif (
+            cur_v.verdict == "VUS_FRONTIER_CANDIDATE"
+            and cur_v.ref_base_verified
+            and (
+                (cur_v.oncokb_level and cur_v.oncokb_level.upper() in {"LEVEL_1", "LEVEL_2", "LEVEL_3A", "LEVEL_R1"})
+                or (cur_v.amp_asco_cap_tier and cur_v.amp_asco_cap_tier.upper() in {"TIER I", "TIER II", "LEVEL_A", "LEVEL_B"})
+            )
+        ):
+            variants[v_idx] = cur_v.model_copy(update={"verdict": "VERIFIED_ACTIONABLE"})
+
     ledger_updates: dict[str, Any] = {
         "verified_variants": variants,
+        "transcriptome_targets": tx_targets,
+        "ruled_out": ruled_out,
         "provenance_attributions": provenances,
     }
     if oncokb_enabled_any:
@@ -5632,7 +7155,16 @@ def _run_default_stage3a_grounding(
             )
             ledger_updates["provenance_attributions"] = provenances
 
-    return ledger.model_copy(update=ledger_updates)
+    enriched_ledger = ledger.model_copy(update=ledger_updates)
+    return _run_stage3a_alphagenome_vus_funnel(
+        enriched_ledger,
+        bundle,
+        ctx,
+        run_dir=run_dir,
+        fetcher=fetcher,
+        vep_meta_by_gene=vep_meta_by_gene,
+        fetched_lcl_tpm_by_gene=fetched_lcl_tpm_by_gene,
+    )
 
 
 def _extract_clinical_status_field_from_notes(
@@ -5859,11 +7391,73 @@ def _build_patient_trial_context(
         if isinstance(demographics.get("has_active_cns_mets"), bool)
         else text_status.get("has_active_cns_mets")
     )
+    has_treated_stable_cns_mets: Optional[bool] = (
+        bool(demographics["has_treated_stable_cns_mets"])
+        if isinstance(demographics.get("has_treated_stable_cns_mets"), bool)
+        else (
+            True
+            if (
+                not has_active_cns_mets
+                and trusted_notes
+                and re.search(r"\b(?:treated|stable|irradiated|resected)\s+(?:brain|cns)\s+metastas(?:es|is)\b", trusted_notes, re.IGNORECASE)
+            )
+            else None
+        )
+    )
+    has_untreated_asymptomatic_cns_mets: Optional[bool] = (
+        bool(demographics["has_untreated_asymptomatic_cns_mets"])
+        if isinstance(demographics.get("has_untreated_asymptomatic_cns_mets"), bool)
+        else (
+            True
+            if (
+                trusted_notes
+                and re.search(r"\basymptomatic\s+untreated\s+(?:brain|cns)\s+metastas(?:es|is)\b", trusted_notes, re.IGNORECASE)
+            )
+            else None
+        )
+    )
     has_leptomeningeal_disease: Optional[bool] = (
         bool(demographics["has_leptomeningeal_disease"])
         if isinstance(demographics.get("has_leptomeningeal_disease"), bool)
         else text_status.get("has_leptomeningeal_disease")
     )
+    kps_score = _safe_nonneg_int_opt(demographics.get("kps_score")) or _safe_nonneg_int_opt(ledger.patient_safety_profile.kps_score)
+    lvef_pct = _safe_finite_float_opt(demographics.get("baseline_lvef_pct")) or _safe_finite_float_opt(ledger.patient_safety_profile.baseline_lvef_pct)
+    bsa_m2 = _safe_finite_float_opt(demographics.get("bsa_m2")) or _safe_finite_float_opt(ledger.patient_safety_profile.bsa_m2)
+    has_liver_metastases: Optional[bool] = (
+        bool(bundle["has_liver_metastases"])
+        if isinstance(bundle.get("has_liver_metastases"), bool)
+        else (
+            True
+            if (
+                trusted_notes
+                and re.search(r"\b(?:liver|hepatic)\s+metastas(?:es|is)\b", trusted_notes, re.IGNORECASE)
+                and not re.search(r"\bno\s+(?:evidence\s+of\s+)?(?:liver|hepatic)\s+metastas", trusted_notes, re.IGNORECASE)
+            )
+            else None
+        )
+    )
+    has_gilbert_syndrome: Optional[bool] = (
+        bool(bundle["has_gilbert_syndrome"])
+        if isinstance(bundle.get("has_gilbert_syndrome"), bool)
+        else (
+            True
+            if (
+                trusted_notes
+                and re.search(r"\bgilbert(?:'?s)?\s+syndrome\b", trusted_notes, re.IGNORECASE)
+            )
+            else None
+        )
+    )
+    days_since_last_rt: Optional[int] = _safe_nonneg_int_opt(demographics.get("days_since_last_rt"))
+    if days_since_last_rt is None and ledger.prior_radiation_courses:
+        rt_end_dates = [r.end_date for r in ledger.prior_radiation_courses if r.end_date is not None]
+        if rt_end_dates:
+            ref_d_rt = _safe_parse_optional_date(bundle.get("reference_date")) or ledger.coverage_manifest.captured_at_utc.date()
+            delta_rt = (ref_d_rt - max(rt_end_dates)).days
+            if delta_rt >= 0:
+                days_since_last_rt = delta_rt
+
     actionable_biomarkers = _collect_verified_actionable_biomarkers(ledger, bundle, case_cfg, ctx)
 
     enriched_optional_fields: dict[str, Any] = {
@@ -5881,9 +7475,17 @@ def _build_patient_trial_context(
         "egfr_ml_min": egfr_ml_min,
         "qtc_ms": qtc_ms,
         "ecog_ps": ecog_ps,
+        "kps_score": kps_score,
+        "lvef_pct": lvef_pct,
+        "bsa_m2": bsa_m2,
+        "has_liver_metastases": has_liver_metastases,
+        "has_gilbert_syndrome": has_gilbert_syndrome,
         "prior_systemic_lines_count": prior_systemic_lines_count,
         "days_since_last_systemic_tx": days_since_last_systemic_tx,
+        "days_since_last_rt": days_since_last_rt,
         "has_active_cns_mets": has_active_cns_mets,
+        "has_treated_stable_cns_mets": has_treated_stable_cns_mets,
+        "has_untreated_asymptomatic_cns_mets": has_untreated_asymptomatic_cns_mets,
         "has_leptomeningeal_disease": has_leptomeningeal_disease,
     }
 
@@ -5895,6 +7497,8 @@ def _build_patient_trial_context(
                 patch[k] = v
         if actionable_biomarkers and "actionable_biomarkers" not in raw_pt_ctx and not base_ctx.actionable_biomarkers:
             patch["actionable_biomarkers"] = actionable_biomarkers
+        if ledger.prior_radiation_courses and "prior_radiation" not in raw_pt_ctx and not base_ctx.prior_radiation:
+            patch["prior_radiation"] = True
         return base_ctx.model_copy(update=patch) if patch else base_ctx
 
     patient_ctx_cfg = (
@@ -5903,6 +7507,7 @@ def _build_patient_trial_context(
         else {}
     )
     diagnosis = ctx.primary_condition or str(patient_ctx_cfg.get("diagnosis_summary") or "")
+
     def _is_vaccine_med(name: str) -> bool:
         low = (name or "").strip().lower()
         return any(tok in low for tok in _INVESTIGATIONAL_VACCINE_TOKENS)
@@ -5913,12 +7518,14 @@ def _build_patient_trial_context(
         for m in ledger.medications
         if m.status in {"ACTIVE", "OFF_EHR_ACTIVE"} and not _is_vaccine_med(m.canonical_name)
     ]
+    # Strictly filter `prior_therapies` to antineoplastic agents so supportive meds never trigger false prior-line exclusions!
     prior_therapies = [
         m.canonical_name
         for m in ledger.medications
-        if m.status in {"COMPLETED", "HELD", "OFF_EHR_ACTIVE"} and not _is_vaccine_med(m.canonical_name)
+        if m.status in {"COMPLETED", "HELD", "OFF_EHR_ACTIVE"}
+        and not _is_vaccine_med(m.canonical_name)
+        and (_is_antineoplastic_therapy_entry(m.canonical_name) or _is_oncology_drug_name(m.canonical_name))
     ]
-    # Also detect documented prior completed cytotoxic chemotherapy regimens from trusted clinical records
     seen_prior_low = {p.lower() for p in (*prior_therapies, *active_meds)}
     _prior_chemo_re = re.compile(
         r"\b(m?FOLFIRINOX|FOLFOX|FOLFIRI|NALIRIFOX|gemcitabine(?:\s*(?:\+|/|and)\s*nab-paclitaxel)?|"
@@ -5929,7 +7536,6 @@ def _build_patient_trial_context(
         if prov not in {"CLINICAL_RECORD", "DONOR_VERIFIED_UPDATE"} or not txt:
             continue
         for cm in _prior_chemo_re.finditer(txt):
-            # Only count as prior therapy if sentence context indicates prior/completed/cycles (not hypothetical future option)
             sent_start = max(txt.rfind(".", 0, cm.start()), txt.rfind("\n", 0, cm.start())) + 1
             sent_end = min(
                 [p for p in (txt.find(".", cm.end()), txt.find("\n", cm.end())) if p != -1] or [len(txt)]
@@ -5945,15 +7551,31 @@ def _build_patient_trial_context(
                 if regimen.lower() not in seen_prior_low:
                     prior_therapies.append(regimen)
                     seen_prior_low.add(regimen.lower())
+
+    inferred_disease_status: Literal["NED", "STABLE", "RECURRENT", "PROGRESSIVE", "NEWLY_DIAGNOSED", "UNKNOWN"] = "STABLE"
+    if ledger.response_assessments:
+        latest_ra = sorted(ledger.response_assessments, key=lambda r: r.scan_date)[-1]
+        rc_up = latest_ra.response_call.strip().upper()
+        if rc_up in {"PD", "ICPD", "PMD"}:
+            inferred_disease_status = "PROGRESSIVE"
+        elif rc_up in {"CR", "CMR"}:
+            inferred_disease_status = "NED"
+        else:
+            inferred_disease_status = "STABLE"
+
+    has_prior_tmz = any("temozolomide" in t.lower() for t in (*prior_therapies, *active_meds))
     return PatientTrialContext(
         diagnosis=diagnosis,
-        disease_status="STABLE",
+        disease_status=inferred_disease_status,
         prior_therapies=prior_therapies,
         active_medications=active_meds,
+        prior_radiation=bool(ledger.prior_radiation_courses),
+        prior_temozolomide=has_prior_tmz,
         prior_personalized_vaccine=has_vaccine,
         germline_hazards=list(ledger.patient_safety_profile.germline_predisposition_hazards),
         actionable_biomarkers=actionable_biomarkers,
         allow_conditional_at_progression=True,
+        treat_washout_as_scheduling_caveat=True,
         **enriched_optional_fields,
     )
 
@@ -5962,13 +7584,15 @@ def _bib_entry_from_pubmed_article(
     article: Mapping[str, Any],
     default_year: int,
 ) -> Optional[BibEntry]:
+    if bool(article.get("is_retracted", False)):
+        return None
     title = str(article.get("title") or "").strip().rstrip(".")
     if not title:
         return None
     pmid = re.sub(r"^PMID:\s*", "", str(article.get("pmid") or "").strip(), flags=re.IGNORECASE) or None
     doi = str(article.get("doi") or "").strip() or None
     raw_authors = article.get("authors") or []
-    authors = [str(a).strip() for a in raw_authors if str(a).strip()] or ["Clinical Oncology Study Group"]
+    authors = [str(a).strip() for a in raw_authors if str(a).strip()]
     year_val = article.get("year")
     try:
         year = int(year_val) if year_val is not None else default_year
@@ -5978,8 +7602,9 @@ def _bib_entry_from_pubmed_article(
         year = default_year
     journal = str(article.get("journal") or "PubMed").strip()
     url = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else (f"https://doi.org/{doi}" if doi else None)
+    key_seed_authors = authors if authors else [f"pmid{pmid}" if pmid else "article"]
     return BibEntry(
-        cite_key=make_cite_key(authors, year, title),
+        cite_key=make_cite_key(key_seed_authors, year, title),
         entry_type="article",
         title=title,
         authors=authors,
@@ -5995,6 +7620,8 @@ def _bib_entry_from_openalex_work(
     work: Mapping[str, Any],
     default_year: int,
 ) -> Optional[BibEntry]:
+    if bool(work.get("is_retracted", False)):
+        return None
     title = str(work.get("title") or work.get("display_name") or "").strip().rstrip(".")
     if not title:
         return None
@@ -6003,7 +7630,7 @@ def _bib_entry_from_openalex_work(
         doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", doi, flags=re.IGNORECASE).strip()
     pmid = re.sub(r"^PMID:\s*", "", str(work.get("pmid") or "").strip(), flags=re.IGNORECASE) or None
     raw_authors = work.get("authors") or []
-    authors = [str(a).strip() for a in raw_authors if str(a).strip()] or ["OpenAlex Indexed Authors"]
+    authors = [str(a).strip() for a in raw_authors if str(a).strip()]
     year_val = work.get("year") or work.get("publication_year")
     try:
         year = int(year_val) if year_val is not None else default_year
@@ -6013,8 +7640,9 @@ def _bib_entry_from_openalex_work(
         year = default_year
     journal = str(work.get("venue") or "OpenAlex").strip()
     url = f"https://doi.org/{doi}" if doi else (str(work.get("open_access_url") or "").strip() or None)
+    key_seed_authors = authors if authors else [f"pmid{pmid}" if pmid else "work"]
     return BibEntry(
-        cite_key=make_cite_key(authors, year, title),
+        cite_key=make_cite_key(key_seed_authors, year, title),
         entry_type="article",
         title=title,
         authors=authors,
@@ -6110,20 +7738,29 @@ def _index_live_pubmed_response(
     for art in articles_raw:
         if not isinstance(art, Mapping):
             continue
+        if bool(art.get("is_retracted", False)):
+            continue
         pmid = re.sub(r"^PMID:\s*", "", str(art.get("pmid") or "").strip(), flags=re.IGNORECASE)
+        doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", str(art.get("doi") or "").strip(), flags=re.IGNORECASE).strip()
         title = str(art.get("title") or "").strip()
         abstract = str(art.get("abstract") or "").strip()
         text_body = abstract or title
-        doc_id = f"PMID:{pmid}" if pmid else f"pubmed:{_slugify_id(title)}"
+        is_preprint = bool(art.get("is_preprint", False)) or str(art.get("source") or "").upper() == "PPR"
+        if is_preprint and text_body and not text_body.startswith("[PREPRINT"):
+            text_body = f"[PREPRINT — NOT PEER-REVIEWED] {text_body}"
+        doc_id = f"PMID:{pmid}" if pmid else (f"DOI:{doi}" if doi else f"pubmed:{_slugify_id(title)}")
+        if is_preprint:
+            ctx.preprint_doc_ids.add(doc_id)
         if text_body and not ctx.sentence_index.has_document(doc_id):
             ctx.sentence_index.index_document(
                 doc_id,
                 text_body,
                 provenance="BIO_API_GROUNDED",
             )
-        entry = _bib_entry_from_pubmed_article(art, default_year)
-        if entry is not None:
-            bib_entries.append(entry)
+        if not is_preprint:
+            entry = _bib_entry_from_pubmed_article(art, default_year)
+            if entry is not None:
+                bib_entries.append(entry)
     return bib_entries
 
 
@@ -6138,6 +7775,8 @@ def _index_live_openalex_response(
     for work in works_raw:
         if not isinstance(work, Mapping):
             continue
+        if bool(work.get("is_retracted", False)):
+            continue
         pmid = re.sub(r"^PMID:\s*", "", str(work.get("pmid") or "").strip(), flags=re.IGNORECASE)
         doi = str(work.get("doi") or "").strip()
         if doi:
@@ -6147,21 +7786,27 @@ def _index_live_openalex_response(
         if not abstract and isinstance(work.get("abstract_inverted_index"), Mapping):
             abstract = reconstruct_abstract_from_inverted_index(work["abstract_inverted_index"])
         text_body = abstract or title
+        is_preprint = bool(work.get("is_preprint", False))
+        if is_preprint and text_body and not text_body.startswith("[PREPRINT"):
+            text_body = f"[PREPRINT — NOT PEER-REVIEWED] {text_body}"
         if pmid:
             doc_id = f"PMID:{pmid}"
         elif doi:
             doc_id = f"DOI:{doi}"
         else:
             doc_id = f"openalex:{_slugify_id(title)}"
+        if is_preprint:
+            ctx.preprint_doc_ids.add(doc_id)
         if text_body and not ctx.sentence_index.has_document(doc_id):
             ctx.sentence_index.index_document(
                 doc_id,
                 text_body,
                 provenance="BIO_API_GROUNDED",
             )
-        entry = _bib_entry_from_openalex_work(work, default_year)
-        if entry is not None:
-            bib_entries.append(entry)
+        if not is_preprint:
+            entry = _bib_entry_from_openalex_work(work, default_year)
+            if entry is not None:
+                bib_entries.append(entry)
     return bib_entries
 
 
@@ -6208,14 +7853,27 @@ def _resolve_full_ctgov_study(
     return None
 
 
+_DIAGNOSTIC_PAREN_TOKEN_RE = re.compile(
+    r"\b(?:IDH[12]?|WHO|grade\s*[1-4IV]+|HER2(?:-low|-ultralow|\+|-)?|HR[+-]|ER[+-]|PR[+-]|"
+    r"TNBC|MSI(?:-H)?|MSS|dMMR|pMMR|BRCA[12]?|EGFR|ALK|ROS1|RET|MET|KRAS|BRAF|NTRK|1p/?19q)\b",
+    re.IGNORECASE,
+)
+
+
 def _normalize_condition_for_bio_search(raw_cond: str) -> str:
-    """Strip parentheticals and anatomical side/lobe qualifiers for high-recall PubMed/OpenAlex/CT.gov queries."""
-    no_parens = re.sub(r"\([^)]*\)", " ", raw_cond or "")
-    stripped = _ANATOMICAL_QUALIFIER_RE.sub(" ", no_parens)
+    """Preserve clinically defining molecular/grade parentheticals while stripping anatomical side/lobe qualifiers."""
+    def _keep_or_drop_paren(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        if _DIAGNOSTIC_PAREN_TOKEN_RE.search(inner):
+            return f" {inner} "
+        return " "
+
+    preserved_parens = re.sub(r"\(([^)]*)\)", _keep_or_drop_paren, raw_cond or "")
+    stripped = _ANATOMICAL_QUALIFIER_RE.sub(" ", preserved_parens)
     cleaned = re.sub(r"\s+", " ", stripped).strip(" ,;-:")
     if cleaned:
         return cleaned
-    fallback = re.sub(r"\s+", " ", no_parens).strip(" ,;-:")
+    fallback = re.sub(r"\s+", " ", preserved_parens).strip(" ,;-:")
     return fallback or ""
 
 
@@ -6251,11 +7909,15 @@ def _collect_stage3b_queries(
     cond_clean = _normalize_condition_for_bio_search(raw_cond)
 
     drivers: list[str] = []
+    driver_alleles: list[str] = []
     for var in ledger.verified_variants:
         if var.verdict in {"VERIFIED_ACTIONABLE", "VERIFIED_GERMLINE_HAZARD"}:
             g = var.gene.upper()
             if g not in drivers:
                 drivers.append(g)
+            lbl = _format_variant_biomarker_label(g, var.hgvs_p)
+            if lbl and lbl not in driver_alleles:
+                driver_alleles.append(lbl)
 
     # Top expressed targets (skip low/silent genes)
     expressed_sorted = sorted(
@@ -6282,7 +7944,9 @@ def _collect_stage3b_queries(
         lit_queries.extend(str(q).strip() for q in bundle["live_literature_queries"] if str(q).strip())
     if active_meds:
         lit_queries.append(f"{cond_clean} {active_meds[0]}".strip())
-    if drivers:
+    if driver_alleles:
+        lit_queries.append(f"{cond_clean} {' '.join(driver_alleles[:2])}".strip())
+    elif drivers:
         lit_queries.append(f"{cond_clean} {' '.join(drivers[:2])}".strip())
     for tgt in top_targets[:2]:
         lit_queries.append(f"{cond_clean} {tgt}".strip())
@@ -6296,7 +7960,9 @@ def _collect_stage3b_queries(
     ctgov_queries: list[str] = []
     if isinstance(bundle.get("live_trial_queries"), list):
         ctgov_queries.extend(str(q).strip() for q in bundle["live_trial_queries"] if str(q).strip())
-    if drivers:
+    if driver_alleles:
+        ctgov_queries.append(f"{cond_clean} {driver_alleles[0]}".strip())
+    elif drivers:
         ctgov_queries.append(f"{cond_clean} {drivers[0]}".strip())
     else:
         ctgov_queries.append(cond_clean or "solid tumor")
@@ -6335,6 +8001,7 @@ def _run_default_stage3b_trials_and_bib(
                 study,
                 patient_context=pt_ctx,
                 sentence_index=ctx.sentence_index,
+                defer_cohort_non_trial_cues=True,
             )
             if card.nct_id.upper() not in seen_ncts:
                 trial_cards.append(card)
@@ -6379,12 +8046,18 @@ def _run_default_stage3b_trials_and_bib(
                     _index_live_pubmed_response(pm_resp, ctx, default_year=default_year)
                 )
 
-        # 3B.2: Live OpenAlex literature
+        # 3B.2: Live OpenAlex & Europe PMC literature
         for oq in openalex_queries:
             oa_resp = _safe_bio_query(fetcher, ctx, "openalex", oq, limit=3, stage="stage3b")
             if oa_resp:
                 new_bib_entries.extend(
                     _index_live_openalex_response(oa_resp, ctx, default_year=default_year)
+                )
+        for epq in pubmed_queries[:2]:
+            ep_resp = _safe_bio_query(fetcher, ctx, "europepmc", epq, limit=3, stage="stage3b")
+            if ep_resp:
+                new_bib_entries.extend(
+                    _index_live_pubmed_response(ep_resp, ctx, default_year=default_year)
                 )
 
         if new_bib_entries:
@@ -6412,6 +8085,7 @@ def _run_default_stage3b_trials_and_bib(
                         full_study,
                         patient_context=pt_ctx,
                         sentence_index=ctx.sentence_index,
+                        defer_cohort_non_trial_cues=True,
                     )
                 except Exception as exc:
                     ctx.live_bio_audit.setdefault("errors", []).append(
@@ -6605,7 +8279,16 @@ def _run_default_stage3b_trials_and_bib(
             ),
         )
 
-    return ledger.model_copy(update={"trial_cards": trial_cards})
+    return ledger.model_copy(
+        update={
+            "trial_cards": trial_cards,
+            **(
+                {"non_trial_access_cues": dict(ctx.non_trial_access_cues)}
+                if ctx.non_trial_access_cues
+                else {}
+            ),
+        }
+    )
 
 
 _run_default_stage3b_literature_and_trials = _run_default_stage3b_trials_and_bib
@@ -7044,6 +8727,8 @@ def _build_stage3b_evidence_digest(
         year = int(bib.year) if bib else 0
         hits = len(lane_pat.findall(f"{title} {finding}"))
         card: dict[str, Any] = {"pmid": doc_id, "doc_id": doc_id}
+        if doc_id in ctx.preprint_doc_ids:
+            card["is_preprint"] = True
         if year:
             card["year"] = year
         if title:
@@ -7065,6 +8750,8 @@ def _build_stage3b_evidence_digest(
         year = int(bib.year) if bib else 0
         hits = len(lane_pat.findall(f"{title} {finding}"))
         card = {"doi": doc_id, "doc_id": doc_id}
+        if doc_id in ctx.preprint_doc_ids:
+            card["is_preprint"] = True
         if year:
             card["year"] = year
         if title:
@@ -7075,12 +8762,13 @@ def _build_stage3b_evidence_digest(
     openalex_scored.sort(key=lambda x: (x[0], x[1], x[2]["doi"]))
     openalex_cards = [c for _, _, c in openalex_scored[:6]]
 
-    # 3. Compact TrialEligibilityCards (status, verdict, interventions, inclusion & exclusion flags)
+    # 3. Compact TrialEligibilityCards (sorted by verdict, US recruiting site count descending, NCT ID)
     trial_cards_sorted = sorted(
         ledger.trial_cards,
         key=lambda tc: (
             0 if tc.verdict in {"ELIGIBLE_DISCUSSION", "CONDITIONAL_AT_PROGRESSION"} else (1 if tc.overall_status.upper() == "RECRUITING" else 2),
-            0 if tc.us_sites_count > 0 else 1,
+            0 if tc.us_recruiting_sites_count > 0 else (1 if tc.us_sites_count > 0 else 2),
+            -int(tc.us_recruiting_sites_count or 0),
             tc.nct_id,
         ),
     )
@@ -7125,14 +8813,17 @@ def _build_stage3b_evidence_digest(
     clinvar_scored.sort(key=lambda x: (x[0], x[1]))
     clinvar_cards = [c for _, _, c in clinvar_scored[: (8 if lane in {"LANE1_SOC_AUDIT", "LANE4_ASSAY_MONITORING"} else 4)]]
 
-    # 5. openFDA clinical PK vs in-vitro DDI summary
+    # 5. openFDA clinical PK vs in-vitro DDI summary (incl. victim/perpetrator/transporters)
     openfda_cards = [
         {
             "drug": str(getattr(r, "drug_name", "")),
             "doc_id": f"openfda_{_slugify_id(str(getattr(r, 'drug_name', '')))}",
             "clinical_pk": [str(x)[:130] for x in list(getattr(r, "clinical_pk_and_tested_negative_ddis", []))[:3]],
+            "victim_ddis": [str(x)[:120] for x in list(getattr(r, "victim_ddis", []) or ())[:2]],
+            "perpetrator_ddis": [str(x)[:120] for x in list(getattr(r, "perpetrator_ddis", []) or ())[:2]],
             "tested_negative": list(getattr(r, "tested_negative_substrates", []))[:4],
             "in_vitro_only": list(getattr(r, "in_vitro_enzymes_flagged", []))[:6],
+            "transporters": list(getattr(r, "transporters_flagged", []) or ())[:6],
         }
         for r in ctx.fda_ddi_results[:4]
     ]
@@ -7318,8 +9009,10 @@ def _build_wave3_stage4_mdtb_slices(
         "weight_kg",
         "height_cm",
         "bsa_m2",
+        "egfr_ml_min",
         "cockcroft_gault_crcl_ml_min",
         "nci_odwg_hepatic_group",
+        "baseline_qtc_ms",
         "baseline_lvef_pct",
         "hbv_serology_status",
         "fertility_preservation_relevant",
@@ -7328,6 +9021,16 @@ def _build_wave3_stage4_mdtb_slices(
         val = getattr(psp, fld, None)
         if val is not None:
             safety_snap[fld] = val[:160] if isinstance(val, str) else val
+    if psp.acute_red_flags:
+        safety_snap["acute_red_flags"] = [str(f)[:160] for f in psp.acute_red_flags[:6]]
+    if psp.documented_allergies_hypersensitivities:
+        safety_snap["documented_allergies_hypersensitivities"] = [
+            str(a)[:160] for a in psp.documented_allergies_hypersensitivities[:6]
+        ]
+    if psp.germline_predisposition_hazards:
+        safety_snap["germline_predisposition_hazards"] = [
+            str(g)[:160] for g in psp.germline_predisposition_hazards[:6]
+        ]
     if safety_snap:
         slices["patient_safety_snapshot"] = safety_snap
 
@@ -7473,6 +9176,11 @@ def _build_lane_tailored_stage4_inputs(
     }
     if "patient_safety_snapshot" in mdtb_slices:
         base_core["patient_safety_snapshot"] = mdtb_slices["patient_safety_snapshot"]
+    s2a_all_lanes = _compact_stage2a_pharmacy_summary(ctx.stage2a_pharmacy_calculators)
+    if s2a_all_lanes:
+        base_core["stage2a_pharmacy_calculators"] = s2a_all_lanes
+    if ledger.medication_peak_audits:
+        base_core["medication_peak_audits"] = ledger.medication_peak_audits[:4]
     if ctx.existing_board_proposals:
         base_core["existing_board_proposals"] = ctx.existing_board_proposals
     if ctx.donor_qa_metadata:
@@ -7991,6 +9699,8 @@ def _attach_grounded_stage3b_evidence_to_hypothesis(
     cleaned_existing_refs = []
     for sr in hyp.sentence_refs:
         if hyp.target_channel == "CHANNEL_A_CLINICAL":
+            if sr.doc_id in ctx.preprint_doc_ids:
+                continue
             if sr.doc_id.startswith("ctgov:"):
                 ref_nct = sr.doc_id.split(":", 1)[1].strip().upper()
                 if ref_nct in inactive_nct_set:
@@ -8005,15 +9715,31 @@ def _attach_grounded_stage3b_evidence_to_hypothesis(
     updated_refs = list(cleaned_existing_refs)
     existing_doc_ids = {sr.doc_id for sr in updated_refs}
     for cand_doc in (*sorted(cited_pmids), *sorted(cited_dois), *(f"ctgov:{n}" for n in sorted(affirmative_ncts))):
+        if hyp.target_channel == "CHANNEL_A_CLINICAL" and cand_doc in ctx.preprint_doc_ids:
+            continue
         if cand_doc not in existing_doc_ids and ctx.sentence_index.has_document(cand_doc):
             recs = ctx.sentence_index.get_records(cand_doc)
             if recs:
                 updated_refs.append(ctx.sentence_index.hydrate_ref(cand_doc, [recs[0].sentence_idx]))
                 existing_doc_ids.add(cand_doc)
+    demote_preprint_only = False
     if not updated_refs:
         updated_refs = list(hyp.sentence_refs)
+        if hyp.target_channel == "CHANNEL_A_CLINICAL" and updated_refs and all(
+            sr.doc_id in ctx.preprint_doc_ids for sr in updated_refs
+        ):
+            demote_preprint_only = True
 
     updates: dict[str, Any] = {}
+    if demote_preprint_only:
+        updates["target_channel"] = "CHANNEL_B_FRONTIER_QUARANTINE"
+        if hyp.day1_falsification is None:
+            updates["day1_falsification"] = Day1FalsificationPlan(
+                assay_or_test="Peer-reviewed clinical publication and oncology care-team verification",
+                turnaround_days=7,
+                sample_source="clinical_evaluation",
+                numeric_kill_switch="Absence of peer-reviewed clinical efficacy or safety confirmation",
+            )
     if len(attached_cards) != len(hyp.trial_cards):
         updates["trial_cards"] = attached_cards
     if updated_refs != list(hyp.sentence_refs):
@@ -8191,6 +9917,27 @@ def _run_default_stage4_ideation(
             ctx.untrusted_comments,
             max_total_bytes=_stage4_untrusted_comment_budget(min_target_budget),
         )
+        date_shift_offset: Optional[int] = None
+        if ctx.deidentify_cloud_prompts:
+            date_shift_offset = derive_case_date_offset_days(ledger.case_id)
+            lane_facts = {
+                lk: redact_clinical_phi_obj(
+                    lv,
+                    known_names=ctx.known_phi_names,
+                    date_mode="shift",
+                    date_offset_days=date_shift_offset,
+                )
+                for lk, lv in lane_facts.items()
+            }
+            bounded_stage4_untrusted = [
+                redact_clinical_phi(
+                    uc,
+                    known_names=ctx.known_phi_names,
+                    date_mode="shift",
+                    date_offset_days=date_shift_offset,
+                )
+                for uc in bounded_stage4_untrusted
+            ]
         lane_outputs = engine.run_all_lanes(
             ledger.case_id,
             lane_facts,
@@ -8202,7 +9949,20 @@ def _run_default_stage4_ideation(
             timeout_s=model_timeout_s,
         )
         for out in lane_outputs.values():
-            all_proposals.extend(out.proposals)
+            if date_shift_offset is not None:
+                restored_props = [
+                    p.model_copy(
+                        update={
+                            "title": restore_shifted_dates(p.title, date_shift_offset),
+                            "summary": restore_shifted_dates(p.summary, date_shift_offset),
+                            "caveat_number_one": restore_shifted_dates(p.caveat_number_one, date_shift_offset),
+                        }
+                    )
+                    for p in out.proposals
+                ]
+                all_proposals.extend(restored_props)
+            else:
+                all_proposals.extend(out.proposals)
             extra_ruled_out.extend(out.ruled_out)
             all_vetoes.extend(out.artifact_and_trap_veto_list)
             collected_board_comments.extend(out.board_comments)
@@ -8429,6 +10189,35 @@ def _evaluate_candidate_gate(
     cand_flags = sorted(set(artifact_flags) | set(spec.get("public_screen_artifact_flags") or ()))
 
     if modality == "small_molecule":
+        has_grounded_potency = spec.get("potency_nm") is not None
+        has_grounded_exposure = (
+            spec.get("cavg_u_nm") is not None
+            or (
+                spec.get("fu_primary") is not None
+                and (
+                    spec.get("cmax_total_um") is not None
+                    or (spec.get("cmax_total_ng_ml") is not None and spec.get("mw_g_mol") is not None)
+                )
+            )
+        )
+        if bool(spec.get("ungrounded_pk", False)) or not has_grounded_potency:
+            return evaluate_ungrounded_pk_candidate(
+                candidate_name=str(spec["candidate_name"]),
+                modality="small_molecule",
+                access_tier=spec.get("access_tier"),
+                evidence_stratum=spec.get("evidence_stratum"),
+                patient_safety=ledger.patient_safety_profile,
+                active_medications=active_meds,
+                safety_kwargs=spec.get("safety_kwargs"),
+                public_screen_artifact_flags=cand_flags,
+                faers_audited_pts=faers_dicts,
+                zero_inference_ae_compliant=zero_ae_compliant,
+                mistake_ledger=mistake_ledger,
+                case_id=ledger.case_id,
+                proposing_model_family=spec.get("proposing_model_family", ModelFamily.GEMINI),
+                proposing_model_slug=str(spec.get("proposing_model_slug") or "stage4-ideator"),
+                proposing_adapter=spec.get("proposing_adapter", "agy_cli"),
+            )
         fu_ref_raw = spec.get("fu_source_ref")
         fu_ref: Optional[SentenceRef] = None
         if isinstance(fu_ref_raw, SentenceRef):
@@ -8446,11 +10235,13 @@ def _evaluate_candidate_gate(
             mw_g_mol=spec.get("mw_g_mol"),
             cmax_total_um=spec.get("cmax_total_um"),
             cavg_u_nm=spec.get("cavg_u_nm"),
+            ctrough_u_nm=spec.get("ctrough_u_nm"),
             assay_platform=str(spec.get("assay_platform") or "cellular_ic50"),
             is_atp_competitive_cell_free=bool(spec.get("is_atp_competitive_cell_free", False)),
+            inhibition_mechanism=str(spec.get("inhibition_mechanism") or "reversible_atp_competitive"),  # type: ignore[arg-type]
             active_metabolite_mediated=bool(spec.get("active_metabolite_mediated", False)),
             active_metabolite_ratio=spec.get("active_metabolite_ratio"),
-            is_cns_tumor=bool(spec.get("is_cns_tumor", False)),
+            is_cns_tumor=bool(spec.get("is_cns_tumor", _is_primary_cns_tumor(ctx.primary_condition))),
             cns_kpuu_brain=spec.get("cns_kpuu_brain"),
             csf_unbound_nm=spec.get("csf_unbound_nm"),
             efflux_flags=spec.get("efflux_flags") or (),
@@ -8474,7 +10265,10 @@ def _evaluate_candidate_gate(
             target_expression_verified=bool(spec.get("target_expression_verified", False)),
             delivery_or_cns_route_verified=bool(spec.get("delivery_or_cns_route_verified", False)),
             tumor_target_tpm=spec.get("tumor_target_tpm"),
+            expression_unit=str(spec.get("expression_unit") or "TPM"),  # type: ignore[arg-type]
+            ihc_status=spec.get("ihc_status"),
             gtex_normal_brain_tpm=spec.get("gtex_normal_brain_tpm"),
+            gtex_normal_max_vital_organ_tpm=spec.get("gtex_normal_max_vital_organ_tpm"),
             patient_safety=ledger.patient_safety_profile,
             active_medications=active_meds,
             safety_kwargs=spec.get("safety_kwargs"),
@@ -8485,14 +10279,19 @@ def _evaluate_candidate_gate(
             case_id=ledger.case_id,
         )
     if modality == "aso":
+        plt_val, _ = _extract_latest_lab_value_and_uln(ledger.lab_audits, ("Platelets", "Platelet Count", "PLT"), "Platelets")
         return evaluate_aso_gate(
             candidate_name=str(spec["candidate_name"]),
             splice_or_aso_invariants_verified=bool(spec.get("splice_or_aso_invariants_verified", False)),
             delivery_or_cns_route_verified=bool(spec.get("delivery_or_cns_route_verified", False)),
+            platelet_count_per_ul=spec.get("platelet_count_per_ul", plt_val),
             patient_safety=ledger.patient_safety_profile,
+            active_medications=active_meds,
             safety_kwargs=spec.get("safety_kwargs"),
             public_screen_artifact_flags=cand_flags,
             zero_inference_ae_compliant=zero_ae_compliant,
+            mistake_ledger=mistake_ledger,
+            case_id=ledger.case_id,
         )
     if modality in {"vaccine", "cell_therapy"}:
         return evaluate_vaccine_or_cell_therapy_gate(
@@ -8500,11 +10299,15 @@ def _evaluate_candidate_gate(
             modality=modality,  # type: ignore[arg-type]
             target_expression_verified=bool(spec.get("target_expression_verified", False)),
             immunogenicity_or_coa_verified=bool(spec.get("immunogenicity_or_coa_verified", False)),
+            lvef_pct=spec.get("lvef_pct", ledger.patient_safety_profile.baseline_lvef_pct),
+            crcl_ml_min=spec.get("crcl_ml_min", ledger.patient_safety_profile.cockcroft_gault_crcl_ml_min),
             patient_safety=ledger.patient_safety_profile,
             active_medications=active_meds,
             safety_kwargs=spec.get("safety_kwargs"),
             public_screen_artifact_flags=cand_flags,
             zero_inference_ae_compliant=zero_ae_compliant,
+            mistake_ledger=mistake_ledger,
+            case_id=ledger.case_id,
         )
     if modality == "combination":
         comp_gates = [
@@ -8526,10 +10329,145 @@ def _evaluate_candidate_gate(
             hard_combination_contraindications=spec.get("hard_combination_contraindications") or (),
             public_screen_artifact_flags=cand_flags,
             zero_inference_ae_compliant=zero_ae_compliant,
+            mistake_ledger=mistake_ledger,
+            case_id=ledger.case_id,
         )
     raise ValueError(f"Unsupported pharmacology modality '{modality}'")
 
 
+_NON_DRUG_DIAGNOSTIC_PROPOSAL_RE = re.compile(
+    r"\b(?:referral|monitoring|reconcil\w*|pharmacist|ihc|immunohistochem\w*|prescreen|pre-?qualif\w*|"
+    r"methylation|classifier|sequencing|genotyp\w*|hla\s+typing|certificate\s+of\s+analysis|\bcoa\b|"
+    r"elispot|immunomonitor\w*|spectroscop\w*|mrs|pet\s+scan|mri\s+protocol|biopsy|counseling|fertility)\b",
+    re.IGNORECASE,
+)
+_CONTINUE_CURRENT_TX_RE = re.compile(
+    r"^\s*(?:continue|maintain|ongoing|keep|stay\s+the\s+course)\b",
+    re.IGNORECASE,
+)
+_BIOLOGIC_STEM_RE = re.compile(r"(?:mab|tamig|tacept|ercept|acept)\b", re.IGNORECASE)
+_DRUG_TARGET_MAP: dict[str, str] = {
+    "tarlatamab": "DLL3",
+    "obrixtamig": "DLL3",
+    "gocatamig": "DLL3",
+    "trastuzumab": "ERBB2",
+    "pertuzumab": "ERBB2",
+    "cetuximab": "EGFR",
+    "panitumumab": "EGFR",
+    "amivantamab": "MET",
+    "telisotuzumab": "MET",
+    "sacituzumab": "TACSTD2",
+    "datopotamab": "TACSTD2",
+}
+
+
+def _auto_construct_stage5a_candidate_specs(
+    ledger: CaseLedger,
+    ctx: _PipelineRuntimeContext,
+    existing_specs: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Auto-construct Stage 5A pharmacology candidate specs for newly proposed Stage 4 drugs/combinations."""
+    covered_hyp_ids = {str(s.get("hypothesis_id") or "").strip() for s in existing_specs if isinstance(s, Mapping)}
+    covered_names = {str(s.get("candidate_name") or "").strip().lower() for s in existing_specs if isinstance(s, Mapping)}
+    active_med_lows = {
+        m.canonical_name.strip().lower()
+        for m in ledger.medications
+        if m.status in {"ACTIVE", "OFF_EHR_ACTIVE"}
+    }
+    tx_by_gene = {t.gene.strip().upper(): t for t in ledger.transcriptome_targets}
+
+    auto_specs: list[dict[str, Any]] = []
+    for hyp in ledger.actionable_hypotheses:
+        if hyp.pharmacology_gate is not None or hyp.hypothesis_id in covered_hyp_ids:
+            continue
+        if hyp.active_therapy_safety_audit:
+            continue
+        title_str = (hyp.title or "").strip()
+        if not title_str or _NON_DRUG_DIAGNOSTIC_PROPOSAL_RE.search(title_str):
+            continue
+        if hyp.lane == "LANE4_ASSAY_MONITORING":
+            continue
+
+        # Extract candidate drug tokens strictly from hypothesis title so cited background drugs in summary aren't mis-gated
+        matched_drugs: list[str] = []
+        seen_d: set[str] = set()
+        title_low = title_str.lower()
+        for known in sorted(_EXPLICIT_ONCO_DRUG_NAMES):
+            if re.search(rf"\b{re.escape(known)}\b", title_low):
+                if known not in seen_d:
+                    seen_d.add(known)
+                    matched_drugs.append(known)
+        for m_inn in _INN_DRUG_STEM_RE.finditer(title_str):
+            tok = m_inn.group(1).strip()
+            tok_l = tok.lower()
+            if tok_l not in seen_d and not any(nf in tok_l for nf in _NON_FDA_MED_TOKENS):
+                seen_d.add(tok_l)
+                matched_drugs.append(tok)
+
+        if not matched_drugs:
+            continue
+        # Do not quarantine a simple "Continue <current active drug>" Lane 1 SOC maintenance audit
+        if (
+            hyp.lane == "LANE1_SOC_AUDIT"
+            and _CONTINUE_CURRENT_TX_RE.search(title_str)
+            and all(d.lower() in active_med_lows for d in matched_drugs)
+        ):
+            continue
+
+        def _single_drug_spec(d_name: str) -> dict[str, Any]:
+            d_low = d_name.lower()
+            if _BIOLOGIC_STEM_RE.search(d_low) or any(k in title_low for k in ("bispecific", "antibody-drug conjugate", " adc ")):
+                tgt_gene = _DRUG_TARGET_MAP.get(d_low)
+                if not tgt_gene:
+                    for g_cand in tx_by_gene:
+                        if re.search(rf"\b{re.escape(g_cand)}\b", f"{hyp.title} {hyp.summary}", re.IGNORECASE):
+                            tgt_gene = g_cand
+                            break
+                tx_rec = tx_by_gene.get(tgt_gene) if tgt_gene else None
+                return {
+                    "hypothesis_id": hyp.hypothesis_id,
+                    "candidate_name": d_name,
+                    "modality": "biologic_mab_adc",
+                    "target_expression_verified": bool(tx_rec is not None),
+                    "delivery_or_cns_route_verified": not _is_primary_cns_tumor(ctx.primary_condition)
+                    or bool(re.search(r"\b(?:blood-brain|bbb|intrathecal|convection|cns\s+activity|brain\s+penetr)\b", hyp.summary, re.IGNORECASE)),
+                    **({"tumor_target_tpm": tx_rec.value, "expression_unit": tx_rec.metric_unit} if tx_rec is not None else {}),
+                    **({"gtex_normal_brain_tpm": tx_rec.gtex_normal_brain_tpm} if tx_rec and tx_rec.gtex_normal_brain_tpm is not None else {}),
+                    **(
+                        {"gtex_normal_max_vital_organ_tpm": tx_rec.gtex_normal_max_vital_organ_tpm}
+                        if tx_rec and tx_rec.gtex_normal_max_vital_organ_tpm is not None
+                        else {}
+                    ),
+                    **({"ihc_status": tx_rec.ihc_status} if tx_rec and tx_rec.ihc_status else {}),
+                }
+            return {
+                "hypothesis_id": hyp.hypothesis_id,
+                "candidate_name": d_name,
+                "modality": "small_molecule",
+                "ungrounded_pk": True,
+                "access_tier": hyp.access_tier,
+                "evidence_stratum": hyp.evidence_stratum,
+                "proposing_model_family": hyp.proposing_model_families[0] if hyp.proposing_model_families else ModelFamily.GEMINI,
+            }
+
+        if len(matched_drugs) >= 2 and re.search(r"(?:\+|/|\bplus\b|\bwith\b|\band\b|\bcombination\b)", title_low):
+            combo_name = " + ".join(matched_drugs[:3])
+            if combo_name.lower() in covered_names:
+                continue
+            auto_specs.append(
+                {
+                    "hypothesis_id": hyp.hypothesis_id,
+                    "candidate_name": combo_name,
+                    "modality": "combination",
+                    "component_specs": [_single_drug_spec(d) for d in matched_drugs[:3]],
+                }
+            )
+        else:
+            primary_d = matched_drugs[0]
+            if primary_d.lower() in covered_names:
+                continue
+            auto_specs.append(_single_drug_spec(primary_d))
+    return auto_specs
 def _default_stage5a_pharmacology_filter(ledger: CaseLedger) -> CaseLedger:
     """Defensive Stage 5A safeguard moving any rejected pharmacology/trial items into ruled_out."""
     kept_hypotheses = []
@@ -8766,8 +10704,15 @@ def _run_default_stage5a_pharmacology(
         else:
             default_ae_compliant = default_ae_compliant and ae_res.compliant
 
-    cand_specs = bundle.get("pharmacology_candidates")
-    if not isinstance(cand_specs, list) or not cand_specs:
+    raw_cand_specs = bundle.get("pharmacology_candidates")
+    explicit_specs: list[Mapping[str, Any]] = (
+        [s for s in raw_cand_specs if isinstance(s, Mapping)]
+        if isinstance(raw_cand_specs, list)
+        else []
+    )
+    auto_specs = _auto_construct_stage5a_candidate_specs(ledger, ctx, explicit_specs)
+    cand_specs: list[Mapping[str, Any]] = [*explicit_specs, *auto_specs]
+    if not cand_specs:
         return _default_stage5a_pharmacology_filter(ledger)
 
     hyps = list(ledger.actionable_hypotheses)
@@ -8839,7 +10784,20 @@ def _run_default_stage5a_pharmacology(
                     matched_gate = g
                     break
         if matched_gate is not None:
-            hyp = hyp.model_copy(update={"pharmacology_gate": matched_gate})
+            hyp_upd: dict[str, Any] = {"pharmacology_gate": matched_gate}
+            if (
+                getattr(matched_gate, "pk_ungrounded_pharmacist_review", False)
+                and hyp.target_channel == "CHANNEL_A_CLINICAL"
+            ):
+                hyp_upd["target_channel"] = "CHANNEL_B_FRONTIER_QUARANTINE"
+                if hyp.day1_falsification is None:
+                    hyp_upd["day1_falsification"] = Day1FalsificationPlan(
+                        assay_or_test="Oncology clinical pharmacist quantitative unbound PK/exposure and label verification",
+                        turnaround_days=5,
+                        sample_source="clinical_evaluation",
+                        numeric_kill_switch="Absence of verified human unbound exposure (Cmax,u/potency) or unresolved organ/DDI collision",
+                    )
+            hyp = hyp.model_copy(update=hyp_upd)
         updated_hyps.append(hyp)
 
     attrition.append(
@@ -8851,9 +10809,20 @@ def _run_default_stage5a_pharmacology(
         )
     )
 
+    hyp_ch_by_id = {h.hypothesis_id: h.target_channel for h in updated_hyps}
+    synced_dmap = [
+        (
+            {**dict(entry), "target_channel": hyp_ch_by_id[str(entry.get("hypothesis_id"))]}
+            if isinstance(entry, Mapping) and str(entry.get("hypothesis_id")) in hyp_ch_by_id
+            else entry
+        )
+        for entry in ledger.disagreement_map
+    ]
+
     updated_ledger = ledger.model_copy(
         update={
             "actionable_hypotheses": updated_hyps,
+            "disagreement_map": synced_dmap,
             "ruled_out": ruled_out,
             "attrition_funnel": attrition,
         }
@@ -8889,6 +10858,9 @@ _IMMUTABLE_CASE_LEDGER_TOP_LEVEL_FIELDS: frozenset[str] = frozenset(
         "oncokb_enabled",
         "oncokb_terms_url",
         "oncokb_attribution_banner",
+        "non_trial_access_cues",
+        "medication_peak_audits",
+        "stage2a_pharmacy_alerts",
         "mistakes",
         "preflight_report",
     }
@@ -8909,6 +10881,8 @@ _IMMUTABLE_HYPOTHESIS_FIELDS: frozenset[str] = frozenset(
         "proposing_model_families",
         "consensus_status",
         "pharmacology_gate",
+        "active_therapy_safety_audit",
+        "tainted_by_untrusted_comment",
     }
 )
 _EDITABLE_HYPOTHESIS_FIELDS: frozenset[str] = frozenset(
@@ -8980,9 +10954,76 @@ def _canonical_json_fingerprint(obj: Any) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def _is_valid_synced_disagreement_map(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    *,
+    allow_controlled_append: bool = False,
+) -> bool:
+    """Return True ONLY when `after['disagreement_map']` differs from `before['disagreement_map']` solely by syncing `target_channel` to valid `CHANNEL_A_CLINICAL -> CHANNEL_B_FRONTIER_QUARANTINE` demotions (and any `sync_disagreement_map_channels` tail tracking entries)."""
+    b_dm = before.get("disagreement_map")
+    a_dm = after.get("disagreement_map")
+    if not isinstance(b_dm, list) or not isinstance(a_dm, list) or len(a_dm) < len(b_dm):
+        return False
+    b_hyps = before.get("actionable_hypotheses")
+    a_hyps = after.get("actionable_hypotheses")
+    if not isinstance(b_hyps, list) or not isinstance(a_hyps, list):
+        return False
+    allowed_demotions: set[str] = set()
+    b_ch_by_id = {
+        str(h.get("hypothesis_id")): h.get("target_channel")
+        for h in b_hyps
+        if isinstance(h, Mapping) and h.get("hypothesis_id")
+    }
+    a_hyp_by_id = {
+        str(h.get("hypothesis_id")): h
+        for h in a_hyps
+        if isinstance(h, Mapping) and h.get("hypothesis_id")
+    }
+    for h in a_hyps:
+        if not isinstance(h, Mapping):
+            continue
+        hid = str(h.get("hypothesis_id") or "")
+        if (
+            hid in b_ch_by_id
+            and b_ch_by_id[hid] == "CHANNEL_A_CLINICAL"
+            and h.get("target_channel") == "CHANNEL_B_FRONTIER_QUARANTINE"
+        ):
+            allowed_demotions.add(hid)
+    b_dm_ids: set[str] = set()
+    for b_row, a_row in zip(b_dm, a_dm[: len(b_dm)]):
+        if isinstance(b_row, Mapping) and b_row.get("hypothesis_id"):
+            b_dm_ids.add(str(b_row.get("hypothesis_id")))
+        if _strict_json_equal(b_row, a_row):
+            continue
+        if not isinstance(b_row, Mapping) or not isinstance(a_row, Mapping):
+            return False
+        hid = str(b_row.get("hypothesis_id") or "")
+        if hid not in allowed_demotions or a_row.get("target_channel") != "CHANNEL_B_FRONTIER_QUARANTINE":
+            return False
+        expected = {**dict(b_row), "target_channel": "CHANNEL_B_FRONTIER_QUARANTINE"}
+        if not _strict_json_equal(expected, a_row):
+            return False
+    for tail_row in a_dm[len(b_dm) :]:
+        if not isinstance(tail_row, Mapping):
+            return False
+        hid = str(tail_row.get("hypothesis_id") or "")
+        if not hid or hid in b_dm_ids or hid not in a_hyp_by_id:
+            return False
+        if hid not in b_ch_by_id and not allow_controlled_append:
+            return False
+        if tail_row.get("canonical_entity") != f"repair_append:{hid.lower()}":
+            return False
+        if tail_row.get("target_channel") != a_hyp_by_id[hid].get("target_channel"):
+            return False
+    return True
+
+
 def validate_case_ledger_repair_immutability(
     before: Mapping[str, Any],
     after: Mapping[str, Any],
+    *,
+    allow_controlled_append: bool = False,
 ) -> list[str]:
     """Enforce strict patient-record and governance immutability across surgical repair patches.
 
@@ -9004,6 +11045,10 @@ def validate_case_ledger_repair_immutability(
     for key in sorted(before_keys & after_keys):
         if key in _IMMUTABLE_CASE_LEDGER_TOP_LEVEL_FIELDS or key not in _EDITABLE_CASE_LEDGER_TOP_LEVEL_FIELDS:
             if not _strict_json_equal(before[key], after[key]):
+                if key == "disagreement_map" and _is_valid_synced_disagreement_map(
+                    before, after, allow_controlled_append=allow_controlled_append
+                ):
+                    continue
                 violations.append(f"Immutable top-level CaseLedger field '{key}' was modified")
 
     # Validate actionable_hypotheses
@@ -9046,6 +11091,21 @@ def validate_case_ledger_repair_immutability(
                         continue
                     seen_after_ids.add(hid)
                     if hid not in before_by_id:
+                        if allow_controlled_append and a_idx >= len(before_hyps):
+                            if a_hyp.get("lane") != "LANE1_SOC_AUDIT":
+                                violations.append(
+                                    f"Controlled append permits only 'LANE1_SOC_AUDIT' hypotheses, got {a_hyp.get('lane')!r} on '{hid}'"
+                                )
+                                continue
+                            a_sr_new = a_hyp.get("sentence_refs")
+                            if not isinstance(a_sr_new, list) or not a_sr_new or not any(
+                                isinstance(it, Mapping) and it.get("provenance") != "THIRD_PARTY_AGENT_COMMENT"
+                                for it in a_sr_new
+                            ):
+                                violations.append(
+                                    f"Controlled-append hypothesis '{hid}' requires trusted non-empty sentence_refs"
+                                )
+                            continue
                         violations.append(
                             f"Newly invented hypothesis_id '{hid}' is forbidden during surgical repair"
                         )
@@ -9270,12 +11330,14 @@ def validate_case_ledger_repair_immutability(
         after_ro = after.get("ruled_out")
         if not isinstance(before_ro, list) or not isinstance(after_ro, list):
             violations.append("'ruled_out' must remain a list")
-        elif len(after_ro) != len(before_ro):
+        elif (not allow_controlled_append and len(after_ro) != len(before_ro)) or (
+            allow_controlled_append and len(after_ro) < len(before_ro)
+        ):
             violations.append(
                 f"'ruled_out' length changed ({len(before_ro)} -> {len(after_ro)}); entries cannot be added or removed"
             )
         else:
-            for idx, (b_ro, a_ro) in enumerate(zip(before_ro, after_ro)):
+            for idx, (b_ro, a_ro) in enumerate(zip(before_ro, after_ro[: len(before_ro)])):
                 if not isinstance(b_ro, Mapping) or not isinstance(a_ro, Mapping):
                     violations.append(f"ruled_out[{idx}] must remain a mapping")
                     continue
@@ -9453,6 +11515,66 @@ def _attempt_surgical_patch_repair(
 
     initial_json = ledger.model_dump(mode="json")
     checked = {"count": 0}
+    allow_append = bool(gap_reasons)
+    auto_sync_dmap = bool(ledger.disagreement_map or allow_append)
+
+    canonical_by_id: dict[str, str] = {}
+    for dm_row in initial_json.get("disagreement_map") or []:
+        if isinstance(dm_row, Mapping) and dm_row.get("hypothesis_id") and dm_row.get("canonical_entity"):
+            canonical_by_id[str(dm_row["hypothesis_id"])] = str(dm_row["canonical_entity"])
+
+    def _surviving_semantic_anchor_violations(
+        before_obj: Mapping[str, Any], after_obj: Mapping[str, Any]
+    ) -> list[str]:
+        b_hyps = before_obj.get("actionable_hypotheses")
+        a_hyps = after_obj.get("actionable_hypotheses")
+        if not isinstance(b_hyps, list) or not isinstance(a_hyps, list):
+            return []
+        b_map = {
+            str(h.get("hypothesis_id")): h
+            for h in b_hyps
+            if isinstance(h, Mapping) and h.get("hypothesis_id")
+        }
+        out_v: list[str] = []
+        for a_h in a_hyps:
+            if not isinstance(a_h, Mapping):
+                continue
+            hid = str(a_h.get("hypothesis_id") or "")
+            if not hid or hid not in b_map:
+                continue
+            b_h = b_map[hid]
+            b_t, a_t = str(b_h.get("title") or ""), str(a_h.get("title") or "")
+            b_s, a_s = str(b_h.get("summary") or ""), str(a_h.get("summary") or "")
+            if b_t == a_t and b_s == a_s:
+                continue
+            anchors = extract_hypothesis_semantic_anchors(b_h, canonical_entity=canonical_by_id.get(hid))
+            if not anchors:
+                continue
+            after_title_low = a_t.lower()
+            after_blob = f"{a_t} {a_s}".lower()
+            matched_in_title = {
+                anc for anc in anchors if anc in after_title_low or (len(anc) >= 5 and anc[:5] in after_title_low)
+            }
+            matched_anywhere = {
+                anc for anc in anchors if anc in after_blob or (len(anc) >= 5 and anc[:5] in after_blob)
+            }
+            min_needed = 1 if len(anchors) == 1 else 2
+            if not matched_in_title and len(matched_anywhere) < min_needed:
+                out_v.append(
+                    f"TOPIC_CANNIBALIZATION: {hid} repurposed away from semantic anchors {sorted(anchors)[:6]}"
+                )
+        return out_v
+
+    def _immut_validator(before_obj: Mapping[str, Any], after_obj: Mapping[str, Any]) -> list[str]:
+        viols = validate_case_ledger_repair_immutability(
+            before_obj,
+            after_obj,
+            allow_controlled_append=allow_append,
+        )
+        if not viols and not allow_append:
+            viols.extend(_surviving_semantic_anchor_violations(before_obj, after_obj))
+        return viols
+
     fallback_field_path = diagnostics[0].field_path if diagnostics else "/actionable_hypotheses"
     if not fallback_field_path.startswith(("/actionable_hypotheses", "/triage_decisions", "/ruled_out")):
         fallback_field_path = "/actionable_hypotheses"
@@ -9473,7 +11595,7 @@ def _attempt_surgical_patch_repair(
                     excerpt="no-op patch rejected",
                 )
             ]
-        immut_violations = validate_case_ledger_repair_immutability(initial_json, payload)
+        immut_violations = _immut_validator(initial_json, payload)
         if immut_violations:
             return [
                 PatchDiagnostic(
@@ -9507,9 +11629,7 @@ def _attempt_surgical_patch_repair(
                     excerpt="no-op normalized patch rejected",
                 )
             ]
-        norm_immut_violations = validate_case_ledger_repair_immutability(
-            initial_json, normalized_candidate
-        )
+        norm_immut_violations = _immut_validator(initial_json, normalized_candidate)
         if norm_immut_violations:
             return [
                 PatchDiagnostic(
@@ -9541,7 +11661,10 @@ def _attempt_surgical_patch_repair(
             validator_fn=_validator,
             patch_provider=lambda _p, _d, _a: ops_list,
             enforce_allowed_paths=True,
-            post_patch_validator=validate_case_ledger_repair_immutability,
+            post_patch_validator=_immut_validator,
+            enforce_semantic_anchors=allow_append,
+            allow_controlled_append=allow_append,
+            auto_sync_disagreement_map=auto_sync_dmap,
         )
     else:
         res = engine.repair_payload(
@@ -9554,7 +11677,10 @@ def _attempt_surgical_patch_repair(
             role_name="stage4_gemini",
             binding=single_model_binding,
             enforce_allowed_paths=True,
-            post_patch_validator=validate_case_ledger_repair_immutability,
+            post_patch_validator=_immut_validator,
+            enforce_semantic_anchors=allow_append,
+            allow_controlled_append=allow_append,
+            auto_sync_disagreement_map=auto_sync_dmap,
             timeout_s=timeout_s,
         )
 
@@ -9563,7 +11689,7 @@ def _attempt_surgical_patch_repair(
         ctx.tokens_out += int(res.output_tokens)
 
     if res.success and res.patches_applied and not _strict_json_equal(res.final_payload, initial_json):
-        final_violations = validate_case_ledger_repair_immutability(initial_json, res.final_payload)
+        final_violations = _immut_validator(initial_json, res.final_payload)
         validated_final: Optional[CaseLedger] = None
         if not final_violations:
             try:
@@ -9574,9 +11700,7 @@ def _attempt_surgical_patch_repair(
             normalized_final = validated_final.model_dump(mode="json")
             if _strict_json_equal(normalized_final, initial_json):
                 return None
-            final_violations = validate_case_ledger_repair_immutability(
-                initial_json, normalized_final
-            )
+            final_violations = _immut_validator(initial_json, normalized_final)
         if final_violations:
             valid_adapters = {
                 "agy_cli",
@@ -9714,6 +11838,17 @@ def _checkpoint_runtime_context(run_dir: Path, ctx: _PipelineRuntimeContext) -> 
         "vitals_summary": dict(ctx.vitals_summary),
         "ingested_allergies": list(ctx.ingested_allergies),
         "ingested_procedures": list(ctx.ingested_procedures),
+        "ingested_patient_demographics": dict(ctx.ingested_patient_demographics),
+        "structured_genetic_results": list(ctx.structured_genetic_results),
+        "known_phi_names": list(ctx.known_phi_names),
+        "preprint_doc_ids": sorted(ctx.preprint_doc_ids),
+        "raw_labs": list(ctx.raw_labs),
+        "raw_medications": list(ctx.raw_medications),
+        "normalized_labs": (
+            ctx.normalized_labs.model_dump(mode="json")
+            if ctx.normalized_labs is not None and hasattr(ctx.normalized_labs, "model_dump")
+            else None
+        ),
         "stage4_telemetry": dict(ctx.stage4_telemetry),
         "tokens_in": int(ctx.tokens_in),
         "tokens_out": int(ctx.tokens_out),
@@ -9881,6 +12016,33 @@ def _restore_runtime_context(run_dir: Path, ctx: _PipelineRuntimeContext) -> Non
                 ]
             if isinstance(snap.get("vitals_summary"), Mapping) and not ctx.vitals_summary:
                 ctx.vitals_summary = dict(snap["vitals_summary"])
+            if isinstance(snap.get("ingested_patient_demographics"), Mapping) and not ctx.ingested_patient_demographics:
+                ctx.ingested_patient_demographics = dict(snap["ingested_patient_demographics"])
+            if isinstance(snap.get("structured_genetic_results"), list) and not ctx.structured_genetic_results:
+                ctx.structured_genetic_results = [
+                    dict(item) for item in snap["structured_genetic_results"] if isinstance(item, Mapping)
+                ]
+            if isinstance(snap.get("known_phi_names"), list) and not ctx.known_phi_names:
+                ctx.known_phi_names = [str(n) for n in snap["known_phi_names"] if str(n).strip()]
+            if isinstance(snap.get("preprint_doc_ids"), list) and not ctx.preprint_doc_ids:
+                ctx.preprint_doc_ids = {str(p) for p in snap["preprint_doc_ids"] if str(p).strip()}
+            if isinstance(snap.get("raw_labs"), list) and not ctx.raw_labs:
+                ctx.raw_labs = [dict(r) for r in snap["raw_labs"] if isinstance(r, Mapping)]
+            if isinstance(snap.get("raw_medications"), list) and not ctx.raw_medications:
+                ctx.raw_medications = [dict(m) for m in snap["raw_medications"] if isinstance(m, Mapping)]
+            if ctx.normalized_labs is None:
+                if isinstance(snap.get("normalized_labs"), Mapping):
+                    try:
+                        ctx.normalized_labs = NormalizedLabBundle.model_validate(snap["normalized_labs"])
+                    except (ValueError, TypeError):
+                        ctx.normalized_labs = None
+                if ctx.normalized_labs is None and ctx.raw_labs:
+                    try:
+                        ctx.normalized_labs = LabNormalizer(
+                            config_path=_resolve_default_oncology_yaml_path()
+                        ).normalize_records(ctx.raw_labs)
+                    except Exception:
+                        pass
             if isinstance(snap.get("stage4_telemetry"), Mapping) and not ctx.stage4_telemetry:
                 ctx.stage4_telemetry = dict(snap["stage4_telemetry"])
             if not ctx.tokens_in and isinstance(snap.get("tokens_in"), int):
@@ -10095,6 +12257,24 @@ def _write_patient_fact_sheet(
     ctx: _PipelineRuntimeContext,
 ) -> Path:
     """Write redacted `patient_fact_sheet.json` into `drafts/` for Stage 6C Check #7 coverage auditing."""
+    trusted_doc_ids = {
+        did
+        for did, _, prov in ctx.clinical_docs
+        if prov in {"CLINICAL_RECORD", "DONOR_VERIFIED_UPDATE"}
+    }
+    indexed_clinical_sentences: dict[str, dict[str, str]] = {}
+    for did in sorted(trusted_doc_ids):
+        if ctx.sentence_index.has_document(did):
+            recs = ctx.sentence_index.get_records(did)
+            if recs:
+                indexed_clinical_sentences[did] = {
+                    f"S{r.sentence_idx}": r.text for r in recs[:120]
+                }
+        elif did in ctx.source_sentences:
+            indexed_clinical_sentences[did] = {
+                f"S{sid}": txt for sid, txt in list(ctx.source_sentences[did].items())[:120]
+            }
+
     sheet: dict[str, Any] = {
         "case_id": ledger.case_id,
         "policy_mode": ledger.policy_mode.value,
@@ -10104,7 +12284,13 @@ def _write_patient_fact_sheet(
         "patient_safety_profile": ledger.patient_safety_profile.model_dump(mode="json"),
         "existing_board_proposals": ctx.existing_board_proposals,
         "lab_audits_summary": _summarize_labs_for_stage4(ledger, max_analytes=24),
+        "verified_variants": [v.model_dump(mode="json") for v in ledger.verified_variants[:30]],
         "transcriptome_targets": [t.model_dump(mode="json") for t in ledger.transcriptome_targets[:25]],
+        **(
+            {"indexed_clinical_sentences": indexed_clinical_sentences}
+            if indexed_clinical_sentences
+            else {}
+        ),
         "trial_cards": [
             {
                 "nct_id": tc.nct_id,
@@ -10524,6 +12710,150 @@ def _build_result_artifacts(
     return artifacts
 
 
+def _auto_generate_stage2c_loci_specs(ctx: _PipelineRuntimeContext) -> list[BamLocusQuery]:
+    """Auto-generate bounded Stage 2C `BamLocusQuery` specs from Stage 1 VCF coordinates + clinical paralog watchlist."""
+    queries: list[BamLocusQuery] = []
+    seen_ids: set[str] = set()
+    for rec in ctx.scanned_vcf_records[:16]:
+        chrom = str(getattr(rec, "chrom", "") or "").strip()
+        pos = _safe_nonneg_int_opt(getattr(rec, "pos", None))
+        if not chrom or not pos or pos < 1:
+            continue
+        info = getattr(rec, "info", {}) if isinstance(getattr(rec, "info", None), Mapping) else {}
+        gene = str(info.get("GENE") or info.get("SYMBOL") or f"LOCUS_{chrom}_{pos}").strip().upper()
+        lid = f"{gene}_{chrom}_{pos}"
+        if lid in seen_ids:
+            continue
+        seen_ids.add(lid)
+        queries.append(
+            BamLocusQuery(
+                gene=gene,
+                locus_id=lid,
+                chrom=chrom,
+                pos_1b=pos,
+                ref=str(getattr(rec, "ref", "") or "") or None,
+                alt=str(getattr(rec, "alt", "") or "") or None,
+                query_kind="snv_mapq",
+                reference_assembly=str(getattr(rec, "genome_build", None) or "unspecified"),
+            )
+        )
+    for w_gene, w_entry in list(CLINICAL_PARALOG_WATCHLIST.items())[:8]:
+        if not isinstance(w_entry, Mapping):
+            continue
+        w_chrom = str(w_entry.get("grch38_chrom") or "").strip()
+        w_iv = w_entry.get("grch38_interval")
+        if w_chrom and isinstance(w_iv, (tuple, list)) and len(w_iv) == 2:
+            lid = f"{w_gene}_paralog_watch"
+            if lid in seen_ids:
+                continue
+            seen_ids.add(lid)
+            queries.append(
+                BamLocusQuery(
+                    gene=str(w_gene).upper(),
+                    locus_id=lid,
+                    chrom=w_chrom,
+                    start_1b=int(w_iv[0]),
+                    end_1b=int(w_iv[1]),
+                    query_kind="exon_depth",
+                    reference_assembly="GRCh38",
+                )
+            )
+    return queries
+
+
+def _build_stage6a_extra_grounded_texts(
+    ledger: CaseLedger,
+    ctx: _PipelineRuntimeContext,
+) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    """Collect deterministic Stage 2/3/5A grounded evidence texts & expected BibTeX metadata for Stage 6A auditing."""
+    extra_texts: list[str] = []
+    if ctx.primary_condition:
+        extra_texts.append(ctx.primary_condition)
+    if ctx.stage2a_pharmacy_calculators:
+        extra_texts.append(json.dumps(ctx.stage2a_pharmacy_calculators, ensure_ascii=False, default=str))
+    if ctx.stage2b_omics_biomarkers:
+        extra_texts.append(json.dumps(ctx.stage2b_omics_biomarkers, ensure_ascii=False, default=str))
+    if ctx.non_trial_access_cues:
+        extra_texts.append(json.dumps(ctx.non_trial_access_cues, ensure_ascii=False, default=str))
+    if ctx.fda_ddi_results:
+        extra_texts.append(
+            json.dumps(
+                [r.model_dump(mode="json") if hasattr(r, "model_dump") else r for r in ctx.fda_ddi_results],
+                ensure_ascii=False,
+                default=str,
+            )
+        )
+    if ctx.audited_faers:
+        extra_texts.append(
+            json.dumps(
+                [r.model_dump(mode="json") if hasattr(r, "model_dump") else r for r in ctx.audited_faers],
+                ensure_ascii=False,
+                default=str,
+            )
+        )
+    for hyp in ledger.actionable_hypotheses:
+        if hyp.pharmacology_gate is not None:
+            extra_texts.append(json.dumps(hyp.pharmacology_gate.model_dump(mode="json"), ensure_ascii=False))
+    expected_bib_meta: dict[str, dict[str, Any]] = {}
+    for b in ctx.bib_entries:
+        extra_texts.append(f"{b.title} ({b.year}) {b.pmid or ''} {b.doi or ''}")
+        expected_bib_meta[b.cite_key] = {
+            "title": b.title,
+            "authors": list(b.authors),
+            "year": b.year,
+            "doi": b.doi,
+            "pmid": b.pmid,
+        }
+    return extra_texts, expected_bib_meta
+
+
+def _demote_deterministic_stage6a_upstream_conflicts(
+    ledger: CaseLedger,
+    hard_fails: Sequence[str],
+) -> Optional[CaseLedger]:
+    """Deterministically quarantine Channel A hypotheses citing ineligible/inactive trials or `(notes)`-only biomarkers."""
+    fails_joined = " ".join(str(f) for f in hard_fails)
+    if not any(
+        tok in fails_joined.upper()
+        for tok in ("INACTIVE_TRIAL", "LIKELY_INELIGIBLE", "TRIAL_EXCLUSION", "QUARANTINE", "UNVERIFIED_NOTE")
+    ):
+        return None
+    bad_ncts = {
+        tc.nct_id.upper()
+        for tc in ledger.trial_cards
+        if tc.verdict in {"INACTIVE_TRIAL", "LIKELY_INELIGIBLE"} or tc.overall_status.upper() != "RECRUITING"
+    }
+    changed = False
+    new_hyps = []
+    for hyp in ledger.actionable_hypotheses:
+        if hyp.target_channel == "CHANNEL_A_CLINICAL":
+            cites_bad_trial = any(tc.nct_id.upper() in bad_ncts for tc in hyp.trial_cards) or any(
+                m.group(1).upper() in bad_ncts for m in _STAGE4_HYP_NCT_RE.finditer(f"{hyp.title} {hyp.summary}")
+            )
+            if cites_bad_trial and hyp.epistemic_tier in {EpistemicTier.TIER_3_LITERATURE_CLINICAL, EpistemicTier.TIER_4_IN_SILICO}:
+                cleaned_tcs = [tc for tc in hyp.trial_cards if tc.nct_id.upper() not in bad_ncts]
+                demote_upd: dict[str, Any] = {
+                    "target_channel": "CHANNEL_B_FRONTIER_QUARANTINE",
+                    "trial_cards": cleaned_tcs,
+                }
+                if hyp.day1_falsification is None:
+                    demote_upd["day1_falsification"] = Day1FalsificationPlan(
+                        assay_or_test="Active clinical trial eligibility and biomarker verification with oncology team",
+                        turnaround_days=7,
+                        sample_source="clinical_evaluation",
+                        numeric_kill_switch="Ineligible or inactive protocol status confirmed on trial screening",
+                    )
+                new_hyps.append(hyp.model_copy(update=demote_upd))
+                changed = True
+                continue
+        new_hyps.append(hyp)
+    if not changed:
+        return None
+    cand_dict = ledger.model_copy(update={"actionable_hypotheses": new_hyps}).model_dump(mode="json")
+    sync_disagreement_map_channels(cand_dict)
+    return CaseLedger.model_validate(cand_dict)
+
+
 def _prepare_ledger_for_cleanroom(
     ledger: CaseLedger,
     normalized_labs: Optional[NormalizedLabBundle],
@@ -10560,6 +12890,7 @@ def run_pipeline(
     live_fetcher: Optional[Any] = None,
     model_slug_override: Optional[str] = None,
     single_model: Optional[bool] = None,
+    single_model_explicit: bool = False,
     model_timeout_s: float = 900.0,
     tool_assisted_stage4: bool = False,
     scoped_dataset_dir: Optional[Path | str] = None,
@@ -10574,6 +12905,8 @@ def run_pipeline(
     human_approved_token: Optional[str] = None,
     triangle_http_transport: Optional[Any] = None,
     stage2c_runner: Optional[Any] = None,
+    hipaa_baa_confirmed: bool = False,
+    deidentify_cloud_prompts: bool = False,
 ) -> PipelineResult:
     """Execute the full Stage 0 -> 7D-dry-run resumable oncology harness pipeline.
 
@@ -10694,10 +13027,50 @@ def run_pipeline(
             if str(colab_gpu or "none").strip() != "none"
             else str(case_cfg.get("colab_gpu") or "none").strip()
         )
+        effective_hipaa_baa = bool(
+            hipaa_baa_confirmed
+            or case_cfg.get("hipaa_baa_confirmed")
+            or bundle.get("hipaa_baa_confirmed")
+        )
+        effective_deidentify = bool(
+            deidentify_cloud_prompts
+            or case_cfg.get("deidentify_cloud_prompts")
+            or bundle.get("deidentify_cloud_prompts")
+        )
+        enforce_baa_flag = bool(
+            bundle.get("enforce_hipaa_baa_gate") or case_cfg.get("enforce_hipaa_baa_gate")
+        )
         compute_backend, _ = validate_compute_backend(
             effective_compute_backend_raw,
             colab_gpu=effective_colab_gpu,
+            policy_mode=policy_mode,
+            hipaa_baa_confirmed=effective_hipaa_baa,
         )
+
+        # Enforce HIPAA Safe Harbor / BAA gate before transmitting PRIVATE_CASE patient data to live external cloud APIs
+        if policy_mode == CasePolicyMode.PRIVATE_CASE and not ingest_only:
+            is_real_external_llm = (
+                router is None
+                and not _has_offline_replay_config(bundle)
+                and not _is_no_network_mode()
+            )
+            is_real_external_bio = bool(
+                live_bio_pull and live_fetcher is None and not _is_no_network_mode()
+            )
+            if is_real_external_llm or enforce_baa_flag:
+                assert_private_case_cloud_transmission_allowed(
+                    policy_mode,
+                    hipaa_baa_confirmed=effective_hipaa_baa,
+                    target="cloud_llm",
+                    payload_deidentified=effective_deidentify,
+                )
+            if is_real_external_bio or (enforce_baa_flag and live_bio_pull):
+                assert_private_case_cloud_transmission_allowed(
+                    policy_mode,
+                    hipaa_baa_confirmed=effective_hipaa_baa,
+                    target="live_bio_pull",
+                    payload_deidentified=effective_deidentify,
+                )
 
         # Fail closed immediately on disallowed Stage 7D live publish requests before spending tokens
         if publish_triangle and not ingest_only:
@@ -10728,12 +13101,32 @@ def run_pipeline(
             ws_root,
             case_id=case_id,
             runs_dir=runs_root,
+            policy_mode=policy_mode,
         )
-        use_single_model: bool = (
-            bool(single_model)
-            if single_model is not None
-            else bool(has_universal_input or direct_api)
+        # Default `use_single_model = False` when >=2 model families are configured/authenticated
+        # unless `--single-model` (`single_model_explicit=True`) or `--model` is explicitly passed.
+        auth_family_count = (
+            _count_authenticated_families_for_pipeline()
+            if not _is_no_network_mode()
+            else 0
         )
+        if single_model is False:
+            use_single_model = False
+        elif single_model_explicit:
+            use_single_model = True
+        elif single_model is True:
+            use_single_model = (
+                True
+                if (model_slug_override or direct_api or auth_family_count < 2)
+                else False
+            )
+        else:
+            if not has_universal_input and not direct_api:
+                use_single_model = False
+            elif not direct_api and auth_family_count >= 2 and not model_slug_override:
+                use_single_model = False
+            else:
+                use_single_model = True
         resolved_router: Optional[ModelRouter] = None
         single_model_binding: Optional[RoleBinding] = None
         if not ingest_only:
@@ -10768,6 +13161,9 @@ def run_pipeline(
             scoped_dataset_dir=Path(scoped_dataset_dir) if scoped_dataset_dir is not None else None,
             harness_bin=str(harness_bin) if harness_bin is not None else None,
             stage4_tool_adapters=dict(stage4_tool_adapters) if stage4_tool_adapters is not None else None,
+            policy_mode=policy_mode,
+            hipaa_baa_confirmed=effective_hipaa_baa,
+            deidentify_cloud_prompts=effective_deidentify,
         )
         if isinstance(bundle.get("source_sentences"), Mapping):
             for doc_id, s_map in bundle["source_sentences"].items():
@@ -10818,6 +13214,27 @@ def run_pipeline(
             ledger = _load_checkpoint_ledger(run_dir)
             _restore_runtime_context(run_dir, ctx)
         else:
+            # Archive any prior final/ or drafts/ directories before starting a fresh run so
+            # a failed re-run can never leave stale reports masquerading as the current run.
+            prior_final = run_dir / "final"
+            prior_drafts = run_dir / "drafts"
+            if prior_final.exists() or prior_drafts.exists():
+                prior_run_id = "prior"
+                if state_mgr.exists():
+                    try:
+                        loaded_prior = state_mgr.load()
+                        safe_prior = re.sub(r"[^A-Za-z0-9_-]", "_", loaded_prior.run_id).strip("_")
+                        if safe_prior:
+                            prior_run_id = safe_prior
+                    except Exception:
+                        pass
+                archive_bucket = run_dir / "archive" / f"{prior_run_id}_{uuid.uuid4().hex[:6]}"
+                archive_bucket.mkdir(parents=True, exist_ok=True)
+                if prior_final.exists():
+                    shutil.move(str(prior_final), str(archive_bucket / "final"))
+                if prior_drafts.exists():
+                    shutil.move(str(prior_drafts), str(archive_bucket / "drafts"))
+
             state = state_mgr.init_run(
                 case_id,
                 policy_mode=policy_mode,
@@ -10913,6 +13330,8 @@ def run_pipeline(
             )
 
         assert ledger is not None
+        if ctx.known_phi_names:
+            mistake_ledger.known_phi_names = tuple(ctx.known_phi_names)
 
         # ------------------------------------------------------------------
         # Stage 2A: Lab Forensics & Acute Red-Flag Triage
@@ -10949,93 +13368,9 @@ def run_pipeline(
             )
 
         # ------------------------------------------------------------------
-        # Stage 2B: Local VCF / Multi-Omic Forensics
+        # Stage 2C (Before Stage 2B!): Raw BAM/CRAM/FASTQ Forensics -> feeds `ctx.raw_bam_metrics_neutral` into Stage 2B!
         # ------------------------------------------------------------------
-        if not _stage_already_done(state, "stage2b_vcf_forensics"):
-            state = state_mgr.start_stage("stage2b_vcf_forensics")
-            if stage_hooks.stage2b_vcf_forensics is not None:
-                ledger = stage_hooks.stage2b_vcf_forensics(ledger, bundle)
-            else:
-                ledger = _run_default_stage2b_omics_forensics(
-                    ledger,
-                    bundle,
-                    ctx,
-                    case_cfg=case_cfg,
-                    run_dir=run_dir,
-                )
-            _checkpoint_ledger(run_dir, ledger)
-            _checkpoint_runtime_context(run_dir, ctx)
-            stage2b_artifacts: list[str] = []
-            stage2b_pkt = run_dir / "packets" / "stage2b_omics_biomarkers.json"
-            if stage2b_pkt.is_file():
-                stage2b_artifacts.append(stage2b_pkt.relative_to(run_dir).as_posix())
-            omics_flags_cnt = int(
-                ((ctx.stage2b_omics_biomarkers or {}).get("summary_counts") or {}).get("total_flag_count", 0)
-            )
-            state = state_mgr.complete_stage(
-                "stage2b_vcf_forensics",
-                exit_code=0,
-                message=(
-                    f"Verified {len(ledger.verified_variants)} variants; "
-                    f"omics_flags={omics_flags_cnt}"
-                ),
-                artifact_paths=stage2b_artifacts or None,
-            )
-
-        ingestion_summary = _build_ingestion_summary(
-            ledger,
-            ctx,
-            case_id=case_id,
-            policy_mode=policy_mode,
-            universal_res=universal_res,
-            cfg_name=cfg_name,
-        )
-        if ingest_only or universal_res is not None:
-            atomic_write_json(
-                run_dir / "state" / "ingestion_summary.json",
-                ingestion_summary,
-            )
-
-        if ingest_only:
-            skip_reason = "ingest_only=True: skipped Stages 3-7 (zero AI calls)"
-            for skip_stage_name in (
-                "stage2c_bam_fastq",
-                "stage3a_molecular_grounding",
-                "stage3b_literature_trials",
-                "stage4_ideation",
-                "stage5a_pharmacology",
-                "stage5b_draft_build",
-                "stage6a_preflight",
-                "stage6b_cleanroom",
-                "stage6c_blind_critic",
-                "stage7_seal",
-                "stage7d_triangle",
-            ):
-                if not _stage_already_done(state, skip_stage_name):
-                    state = state_mgr.skip_stage(skip_stage_name, reason=skip_reason)
-            state.status = "COMPLETED"
-            state_mgr.save(state)
-            return PipelineResult(
-                case_id=case_id,
-                run_id=state.run_id,
-                policy_mode=policy_mode,
-                compute_backend=compute_backend,
-                status="COMPLETED",
-                run_dir=str(run_dir),
-                mistakes_ledger_path=str(mistake_ledger.case_ledger_path(case_id)),
-                preflight_passed=False,
-                stages_summary=_summarize_stages(state),
-                ingestion_summary=ingestion_summary,
-                tokens_in=0,
-                tokens_out=0,
-            )
-
-        assert resolved_router is not None
-
-        # ------------------------------------------------------------------
-        # Stage 2C: Multi-GB BAM/FASTQ Forensics (local | colab | gcp-batch)
-        # ------------------------------------------------------------------
-        if not _stage_already_done(state, "stage2c_bam_fastq"):
+        if not ingest_only and not _stage_already_done(state, "stage2c_bam_fastq"):
             raw_gdir = bundle.get("genomics_dir")
             gen_dir_path = Path(raw_gdir) if isinstance(raw_gdir, (str, Path)) and Path(raw_gdir).is_dir() else None
             raw_seq_files: list[Path] = []
@@ -11050,11 +13385,19 @@ def run_pipeline(
             else:
                 state = state_mgr.start_stage("stage2c_bam_fastq")
                 stage2c_work_dir = run_dir / "state" / "stage2c_compute"
-                loci_specs = bundle.get("stage2c_loci_specs") or ()
+                loci_specs = list(bundle.get("stage2c_loci_specs") or ())
+                if not loci_specs:
+                    loci_specs = _auto_generate_stage2c_loci_specs(ctx)
                 ref_fasta = bundle.get("reference_fasta") or case_cfg.get("reference_fasta")
                 ref_assembly = str(bundle.get("reference_assembly") or case_cfg.get("reference_assembly") or "unspecified")
                 gcp_project = bundle.get("gcp_project") or case_cfg.get("gcp_project")
                 gcp_region = str(bundle.get("gcp_region") or case_cfg.get("gcp_region") or "us-central1")
+                gcp_gcs_bucket = (
+                    bundle.get("gcp_gcs_bucket")
+                    or bundle.get("gcs_bucket")
+                    or case_cfg.get("gcp_gcs_bucket")
+                    or case_cfg.get("gcs_bucket")
+                )
                 c_res = dispatch_stage2c_compute(
                     compute_backend,
                     genomics_dir=gen_dir_path,
@@ -11063,9 +13406,12 @@ def run_pipeline(
                     colab_gpu=effective_colab_gpu,
                     gcp_project=str(gcp_project) if gcp_project else None,
                     gcp_region=gcp_region,
+                    gcs_bucket=str(gcp_gcs_bucket) if gcp_gcs_bucket else None,
                     runner=stage2c_runner,
                     reference_fasta=ref_fasta,
                     reference_assembly=ref_assembly,
+                    policy_mode=policy_mode,
+                    hipaa_baa_confirmed=effective_hipaa_baa,
                 )
                 stage2c_summary_path = run_dir / "state" / "stage2c_compute_result.json"
                 raw_stage2c = c_res.model_dump(mode="json")
@@ -11158,6 +13504,14 @@ def run_pipeline(
                         message=err_2c[:300],
                         artifact_paths=stage2c_rel_artifacts,
                     )
+                    ingestion_summary = _build_ingestion_summary(
+                        ledger,
+                        ctx,
+                        case_id=case_id,
+                        policy_mode=policy_mode,
+                        universal_res=universal_res,
+                        cfg_name=cfg_name,
+                    )
                     return PipelineResult(
                         case_id=case_id,
                         run_id=state.run_id,
@@ -11173,6 +13527,91 @@ def run_pipeline(
                         tokens_in=ctx.tokens_in,
                         tokens_out=ctx.tokens_out,
                     )
+
+        # ------------------------------------------------------------------
+        # Stage 2B: Local VCF / Multi-Omic Forensics (consumes Stage 2C `raw_bam_metrics_neutral`)
+        # ------------------------------------------------------------------
+        if not _stage_already_done(state, "stage2b_vcf_forensics"):
+            state = state_mgr.start_stage("stage2b_vcf_forensics")
+            if stage_hooks.stage2b_vcf_forensics is not None:
+                ledger = stage_hooks.stage2b_vcf_forensics(ledger, bundle)
+            else:
+                ledger = _run_default_stage2b_omics_forensics(
+                    ledger,
+                    bundle,
+                    ctx,
+                    oncology_cfg_path=oncology_cfg_path,
+                    case_cfg=case_cfg,
+                    run_dir=run_dir,
+                )
+            _checkpoint_ledger(run_dir, ledger)
+            _checkpoint_runtime_context(run_dir, ctx)
+            stage2b_artifacts: list[str] = []
+            stage2b_pkt = run_dir / "packets" / "stage2b_omics_biomarkers.json"
+            if stage2b_pkt.is_file():
+                stage2b_artifacts.append(stage2b_pkt.relative_to(run_dir).as_posix())
+            omics_flags_cnt = int(
+                ((ctx.stage2b_omics_biomarkers or {}).get("summary_counts") or {}).get("total_flag_count", 0)
+            )
+            state = state_mgr.complete_stage(
+                "stage2b_vcf_forensics",
+                exit_code=0,
+                message=(
+                    f"Verified {len(ledger.verified_variants)} variants; "
+                    f"omics_flags={omics_flags_cnt}"
+                ),
+                artifact_paths=stage2b_artifacts or None,
+            )
+
+        ingestion_summary = _build_ingestion_summary(
+            ledger,
+            ctx,
+            case_id=case_id,
+            policy_mode=policy_mode,
+            universal_res=universal_res,
+            cfg_name=cfg_name,
+        )
+        if ingest_only or universal_res is not None:
+            atomic_write_json(
+                run_dir / "state" / "ingestion_summary.json",
+                ingestion_summary,
+            )
+
+        if ingest_only:
+            skip_reason = "ingest_only=True: skipped Stages 3-7 (zero AI calls)"
+            for skip_stage_name in (
+                "stage2c_bam_fastq",
+                "stage3a_molecular_grounding",
+                "stage3b_literature_trials",
+                "stage4_ideation",
+                "stage5a_pharmacology",
+                "stage5b_draft_build",
+                "stage6a_preflight",
+                "stage6b_cleanroom",
+                "stage6c_blind_critic",
+                "stage7_seal",
+                "stage7d_triangle",
+            ):
+                if not _stage_already_done(state, skip_stage_name):
+                    state = state_mgr.skip_stage(skip_stage_name, reason=skip_reason)
+            state.status = "COMPLETED"
+            state_mgr.save(state)
+            return PipelineResult(
+                case_id=case_id,
+                run_id=state.run_id,
+                policy_mode=policy_mode,
+                compute_backend=compute_backend,
+                status="COMPLETED",
+                run_dir=str(run_dir),
+                mistakes_ledger_path=str(mistake_ledger.case_ledger_path(case_id)),
+                preflight_passed=False,
+                stages_summary=_summarize_stages(state),
+                ingestion_summary=ingestion_summary,
+                tokens_in=0,
+                tokens_out=0,
+            )
+
+        assert resolved_router is not None
 
         # ------------------------------------------------------------------
         # Stage 3A: Molecular Grounding, [S#] Indexing, FAERS BH-FDR & openFDA DDI
@@ -11367,7 +13806,30 @@ def run_pipeline(
             else None
         )
 
+        use_translator_router = (
+            resolved_router
+            if (
+                (router is None and not _has_offline_replay_config(bundle) and not _is_no_network_mode())
+                or bool(bundle.get("enable_channel_c_translator"))
+            )
+            else None
+        )
+
         while True:
+            extra_grounded_texts_6a, expected_bib_meta_6a = _build_stage6a_extra_grounded_texts(ledger, ctx)
+            if extra_grounded_texts_6a:
+                effective_source_sentences_6a: Optional[dict[str, dict[int, str]]] = {
+                    **(
+                        {str(k): dict(v) for k, v in effective_source_sentences.items()}
+                        if effective_source_sentences
+                        else {}
+                    ),
+                    "__stage2_grounded_telemetry": {
+                        idx: txt for idx, txt in enumerate(extra_grounded_texts_6a, start=1)
+                    },
+                }
+            else:
+                effective_source_sentences_6a = effective_source_sentences
             # Stage 5B: Pre-Verification Draft Build (ALWAYS BEFORE Stage 6A-6C!)
             if not _stage_already_done(state, "stage5b_draft_build") or revision_cycle > 1:
                 if state.stages["stage5b_draft_build"].status != "RUNNING":
@@ -11378,6 +13840,9 @@ def run_pipeline(
                     templates_dir=templates_dir,
                     channel_c_questions=channel_c_questions,
                     bibtex_text=ctx.bibtex_text,
+                    verified_bib_entries=ctx.bib_entries or None,
+                    primary_condition=ctx.primary_condition or None,
+                    translator_router=use_translator_router,
                     faers_rows=effective_faers,
                     faers_drug_name=effective_faers_drug,
                     imaging_comparability_hints=ctx.imaging_comparability_hints or None,
@@ -11404,6 +13869,9 @@ def run_pipeline(
                     templates_dir=templates_dir,
                     channel_c_questions=channel_c_questions,
                     bibtex_text=ctx.bibtex_text,
+                    verified_bib_entries=ctx.bib_entries or None,
+                    primary_condition=ctx.primary_condition or None,
+                    translator_router=use_translator_router,
                     faers_rows=effective_faers,
                     faers_drug_name=effective_faers_drug,
                     imaging_comparability_hints=ctx.imaging_comparability_hints or None,
@@ -11418,7 +13886,10 @@ def run_pipeline(
             dry_run_passed: Optional[bool] = None
             triangle_payloads_for_6a: Optional[list[Mapping[str, Any]]] = None
             if run_open_board_dry_run:
-                dry_run_result = run_triangle_dry_run(ledger, draft_bundle.draft_dir)
+                dry_run_result = run_triangle_dry_run(
+                    ledger,
+                    draft_bundle.draft_dir,
+                )
                 dry_run_passed = dry_run_result.passed
                 triangle_payloads_for_6a = [env.payload for env in dry_run_result.envelopes]
 
@@ -11431,8 +13902,11 @@ def run_pipeline(
                     pdf_paths=draft_bundle.pdf_paths,
                     ledger_writer=mistake_ledger,
                     run_id=state.run_id,
-                    source_sentences=effective_source_sentences,
+                    source_sentences=effective_source_sentences_6a,
                     csv_texts=csv_texts,
+                    bibtex_text=ctx.bibtex_text,
+                    expected_bib_metadata=expected_bib_meta_6a or None,
+                    fda_ddi_results=ctx.fda_ddi_results or None,
                     triangle_payloads=triangle_payloads_for_6a,
                     triangle_dry_run_passed=dry_run_passed,
                     turn=revision_cycle,
@@ -11488,6 +13962,10 @@ def run_pipeline(
                                     stages_summary=_summarize_stages(state),
                                     tokens_in=ctx.tokens_in,
                                     tokens_out=ctx.tokens_out,
+                                )
+                            if repaired is None:
+                                repaired = _demote_deterministic_stage6a_upstream_conflicts(
+                                    ledger, report_6a.hard_fails
                                 )
                         if repaired is not None:
                             ledger = repaired
@@ -11613,9 +14091,14 @@ def run_pipeline(
                     artifact_paths=cleanroom_rel,
                 )
 
-            # Stage 6C: Fresh-Context Blind Critic (single-model fresh-context or disjoint 3rd family)
+            # Stage 6C: Fresh-Context Blind Critic (cross-family whenever >=2 families available; single-model only when pinned)
             if not _stage_already_done(state, "stage6c_blind_critic") or revision_cycle > 1:
                 state = state_mgr.start_stage("stage6c_blind_critic")
+                critic_allow_same_family = bool(
+                    use_single_model
+                    and not (has_multiple_model_families(resolved_router) and single_model_binding is None)
+                )
+                critic_binding = single_model_binding if critic_allow_same_family else None
                 try:
                     critic_result = run_blind_critic(
                         ledger,
@@ -11624,8 +14107,8 @@ def run_pipeline(
                         ledger_writer=mistake_ledger,
                         revision_cycle=revision_cycle,
                         max_revision_cycles=max_revision_cycles,
-                        allow_same_family=use_single_model,
-                        single_model_binding=single_model_binding,
+                        allow_same_family=critic_allow_same_family,
+                        single_model_binding=critic_binding,
                         timeout_s=model_timeout_s,
                     )
                     if critic_result.input_tokens or critic_result.output_tokens:
@@ -11806,7 +14289,7 @@ def run_pipeline(
 
                 # Stage 6C PASSED -> build final verified PreflightReport & attach to CaseLedger
                 resolved_critic_mode: Literal["disjoint_family", "single_model_fresh_context"] = (
-                    "single_model_fresh_context" if use_single_model else "disjoint_family"
+                    "single_model_fresh_context" if critic_allow_same_family else "disjoint_family"
                 )
                 preflight_report = run_preflight_gate(
                     ledger,
@@ -11814,8 +14297,11 @@ def run_pipeline(
                     pdf_paths=draft_bundle.pdf_paths,
                     ledger_writer=mistake_ledger,
                     run_id=state.run_id,
-                    source_sentences=effective_source_sentences,
+                    source_sentences=effective_source_sentences_6a,
                     csv_texts=csv_texts,
+                    bibtex_text=ctx.bibtex_text,
+                    expected_bib_metadata=expected_bib_meta_6a or None,
+                    fda_ddi_results=ctx.fda_ddi_results or None,
                     triangle_payloads=triangle_payloads_for_6a,
                     blind_critic_family=critic_result.critic_family,
                     blind_critic_verdict="PASS",
@@ -11925,7 +14411,10 @@ def run_pipeline(
                 target_7d_dir = (
                     sealed_delivery.final_dir if sealed_delivery is not None else (run_dir / "final")
                 )
-                dry_run_result = run_triangle_dry_run(ledger, target_7d_dir)
+                dry_run_result = run_triangle_dry_run(
+                    ledger,
+                    target_7d_dir,
+                )
                 stage7d_path_str = dry_run_result.output_path
                 stage7d_rel_artifacts: list[str] = []
                 if stage7d_path_str:
@@ -12029,8 +14518,22 @@ def run_pipeline(
             target_7d_dir = (
                 sealed_delivery.final_dir if sealed_delivery is not None else (run_dir / "final")
             )
-            dry_run_result = run_triangle_dry_run(ledger, target_7d_dir)
+            dry_run_result = run_triangle_dry_run(
+                ledger,
+                target_7d_dir,
+            )
             stage7d_path_str = dry_run_result.output_path
+            if not dry_run_result.passed:
+                stage7d_error_msg = (
+                    "; ".join(dry_run_result.errors[:5])
+                    or "Stage 7D dry-run envelope validation failed"
+                )
+
+        if stage7d_error_msg:
+            if not stage7d_error_msg.startswith("SEALED_PUBLISH_FAILED:"):
+                stage7d_error_msg = f"SEALED_PUBLISH_FAILED: {stage7d_error_msg}"
+            state.status = "FAILED"
+            state_mgr.save(state)
 
         return PipelineResult(
             case_id=case_id,
@@ -12040,11 +14543,19 @@ def run_pipeline(
             status=state.status,
             run_dir=str(run_dir),
             draft_dir=str(draft_bundle.draft_dir),
-            final_dir=str(sealed_delivery.final_dir) if sealed_delivery is not None else str(run_dir / "final"),
+            final_dir=(
+                str(sealed_delivery.final_dir)
+                if sealed_delivery is not None
+                else (str(run_dir / "final") if (run_dir / "final").is_dir() else None)
+            ),
             sha256sums_path=(
                 str(sealed_delivery.sha256sums_path)
                 if sealed_delivery is not None
-                else str(run_dir / "final" / "SHA256SUMS.txt")
+                else (
+                    str(run_dir / "final" / "SHA256SUMS.txt")
+                    if (run_dir / "final" / "SHA256SUMS.txt").is_file()
+                    else None
+                )
             ),
             stage7d_dry_run_path=stage7d_path_str,
             stage7d_live_submission_path=stage7d_live_path_str,

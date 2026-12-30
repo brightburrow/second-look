@@ -28,6 +28,10 @@ from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 from pydantic import BaseModel, Field
 import yaml
 
+from patient_harness.grounding.ontology_tables import (
+    CLINICAL_PARALOG_WATCHLIST,
+    lookup_paralog_watchlist,
+)
 from patient_harness.ingest.genomics_archive_adapter import (
     VcfVariantRecord,
     liftover_coordinate,
@@ -256,6 +260,11 @@ class VariantAuditCandidate(BaseModel):
     gnomad_global_af: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     gnomad_max_pop_af: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     gnomad_hom_count: Optional[int] = Field(default=None, ge=0)
+    gnomad_an: Optional[int] = Field(default=None, ge=0)
+    consequence: Optional[str] = None
+    oncogenicity: Optional[str] = None
+    oncokb_level: Optional[str] = None
+    civic_evidence_level: Optional[str] = None
     upstream_warning_flag: Optional[str] = None
     upstream_pathway_flag: Optional[str] = None
     is_known_driver_or_pgx: bool = False
@@ -344,6 +353,8 @@ class DeterministicForensicFlag(BaseModel):
         "DNA_ONLY_NGS_RNA_FUSION_BLIND_SPOT",
         "STALE_ARCHIVAL_BIOPSY_AT_PROGRESSION",
         "UNREVIEWED_OUTSIDE_PATHOLOGY",
+        "CTDNA_LOW_TUMOR_FRACTION_RISK",
+        "FFPE_DEAMINATION_CT_ARTIFACT_RISK",
     ]
     gene: str
     locus_or_variant: str = ""
@@ -444,6 +455,24 @@ def _parse_bool_flag(raw: Any) -> bool:
     return False
 
 
+def _is_somatic_oncogenic_override(cand: VariantAuditCandidate) -> bool:
+    """Return True when a somatic call carries explicit driver/hotspot/oncogenic evidence overriding germline ClinVar Benign."""
+    if cand.origin != "somatic":
+        return False
+    if cand.is_known_driver_or_pgx:
+        return True
+    if _is_pathogenic_or_oncogenic_sig(cand.oncogenicity):
+        return True
+    okb = (cand.oncokb_level or "").strip().upper()
+    if okb in {"LEVEL_1", "LEVEL_2", "LEVEL_3A", "LEVEL_3B", "LEVEL_4", "LEVEL_R1", "LEVEL_R2", "1", "2", "3A", "3B", "4", "R1", "R2"}:
+        return True
+    civ = (cand.civic_evidence_level or "").strip().upper()
+    if civ in {"A", "B", "TIER_I_LEVEL_A", "TIER_I_LEVEL_B"}:
+        return True
+    # Also check canonical somatic hotspot / TSG LoF / fusion driver status (guarded against recursion)
+    return _is_canonical_somatic_locus_driver(cand)
+
+
 def _lookup_clingen_expert_benign(
     cand: VariantAuditCandidate,
     *,
@@ -451,6 +480,8 @@ def _lookup_clingen_expert_benign(
     config_path: Optional[Path | str] = None,
 ) -> tuple[bool, str, Optional[str]]:
     """Check ClinGen Expert Panel Benign precedence, returning `(matched, description, cache_vid)`."""
+    if _is_somatic_oncogenic_override(cand):
+        return False, "", None
     is_benign_sig = _is_clinvar_benign_sig(cand.clinvar_sig)
     is_pathogenic_sig = _is_clinvar_pathogenic_sig(cand.clinvar_sig)
     has_live_expert_review = cand.clingen_expert_panel or (cand.clinvar_review_stars or 0) >= 3
@@ -501,76 +532,450 @@ def _is_clingen_expert_benign(
     return matched, desc
 
 
+_DEFAULT_VEP_CSQ_FIELDS: tuple[str, ...] = (
+    "Allele",
+    "Consequence",
+    "IMPACT",
+    "SYMBOL",
+    "Gene",
+    "Feature_type",
+    "Feature",
+    "BIOTYPE",
+    "EXON",
+    "INTRON",
+    "HGVSc",
+    "HGVSp",
+)
+_DEFAULT_SNPEFF_ANN_FIELDS: tuple[str, ...] = (
+    "Allele",
+    "Annotation",
+    "Annotation_Impact",
+    "Gene_Name",
+    "Gene_ID",
+    "Feature_Type",
+    "Feature_ID",
+    "Transcript_BioType",
+    "Rank",
+    "HGVS.c",
+    "HGVS.p",
+)
+_DEFAULT_BCSQ_FIELDS: tuple[str, ...] = (
+    "Consequence",
+    "gene",
+    "transcript",
+    "biotype",
+    "strand",
+    "amino_acid_change",
+    "dna_change",
+)
+_IMPACT_RANK: dict[str, int] = {"HIGH": 4, "MODERATE": 3, "LOW": 2, "MODIFIER": 1}
+
+
+def _extract_pipe_annotations_from_vcf_record(
+    rec: VcfVariantRecord,
+    *,
+    target_alt: str,
+) -> dict[str, Optional[str]]:
+    """Extract `(gene, hgvs_c, hgvs_p, mane_transcript, consequence)` from VEP `CSQ`, SnpEff `ANN`, or `BCSQ`."""
+    info = rec.info
+    alt_u = target_alt.strip().upper()
+    ref_u = rec.ref.strip().upper()
+    stripped_alt = alt_u[1:] if (len(ref_u) >= 1 and len(alt_u) > 1 and alt_u[0] == ref_u[0]) else alt_u
+
+    candidates: list[tuple[tuple[int, int, int], dict[str, Optional[str]]]] = []
+
+    def _clean_hgvs_token(tok: str) -> Optional[str]:
+        s = tok.strip().replace("%3D", "=")
+        if not s or s == ".":
+            return None
+        return s.split(":", 1)[1] if ":" in s and (":c." in s or ":p." in s or ":n." in s) else s
+
+    def _transcript_from_hgvs(tok: str) -> Optional[str]:
+        s = tok.strip()
+        if ":" in s and (s.startswith("NM_") or s.startswith("ENST")):
+            return s.split(":", 1)[0]
+        return None
+
+    # 1. VEP CSQ
+    raw_csq = info.get("CSQ") or info.get("vep")
+    if isinstance(raw_csq, str) and raw_csq.strip() and "|" in raw_csq:
+        fields = [f.strip() for f in (rec.csq_fields or list(_DEFAULT_VEP_CSQ_FIELDS))]
+        f_idx = {f.lower(): idx for idx, f in enumerate(fields)}
+        for entry in raw_csq.split(","):
+            parts = entry.split("|")
+            if len(parts) < 4:
+                continue
+            al = parts[f_idx["allele"]].strip().upper() if "allele" in f_idx and f_idx["allele"] < len(parts) else ""
+            if al and al not in {alt_u, stripped_alt, "-"}:
+                continue
+            sym = parts[f_idx["symbol"]].strip() if "symbol" in f_idx and f_idx["symbol"] < len(parts) else ""
+            cons = parts[f_idx["consequence"]].strip() if "consequence" in f_idx and f_idx["consequence"] < len(parts) else ""
+            imp = parts[f_idx["impact"]].strip().upper() if "impact" in f_idx and f_idx["impact"] < len(parts) else ""
+            hgvsc_raw = parts[f_idx["hgvsc"]].strip() if "hgvsc" in f_idx and f_idx["hgvsc"] < len(parts) else ""
+            hgvsp_raw = parts[f_idx["hgvsp"]].strip() if "hgvsp" in f_idx and f_idx["hgvsp"] < len(parts) else ""
+            mane_raw = ""
+            for mk in ("mane_select", "mane"):
+                if mk in f_idx and f_idx[mk] < len(parts) and parts[f_idx[mk]].strip():
+                    mane_raw = parts[f_idx[mk]].strip()
+                    break
+            canon_raw = parts[f_idx["canonical"]].strip().upper() if "canonical" in f_idx and f_idx["canonical"] < len(parts) else ""
+            bio_raw = parts[f_idx["biotype"]].strip().lower() if "biotype" in f_idx and f_idx["biotype"] < len(parts) else ""
+            feat_raw = parts[f_idx["feature"]].strip() if "feature" in f_idx and f_idx["feature"] < len(parts) else ""
+            score = (
+                1 if mane_raw else 0,
+                1 if canon_raw in {"YES", "1"} else (1 if bio_raw == "protein_coding" else 0),
+                _IMPACT_RANK.get(imp, 0),
+            )
+            candidates.append(
+                (
+                    score,
+                    {
+                        "gene": sym or None,
+                        "hgvs_c": _clean_hgvs_token(hgvsc_raw),
+                        "hgvs_p": _clean_hgvs_token(hgvsp_raw),
+                        "mane_transcript": mane_raw or _transcript_from_hgvs(hgvsc_raw) or (feat_raw or None),
+                        "consequence": cons or None,
+                    },
+                )
+            )
+
+    # 2. SnpEff ANN
+    raw_ann = info.get("ANN")
+    if isinstance(raw_ann, str) and raw_ann.strip() and "|" in raw_ann:
+        fields = [f.strip() for f in (rec.ann_fields or list(_DEFAULT_SNPEFF_ANN_FIELDS))]
+        f_idx = {f.lower(): idx for idx, f in enumerate(fields)}
+        for entry in raw_ann.split(","):
+            parts = entry.split("|")
+            if len(parts) < 4:
+                continue
+            al = parts[f_idx.get("allele", 0)].strip().upper()
+            if al and al not in {alt_u, stripped_alt}:
+                continue
+            sym = parts[f_idx.get("gene_name", 3)].strip() if len(parts) > f_idx.get("gene_name", 3) else ""
+            cons = parts[f_idx.get("annotation", 1)].strip() if len(parts) > f_idx.get("annotation", 1) else ""
+            imp = parts[f_idx.get("annotation_impact", 2)].strip().upper() if len(parts) > f_idx.get("annotation_impact", 2) else ""
+            feat = parts[f_idx.get("feature_id", 6)].strip() if len(parts) > f_idx.get("feature_id", 6) else ""
+            bio = parts[f_idx.get("transcript_biotype", 7)].strip().lower() if len(parts) > f_idx.get("transcript_biotype", 7) else ""
+            hgvsc_raw = parts[f_idx.get("hgvs.c", 9)].strip() if len(parts) > f_idx.get("hgvs.c", 9) else ""
+            hgvsp_raw = parts[f_idx.get("hgvs.p", 10)].strip() if len(parts) > f_idx.get("hgvs.p", 10) else ""
+            score = (
+                1 if feat.startswith("NM_") else 0,
+                1 if bio == "protein_coding" else 0,
+                _IMPACT_RANK.get(imp, 0),
+            )
+            candidates.append(
+                (
+                    score,
+                    {
+                        "gene": sym or None,
+                        "hgvs_c": _clean_hgvs_token(hgvsc_raw),
+                        "hgvs_p": _clean_hgvs_token(hgvsp_raw),
+                        "mane_transcript": feat or None,
+                        "consequence": cons or None,
+                    },
+                )
+            )
+
+    # 3. bcftools BCSQ
+    raw_bcsq = info.get("BCSQ")
+    if isinstance(raw_bcsq, str) and raw_bcsq.strip() and "|" in raw_bcsq:
+        fields = [f.strip() for f in (rec.bcsq_fields or list(_DEFAULT_BCSQ_FIELDS))]
+        f_idx = {f.lower(): idx for idx, f in enumerate(fields)}
+        for entry in raw_bcsq.split(","):
+            if entry.startswith("@"):
+                continue
+            parts = entry.split("|")
+            if len(parts) < 3:
+                continue
+            cons = parts[f_idx.get("consequence", 0)].strip()
+            sym = parts[f_idx.get("gene", 1)].strip()
+            tx = parts[f_idx.get("transcript", 2)].strip()
+            bio = parts[f_idx.get("biotype", 3)].strip().lower() if len(parts) > f_idx.get("biotype", 3) else ""
+            aa_raw = parts[f_idx.get("amino_acid_change", 5)].strip() if len(parts) > f_idx.get("amino_acid_change", 5) else ""
+            dna_raw = parts[f_idx.get("dna_change", 6)].strip() if len(parts) > f_idx.get("dna_change", 6) else ""
+            hgvs_p_val: Optional[str] = None
+            if aa_raw and aa_raw != ".":
+                m_bcsq_p = re.match(r"^(\d+)([A-Z*]+)>(\d+)?([A-Z*]+)$", aa_raw)
+                if m_bcsq_p:
+                    hgvs_p_val = f"p.{m_bcsq_p.group(2)}{m_bcsq_p.group(1)}{m_bcsq_p.group(4)}"
+                else:
+                    hgvs_p_val = aa_raw if aa_raw.startswith("p.") else f"p.{aa_raw}"
+            hgvs_c_val = _clean_hgvs_token(dna_raw) if dna_raw else None
+            score = (0, 1 if bio == "protein_coding" else 0, 2 if hgvs_p_val else 1)
+            candidates.append(
+                (
+                    score,
+                    {
+                        "gene": sym or None,
+                        "hgvs_c": hgvs_c_val,
+                        "hgvs_p": hgvs_p_val,
+                        "mane_transcript": tx or None,
+                        "consequence": cons or None,
+                    },
+                )
+            )
+
+    if not candidates:
+        return {"gene": None, "hgvs_c": None, "hgvs_p": None, "mane_transcript": None, "consequence": None}
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+_NORMAL_SAMPLE_NAME_RE = re.compile(
+    r"(?:^|[_.\-])(?:normal|norm|germline|blood|wbc|pbmc|buffy|saliva|control|ctrl|n)(?:$|[_.\-\d])",
+    re.IGNORECASE,
+)
+_TUMOR_SAMPLE_NAME_RE = re.compile(
+    r"(?:^|[_.\-])(?:tumor|tumour|somatic|primary|met|metastasis|biopsy|plasma|ctdna|cfdna|t)(?:$|[_.\-\d])",
+    re.IGNORECASE,
+)
+
+
+def _resolve_tumor_and_normal_samples(
+    rec: VcfVariantRecord,
+    *,
+    explicit_sample_name: Optional[str],
+    resolved_origin: str,
+) -> tuple[Optional[Any], Optional[Any]]:
+    """Return `(tumor_sample_metrics, normal_sample_metrics)` from VCF sample columns and headers."""
+    if not rec.samples:
+        return None, None
+    if explicit_sample_name and explicit_sample_name in rec.samples:
+        chosen = rec.samples[explicit_sample_name]
+        if resolved_origin == "germline":
+            return None, chosen
+        return chosen, None
+
+    t_sample = rec.samples.get(rec.tumor_sample_name) if rec.tumor_sample_name else None
+    n_sample = rec.samples.get(rec.normal_sample_name) if rec.normal_sample_name else None
+
+    unassigned = [
+        (sname, sobj)
+        for sname, sobj in rec.samples.items()
+        if sobj is not t_sample and sobj is not n_sample
+    ]
+    for sname, sobj in list(unassigned):
+        if n_sample is None and _NORMAL_SAMPLE_NAME_RE.search(sname) and not _TUMOR_SAMPLE_NAME_RE.search(sname):
+            n_sample = sobj
+            unassigned.remove((sname, sobj))
+        elif t_sample is None and _TUMOR_SAMPLE_NAME_RE.search(sname) and not _NORMAL_SAMPLE_NAME_RE.search(sname):
+            t_sample = sobj
+            unassigned.remove((sname, sobj))
+
+    if len(rec.samples) == 1:
+        only = next(iter(rec.samples.values()))
+        if n_sample is only or resolved_origin == "germline":
+            return None, only
+        return only, None
+
+    # Multi-sample fallback when one of T/N was matched by name/header and the remaining sample is its pair
+    if t_sample is not None and n_sample is None and len(unassigned) == 1:
+        n_sample = unassigned[0][1]
+    elif n_sample is not None and t_sample is None and len(unassigned) == 1:
+        t_sample = unassigned[0][1]
+    elif t_sample is None and n_sample is None and unassigned:
+        first_obj = unassigned[0][1]
+        if resolved_origin == "germline":
+            n_sample = first_obj
+        else:
+            t_sample = first_obj
+
+    return t_sample, n_sample
+
+
+def _extract_allele_alt_dp(sample_obj: Any, *, alt_index: int) -> Optional[tuple[int, int]]:
+    """Extract `(alt_ad_for_allele, dp)` for multi-allelic index `alt_index` (0-based into `ALT`)."""
+    if sample_obj is None:
+        return None
+    dp = sample_obj.dp
+    alt_ad: Optional[int] = None
+    raw_ad = (sample_obj.raw_fields or {}).get("AD", "")
+    if raw_ad and raw_ad != ".":
+        parts = [p.strip() for p in raw_ad.split(",")]
+        target_pos = alt_index + 1
+        if target_pos < len(parts) and parts[target_pos].isdigit():
+            alt_ad = int(parts[target_pos])
+    if alt_ad is None and alt_index == 0:
+        alt_ad = sample_obj.alt_ad
+    if alt_ad is not None and dp is not None:
+        return (alt_ad, dp)
+    return None
+
+
+def _detect_vcf_extreme_strand_bias(rec: VcfVariantRecord, sample_obj: Any, *, alt_index: int) -> Optional[str]:
+    """Return an explicit strand-bias descriptor when VCF INFO/FORMAT demonstrates extreme single-strand artifact."""
+    info = rec.info
+    # 1. GATK FisherStrand (FS > 60) or StrandOddsRatio (SOR > 3.0)
+    fs_val = info.get("FS")
+    if isinstance(fs_val, (int, float)) and not isinstance(fs_val, bool) and math.isfinite(float(fs_val)) and float(fs_val) > 60.0:
+        return f"EXTREME_SINGLE_STRAND_BIAS:FS={float(fs_val):.1f}"
+    sor_val = info.get("SOR")
+    if isinstance(sor_val, (int, float)) and not isinstance(sor_val, bool) and math.isfinite(float(sor_val)) and float(sor_val) > 3.0:
+        return f"EXTREME_SINGLE_STRAND_BIAS:SOR={float(sor_val):.2f}"
+
+    # 2. Samtools/bcftools DP4 = ref_fwd,ref_rev,alt_fwd,alt_rev
+    dp4 = info.get("DP4")
+    if isinstance(dp4, str) and dp4.count(",") == 3:
+        parts = [p.strip() for p in dp4.split(",")]
+        if all(p.isdigit() for p in parts):
+            afwd, arev = int(parts[2]), int(parts[3])
+            if (afwd + arev) >= 5 and (afwd == 0 or arev == 0):
+                return f"EXTREME_SINGLE_STRAND_BIAS:ALT_FWD={afwd},ALT_REV={arev}"
+
+    # 3. Sample FORMAT SB (ref_fwd,ref_rev,alt_fwd,alt_rev) or ADF/ADR
+    if sample_obj is not None and getattr(sample_obj, "raw_fields", None):
+        rf = sample_obj.raw_fields
+        sb_raw = rf.get("SB", "")
+        if sb_raw and sb_raw.count(",") == 3:
+            parts = [p.strip() for p in sb_raw.split(",")]
+            if all(p.isdigit() for p in parts):
+                afwd, arev = int(parts[2]), int(parts[3])
+                if (afwd + arev) >= 5 and (afwd == 0 or arev == 0):
+                    return f"EXTREME_SINGLE_STRAND_BIAS:ALT_FWD={afwd},ALT_REV={arev}"
+        adf_raw, adr_raw = rf.get("ADF", ""), rf.get("ADR", "")
+        if adf_raw and adr_raw:
+            f_parts = [p.strip() for p in adf_raw.split(",")]
+            r_parts = [p.strip() for p in adr_raw.split(",")]
+            t_idx = alt_index + 1
+            if t_idx < len(f_parts) and t_idx < len(r_parts) and f_parts[t_idx].isdigit() and r_parts[t_idx].isdigit():
+                afwd, arev = int(f_parts[t_idx]), int(r_parts[t_idx])
+                if (afwd + arev) >= 5 and (afwd == 0 or arev == 0):
+                    return f"EXTREME_SINGLE_STRAND_BIAS:ALT_FWD={afwd},ALT_REV={arev}"
+    return None
+
+
 def candidate_from_vcf_record(
     rec: VcfVariantRecord,
     *,
+    alt_index: int = 0,
     grch38_coord: Optional[str] = None,
-    ref_base_verified: bool = True,
+    ref_base_verified: Optional[bool] = None,
     origin: Literal["somatic", "germline", "unknown"] = "somatic",
     sample_name: Optional[str] = None,
     upstream_pathway_flag: Optional[str] = None,
     upstream_warning_flag: Optional[str] = None,
+    min_unfiltered_dp: int = 20,
+    min_unfiltered_alt_ad: int = 3,
 ) -> VariantAuditCandidate:
     """Convert a parsed `VcfVariantRecord` into a `VariantAuditCandidate` for Stage 2B auditing."""
-    info = rec.info
-    gene = str(info.get("GENE") or info.get("SYMBOL") or info.get("Gene") or "UNKNOWN")
-    hgvs_c = str(info.get("HGVS_C") or info.get("HGVSc") or info.get("HGVSC") or f"g.{rec.pos}{rec.ref}>{rec.alt}")
-    hgvs_p_raw = info.get("HGVS_P") or info.get("HGVSp") or info.get("HGVSP")
-    hgvs_p = str(hgvs_p_raw) if hgvs_p_raw is not None else None
+    alts_list = rec.alts if rec.alts else [rec.alt]
+    if alt_index < 0 or alt_index >= len(alts_list):
+        raise IndexError(f"alt_index {alt_index} out of range for VCF record with {len(alts_list)} ALT allele(s)")
+    selected_alt = alts_list[alt_index]
 
-    coord_default = rec.coord_str
-    resolved_ref_verified = ref_base_verified
+    info = rec.info
+    pipe_ann = _extract_pipe_annotations_from_vcf_record(rec, target_alt=selected_alt)
+
+    top_gene = info.get("GENE") or info.get("SYMBOL") or info.get("Gene")
+    gene = str(top_gene or pipe_ann.get("gene") or "UNKNOWN")
+
+    top_hgvs_c = info.get("HGVS_C") or info.get("HGVSc") or info.get("HGVSC")
+    hgvs_c = str(top_hgvs_c or pipe_ann.get("hgvs_c") or f"g.{rec.pos}{rec.ref}>{selected_alt}")
+
+    hgvs_p_raw = info.get("HGVS_P") or info.get("HGVSp") or info.get("HGVSP") or pipe_ann.get("hgvs_p")
+    hgvs_p = str(hgvs_p_raw) if hgvs_p_raw is not None else None
+    mane_tx = str(info["MANE"]) if "MANE" in info else pipe_ann.get("mane_transcript")
+    consequence = str(info["CONSEQUENCE"]) if "CONSEQUENCE" in info else pipe_ann.get("consequence")
+
+    coord_for_alt = f"{rec.chrom}:{rec.pos}:{rec.ref}>{selected_alt}"
     if grch38_coord:
         resolved_grch38 = grch38_coord
+        resolved_ref_verified = True if ref_base_verified is None else bool(ref_base_verified)
     elif rec.genome_build == "GRCh38":
         resolved_grch38 = (
-            coord_default if rec.chrom.startswith("chr") else f"chr{rec.chrom}:{rec.pos}:{rec.ref}>{rec.alt}"
+            coord_for_alt if rec.chrom.startswith("chr") else f"chr{rec.chrom}:{rec.pos}:{rec.ref}>{selected_alt}"
         )
+        resolved_ref_verified = True if ref_base_verified is None else bool(ref_base_verified)
     elif rec.genome_build == "GRCh37":
         try:
             lifted = liftover_coordinate(
                 rec.chrom,
                 rec.pos,
                 rec.ref,
-                rec.alt,
+                selected_alt,
                 source_build="GRCh37",
                 target_build="GRCh38",
             )
             resolved_grch38 = lifted.target_coord
+            # Minus-strand indels without 5' target sequence re-anchoring must remain unverified
+            if len(rec.ref) != len(selected_alt) and lifted.failure_reason and "Minus-strand indel" in lifted.failure_reason:
+                resolved_ref_verified = False
+            else:
+                resolved_ref_verified = True if ref_base_verified is None else bool(ref_base_verified)
         except ValueError:
             # Never fabricate a GRCh38 coordinate by prepending "chr" to a GRCh37 position!
-            resolved_grch38 = f"UNLIFTED_GRCh37:{coord_default}"
+            resolved_grch38 = f"UNLIFTED_GRCh37:{coord_for_alt}"
             resolved_ref_verified = False
     else:
         resolved_grch38 = (
-            coord_default if rec.chrom.startswith("chr") else f"chr{rec.chrom}:{rec.pos}:{rec.ref}>{rec.alt}"
+            coord_for_alt if rec.chrom.startswith("chr") else f"chr{rec.chrom}:{rec.pos}:{rec.ref}>{selected_alt}"
         )
-    grch37_coord = coord_default if rec.genome_build == "GRCh37" else None
+        # Unknown genome build without explicit grch38_coord or caller override defaults to ref_base_verified=False
+        resolved_ref_verified = False if ref_base_verified is None else bool(ref_base_verified)
+    grch37_coord = coord_for_alt if rec.genome_build == "GRCh37" else None
 
-    sample_obj = None
-    if sample_name and sample_name in rec.samples:
-        sample_obj = rec.samples[sample_name]
-    elif rec.samples:
-        sample_obj = next(iter(rec.samples.values()))
+    resolved_origin = str(info.get("ORIGIN") or origin).lower()
+    if resolved_origin not in {"somatic", "germline", "unknown"}:
+        resolved_origin = origin
 
-    alt_dp: Optional[tuple[int, int]] = None
-    gt: Optional[str] = None
-    if sample_obj is not None:
-        gt = sample_obj.gt
-        if sample_obj.alt_ad is not None and sample_obj.dp is not None:
-            alt_dp = (sample_obj.alt_ad, sample_obj.dp)
+    t_sample, n_sample = _resolve_tumor_and_normal_samples(
+        rec,
+        explicit_sample_name=sample_name,
+        resolved_origin=resolved_origin,
+    )
+    t_alt_dp = _extract_allele_alt_dp(t_sample, alt_index=alt_index)
+    n_alt_dp = _extract_allele_alt_dp(n_sample, alt_index=alt_index)
+    primary_sample = n_sample if (resolved_origin == "germline" and n_sample is not None) else (t_sample or n_sample)
+    gt = primary_sample.gt if primary_sample is not None else None
+
+    strand_bias = _detect_vcf_extreme_strand_bias(rec, primary_sample, alt_index=alt_index)
+
+    # Quantitative evaluation for unfiltered VCF rows (`FILTER == "."`) and extreme strand-bias
+    raw_flt = (rec.filter_raw or "").strip()
+    if raw_flt in {".", ""}:
+        primary_alt_dp = n_alt_dp if (resolved_origin == "germline" and n_alt_dp is not None) else (t_alt_dp or n_alt_dp)
+        if strand_bias is not None:
+            effective_filter = "strand_bias"
+        elif primary_alt_dp is not None:
+            obs_alt, obs_dp = primary_alt_dp
+            if obs_dp >= min_unfiltered_dp and obs_alt >= min_unfiltered_alt_ad:
+                effective_filter = "PASS"
+            else:
+                effective_filter = f"low_qual_unfiltered(alt={obs_alt},dp={obs_dp})"
+        elif rec.qual is not None and rec.qual >= 30.0:
+            effective_filter = "PASS"
+        else:
+            effective_filter = "."
+    else:
+        effective_filter = raw_flt
 
     # Read ONLY explicit gnomAD population frequency keys (never bare somatic INFO/AF)
     gnomad_af: Optional[float] = None
     for k in ("GNOMAD_AF", "gnomAD_AF", "AF_GNOMAD", "GNOMAD_GLOBAL_AF"):
         raw_v = info.get(k)
+        if isinstance(raw_v, str) and "," in raw_v:
+            parts = [p.strip() for p in raw_v.split(",")]
+            raw_v = parts[alt_index] if alt_index < len(parts) else parts[0]
+            try:
+                raw_v = float(raw_v)
+            except ValueError:
+                raw_v = None
         if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
             val = float(raw_v)
             if math.isfinite(val) and 0.0 <= val <= 1.0:
                 gnomad_af = val
                 break
 
-    # Read ONLY explicit gnomAD homozygote keys (never bare HOM)
+    gnomad_max_pop: Optional[float] = None
+    for k in ("GNOMAD_MAX_AF", "gnomAD_AF_popmax", "GNOMAD_POPMAX_AF", "AF_popmax"):
+        raw_v = info.get(k)
+        if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
+            val = float(raw_v)
+            if math.isfinite(val) and 0.0 <= val <= 1.0:
+                gnomad_max_pop = val
+                break
+
+    # Read ONLY explicit gnomAD homozygote & AN keys (never bare HOM/AN)
     gnomad_hom: Optional[int] = None
     for k in ("GNOMAD_HOM", "gnomAD_HOM", "NHOMALT", "GNOMAD_NHOMALT"):
         raw_v = info.get(k)
@@ -578,12 +983,19 @@ def candidate_from_vcf_record(
             gnomad_hom = int(raw_v)
             break
 
+    gnomad_an: Optional[int] = None
+    for k in ("GNOMAD_AN", "gnomAD_AN", "AN_GNOMAD"):
+        raw_v = info.get(k)
+        if isinstance(raw_v, int) and not isinstance(raw_v, bool) and raw_v >= 0:
+            gnomad_an = int(raw_v)
+            break
+
     gnomad_dataset: Optional[str] = None
-    if gnomad_af is not None or gnomad_hom is not None:
+    if any(x is not None for x in (gnomad_af, gnomad_max_pop, gnomad_hom)):
         gnomad_dataset = str(info.get("GNOMAD_DATASET") or "gnomAD v4.1")
 
     clinvar_vid = str(info["CLINVAR_VID"]) if "CLINVAR_VID" in info else None
-    clinvar_sig = str(info["CLINVAR_SIG"]) if "CLINVAR_SIG" in info else None
+    clinvar_sig = str(info["CLINVAR_SIG"]) if "CLINVAR_SIG" in info else (str(info["CLNSIG"]) if "CLNSIG" in info else None)
     raw_stars = info.get("CLINVAR_STARS")
     clinvar_stars = (
         int(raw_stars)
@@ -591,33 +1003,254 @@ def candidate_from_vcf_record(
         else None
     )
     clingen_ep = _parse_bool_flag(info.get("CLINGEN_EXPERT_PANEL"))
-    resolved_origin = str(info.get("ORIGIN") or origin).lower()
-    if resolved_origin not in {"somatic", "germline", "unknown"}:
-        resolved_origin = origin
 
     return VariantAuditCandidate(
         gene=gene,
         hgvs_c=hgvs_c,
         hgvs_p=hgvs_p,
-        mane_transcript=str(info["MANE"]) if "MANE" in info else None,
+        mane_transcript=mane_tx,
         grch37_coord=grch37_coord,
         grch38_coord=resolved_grch38,
         ref_base_verified=resolved_ref_verified,
         origin=resolved_origin,  # type: ignore[arg-type]
-        caller_filter=rec.filter_raw,
+        caller_filter=effective_filter,
         genotype=gt,
-        bam_dna_t_alt_dp=alt_dp if resolved_origin == "somatic" else None,
-        bam_dna_n_alt_dp=alt_dp if resolved_origin == "germline" else None,
+        bam_dna_t_alt_dp=t_alt_dp,
+        bam_dna_n_alt_dp=n_alt_dp,
+        strand_bias=strand_bias,
         clinvar_vid=clinvar_vid,
         clinvar_sig=clinvar_sig,
         clinvar_review_stars=clinvar_stars,
         clingen_expert_panel=clingen_ep,
         gnomad_dataset=gnomad_dataset,
         gnomad_global_af=gnomad_af,
+        gnomad_max_pop_af=gnomad_max_pop,
         gnomad_hom_count=gnomad_hom,
+        gnomad_an=gnomad_an,
+        consequence=consequence,
         upstream_pathway_flag=upstream_pathway_flag or (str(info["UPSTREAM_FLAG"]) if "UPSTREAM_FLAG" in info else None),
         upstream_warning_flag=upstream_warning_flag,
     )
+
+
+def candidates_from_vcf_record(
+    rec: VcfVariantRecord,
+    *,
+    grch38_coord: Optional[str] = None,
+    ref_base_verified: Optional[bool] = None,
+    origin: Literal["somatic", "germline", "unknown"] = "somatic",
+    sample_name: Optional[str] = None,
+    upstream_pathway_flag: Optional[str] = None,
+    upstream_warning_flag: Optional[str] = None,
+    min_unfiltered_dp: int = 20,
+    min_unfiltered_alt_ad: int = 3,
+) -> list[VariantAuditCandidate]:
+    """Expand a single- or multi-allelic `VcfVariantRecord` into one `VariantAuditCandidate` per non-star `ALT` allele."""
+    alts_list = rec.alts if rec.alts else [rec.alt]
+    out: list[VariantAuditCandidate] = []
+    for idx, alt_tok in enumerate(alts_list):
+        if alt_tok in {"*", ".", "<NON_REF>"}:
+            continue
+        out.append(
+            candidate_from_vcf_record(
+                rec,
+                alt_index=idx,
+                grch38_coord=grch38_coord if len(alts_list) == 1 else None,
+                ref_base_verified=ref_base_verified,
+                origin=origin,
+                sample_name=sample_name,
+                upstream_pathway_flag=upstream_pathway_flag,
+                upstream_warning_flag=upstream_warning_flag,
+                min_unfiltered_dp=min_unfiltered_dp,
+                min_unfiltered_alt_ad=min_unfiltered_alt_ad,
+            )
+        )
+    return out
+
+
+_CANONICAL_SOMATIC_TSG_LOF_GENES: frozenset[str] = frozenset(
+    {
+        "TP53",
+        "BRCA1",
+        "BRCA2",
+        "PALB2",
+        "RAD51C",
+        "RAD51D",
+        "BRIP1",
+        "ATRX",
+        "PTEN",
+        "RB1",
+        "NF1",
+        "NF2",
+        "VHL",
+        "APC",
+        "STK11",
+        "CDKN2A",
+        "CDKN2B",
+        "BAP1",
+        "ARID1A",
+        "SMARCA4",
+        "SMARCB1",
+        "MLH1",
+        "MSH2",
+        "MSH6",
+        "PMS2",
+        "EPCAM",
+        "SDHA",
+        "SDHB",
+        "SDHC",
+        "SDHD",
+        "FH",
+        "FLCN",
+        "MEN1",
+        "TSC1",
+        "TSC2",
+        "DICER1",
+        "FBXW7",
+        "KEAP1",
+        "PBRM1",
+        "SETD2",
+        "ATM",
+        "CHEK2",
+        "MUTYH",
+    }
+)
+_CANONICAL_SOMATIC_HOTSPOT_CODONS: dict[str, frozenset[int]] = {
+    "IDH1": frozenset({132}),
+    "IDH2": frozenset({140, 172}),
+    "KRAS": frozenset({12, 13, 59, 61, 117, 146}),
+    "NRAS": frozenset({12, 13, 59, 61, 117, 146}),
+    "HRAS": frozenset({12, 13, 59, 61, 117, 146}),
+    "BRAF": frozenset({464, 466, 469, 594, 597, 600, 601}),
+    "EGFR": frozenset({719, 768, 790, 797, 858, 861}),
+    "PIK3CA": frozenset({88, 345, 420, 542, 545, 546, 1047, 1049}),
+    "ERBB2": frozenset({310, 655, 755, 767, 769, 772, 775, 776, 777, 842}),
+    "MET": frozenset({1010, 1228, 1230, 1250}),
+    "ALK": frozenset({1151, 1174, 1196, 1202, 1269}),
+    "RET": frozenset({609, 611, 618, 620, 634, 790, 791, 804, 883, 891, 918}),
+    "ROS1": frozenset({2032}),
+    "FGFR1": frozenset({546, 656}),
+    "FGFR2": frozenset({252, 373, 382, 549}),
+    "FGFR3": frozenset({248, 249, 373, 650}),
+    "KIT": frozenset({557, 558, 559, 560, 642, 816, 822}),
+    "PDGFRA": frozenset({561, 842}),
+    "AKT1": frozenset({17}),
+    "ESR1": frozenset({380, 536, 537, 538}),
+    "GNAS": frozenset({201}),
+    "JAK2": frozenset({617}),
+    "CTNNB1": frozenset(range(32, 46)),
+    "SF3B1": frozenset({625, 666, 700}),
+    "U2AF1": frozenset({34, 157}),
+    "H3-3A": frozenset({27, 28, 34, 35}),
+    "H3F3A": frozenset({27, 28, 34, 35}),
+    "POLE": frozenset({275, 286, 297, 367, 411, 424, 436, 444, 456, 459}),
+    "POLD1": frozenset({316, 318, 474, 478, 506}),
+}
+_CANONICAL_FUSION_DRIVER_GENES: frozenset[str] = frozenset(
+    {
+        "ALK",
+        "ROS1",
+        "RET",
+        "NTRK1",
+        "NTRK2",
+        "NTRK3",
+        "NRG1",
+        "FGFR1",
+        "FGFR2",
+        "FGFR3",
+        "MET",
+        "BRAF",
+        "BCR",
+        "ABL1",
+        "PDGFRA",
+        "PDGFRB",
+        "EWSR1",
+        "TMPRSS2",
+        "ERG",
+    }
+)
+_SYNON_HGVS_P_RE = re.compile(
+    r"^(?:p\.)?(?:([A-Z][a-z]{2}|[A-Z])\d+\1|=|\(=?\))$",
+    re.IGNORECASE,
+)
+
+
+def _has_extreme_strand_bias_token(strand_bias: Optional[str]) -> bool:
+    s = (strand_bias or "").strip()
+    if not s:
+        return False
+    low = s.lower()
+    if "extreme_single_strand_bias" in low or "100%_single_strand" in low:
+        return True
+    m_pair = re.search(r"(\d+)\s*\+\s*[,/]\s*(\d+)\s*-", low)
+    if m_pair:
+        f_cnt, r_cnt = int(m_pair.group(1)), int(m_pair.group(2))
+        if (f_cnt + r_cnt) >= 5 and (f_cnt == 0 or r_cnt == 0):
+            return True
+    return False
+
+
+def _is_canonical_somatic_locus_driver(cand: VariantAuditCandidate) -> bool:
+    """Return True when `(gene, hgvs_c, hgvs_p, consequence)` matches a canonical somatic driver, LoF TSG, or fusion."""
+    gene_u = cand.gene.strip().upper()
+    hgvs_c = (cand.hgvs_c or "").strip()
+    hgvs_p = (cand.hgvs_p or "").strip()
+    cons_low = (cand.consequence or "").strip().lower()
+    combined = f"{hgvs_c} {hgvs_p} {cons_low}".strip()
+
+    if (
+        (hgvs_p and _SYNON_HGVS_P_RE.match(hgvs_p))
+        or ("synonymous" in cons_low and "splice" not in cons_low)
+        or (cons_low in {"intron_variant", "intergenic_variant", "downstream_gene_variant", "upstream_gene_variant"} and gene_u != "TERT")
+    ):
+        return False
+
+    if any(g in _CANONICAL_FUSION_DRIVER_GENES for g in re.split(r"[-/::_\s]+", gene_u)) and (
+        "::" in combined or "fusion" in combined.lower() or "rearrangement" in combined.lower()
+    ):
+        return True
+
+    if gene_u == "TERT" and re.search(r"c\.-(?:124|146)C>T|C228T|C250T", combined, re.IGNORECASE):
+        return True
+    if gene_u == "MET" and (
+        re.search(r"ex(?:on)?\s*14|c\.(?:2888|3028|3082)[+-]?\d*", combined, re.IGNORECASE)
+        or "splice" in cons_low
+    ):
+        return True
+    if gene_u == "EGFR" and re.search(r"ex(?:on)?\s*(?:19|20)|vIII|del|ins|dup|746_750|747_75", combined, re.IGNORECASE):
+        return True
+    if gene_u == "ERBB2" and re.search(r"ex(?:on)?\s*20|772_775|776|ins|dup", combined, re.IGNORECASE):
+        return True
+    if gene_u == "KIT" and re.search(r"ex(?:on)?\s*(?:9|11)|55[0-9]_", combined, re.IGNORECASE):
+        return True
+
+    if gene_u in _CANONICAL_SOMATIC_TSG_LOF_GENES and _is_truncating_variant(
+        hgvs_c=hgvs_c,
+        hgvs_p=hgvs_p,
+        variant=combined,
+        consequence=cand.consequence,
+    ):
+        return True
+
+    codon = _extract_codon_number(hgvs_p or hgvs_c)
+    if gene_u == "TP53" and codon is not None and (100 <= codon <= 300 or codon == 337):
+        return True
+    hotspots = _CANONICAL_SOMATIC_HOTSPOT_CODONS.get(gene_u)
+    if hotspots and codon is not None and codon in hotspots:
+        return True
+    return False
+
+
+def _is_known_somatic_driver_or_actionable(
+    cand: VariantAuditCandidate,
+    *,
+    is_pathogenic: bool,
+    bam_rescued: bool,
+) -> bool:
+    """Return True strictly when a somatic PASS call has driver, hotspot, LoF TSG, fusion, or KB actionability."""
+    if is_pathogenic or cand.is_known_driver_or_pgx or bam_rescued or _is_somatic_oncogenic_override(cand):
+        return True
+    return _is_canonical_somatic_locus_driver(cand)
 
 
 def audit_variant_candidate(
@@ -626,6 +1259,7 @@ def audit_variant_candidate(
     ref_minor_af_cutoff: float = 0.80,
     retrocopy_psv_af_cutoff: float = 0.05,
     retrocopy_psv_hom_count: int = 0,
+    retrocopy_psv_min_an: int = 10_000,
     clingen_benign_overrides: Optional[Mapping[tuple[str, str], Mapping[str, Any]]] = None,
     config_path: Optional[Path | str] = None,
 ) -> tuple[VerifiedVariant, Optional[dict[str, str]], Optional[PathwayFlagOverride]]:
@@ -644,10 +1278,13 @@ def audit_variant_candidate(
     flt = cand.caller_filter.strip()
     flt_low = flt.lower()
     artifact_tokens = has_artifact_filter_token(flt)
+    if _has_extreme_strand_bias_token(cand.strand_bias) and "strand_bias" not in artifact_tokens:
+        artifact_tokens = [*artifact_tokens, "strand_bias"]
     bam_rescued = (
         flt_low in {"no_call_bam_fallback", "bam_rescued"}
         and (cand.mapq_ge60_alt or 0) >= 3
         and cand.ref_base_verified
+        and not _has_extreme_strand_bias_token(cand.strand_bias)
     )
 
     # Rule 1: Quarantine ANY non-PASS / artifact-token Mutect2 call (unless verified BAM rescue)
@@ -757,12 +1394,18 @@ def audit_variant_candidate(
         }
         return vv, ruled, None
 
-    # Rule 3: GRCh37 0/N reference-minor allele filter (AF > 0.80)
-    effective_af = max(
-        (x for x in (cand.gnomad_global_af, cand.gnomad_max_pop_af) if x is not None),
-        default=None,
+    # Rule 3: GRCh37 0/N reference-minor allele filter (global AF > 0.80; never trigger on subpop-only AF when global AF <= 0.80)
+    ref_minor_af = (
+        cand.gnomad_global_af
+        if cand.gnomad_global_af is not None
+        else (cand.gnomad_max_pop_af if cand.origin != "somatic" else None)
     )
-    if effective_af is not None and effective_af > ref_minor_af_cutoff:
+    is_ref_minor_context = (
+        cand.grch37_coord is not None
+        or cand.origin in {"germline", "unknown"}
+        or not _is_somatic_oncogenic_override(cand)
+    )
+    if is_ref_minor_context and ref_minor_af is not None and ref_minor_af > ref_minor_af_cutoff:
         vv = VerifiedVariant(
             gene=cand.gene,
             hgvs_c=cand.hgvs_c,
@@ -797,19 +1440,20 @@ def audit_variant_candidate(
             "verdict": "BENIGN_OR_PARALOG_FILTERED",
             "reason": (
                 f"Filtered GRCh37 0/N reference-minor allele {variant_label}: population AF="
-                f"{effective_af:.4f} > {ref_minor_af_cutoff:.2f} ({resolved_gnomad_dataset})."
+                f"{ref_minor_af:.4f} > {ref_minor_af_cutoff:.2f} ({resolved_gnomad_dataset})."
             ),
         }
         return vv, ruled, None
 
-    # Rule 4: Retrocopy / processed-pseudogene paralog PSV filter (AF > 0.05 & hom == 0)
-    # Pair global homozygote_count strictly with global AF (never pair global hom=0 with a small-subpop AF)
+    # Rule 4: Retrocopy / processed-pseudogene paralog PSV filter (AF > 0.05, hom == 0, AN >= 10,000)
+    # Pair global homozygote_count strictly with global AF and adequate AN so low-coverage sites don't false-fire.
     retrocopy_af = cand.gnomad_global_af
     if (
         retrocopy_af is not None
         and retrocopy_af > retrocopy_psv_af_cutoff
         and cand.gnomad_hom_count is not None
         and cand.gnomad_hom_count == retrocopy_psv_hom_count
+        and (cand.gnomad_an is None or cand.gnomad_an >= retrocopy_psv_min_an)
     ):
         vv = VerifiedVariant(
             gene=cand.gene,
@@ -892,8 +1536,13 @@ def audit_variant_candidate(
     # Rule 6: Clean PASS (or verified BAM-rescued) variant classification
     is_benign = _is_clinvar_benign_sig(cand.clinvar_sig)
     is_pathogenic = _is_clinvar_pathogenic_sig(cand.clinvar_sig)
+    somatic_driver_ok = (
+        _is_known_somatic_driver_or_actionable(cand, is_pathogenic=is_pathogenic, bam_rescued=bam_rescued)
+        if cand.origin == "somatic"
+        else False
+    )
 
-    if is_benign:
+    if is_benign and not (cand.origin == "somatic" and (_is_somatic_oncogenic_override(cand) or somatic_driver_ok)):
         vv = VerifiedVariant(
             gene=cand.gene,
             hgvs_c=cand.hgvs_c,
@@ -941,7 +1590,9 @@ def audit_variant_candidate(
             verdict = "VERIFIED_ACTIONABLE"
         else:
             verdict = "VUS_FRONTIER_CANDIDATE"
-    elif cand.origin == "somatic" or is_pathogenic or cand.is_known_driver_or_pgx or bam_rescued:
+    elif cand.origin == "somatic":
+        verdict = "VERIFIED_ACTIONABLE" if somatic_driver_ok else "VUS_FRONTIER_CANDIDATE"
+    elif is_pathogenic or cand.is_known_driver_or_pgx or bam_rescued:
         verdict = "VERIFIED_ACTIONABLE"
     else:
         verdict = "VUS_FRONTIER_CANDIDATE"
@@ -1002,6 +1653,9 @@ def audit_cnv_against_rna_expression(
             else None
         )
         is_amplified = item.call_type in {"AMP", "GAIN"} or (cn_finite and item.copy_number >= 3.0)
+        is_high_amp = cn_finite and item.copy_number >= 6.0
+        is_homdel = item.call_type == "HOMDEL" or (cn_finite and item.copy_number < 0.8)
+        is_het_loss = (not is_homdel) and (item.call_type == "LOSS" or (cn_finite and item.copy_number < 1.5))
 
         if not rna_finite:
             # Fail-closed on non-finite RNA values so NaN/Inf never promotes a target to EXPRESSED_TARGET
@@ -1050,16 +1704,60 @@ def audit_cnv_against_rna_expression(
             else:
                 approx_tpm = safe_rna
 
-            if is_amplified and approx_tpm <= silent_tpm_threshold:
+            if is_homdel:
+                discordant_rna_cutoff = max(10.0, low_expression_tpm_threshold * 2.0)
+                if approx_tpm <= silent_tpm_threshold:
+                    status = "SILENT_NON_EXPRESSED"
+                    blocks = False
+                    rationale = (
+                        f"{item.gene} homozygous deletion (CN={safe_cn:g}) shows concordant transcriptional "
+                        f"loss ({safe_rna:g} {item.rna_metric_unit} in {item.source_pipeline}; "
+                        f"<= {silent_tpm_threshold:g} TPM), supporting biallelic inactivation."
+                    )
+                elif approx_tpm >= discordant_rna_cutoff:
+                    status = "LOW_EXPRESSION_CAVEAT"
+                    blocks = False
+                    rationale = (
+                        f"Discordant CNV/RNA signal for {item.gene}: putative homozygous deletion "
+                        f"(CN={safe_cn:g}) retains substantial RNA expression ({safe_rna:g} {item.rna_metric_unit} "
+                        f"in {item.source_pipeline}); evaluate for FFPE high-GC exon dropout, normal stromal "
+                        f"admixture, or hemizygous loss rather than biallelic deletion."
+                    )
+                else:
+                    status = "LOW_EXPRESSION_CAVEAT"
+                    blocks = False
+                    rationale = (
+                        f"{item.gene} putative homozygous deletion (CN={safe_cn:g}) shows residual RNA "
+                        f"({safe_rna:g} {item.rna_metric_unit} in {item.source_pipeline}), compatible with "
+                        f"non-neoplastic stromal admixture or partial retention; discuss orthogonal verification."
+                    )
+            elif is_het_loss:
+                if approx_tpm <= silent_tpm_threshold:
+                    status = "SILENT_NON_EXPRESSED"
+                    blocks = False
+                    rationale = (
+                        f"{item.gene} copy-number loss (CN={safe_cn:g}) is accompanied by absent tumor RNA "
+                        f"({safe_rna:g} {item.rna_metric_unit} in {item.source_pipeline}), suggesting second-allele "
+                        f"epigenetic silencing or LOH."
+                    )
+                else:
+                    status = "EXPRESSED_TARGET" if approx_tpm >= low_expression_tpm_threshold else "LOW_EXPRESSION_CAVEAT"
+                    blocks = False
+                    rationale = (
+                        f"{item.gene} heterozygous copy-number loss (CN={safe_cn:g}) retains RNA expression "
+                        f"({safe_rna:g} {item.rna_metric_unit} in {item.source_pipeline})."
+                    )
+            elif is_amplified and approx_tpm <= silent_tpm_threshold:
                 status = "SILENT_NON_EXPRESSED"
                 blocks = True
+                amp_tier = "high-level amplification" if is_high_amp else "low-level copy gain"
                 drug_note = (
                     f" ({item.pitched_drug_class})"
                     if item.pitched_drug_class
                     else f" ({item.gene} inhibitor pitch blocked)"
                 )
                 rationale = (
-                    f"{item.gene} CN={safe_cn:g} amplification is transcriptionally silent "
+                    f"{item.gene} CN={safe_cn:g} {amp_tier} is transcriptionally silent "
                     f"({safe_rna:g} {item.rna_metric_unit} in {item.source_pipeline}; "
                     f"<= {silent_tpm_threshold:g} TPM cutoff){drug_note}."
                 )
@@ -1080,12 +1778,38 @@ def audit_cnv_against_rna_expression(
                     f"({safe_rna:g} {item.rna_metric_unit} in {item.source_pipeline}); "
                     f"requires orthogonal IHC confirmation."
                 )
+            elif (
+                is_amplified
+                and not is_high_amp
+                and safe_gtex is not None
+                and safe_gtex > 0.0
+                and approx_tpm < (safe_gtex * 1.5)
+            ):
+                status = "LOW_EXPRESSION_CAVEAT"
+                blocks = False
+                fold_vs_norm = approx_tpm / safe_gtex
+                rationale = (
+                    f"{item.gene} low-level copy gain (CN={safe_cn:g}, 3<=CN<6) shows tumor RNA "
+                    f"({safe_rna:g} {item.rna_metric_unit}; ~{fold_vs_norm:.2f}x normal baseline "
+                    f"{safe_gtex:g} TPM) without transcriptional overexpression above physiological "
+                    f"tissue baseline; discuss orthogonal IHC confirmation before targeted ADC/mAb/TKI use."
+                )
             else:
                 status = "EXPRESSED_TARGET"
                 blocks = False
+                amp_tier_note = (
+                    "high-level focal amplification"
+                    if is_high_amp
+                    else ("low-level copy gain" if is_amplified else "copy-neutral")
+                )
+                fold_note = (
+                    f", {approx_tpm / safe_gtex:.1f}x normal baseline"
+                    if (safe_gtex is not None and safe_gtex > 0.0)
+                    else ""
+                )
                 rationale = (
                     f"{item.gene} shows expressed tumor RNA ({safe_rna:g} {item.rna_metric_unit} "
-                    f"in {item.source_pipeline}, CN={safe_cn:g})."
+                    f"in {item.source_pipeline}, CN={safe_cn:g} [{amp_tier_note}]{fold_note})."
                 )
 
         rec = TranscriptomeTargetRecord(
@@ -1114,21 +1838,47 @@ def audit_cnv_against_rna_expression(
     return audits, targets, ruled_out
 
 
-def _apply_expected_mutation(sequence: str, expected_mutation: Optional[str]) -> str:
-    """Apply a 1-based missense mutation such as `p.R132C` / `p.Arg132Cys` onto a UniProt sequence."""
+_NON_MISSENSE_EXPECTED_MUT_RE = re.compile(
+    r"(?:::\s*[A-Za-z0-9]+|\b(?:fusion|rearrangement)\b|"
+    r"(?:p\.|\b)[A-Za-z]+\d+[A-Za-z0-9_]*(?:fs[A-Za-z0-9*]*|(?:del|ins|dup)[A-Za-z0-9*]*)|"
+    r"c\.\d+[\d_+\-]*?(?:del|ins|dup))",
+    re.IGNORECASE,
+)
+
+
+def _inspect_expected_missense_mutation(
+    sequence: str,
+    expected_mutation: Optional[str],
+) -> tuple[str, Optional[int], Optional[str]]:
+    """Apply a 1-based missense mutation onto `sequence`, returning `(mut_seq, pos_1b, error_kind)`."""
     if not expected_mutation:
-        return sequence
-    m = _HGVS_P_SUB_RE.match(expected_mutation.strip())
+        return sequence, None, None
+    s = expected_mutation.strip()
+    if _NON_MISSENSE_EXPECTED_MUT_RE.search(s):
+        return sequence, None, "NON_CANONICAL_NEOORF"
+    m = _HGVS_P_SUB_RE.match(s)
     if not m:
-        return sequence
+        return sequence, None, None
     wt_raw, pos_s, mut_raw = m.group(1), m.group(2), m.group(3)
     wt = _AA1_MAP.get(wt_raw, wt_raw).upper()
     mut = _AA1_MAP.get(mut_raw, mut_raw).upper()
     pos_1b = int(pos_s)
     idx = pos_1b - 1
-    if 0 <= idx < len(sequence) and sequence[idx] == wt:
-        return sequence[:idx] + mut + sequence[idx + 1 :]
-    return sequence
+    if idx < 0 or idx >= len(sequence):
+        return sequence, pos_1b, f"ISOFORM_RESIDUE_MISMATCH:pos_{pos_1b}_exceeds_canonical_len_{len(sequence)}"
+    if sequence[idx] != wt:
+        return (
+            sequence,
+            pos_1b,
+            f"ISOFORM_RESIDUE_MISMATCH:pos_{pos_1b}_expected_wt_{wt}_canonical_has_{sequence[idx]}",
+        )
+    return sequence[:idx] + mut + sequence[idx + 1 :], pos_1b, None
+
+
+def _apply_expected_mutation(sequence: str, expected_mutation: Optional[str]) -> str:
+    """Apply a 1-based missense mutation such as `p.R132C` / `p.Arg132Cys` onto a UniProt sequence."""
+    mut_seq, _, _ = _inspect_expected_missense_mutation(sequence, expected_mutation)
+    return mut_seq
 
 
 def _damerau_levenshtein(a: str, b: str) -> int:
@@ -1346,9 +2096,67 @@ def audit_vaccine_peptides_against_uniprot(
                 )
                 continue
 
+        # Check for non-missense neoORF (frameshift/indel/fusion) or canonical isoform residue mismatch
+        mut_protein, expected_mut_pos_1b, mut_error = _inspect_expected_missense_mutation(
+            base_protein,
+            pep.expected_mutation,
+        )
+        if mut_error == "NON_CANONICAL_NEOORF":
+            audits.append(
+                PeptideAlignmentAudit(
+                    peptide_id=pep.peptide_id,
+                    gene=pep.gene,
+                    uniprot_accession=uniprot_acc,
+                    printed_sequence=printed,
+                    canonical_matched_subsequence=None,
+                    start_residue_1b=None,
+                    end_residue_1b=None,
+                    edit_distance=len(printed),
+                    status="NO_REFERENCE_ALIGNMENT",
+                    discrepancy_summary=(
+                        f"NON_CANONICAL_NEOORF_REQUIRES_TRANSCRIPT_TRANSLATION: expected alteration "
+                        f"'{pep.expected_mutation}' is a frameshift, indel, or fusion neoORF rather than a "
+                        f"single-residue canonical UniProt substitution."
+                    ),
+                    recommended_action_type="GMP_COA_VERIFICATION",
+                    assumes_compounding_error=False,
+                    clinical_guidance=(
+                        f"{pep.peptide_id} targets non-canonical neoORF '{pep.expected_mutation}', which cannot "
+                        f"be verified by single-amino-acid substitution against canonical {pep.gene} ({uniprot_acc}); "
+                        f"discuss transcript-specific cDNA translation and manufacturer GMP Certificate of Analysis "
+                        f"(CoA) review with the care team."
+                    ),
+                )
+            )
+            continue
+        if mut_error and mut_error.startswith("ISOFORM_RESIDUE_MISMATCH"):
+            audits.append(
+                PeptideAlignmentAudit(
+                    peptide_id=pep.peptide_id,
+                    gene=pep.gene,
+                    uniprot_accession=uniprot_acc,
+                    printed_sequence=printed,
+                    canonical_matched_subsequence=None,
+                    start_residue_1b=None,
+                    end_residue_1b=None,
+                    edit_distance=1,
+                    status="NO_REFERENCE_ALIGNMENT",
+                    discrepancy_summary=(
+                        f"{mut_error} for {pep.expected_mutation} against canonical {pep.gene} ({uniprot_acc})."
+                    ),
+                    recommended_action_type="GMP_COA_VERIFICATION",
+                    assumes_compounding_error=False,
+                    clinical_guidance=(
+                        f"Expected wild-type residue in {pep.expected_mutation} does not match canonical UniProt "
+                        f"isoform {uniprot_acc} for {pep.gene} ({mut_error}); verify transcript/UniProt isoform "
+                        f"numbering and manufacturer GMP Certificate of Analysis (CoA)."
+                    ),
+                )
+            )
+            continue
+
         # Build candidate reference protein(s): expected mutant protein first (if specified), plus WT
         candidate_proteins: list[str] = []
-        mut_protein = _apply_expected_mutation(base_protein, pep.expected_mutation)
         candidate_proteins.append(mut_protein)
         if mut_protein != base_protein:
             candidate_proteins.append(base_protein)
@@ -1357,14 +2165,52 @@ def audit_vaccine_peptides_against_uniprot(
         mut_applied = mut_protein != base_protein
         exact_hit: Optional[tuple[int, int, str]] = None
         matched_wt_only = False
+        outside_mut_window_hit: Optional[tuple[int, int]] = None
         for p_idx, prot in enumerate(candidate_proteins):
             idx = prot.find(printed)
             if idx != -1:
+                hit_start_1b = idx + 1
+                hit_end_1b = idx + len(printed)
                 if mut_applied and p_idx == 1:
                     matched_wt_only = True
+                elif (
+                    mut_applied
+                    and expected_mut_pos_1b is not None
+                    and not (hit_start_1b <= expected_mut_pos_1b <= hit_end_1b)
+                ):
+                    outside_mut_window_hit = (hit_start_1b, hit_end_1b)
                 else:
-                    exact_hit = (idx + 1, idx + len(printed), printed)
+                    exact_hit = (hit_start_1b, hit_end_1b, printed)
                 break
+
+        if outside_mut_window_hit is not None:
+            audits.append(
+                PeptideAlignmentAudit(
+                    peptide_id=pep.peptide_id,
+                    gene=pep.gene,
+                    uniprot_accession=uniprot_acc,
+                    printed_sequence=printed,
+                    canonical_matched_subsequence=printed,
+                    start_residue_1b=outside_mut_window_hit[0],
+                    end_residue_1b=outside_mut_window_hit[1],
+                    edit_distance=1,
+                    status="TYPO_OR_MISMATCH_DETECTED",
+                    discrepancy_summary=(
+                        f"Printed peptide aligns to wild-type {pep.gene} ({uniprot_acc}) residues "
+                        f"{outside_mut_window_hit[0]}-{outside_mut_window_hit[1]}, which does not span "
+                        f"expected mutated position {expected_mut_pos_1b} ({pep.expected_mutation})."
+                    ),
+                    recommended_action_type="GMP_COA_VERIFICATION",
+                    assumes_compounding_error=False,
+                    clinical_guidance=(
+                        f"Printed peptide {pep.peptide_id} maps to {pep.gene} residues "
+                        f"{outside_mut_window_hit[0]}-{outside_mut_window_hit[1]} outside mutated residue "
+                        f"{expected_mut_pos_1b} ({pep.expected_mutation}); review the manufacturer GMP "
+                        f"Certificate of Analysis (CoA) to confirm neoepitope placement."
+                    ),
+                )
+            )
+            continue
 
         if matched_wt_only:
             wt_idx = base_protein.find(printed)
@@ -1781,6 +2627,206 @@ def detect_isoform_exon_depth_split(
     )
 
 
+def detect_internal_oncogenic_exon_skipping_or_deletion(
+    *,
+    gene: str,
+    locus_data: Optional[Mapping[str, Any]] = None,
+    splice_junction_counts: Optional[Mapping[str, int]] = None,
+    exon_depths: Optional[Sequence[Mapping[str, Any]]] = None,
+    min_skip_junction_reads: int = 3,
+    homdel_cn_cutoff: float = 0.25,
+    het_lgr_cn_cutoff: float = 0.60,
+) -> Optional[DeterministicForensicFlag]:
+    """Detect internal oncogenic exon-skipping isoforms (`METex14`, `EGFRvIII`, `AR-V7`) and intragenic `BRCA1/2` exon deletions."""
+    gene_u = (gene or "").strip().upper()
+    if not gene_u:
+        return None
+
+    j_counts: dict[str, int] = {}
+    if isinstance(splice_junction_counts, Mapping):
+        for k, v in splice_junction_counts.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                j_counts[str(k)] = int(v)
+    if isinstance(locus_data, Mapping):
+        j_block = locus_data.get("rna_splice_junctions")
+        if isinstance(j_block, Mapping) and isinstance(j_block.get("junction_counts"), Mapping):
+            for k, v in j_block["junction_counts"].items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    j_counts[str(k)] = j_counts.get(str(k), 0) + int(v)
+
+    ex_rows: list[Mapping[str, Any]] = list(exon_depths or ())
+    if not ex_rows and isinstance(locus_data, Mapping):
+        raw_ex = locus_data.get("gc_normalized_exon_depths") or locus_data.get("exon_depths")
+        if isinstance(raw_ex, list):
+            ex_rows.extend(r for r in raw_ex if isinstance(r, Mapping))
+        tx_map = locus_data.get("transcript_exon_dna_rna_depths")
+        if isinstance(tx_map, Mapping):
+            for tx_exons in tx_map.values():
+                if isinstance(tx_exons, list):
+                    ex_rows.extend(r for r in tx_exons if isinstance(r, Mapping))
+
+    # 1. Explicit RNA splice-junction signatures for METex14, EGFRvIII, AR-V7
+    splice_patterns: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
+        (
+            "MET",
+            re.compile(r"(?:ex(?:on)?13[_:\->]+ex(?:on)?15|met[_-]?ex14|skip[_-]?14)", re.IGNORECASE),
+            "MET exon 14 skipping",
+            "Discuss RNA-confirmed MET exon 14 skipping targeted therapy options (capmatinib / tepotinib) with the oncology care team.",
+        ),
+        (
+            "EGFR",
+            re.compile(r"(?:ex(?:on)?1[_:\->]+ex(?:on)?8|egfr[_-]?viii|skip[_-]?2[_-]?7)", re.IGNORECASE),
+            "EGFRvIII (exons 2-7 skipping)",
+            "Discuss EGFRvIII isoform expression and clinical trial options with neuro-oncology / molecular pathology.",
+        ),
+        (
+            "AR",
+            re.compile(r"(?:ex(?:on)?3[_:\->]+ce3|ar[_-]?v7|cryptic[_-]?ce3)", re.IGNORECASE),
+            "AR-V7 cryptic exon CE3 splice variant",
+            "Discuss AR-V7 expression (associated with androgen-receptor pathway inhibitor resistance) with the oncology care team.",
+        ),
+    )
+    for target_gene, pat, label, action in splice_patterns:
+        if gene_u != target_gene:
+            continue
+        for j_label, cnt in j_counts.items():
+            if cnt >= min_skip_junction_reads and pat.search(j_label):
+                return DeterministicForensicFlag(
+                    flag_code="ISOFORM_EXON_SILENCING_SPLIT",
+                    gene=gene.strip(),
+                    locus_or_variant=label,
+                    severity="HIGH",
+                    summary=(
+                        f"Internal oncogenic splice variant detected in {gene}: {label} supported by "
+                        f"{cnt} spliced RNA junction reads ({j_label})."
+                    ),
+                    metrics={"variant_class": label, "junction_label": j_label, "junction_reads": cnt},
+                    recommended_action=action,
+                )
+
+    # 2. Internal exon RNA/DNA depth drop (MET exon 14, EGFR exons 2-7, BRCA1/BRCA2/PTEN/RB1 intragenic LGRs)
+    if len(ex_rows) >= 3:
+        parsed_ex: list[tuple[str, Optional[float], Optional[float]]] = []
+        for idx, r in enumerate(ex_rows, start=1):
+            ename = str(r.get("exon") or r.get("tx_exon_num") or f"exon_{idx}")
+            cn_v = _safe_finite_float(r.get("estimated_copy_number"))
+            rna_v = _safe_finite_float(r.get("rna_mean_depth") if r.get("rna_mean_depth") is not None else r.get("rna_depth"))
+            parsed_ex.append((ename, cn_v, rna_v))
+
+        flanking_cns = [c for _, c, _ in (parsed_ex[0], parsed_ex[-1]) if c is not None]
+        if len(flanking_cns) == 2 and min(flanking_cns) >= 1.5:
+            dropped = [
+                (ename, c)
+                for ename, c, _ in parsed_ex[1:-1]
+                if c is not None and c <= het_lgr_cn_cutoff
+            ]
+            if dropped:
+                ex_names = ", ".join(e for e, _ in dropped)
+                min_cn = min(c for _, c in dropped)
+                loss_kind = "homozygous intragenic exon deletion" if min_cn <= homdel_cn_cutoff else "heterozygous intragenic exon deletion (LGR)"
+                return DeterministicForensicFlag(
+                    flag_code="ISOFORM_EXON_SILENCING_SPLIT",
+                    gene=gene.strip(),
+                    locus_or_variant=f"intragenic_exon_drop:{ex_names}",
+                    severity="HIGH",
+                    summary=(
+                        f"Internal exon copy-number drop in {gene} ({ex_names}; min estimated CN={min_cn:.2f} "
+                        f"vs flanking exons >= {min(flanking_cns):.2f}), consistent with {loss_kind}."
+                    ),
+                    metrics={
+                        "affected_exons": [e for e, _ in dropped],
+                        "min_internal_exon_cn": round(min_cn, 4),
+                        "flanking_exon_cns": [round(x, 4) for x in flanking_cns],
+                    },
+                    recommended_action=(
+                        f"Discuss orthogonal MLPA, exon-array, or RNA splicing confirmation of suspected "
+                        f"{gene} intragenic exon deletion ({ex_names}) with molecular pathology and clinical genetics."
+                    ),
+                )
+
+        flanking_rnas = [rv for _, _, rv in (parsed_ex[0], parsed_ex[-1]) if rv is not None]
+        if len(flanking_rnas) == 2 and min(flanking_rnas) >= 10.0:
+            flank_mean = sum(flanking_rnas) / 2.0
+            rna_dropped = [
+                (ename, rv)
+                for ename, _, rv in parsed_ex[1:-1]
+                if rv is not None and rv <= (0.25 * flank_mean)
+            ]
+            if rna_dropped and gene_u in {"MET", "EGFR", "BRCA1", "BRCA2"}:
+                ex_names = ", ".join(e for e, _ in rna_dropped)
+                min_rna = min(rv for _, rv in rna_dropped)
+                return DeterministicForensicFlag(
+                    flag_code="ISOFORM_EXON_SILENCING_SPLIT",
+                    gene=gene.strip(),
+                    locus_or_variant=f"internal_exon_skip:{ex_names}",
+                    severity="HIGH",
+                    summary=(
+                        f"Internal exon RNA depth drop in {gene} ({ex_names}; {min_rna:.1f}x vs flanking "
+                        f"exons {flank_mean:.1f}x), suggesting oncogenic exon skipping or intragenic deletion."
+                    ),
+                    metrics={
+                        "skipped_exons": [e for e, _ in rna_dropped],
+                        "min_internal_rna_depth": round(min_rna, 3),
+                        "flanking_mean_rna_depth": round(flank_mean, 3),
+                    },
+                    recommended_action=(
+                        f"Discuss targeted RNA splice-junction verification for {gene} ({ex_names}) with "
+                        f"molecular pathology and the oncology care team."
+                    ),
+                )
+    return None
+
+
+def detect_clinical_paralog_watchlist_locus(
+    *,
+    gene: str,
+    grch38_coord: str = "",
+    hgvs_c: str = "",
+    mapq_ge60_alt: Optional[int] = None,
+) -> Optional[DeterministicForensicFlag]:
+    """Emit a paralog/pseudogene cross-mapping caution when a variant falls inside a known high-homology paralog interval."""
+    entry = lookup_paralog_watchlist(gene)
+    if entry is None:
+        return None
+    if mapq_ge60_alt is not None and int(mapq_ge60_alt) >= 5:
+        return None
+
+    watch_chrom = str(entry.get("grch38_chrom") or "")
+    watch_iv = entry.get("grch38_interval")
+    in_watch_region = True
+    m_coord = re.match(r"^(chr[0-9XYM]+|[0-9XYM]+):(\d+):", (grch38_coord or "").strip())
+    if m_coord and isinstance(watch_iv, tuple) and len(watch_iv) == 2:
+        c_raw = m_coord.group(1)
+        c_norm = c_raw if c_raw.startswith("chr") else f"chr{c_raw}"
+        pos = int(m_coord.group(2))
+        in_watch_region = (c_norm == watch_chrom) and (int(watch_iv[0]) <= pos <= int(watch_iv[1]))
+
+    if not in_watch_region:
+        return None
+
+    ex_list = entry.get("affected_exons") or []
+    ex_label = f"exons {ex_list[0]}-{ex_list[-1]}" if len(ex_list) >= 2 else "homologous exons"
+    var_desc = hgvs_c or grch38_coord or ex_label
+    return DeterministicForensicFlag(
+        flag_code="PARALOG_MAPQ_CROSSMAPPING",
+        gene=entry["gene"],
+        locus_or_variant=var_desc,
+        severity="MEDIUM",
+        summary=(
+            f"Clinical paralog/pseudogene homology caution at {entry['gene']} ({var_desc}; {ex_label} "
+            f"share ~{entry['sequence_identity_pct']}% identity with {entry['homolog']}): short-read "
+            f"NGS calls without verified unique alignment can reflect pseudogene cross-mapping or gene conversion."
+        ),
+        metrics={
+            "homolog": entry["homolog"],
+            "affected_exons": ex_list,
+            "sequence_identity_pct": entry["sequence_identity_pct"],
+            "grch38_coord": grch38_coord or None,
+        },
+        recommended_action=str(entry["orthogonal_assay_cue"]),
+    )
+
+
 def detect_paralog_mapq_drop(
     *,
     gene: str,
@@ -1791,8 +2837,17 @@ def detect_paralog_mapq_drop(
     by_mapq: Optional[Mapping[str, Mapping[str, Any]]] = None,
     ref_allele: Optional[str] = None,
     min_low_mq_alt: int = 3,
+    aligner_max_mapq: Optional[int] = None,
 ) -> Optional[DeterministicForensicFlag]:
-    """Flag clinical/PGx loci where `alt(MQ<60) >= 3` and `alt(MQ>=60) == 0` (`PARALOG_MAPQ_CROSSMAPPING`)."""
+    """Flag clinical/PGx loci where low-MAPQ alt reads >= 3 and clean high-MAPQ alt reads == 0 (`PARALOG_MAPQ_CROSSMAPPING`).
+
+    Automatically calibrates the clean MAPQ threshold to the aligner ceiling when `aligner_max_mapq`
+    or Bowtie2-style buckets (`MQ>=40` / `MQ>=42`) are provided instead of BWA-MEM's `MQ>=60`.
+    """
+    clean_cutoff = 60
+    if aligner_max_mapq is not None and int(aligner_max_mapq) > 0:
+        clean_cutoff = min(60, max(30, int(aligner_max_mapq) - 2 if int(aligner_max_mapq) < 60 else 60))
+
     if alt_mq_lt60 is not None and alt_mq_ge60 is not None:
         low_cnt = int(alt_mq_lt60)
         high_cnt = int(alt_mq_ge60)
@@ -1805,16 +2860,17 @@ def detect_paralog_mapq_drop(
                 severity="HIGH",
                 summary=(
                     f"Paralog MAPQ cross-mapping artifact at {gene} {locus} allele '{al_label}': "
-                    f"{low_cnt} alt reads at MQ<60 vs 0 alt reads at MQ>=60."
+                    f"{low_cnt} alt reads at MQ<{clean_cutoff} vs 0 alt reads at MQ>={clean_cutoff}."
                 ),
                 metrics={
                     "locus": locus,
                     "alt_allele": al_label,
                     "alt_mq_lt60": low_cnt,
                     "alt_mq_ge60": high_cnt,
+                    "clean_mapq_cutoff": clean_cutoff,
                 },
                 recommended_action=(
-                    "Do not assign a clinical/PGx star allele from MQ<60 reads alone; confirm with "
+                    "Do not assign a clinical/PGx star allele from low-MAPQ reads alone; confirm with "
                     "CLIA clinical PGx assay using paralog-specific primers/long-read phasing."
                 ),
             )
@@ -1823,29 +2879,41 @@ def detect_paralog_mapq_drop(
     if not isinstance(by_mapq, Mapping):
         return None
 
+    # Auto-calibrate clean MAPQ cutoff when bucket labels reflect Bowtie2/Minimap2 ceilings (e.g., MQ>=40 or MQ>=42)
+    if aligner_max_mapq is None:
+        ge_cutoffs: list[int] = []
+        for b_key in by_mapq.keys():
+            m_ge = re.search(r"(?:>=|ge)(\d+)", str(b_key).strip().lower().replace(" ", ""))
+            if m_ge:
+                ge_cutoffs.append(int(m_ge.group(1)))
+        if ge_cutoffs and max(ge_cutoffs) < 60 and max(ge_cutoffs) >= 30:
+            clean_cutoff = max(ge_cutoffs)
+
     high_counts: dict[str, int] = {}
     low_counts: dict[str, int] = {}
     for bucket_name, allele_map in by_mapq.items():
         if not isinstance(allele_map, Mapping):
             continue
         b_norm = str(bucket_name).strip().lower().replace(" ", "")
-        is_high = (
-            ">=60" in b_norm
-            or "ge60" in b_norm
-            or "high" in b_norm
-            or bool(re.match(r"^(?:m(?:ap)?)?q?(?:>=|==|=)?60\+?$", b_norm))
-            or b_norm == ">59"
-        )
-        lt_m = re.search(r"<(\d+)", b_norm)
+        ge_m = re.search(r"(?:>=|ge)(\d+)", b_norm)
+        lt_m = re.search(r"(?:<|lt)(\d+)", b_norm)
         rng_m = re.search(r"(\d+)[-–](\d+)", b_norm)
-        if not is_high and rng_m and int(rng_m.group(1)) >= 60:
+        is_high = (
+            f">={clean_cutoff}" in b_norm
+            or f"ge{clean_cutoff}" in b_norm
+            or (ge_m is not None and int(ge_m.group(1)) >= clean_cutoff)
+            or "high" in b_norm
+            or bool(re.match(rf"^(?:m(?:ap)?)?q?(?:>=|==|=)?{clean_cutoff}\+?$", b_norm))
+            or b_norm == f">{clean_cutoff - 1}"
+        )
+        if not is_high and rng_m and int(rng_m.group(1)) >= clean_cutoff:
             is_high = True
         is_low = (
-            "<60" in b_norm
-            or "lt60" in b_norm
+            f"<{clean_cutoff}" in b_norm
+            or f"lt{clean_cutoff}" in b_norm
             or "low" in b_norm
-            or bool(lt_m and int(lt_m.group(1)) <= 60)
-            or bool(rng_m and int(rng_m.group(2)) < 60)
+            or bool(lt_m and int(lt_m.group(1)) <= clean_cutoff)
+            or bool(rng_m and int(rng_m.group(2)) < clean_cutoff)
             or bool(re.match(r"^(?:m(?:ap)?)?q?=?0$", b_norm))
         ) and not is_high
         if not (is_high or is_low):
@@ -1880,8 +2948,8 @@ def detect_paralog_mapq_drop(
                 severity="HIGH",
                 summary=(
                     f"Paralog MAPQ cross-mapping artifact at {gene} {locus} ({resolved_ref}>{al}): "
-                    f"{low_cnt} alt reads at MQ<60 vs 0 alt reads at MQ>=60 "
-                    f"(ref '{resolved_ref}' has {high_counts.get(resolved_ref, 0)} MQ>=60 reads)."
+                    f"{low_cnt} alt reads at MQ<{clean_cutoff} vs 0 alt reads at MQ>={clean_cutoff} "
+                    f"(ref '{resolved_ref}' has {high_counts.get(resolved_ref, 0)} MQ>={clean_cutoff} reads)."
                 ),
                 metrics={
                     "locus": locus,
@@ -1890,9 +2958,10 @@ def detect_paralog_mapq_drop(
                     "alt_mq_lt60": low_cnt,
                     "alt_mq_ge60": high_cnt,
                     "ref_mq_ge60": int(high_counts.get(resolved_ref, 0)),
+                    "clean_mapq_cutoff": clean_cutoff,
                 },
                 recommended_action=(
-                    "Do not call a star allele or clinical variant solely from MQ<60 reads; "
+                    "Do not call a star allele or clinical variant solely from low-MAPQ reads; "
                     "verify via CLIA paralog-resolved clinical assay."
                 ),
             )
@@ -2048,8 +3117,9 @@ def scan_bam_locus_forensic_flags(
             flags.append(flag)
 
     if isinstance(locus_payload, Mapping):
-        # 1. Isoform alternative first-exon silencing split
+        # 1. Isoform alternative first-exon silencing split + internal oncogenic exon skipping / deletion
         _add(detect_isoform_exon_depth_split(gene=gene_clean, locus_data=locus_payload))
+        _add(detect_internal_oncogenic_exon_skipping_or_deletion(gene=gene_clean, locus_data=locus_payload))
 
         # 2. Paralog MAPQ drop across DNA tracks (explicitly skip STAR RNA tracks where unique MQ=50)
         def _walk_mapq(node: Any, path_prefix: str) -> None:
@@ -2218,21 +3288,25 @@ def run_local_omics_forensics(
         )
         v_label = cand.hgvs_p or cand.hgvs_c
         for flg in (
-            detect_clingen_expert_benign(
-                gene=cand.gene,
-                variant=v_label,
-                clinvar_sig=cand.clinvar_sig,
-                clinvar_review_status="reviewed by expert panel" if cand.clingen_expert_panel else None,
-                clinvar_review_stars=cand.clinvar_review_stars,
-                clinvar_vid=cand.clinvar_vid,
-                gnomad_hom_count=cand.gnomad_hom_count,
-                gnomad_af=eff_af,
-                upstream_warning_flag=cand.upstream_warning_flag,
+            (
+                None
+                if _is_somatic_oncogenic_override(cand)
+                else detect_clingen_expert_benign(
+                    gene=cand.gene,
+                    variant=v_label,
+                    clinvar_sig=cand.clinvar_sig,
+                    clinvar_review_status="reviewed by expert panel" if cand.clingen_expert_panel else None,
+                    clinvar_review_stars=cand.clinvar_review_stars,
+                    clinvar_vid=cand.clinvar_vid,
+                    gnomad_hom_count=cand.gnomad_hom_count,
+                    gnomad_af=eff_af,
+                    upstream_warning_flag=cand.upstream_warning_flag,
+                )
             ),
             detect_ref_minor_allele_artifact(
                 gene=cand.gene,
                 variant=v_label,
-                gnomad_af=eff_af,
+                gnomad_af=cand.gnomad_global_af if cand.gnomad_global_af is not None else cand.gnomad_max_pop_af,
                 genotype=cand.genotype,
                 origin=cand.origin,
                 af_cutoff=ref_minor_af_cutoff,
@@ -2242,8 +3316,19 @@ def run_local_omics_forensics(
                 variant=v_label,
                 gnomad_af=cand.gnomad_global_af if cand.gnomad_global_af is not None else cand.gnomad_max_pop_af,
                 homozygote_count=cand.gnomad_hom_count,
+                allele_number=cand.gnomad_an,
                 origin=cand.origin,
                 af_cutoff=retrocopy_psv_af_cutoff,
+            ),
+            (
+                detect_clinical_paralog_watchlist_locus(
+                    gene=cand.gene,
+                    grch38_coord=cand.grch38_coord,
+                    hgvs_c=cand.hgvs_c,
+                    mapq_ge60_alt=cand.mapq_ge60_alt,
+                )
+                if vv.verdict in {"VERIFIED_ACTIONABLE", "VERIFIED_GERMLINE_HAZARD", "VUS_FRONTIER_CANDIDATE"}
+                else None
             ),
         ):
             if flg is not None:
@@ -2293,6 +3378,7 @@ CANONICAL_CHIP_GENES: frozenset[str] = frozenset(
     }
 )
 LOW_VAF_CHIP_CONFOUNDER_GENES: frozenset[str] = frozenset({"TP53", "ATM", "CHEK2"})
+CTDNA_EXTENDED_CHIP_GENES: frozenset[str] = frozenset({"IDH1", "IDH2", "U2AF1", "ZRSR2", "GNAS"})
 PARP_CHIP_SENSITIVE_GENES: frozenset[str] = frozenset({"ATM", "CHEK2"})
 
 # 2. ESMO Precision Medicine Working Group (PMWG) Tumor-Only -> Germline Conversion gene sets
@@ -2305,21 +3391,38 @@ ESMO_HIGH_GCR_GENES: frozenset[str] = frozenset(
         "MSH2",
         "MSH6",
         "PMS2",
+        "EPCAM",
         "RET",
         "VHL",
+        "SDHA",
+        "SDHAF2",
         "SDHB",
         "SDHC",
         "SDHD",
+        "MAX",
+        "TMEM127",
         "BAP1",
         "RAD51C",
         "RAD51D",
         "BRIP1",
         "FH",
         "FLCN",
+        "MUTYH",
+        "MEN1",
+        "DICER1",
+        "SMARCA4",
     }
 )
 ESMO_AGE_CONDITIONAL_GCR_GENES: frozenset[str] = frozenset({"TP53"})
+ESMO_EARLY_ONSET_OR_SYNDROMIC_GCR_GENES: frozenset[str] = frozenset({"PTEN", "RB1", "NF1", "CDKN2A"})
 ESMO_LOW_GCR_SOMATIC_SUPPRESSED_GENES: frozenset[str] = frozenset({"APC", "STK11"})
+FOUNDER_GERMLINE_ALLELE_PATTERNS: dict[str, re.Pattern[str]] = {
+    "BRCA1": re.compile(r"(?:c\.68_69del(?:AG)?|185delAG|c\.5266dup(?:C)?|5382insC)", re.IGNORECASE),
+    "BRCA2": re.compile(r"(?:c\.5946del(?:T)?|6174delT)", re.IGNORECASE),
+    "CHEK2": re.compile(r"(?:c\.1100del(?:C)?|p\.Thr367Metfs|p\.T367fs)", re.IGNORECASE),
+    "MUTYH": re.compile(r"(?:p\.(?:Tyr179Cys|Y179C|Gly396Asp|G396D)|c\.(?:536A>G|1187G>A))", re.IGNORECASE),
+    "TP53": re.compile(r"(?:p\.(?:Arg337His|R337H)|c\.1010G>A)", re.IGNORECASE),
+}
 
 # Canonical high-GCR pathogenic missense hotspots (codon-based, strictly additive to P/LP & truncating rules)
 _ESMO_CANONICAL_HOTSPOT_CODONS: dict[str, frozenset[int]] = {
@@ -2431,6 +3534,10 @@ class ChipVariantInput(BaseModel):
     matched_normal_depth: Optional[int] = None
     matched_normal_cleared: Optional[bool] = None
     detected_in_wbc: Optional[bool] = None
+    tumor_type: Optional[str] = None
+    tumor_purity: Optional[float] = None
+    ctdna_max_somatic_driver_vaf: Optional[float] = None
+    ctdna_tumor_fraction: Optional[float] = None
     bam_dna_t_alt_dp: Optional[tuple[int, int]] = None
     bam_dna_n_alt_dp: Optional[tuple[int, int]] = None
     caller_filter: str = "PASS"
@@ -2516,6 +3623,11 @@ class SpecimenAssayMetadata(BaseModel):
     pathology_origin: Optional[str] = None  # e.g., "outside_community", "nci_ccc_academic", "in_house_subspecialty"
     is_outside_community_pathology: Optional[bool] = None
     academic_or_subspecialty_rereview_documented: Optional[bool] = None
+    ctdna_tumor_fraction: Optional[float] = None
+    ctdna_max_somatic_vaf: Optional[float] = None
+    ffpe_low_vaf_snv_count: Optional[int] = None
+    ffpe_low_vaf_ct_ga_fraction: Optional[float] = None
+    suppress_primary_cns_her2_tissue_wasting_gap: bool = False
     notes: str = ""
 
 
@@ -2528,6 +3640,8 @@ class PreAnalyticalAdequacyFinding(BaseModel):
         "DNA_ONLY_NGS_RNA_FUSION_BLIND_SPOT",
         "STALE_ARCHIVAL_BIOPSY_AT_PROGRESSION",
         "UNREVIEWED_OUTSIDE_PATHOLOGY",
+        "CTDNA_LOW_TUMOR_FRACTION_RISK",
+        "FFPE_DEAMINATION_CT_ARTIFACT_RISK",
     ]
     category: str
     specimen_id: str = "primary_specimen"
@@ -3081,7 +4195,22 @@ def _coerce_variant_fields(
             raw.get("patient_age_years") if raw.get("patient_age_years") is not None else raw.get("age_years")
         ),
         "hereditary_or_lfs_context": raw.get("hereditary_or_lfs_context"),
+        "tumor_type": str(raw.get("tumor_type") or "").strip() or None,
+        "tumor_purity": _parse_vaf_fraction(
+            raw.get("tumor_purity"),
+            raw_vaf_pct=raw.get("tumor_cellularity_pct"),
+        ),
+        "ctdna_max_somatic_driver_vaf": _parse_vaf_fraction(raw.get("ctdna_max_somatic_driver_vaf")),
+        "ctdna_tumor_fraction": _parse_vaf_fraction(raw.get("ctdna_tumor_fraction")),
     }
+
+
+_HEMATOLOGIC_MALIGNANCY_RE = re.compile(
+    r"\b(?:aml|mds|mpn|cmml|cml|all\b|cll\b|myeloid|leukemia|leukaemia|myelodysplas\w*|"
+    r"myeloproliferat\w*|myelofibrosis|polycythemia\s+vera|essential\s+thrombocythemia|"
+    r"lymphoma|myeloma)\b",
+    re.IGNORECASE,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -3094,28 +4223,38 @@ def detect_suspected_chip_variant(
     *,
     default_assay_type: str = "unknown",
     default_matched_normal_sequenced: Optional[bool] = None,
+    default_tumor_type: Optional[str] = None,
+    default_tumor_purity: Optional[float] = None,
+    default_ctdna_max_somatic_driver_vaf: Optional[float] = None,
+    default_ctdna_tumor_fraction: Optional[float] = None,
     low_vaf_threshold: float = 0.10,
+    solid_high_purity_vaf_cap: float = 0.15,
+    ctdna_high_vaf_cap: float = 0.35,
+    constitutional_normal_vaf_cutoff: float = 0.35,
     min_matched_normal_depth: int = 30,
 ) -> Optional[DeterministicForensicFlag]:
-    """Deterministically evaluate a single variant for suspected Clonal Hematopoiesis (CHIP).
-
-    Flags `SUSPECTED_CHIP_ARTIFACT` when:
-      1. Variant is in a canonical CHIP gene (`DNMT3A`, `TET2`, `ASXL1`, `PPM1D`, `JAK2`,
-         `SF3B1`, `SRSF2`, `CBL`) on ctDNA liquid biopsy or unmatched tumor-only sequencing.
-      2. Variant is a low-VAF (`<= 10%`, i.e., `vaf <= 0.10`) call in `TP53`, `ATM`, or `CHEK2`
-         on ctDNA liquid biopsy or unmatched tumor-only sequencing.
-
-    Does NOT false-flag when matched WBC/PBMC normal sequencing explicitly confirms the variant
-    is tumor-specific (`normal VAF == 0` with adequate depth `>= min_matched_normal_depth`).
-    """
+    """Deterministically evaluate a single variant for suspected Clonal Hematopoiesis (CHIP)."""
     rec = _coerce_variant_fields(variant)
     gene_u = rec["gene_u"]
     if not gene_u:
         return None
 
+    eff_tumor_type = rec["tumor_type"] or default_tumor_type
+    if eff_tumor_type and _HEMATOLOGIC_MALIGNANCY_RE.search(eff_tumor_type):
+        return None
+
+    assay_type = rec["assay_type"]
+    if assay_type == "unknown" and default_assay_type:
+        assay_type = _normalize_assay_type(default_assay_type)
+
+    # Dedicated constitutional germline blood/saliva assays are outside somatic ctDNA/tumor-only CHIP triage
+    if assay_type == "germline_blood":
+        return None
+
     is_canonical_chip = gene_u in CANONICAL_CHIP_GENES
     is_low_vaf_confounder = gene_u in LOW_VAF_CHIP_CONFOUNDER_GENES
-    if not (is_canonical_chip or is_low_vaf_confounder):
+    is_ctdna_extended_chip = assay_type == "ctdna" and gene_u in CTDNA_EXTENDED_CHIP_GENES
+    if not (is_canonical_chip or is_low_vaf_confounder or is_ctdna_extended_chip):
         return None
 
     # Ignore non-detected zero-VAF records (variant absent from sample)
@@ -3130,14 +4269,6 @@ def detect_suspected_chip_variant(
         or has_artifact_filter_token(rec["caller_filter"])
         or (flt_up and flt_up not in {"PASS", "NO_CALL_BAM_FALLBACK", "BAM_RESCUED"})
     ):
-        return None
-
-    assay_type = rec["assay_type"]
-    if assay_type == "unknown" and default_assay_type:
-        assay_type = _normalize_assay_type(default_assay_type)
-
-    # Dedicated constitutional germline blood/saliva assays are outside somatic ctDNA/tumor-only CHIP triage
-    if assay_type == "germline_blood":
         return None
 
     matched_seq = rec["matched_normal_sequenced"]
@@ -3155,7 +4286,12 @@ def detect_suspected_chip_variant(
     n_cleared_flag = rec["matched_normal_cleared"]
     detected_in_wbc = bool(rec["detected_in_wbc"])
 
-    # Confirm whether matched WBC/PBMC normal detected the variant
+    # Constitutional germline guard: a ~50% / homozygous variant in WBC normal (>= 35% VAF)
+    # is a constitutional germline allele rather than somatic clonal hematopoiesis!
+    if n_vaf is not None and n_vaf >= constitutional_normal_vaf_cutoff and (n_dp is None or n_dp >= 20):
+        return None
+
+    # Confirm whether matched WBC/PBMC normal detected the variant at sub-germline CHIP VAF
     observed_in_normal = (
         detected_in_wbc
         or (n_alt is not None and n_alt > 0)
@@ -3176,15 +4312,53 @@ def detect_suspected_chip_variant(
     if is_tumor_specific_cleared:
         return None
 
+    eff_purity = rec["tumor_purity"] if rec["tumor_purity"] is not None else default_tumor_purity
+    eff_ctdna_driver_vaf = (
+        rec["ctdna_max_somatic_driver_vaf"]
+        if rec["ctdna_max_somatic_driver_vaf"] is not None
+        else default_ctdna_max_somatic_driver_vaf
+    )
+    eff_ctdna_tf = (
+        rec["ctdna_tumor_fraction"]
+        if rec["ctdna_tumor_fraction"] is not None
+        else default_ctdna_tumor_fraction
+    )
+
+    # Solid-tissue high-purity VAF cap: in high-purity (>=40%) solid-tumor tissue without WBC observation,
+    # high-VAF (>15%) variants reflect tumor-clonal or germline alleles rather than trace infiltrating WBCs.
+    if (
+        assay_type == "tumor_only"
+        and not observed_in_normal
+        and eff_purity is not None
+        and eff_purity >= 0.40
+        and vaf is not None
+        and vaf > solid_high_purity_vaf_cap
+    ):
+        return None
+
     # Apply gene-specific trigger criteria
-    if is_low_vaf_confounder:
-        # For TP53 / ATM / CHEK2, trigger ONLY at low VAF (<= 10%) OR if directly observed in WBC/PBMC
+    if is_low_vaf_confounder or is_ctdna_extended_chip:
         if not observed_in_normal:
-            if vaf is None or vaf > low_vaf_threshold:
+            if vaf is None:
                 return None
+            if vaf > low_vaf_threshold:
+                # On ctDNA, aging/post-chemotherapy CHIP clones in TP53/ATM/CHEK2/IDH1/2/U2AF1/GNAS
+                # frequently reach 10-35% cfDNA VAF and outstrip true tumor-derived ctDNA shed!
+                ctdna_exceeds_shed = (
+                    assay_type == "ctdna"
+                    and vaf <= ctdna_high_vaf_cap
+                    and (
+                        (eff_ctdna_driver_vaf is not None and vaf > max(low_vaf_threshold, 2.0 * eff_ctdna_driver_vaf))
+                        or (eff_ctdna_tf is not None and eff_ctdna_tf < 0.02)
+                    )
+                )
+                if not ctdna_exceeds_shed:
+                    return None
 
     chip_category = (
-        "canonical_chip_gene" if is_canonical_chip else "low_vaf_ddr_tp53_chip_confounder"
+        "canonical_chip_gene"
+        if is_canonical_chip
+        else ("ctdna_extended_chip_confounder" if is_ctdna_extended_chip else "low_vaf_ddr_tp53_chip_confounder")
     )
     is_parp_confounder = gene_u in PARP_CHIP_SENSITIVE_GENES
     is_ctdna = assay_type == "ctdna"
@@ -3266,6 +4440,10 @@ def detect_suspected_chip_variants(
     *,
     default_assay_type: str = "unknown",
     default_matched_normal_sequenced: Optional[bool] = None,
+    default_tumor_type: Optional[str] = None,
+    default_tumor_purity: Optional[float] = None,
+    default_ctdna_max_somatic_driver_vaf: Optional[float] = None,
+    default_ctdna_tumor_fraction: Optional[float] = None,
     low_vaf_threshold: float = 0.10,
     min_matched_normal_depth: int = 30,
 ) -> list[DeterministicForensicFlag]:
@@ -3277,6 +4455,10 @@ def detect_suspected_chip_variants(
             item,
             default_assay_type=default_assay_type,
             default_matched_normal_sequenced=default_matched_normal_sequenced,
+            default_tumor_type=default_tumor_type,
+            default_tumor_purity=default_tumor_purity,
+            default_ctdna_max_somatic_driver_vaf=default_ctdna_max_somatic_driver_vaf,
+            default_ctdna_tumor_fraction=default_ctdna_tumor_fraction,
             low_vaf_threshold=low_vaf_threshold,
             min_matched_normal_depth=min_matched_normal_depth,
         )
@@ -3301,6 +4483,21 @@ _LFS_CONTEXT_RE = re.compile(
 )
 
 
+_SYNDROMIC_POLYPOSIS_OR_PHAKOMATOSIS_RE = re.compile(
+    r"\b(?:polyposis|fap\b|peutz[- ]?jeghers|pjs\b|cowden|neurofibromatosis|retinoblastoma|"
+    r"familial\s+melanoma|multiple\s+endocrine\s+neoplasia|men1\b|men2\b|ppap\b)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_founder_germline_allele(gene_u: str, *texts: Optional[str]) -> bool:
+    pat = FOUNDER_GERMLINE_ALLELE_PATTERNS.get(gene_u)
+    if pat is None:
+        return False
+    blob = " ".join(t for t in texts if t)
+    return bool(blob and pat.search(blob))
+
+
 def triage_tumor_only_germline_conversion(
     variants: Sequence[GermlineTriageVariantInput | VariantAuditCandidate | VerifiedVariant | Mapping[str, Any]],
     *,
@@ -3309,26 +4506,17 @@ def triage_tumor_only_germline_conversion(
     clinical_notes_text: str = "",
     matched_normal_sequenced: bool = False,
     min_germline_vaf: float = 0.30,
+    min_germline_indel_vaf: float = 0.20,
     loh_vaf_threshold: float = 0.70,
     tp53_age_cutoff_years: float = 45.0,
+    early_onset_age_cutoff_years: float = 30.0,
 ) -> GermlineConversionTriageReport:
-    """Apply ESMO PMWG tumor-only somatic->germline conversion triage.
-
-    Emits `GERMLINE_CONFIRMATION_INDICATED` when matched normal sequencing is absent and a
-    pathogenic/likely pathogenic (or truncating/canonical hotspot) variant is present in a
-    high Germline Conversion Rate (GCR) gene (`BRCA1`, `BRCA2`, `PALB2`, `MLH1`, `MSH2`,
-    `MSH6`, `PMS2`, `RET`, `VHL`, `SDHB`, `SDHC`, `SDHD`, `BAP1`, `RAD51C`, `RAD51D`,
-    `BRIP1`, `FH`, `FLCN`, or `TP53` with `age_years < 45` or strong LFS context) at a
-    germline-compatible VAF (`>= 0.30`, including `> 0.70` LOH) or missing VAF (flagged with
-    explicit verification note).
-
-    Explicitly suppresses spurious germline referrals for low-GCR predominantly somatic genes
-    (`APC`, `STK11`, and `TP53` in adults `age_years >= 45` without hereditary/LFS context),
-    recording transparent clinician-readable rationales in `suppressed_decisions`.
-    """
+    """Apply ESMO PMWG tumor-only somatic->germline conversion triage."""
     notes_lfs = bool(_has_positive_regex_hit(clinical_notes_text, _LFS_CONTEXT_RE))
+    notes_syndromic = bool(_has_positive_regex_hit(clinical_notes_text, _SYNDROMIC_POLYPOSIS_OR_PHAKOMATOSIS_RE))
     default_age = _safe_finite_float(patient_age_years)
     default_lfs = bool(hereditary_or_lfs_context or notes_lfs)
+    default_syndromic = bool(hereditary_or_lfs_context or notes_syndromic)
 
     flags: list[DeterministicForensicFlag] = []
     suppressed: list[GermlineTriageDecision] = []
@@ -3441,8 +4629,13 @@ def triage_tumor_only_germline_conversion(
             evaluated.append(dec)
             continue
 
-        # Explicitly suppress low-GCR predominantly somatic genes (APC, STK11)
-        if gene_u in ESMO_LOW_GCR_SOMATIC_SUPPRESSED_GENES:
+        is_founder = _is_founder_germline_allele(gene_u, rec["hgvs_c"], rec["hgvs_p"], rec["variant"])
+        syndromic_ctx = bool(rec["hereditary_or_lfs_context"]) if rec["hereditary_or_lfs_context"] is not None else default_syndromic
+        early_onset_trigger = (age_y is not None and age_y < early_onset_age_cutoff_years) or syndromic_ctx
+
+        # Low-GCR predominantly somatic genes (APC, STK11): suppress in adults >=30y without syndromic context,
+        # but trigger germline confirmation under ESMO PMWG early-onset (<30y) or polyposis/Peutz-Jeghers context!
+        if gene_u in ESMO_LOW_GCR_SOMATIC_SUPPRESSED_GENES and not early_onset_trigger:
             dec = GermlineTriageDecision(
                 gene=rec["gene"],
                 variant=rec["variant"],
@@ -3454,17 +4647,36 @@ def triage_tumor_only_germline_conversion(
                 rationale=(
                     f"Germline confirmation NOT routinely indicated for tumor-only {rec['gene']} {var_label} "
                     f"per ESMO PMWG: {gene_u} has a low germline conversion rate because tumor-only alterations "
-                    f"are predominantly somatic; germline testing is generally reserved for patients with a "
-                    f"matching syndromic clinical phenotype (e.g., polyposis or Peutz-Jeghers features) or "
-                    f"suggestive family history."
+                    f"are predominantly somatic; germline testing is generally reserved for patients aged "
+                    f"< {early_onset_age_cutoff_years:g} years or with a matching syndromic clinical phenotype "
+                    f"(e.g., polyposis or Peutz-Jeghers features) or suggestive family history."
                 ),
             )
             suppressed.append(dec)
             evaluated.append(dec)
             continue
 
-        # Age-conditional ESMO PMWG gate for TP53
-        if gene_u in ESMO_AGE_CONDITIONAL_GCR_GENES:
+        # Early-onset (<30y) / syndromic ESMO PMWG genes (PTEN, RB1, NF1, CDKN2A)
+        if gene_u in ESMO_EARLY_ONSET_OR_SYNDROMIC_GCR_GENES and not early_onset_trigger:
+            dec = GermlineTriageDecision(
+                gene=rec["gene"],
+                variant=rec["variant"],
+                status="SUPPRESSED",
+                reason_code="SUPPRESSED_AGE_OR_SYNDROMIC_CRITERIA_NOT_MET",
+                vaf=vaf,
+                patient_age_years=age_y,
+                hereditary_or_lfs_context=lfs_ctx,
+                rationale=(
+                    f"Germline confirmation NOT routinely auto-triggered for tumor-only {rec['gene']} {var_label} "
+                    f"without early-onset (< {early_onset_age_cutoff_years:g} years) or syndromic/hereditary features per ESMO PMWG."
+                ),
+            )
+            suppressed.append(dec)
+            evaluated.append(dec)
+            continue
+
+        # Age-conditional ESMO PMWG gate for TP53 (Brazilian/European founder p.R337H bypasses older-adult suppression)
+        if gene_u in ESMO_AGE_CONDITIONAL_GCR_GENES and not is_founder:
             if not lfs_ctx:
                 if age_y is not None and age_y >= tp53_age_cutoff_years:
                     dec = GermlineTriageDecision(
@@ -3505,11 +4717,25 @@ def triage_tumor_only_germline_conversion(
                     evaluated.append(dec)
                     continue
 
-        # Non-high-GCR genes are not referred under ESMO PMWG high-GCR criteria
-        if gene_u not in ESMO_HIGH_GCR_GENES and gene_u not in ESMO_AGE_CONDITIONAL_GCR_GENES:
+        # POLE / POLD1 exonuclease-domain PPAP check
+        is_pole_pold1_edm = False
+        if gene_u in {"POLE", "POLD1"}:
+            codon_p = _extract_codon_number(f"{rec['hgvs_p'] or ''} {rec['variant']}")
+            lo_p, hi_p = POLE_EXONUCLEASE_DOMAIN_RANGE if gene_u == "POLE" else POLD1_EXONUCLEASE_DOMAIN_RANGE
+            is_pole_pold1_edm = codon_p is not None and (lo_p <= codon_p <= hi_p)
+
+        # Non-high-GCR genes are not referred unless founder allele (e.g., CHEK2 c.1100delC), early-onset/syndromic, or POLE/POLD1 EDM
+        if (
+            gene_u not in ESMO_HIGH_GCR_GENES
+            and gene_u not in ESMO_AGE_CONDITIONAL_GCR_GENES
+            and gene_u not in ESMO_EARLY_ONSET_OR_SYNDROMIC_GCR_GENES
+            and gene_u not in ESMO_LOW_GCR_SOMATIC_SUPPRESSED_GENES
+            and not is_founder
+            and not is_pole_pold1_edm
+        ):
             continue
 
-        # Pathogenicity gate: require P/LP, truncating, or canonical hotspot (NEVER benign/VUS/conflicting)
+        # Pathogenicity gate: require P/LP, truncating, founder allele, POLE/POLD1 EDM, or canonical hotspot
         sig_text = rec["clinvar_sig"] or rec["pathogenicity"]
         if _is_explicitly_non_pathogenic_sig(sig_text):
             dec = GermlineTriageDecision(
@@ -3537,8 +4763,14 @@ def triage_tumor_only_germline_conversion(
             consequence=rec["consequence"],
             explicit_is_truncating=rec["is_truncating"],
         )
-        is_hotspot = rec["is_canonical_hotspot"] or _is_esmo_canonical_hotspot(
-            gene_u, rec["hgvs_p"], rec["variant"]
+        is_indel_var = is_trunc or _looks_like_indel_or_frameshift(
+            " ".join(x for x in (rec["hgvs_c"] or "", rec["hgvs_p"] or "", rec["variant"]) if x)
+        )
+        is_hotspot = (
+            rec["is_canonical_hotspot"]
+            or _is_esmo_canonical_hotspot(gene_u, rec["hgvs_p"], rec["variant"])
+            or is_founder
+            or is_pole_pold1_edm
         )
         if not (is_plp or is_trunc or is_hotspot):
             dec = GermlineTriageDecision(
@@ -3551,15 +4783,17 @@ def triage_tumor_only_germline_conversion(
                 hereditary_or_lfs_context=lfs_ctx,
                 rationale=(
                     f"Germline confirmation NOT triggered for {rec['gene']} {var_label}: variant lacks "
-                    f"Pathogenic/Likely Pathogenic, truncating, or canonical hotspot evidence."
+                    f"Pathogenic/Likely Pathogenic, truncating, founder, or canonical hotspot evidence."
                 ),
             )
             suppressed.append(dec)
             evaluated.append(dec)
             continue
 
-        # Germline-compatible VAF gate (0.30-0.70 heterozygous, >0.70 LOH, or missing -> verify)
-        if vaf is not None and vaf < min_germline_vaf:
+        # ESMO PMWG VAF cutoff: 20% for indels/truncating calls (accounting for short-read indel alignment ref-bias),
+        # 30% for missense SNVs.
+        effective_min_vaf = min(min_germline_vaf, min_germline_indel_vaf) if is_indel_var else min_germline_vaf
+        if vaf is not None and vaf < effective_min_vaf:
             dec = GermlineTriageDecision(
                 gene=rec["gene"],
                 variant=rec["variant"],
@@ -3571,7 +4805,7 @@ def triage_tumor_only_germline_conversion(
                 hereditary_or_lfs_context=lfs_ctx,
                 rationale=(
                     f"Germline confirmation suppressed for tumor-only {rec['gene']} {var_label}: "
-                    f"VAF {vaf:.1%} is below the germline-compatible threshold (>= {min_germline_vaf:.0%}), "
+                    f"VAF {vaf:.1%} is below the germline-compatible threshold (>= {effective_min_vaf:.0%}), "
                     f"favoring a subclonal somatic alteration or CHIP (confirm if personal/family history "
                     f"or unusual copy-number dilution independently warrants clinical genetics review)."
                 ),
@@ -3743,10 +4977,32 @@ _ACID_DECALC_RE = re.compile(
 
 _DNA_ONLY_PANEL_RE = re.compile(
     r"\b(?:dna[- ]only\s+(?:ngs|panel|sequencing|assay)|dna[- ]based\s+(?:ngs|panel)\s+without\s+rna|"
+    r"foundationone\s*(?:cdx|liquid(?:\s*cdx)?)|msk[- ]?impact(?!\s*(?:heme|with\s+rna|\+\s*rna))|"
+    r"guardant\s*360|tempus\s*xt\s+without\s+rna|"
     r"rna\s+(?:fusion\s+)?(?:testing|sequencing|panel|analysis)\s+"
     r"(?:(?:was|were|has|have)\s+)?(?:not\s+(?:yet\s+)?(?:been\s+)?(?:performed|done|completed|run|obtained)|"
     r"omitted|failed|insufficient|unavailable|pending)|"
     r"no\s+rna\s+(?:fusion|sequencing|panel))\b",
+    re.IGNORECASE,
+)
+_NAMED_DNA_ONLY_PANEL_RE = re.compile(
+    r"\b(?:foundationone\s*(?:cdx|liquid(?:\s*cdx)?)|msk[- ]?impact|guardant\s*360|pgdx\s+elio)\b",
+    re.IGNORECASE,
+)
+_FUSION_ENRICHED_HISTOLOGY_RE = re.compile(
+    r"\b(?:nsclc|non[- ]small\s+cell\s+lung|lung\s+adenocarcinoma|cholangiocarcinoma|biliary|"
+    r"pancrea\w*|pdac|sarcoma|salivary|secretory\s+carcinoma|thyroid|glioma|astrocytoma|glioblastoma)\b",
+    re.IGNORECASE,
+)
+_CTDNA_LOW_TF_TEXT_RE = re.compile(
+    r"\b(?:ctdna\s+tumor\s+fraction\s*(?:<|<=|of|:)?\s*0?\.\d+\s*%|"
+    r"low\s+(?:ctdna|cfdna)\s+(?:shed(?:ding)?|tumor\s+fraction)|"
+    r"insufficient\s+ctdna\s+shed(?:ding)?)\b",
+    re.IGNORECASE,
+)
+_FFPE_DEAMINATION_TEXT_RE = re.compile(
+    r"\b(?:ffpe\s+deamination|cytosine\s+deamination\s+artifact|"
+    r"elevated\s+low[- ]vaf\s+c>t\s+deamination)\b",
     re.IGNORECASE,
 )
 _RNA_FUSION_DONE_RE = re.compile(
@@ -3929,6 +5185,8 @@ def audit_preanalytical_tissue_and_assay_adequacy(
             "DNA_ONLY_NGS_RNA_FUSION_BLIND_SPOT",
             "STALE_ARCHIVAL_BIOPSY_AT_PROGRESSION",
             "UNREVIEWED_OUTSIDE_PATHOLOGY",
+            "CTDNA_LOW_TUMOR_FRACTION_RISK",
+            "FFPE_DEAMINATION_CT_ARTIFACT_RISK",
         ],
         category: str,
         specimen_id: str,
@@ -4074,7 +5332,11 @@ def audit_preanalytical_tissue_and_assay_adequacy(
         # (c) DNA-only NGS panel without RNA fusion testing in driver-negative solid tumors
         # ------------------------------------------------------------------
         panel_low = (sp.sequencing_panel_type or "").strip().lower()
-        text_dna_only = _has_positive_regex_hit(combined_text, _DNA_ONLY_PANEL_RE) is not None
+        named_dna_only = (
+            _NAMED_DNA_ONLY_PANEL_RE.search(panel_low) is not None
+            or _has_positive_regex_hit(combined_text, _NAMED_DNA_ONLY_PANEL_RE) is not None
+        )
+        text_dna_only = _has_positive_regex_hit(combined_text, _DNA_ONLY_PANEL_RE) is not None or named_dna_only
         text_rna_failed = _has_positive_regex_hit(combined_text, _RNA_FAILED_RE) is not None
         text_rna_done = (
             _has_positive_regex_hit(combined_text, _RNA_FUSION_DONE_RE) is not None and not text_rna_failed
@@ -4089,6 +5351,7 @@ def audit_preanalytical_tissue_and_assay_adequacy(
                     "dna" in panel_low
                     or "ngs" in panel_low
                     or "ctdna" in panel_low
+                    or named_dna_only
                     or text_dna_only
                 )
                 else None
@@ -4096,16 +5359,14 @@ def audit_preanalytical_tissue_and_assay_adequacy(
         )
         if sp.rna_fusion_testing_performed is not None:
             rna_performed = bool(sp.rna_fusion_testing_performed)
+        elif _has_rna_token(panel_low) or text_rna_done:
+            rna_performed = True
         elif panel_low in {"dna_only", "ctdna_dna_only", "dna_ngs_only"} or text_dna_only or text_rna_failed:
             rna_performed = False
-        elif _has_rna_token(panel_low):
-            rna_performed = True
-        elif text_rna_done:
-            rna_performed = True
         else:
             rna_performed = False
 
-        # Determine driver-negative status
+        # Determine driver-negative / fusion-enriched status
         has_canonical_driver = False
         for drv in sp.detected_drivers:
             drv_toks = re.split(r"[\s:/_-]+", str(drv).strip().upper())
@@ -4113,6 +5374,9 @@ def audit_preanalytical_tissue_and_assay_adequacy(
                 has_canonical_driver = True
                 break
 
+        fusion_enriched_hist = bool(
+            _FUSION_ENRICHED_HISTOLOGY_RE.search(f"{sp.tumor_type or ''} {combined_text}")
+        )
         if sp.is_driver_negative is not None:
             driver_neg = bool(sp.is_driver_negative)
         elif has_canonical_driver:
@@ -4120,8 +5384,8 @@ def audit_preanalytical_tissue_and_assay_adequacy(
         elif _has_positive_regex_hit(combined_text, _DRIVER_NEGATIVE_RE) is not None:
             driver_neg = True
         else:
-            # Fail-closed when DNA-only panel is explicitly flagged without any detected driver
-            driver_neg = bool(dna_performed and not rna_performed and not sp.detected_drivers)
+            # Fail-closed when DNA-only panel is used without any detected canonical driver
+            driver_neg = bool(dna_performed and not rna_performed and (not sp.detected_drivers or fusion_enriched_hist))
 
         if dna_performed and not rna_performed and driver_neg:
             targets_str = ", ".join(RNA_FUSION_BLIND_SPOT_TARGETS)
@@ -4306,6 +5570,82 @@ def audit_preanalytical_tissue_and_assay_adequacy(
                     "Discuss requesting outside H&E slide and paraffin block transfer for subspecialty "
                     "NCI-CCC / academic pathology re-review with the oncology care team prior to "
                     "finalizing diagnosis-dependent systemic or surgical treatment plans."
+                ),
+            )
+
+        # ------------------------------------------------------------------
+        # (f) ctDNA low tumor fraction (< 1%) / low-shedding false-negative risk
+        # ------------------------------------------------------------------
+        ctdna_tf = _parse_vaf_fraction(sp.ctdna_tumor_fraction)
+        ctdna_max_vaf = _parse_vaf_fraction(sp.ctdna_max_somatic_vaf)
+        low_tf_text = _has_positive_regex_hit(combined_text, _CTDNA_LOW_TF_TEXT_RE) is not None
+        if (
+            (ctdna_tf is not None and ctdna_tf < 0.01)
+            or (ctdna_max_vaf is not None and ctdna_max_vaf < 0.005)
+            or low_tf_text
+        ):
+            tf_desc = (
+                f"ctDNA tumor fraction {ctdna_tf:.2%} (< 1.0%)"
+                if ctdna_tf is not None
+                else (
+                    f"maximum somatic ctDNA VAF {ctdna_max_vaf:.2%} (< 0.5%)"
+                    if ctdna_max_vaf is not None
+                    else "low ctDNA shedding documented"
+                )
+            )
+            _record(
+                flag_code="CTDNA_LOW_TUMOR_FRACTION_RISK",
+                category="ctdna_low_tumor_fraction",
+                specimen_id=sp_id,
+                severity="HIGH",
+                summary=(
+                    f"Low ctDNA tumor fraction / low shedding in {sp_id} ({tf_desc}): negative liquid "
+                    f"biopsy results at <1% tumor fraction cannot reliably exclude somatic mutations, "
+                    f"amplifications, homozygous deletions, or gene fusions (especially in CNS, mucinous, "
+                    f"renal, or low-volume intrathoracic disease)."
+                ),
+                metrics={
+                    "ctdna_tumor_fraction": round(ctdna_tf, 6) if ctdna_tf is not None else None,
+                    "ctdna_max_somatic_vaf": round(ctdna_max_vaf, 6) if ctdna_max_vaf is not None else None,
+                },
+                recommended_action=(
+                    "Discuss tumor-tissue NGS/RNA confirmation with the oncology care team rather than "
+                    "interpreting a low-tumor-fraction ctDNA report as definitive wild-type clearance."
+                ),
+            )
+
+        # ------------------------------------------------------------------
+        # (g) FFPE low-VAF C>T / G>A cytosine deamination artifact screen
+        # ------------------------------------------------------------------
+        ffpe_snv_n = _safe_nonneg_int(sp.ffpe_low_vaf_snv_count)
+        ffpe_ct_frac = _safe_finite_float(sp.ffpe_low_vaf_ct_ga_fraction)
+        ffpe_text = _has_positive_regex_hit(combined_text, _FFPE_DEAMINATION_TEXT_RE) is not None
+        if (
+            (ffpe_ct_frac is not None and ffpe_ct_frac >= 0.75 and (ffpe_snv_n is None or ffpe_snv_n >= 8))
+            or ffpe_text
+        ):
+            ct_desc = (
+                f"{ffpe_ct_frac:.0%} C>T/G>A transitions across {ffpe_snv_n or 'low-VAF'} low-VAF (<5%) SNVs"
+                if ffpe_ct_frac is not None
+                else "FFPE cytosine deamination signature documented"
+            )
+            _record(
+                flag_code="FFPE_DEAMINATION_CT_ARTIFACT_RISK",
+                category="ffpe_deamination_artifact",
+                specimen_id=sp_id,
+                severity="MEDIUM",
+                summary=(
+                    f"Suspected archival FFPE cytosine deamination signature in {sp_id} ({ct_desc}): "
+                    f"formalin-induced C>T / G>A transitions at low VAF (<5%) can artificially inflate "
+                    f"TMB and generate false-positive subclonal SNV calls."
+                ),
+                metrics={
+                    "ffpe_low_vaf_snv_count": ffpe_snv_n,
+                    "ffpe_low_vaf_ct_ga_fraction": round(ffpe_ct_frac, 4) if ffpe_ct_frac is not None else None,
+                },
+                recommended_action=(
+                    "Discuss UDG-treated library preparation, duplex UMI confirmation, or fresh tissue / "
+                    "ctDNA verification with molecular pathology before acting on low-VAF C>T calls or borderline TMB-H."
                 ),
             )
 
@@ -4762,6 +6102,16 @@ def build_pan_tumor_biomarker_matrix(
             msi_obs = "MSS/pMMR (notes)"
             msi_ev = "MSS or pMMR documented in clinical notes."
 
+    msi_caveats = [
+        "NGS MSI calling can yield indeterminate or false-negative results at low tumor cellularity (<20%); 4-protein MMR IHC (MLH1/MSH2/MSH6/PMS2) or PCR provides orthogonal verification.",
+        "If dMMR/MSI-H is present, discuss Lynch syndrome germline evaluation (and MLH1 promoter hypermethylation / BRAF V600E reflex testing where relevant).",
+    ]
+    if _tumor_is_glioma(resolved_tumor_type):
+        msi_caveats.insert(
+            0,
+            "HISTOLOGY MATCH — Post-temozolomide glioma MSH6/MMR loss caveat: acquired somatic MMR deficiency (frequently MSH6 loss after alkylator therapy) in diffuse glioma often manifests subclonal hypermutation without microsatellite instability on PCR and shows low clinical response rates to single-agent PD-1 blockade.",
+        )
+
     entries.append(
         PanTumorBiomarkerEntry(
             biomarker_id="MSI_H_DMMR",
@@ -4770,10 +6120,7 @@ def build_pan_tumor_biomarker_matrix(
             assay_used=msi_assay or None,
             observed_value=msi_obs,
             evidence_summary=msi_ev,
-            histology_and_assay_caveats=[
-                "NGS MSI calling can yield indeterminate or false-negative results at low tumor cellularity (<20%); 4-protein MMR IHC (MLH1/MSH2/MSH6/PMS2) or PCR provides orthogonal verification.",
-                "If dMMR/MSI-H is present, discuss Lynch syndrome germline evaluation (and MLH1 promoter hypermethylation / BRAF V600E reflex testing where relevant).",
-            ],
+            histology_and_assay_caveats=msi_caveats,
             therapeutic_context="FDA tissue-agnostic immune checkpoint inhibitor biomarker (pembrolizumab for MSI-H/dMMR solid tumors; dostarlimab-gxly for dMMR solid tumors).",
             discussion_cue=(
                 "Discuss universal MSI/MMR testing (4-protein IHC and/or validated NGS/PCR) with the oncology care team."
@@ -4794,6 +6141,11 @@ def build_pan_tumor_biomarker_matrix(
     tmb_num: Optional[float] = None
     rec_panel_mb = _safe_finite_float(tmb_rec.get("panel_size_mb")) if tmb_rec else None
     tmb_panel_mb = rec_panel_mb if rec_panel_mb is not None else _safe_finite_float(sp.tmb_panel_size_mb)
+    tmb_assay_low = f"{tmb_assay or ''} {panel_low}".lower()
+    is_btmb_ctdna_only = bool(
+        re.search(r"\b(?:btmb|blood\s+tmb|ctdna|cfdna|liquid|plasma|guardant)\b", tmb_assay_low)
+        and "tissue" not in tmb_assay_low
+    )
 
     if tmb_rec is not None:
         raw_val = tmb_rec.get("value") if tmb_rec.get("value") is not None else tmb_rec.get("result")
@@ -4812,17 +6164,29 @@ def build_pan_tumor_biomarker_matrix(
                 tmb_num = _safe_finite_float(m_tmb.group("num"))
                 tmb_lt_cutoff = m_tmb.group("op") == "<"
         if raw_str.upper() in {"TESTED_POSITIVE", "TESTED_NEGATIVE", "NOT_TESTED", "INADEQUATE_ASSAY"}:
-            tmb_status = raw_str.upper()  # type: ignore[assignment]
-            tmb_obs = raw_str
-            tmb_ev = f"TMB status documented as {tmb_status}."
-        elif _is_explicit_inadequate_result(raw_str) or (tmb_panel_mb is not None and tmb_panel_mb < 0.5):
+            if is_btmb_ctdna_only and raw_str.upper() in {"TESTED_POSITIVE", "TESTED_NEGATIVE"}:
+                tmb_status = "INADEQUATE_ASSAY"
+                tmb_obs = raw_str
+                tmb_ev = (
+                    f"Plasma blood-TMB (bTMB) reported ({raw_str}); FDA pan-tumor pembrolizumab TMB >= 10 mut/Mb "
+                    f"companion diagnostic approval is calibrated for tumor tissue rather than ctDNA bTMB."
+                )
+            else:
+                tmb_status = raw_str.upper()  # type: ignore[assignment]
+                tmb_obs = raw_str
+                tmb_ev = f"TMB status documented as {tmb_status}."
+        elif _is_explicit_inadequate_result(raw_str) or (tmb_panel_mb is not None and tmb_panel_mb < 0.8) or is_btmb_ctdna_only:
             tmb_status = "INADEQUATE_ASSAY"
             tmb_obs = f"{tmb_num:g} mut/Mb" if tmb_num is not None else (raw_str or "small/unassessable panel")
-            tmb_ev = (
-                f"TMB assay inadequate ({tmb_obs}; panel coding footprint {tmb_panel_mb:g} Mb < 0.5 Mb)."
-                if (tmb_panel_mb is not None and tmb_panel_mb < 0.5)
-                else f"TMB reported as {raw_str} ({tmb_assay or 'assay unspecified'})."
-            )
+            if is_btmb_ctdna_only:
+                tmb_ev = (
+                    f"ctDNA blood-TMB (bTMB) reported ({tmb_obs}); plasma bTMB is subject to CHIP inflation "
+                    f"or low-shed underestimation and is not an FDA-approved tissue TMB >= 10 mut/Mb companion diagnostic."
+                )
+            elif tmb_panel_mb is not None and tmb_panel_mb < 0.8:
+                tmb_ev = f"TMB assay inadequate ({tmb_obs}; panel coding footprint {tmb_panel_mb:g} Mb < 0.8 Mb minimum calibration footprint)."
+            else:
+                tmb_ev = f"TMB reported as {raw_str} ({tmb_assay or 'assay unspecified'})."
         elif tmb_num is not None and tmb_num >= 0.0:
             tmb_obs = f"<{tmb_num:g} mut/Mb" if tmb_lt_cutoff else f"{tmb_num:g} mut/Mb"
             if tmb_lt_cutoff and tmb_num <= 10.0:
@@ -4855,9 +6219,13 @@ def build_pan_tumor_biomarker_matrix(
             tmb_lt_cutoff = m_tmb_txt.group("op") == "<"
             if tmb_num is not None:
                 tmb_obs = f"<{tmb_num:g} mut/Mb" if tmb_lt_cutoff else f"{tmb_num:g} mut/Mb"
-                if tmb_panel_mb is not None and tmb_panel_mb < 0.5:
+                if (tmb_panel_mb is not None and tmb_panel_mb < 0.8) or is_btmb_ctdna_only:
                     tmb_status = "INADEQUATE_ASSAY"
-                    tmb_ev = f"TMB assay inadequate ({tmb_obs}; panel coding footprint {tmb_panel_mb:g} Mb < 0.5 Mb)."
+                    tmb_ev = (
+                        f"ctDNA bTMB ({tmb_obs}) requires tissue TMB confirmation."
+                        if is_btmb_ctdna_only
+                        else f"TMB assay inadequate ({tmb_obs}; panel coding footprint {tmb_panel_mb:g} Mb < 0.8 Mb)."
+                    )
                 elif tmb_lt_cutoff and tmb_num <= 10.0:
                     tmb_status = "TESTED_NEGATIVE"
                     tmb_ev = f"TMB <{tmb_num:g} mut/Mb documented in clinical notes."
@@ -4890,11 +6258,16 @@ def build_pan_tumor_biomarker_matrix(
             "microsatellite-stable colorectal cancer (MSS CRC) with TMB-H in the absence of a pathogenic "
             "POLE/POLD1 exonuclease domain ultramutator mutation shows reduced ICI benefit."
         )
-    tmb_caveats.append(
-        "Histology-specific TMB-H caveat: FDA pan-tumor pembrolizumab approval (>=10 mut/Mb by FoundationOne CDx) "
-        "does not guarantee uniform ICI efficacy across all histologies — reduced benefit is documented in "
-        "hypermutated glioma and MSS CRC without pathogenic POLE/POLD1 exonuclease domain mutations (and TMB "
-        "scores can vary across panels and tumor purity)."
+    tmb_caveats.extend(
+        [
+            "Histology-specific TMB-H caveat: FDA pan-tumor pembrolizumab approval (>=10 mut/Mb by FoundationOne CDx) "
+            "does not guarantee uniform ICI efficacy across all histologies — reduced benefit is documented in "
+            "hypermutated glioma and MSS CRC without pathogenic POLE/POLD1 exonuclease domain mutations (and TMB "
+            "scores can vary across panels and tumor purity).",
+            "Assay & ancestry calibration caveat: tumor-only TMB panels (>=0.8-1.0 Mb coding footprint recommended) can "
+            "overestimate TMB by ~1.5-3 mut/Mb in patients of underrepresented genetic ancestries when rare germline "
+            "variants are incompletely filtered without matched normal subtraction; plasma ctDNA bTMB uses distinct cutoffs.",
+        ]
     )
     entries.append(
         PanTumorBiomarkerEntry(
@@ -4907,9 +6280,9 @@ def build_pan_tumor_biomarker_matrix(
             histology_and_assay_caveats=tmb_caveats,
             therapeutic_context="FDA tissue-agnostic approval for pembrolizumab at TMB >= 10 mut/Mb (companion diagnostic validated), subject to histology-specific efficacy caveats.",
             discussion_cue=(
-                "Discuss comprehensive NGS TMB quantification (>=0.5-1.0 Mb coding footprint) with the oncology care team."
+                "Discuss comprehensive tissue NGS TMB quantification (>=0.8-1.0 Mb coding footprint) with the oncology care team."
                 if tmb_status in {"NOT_TESTED", "INADEQUATE_ASSAY"}
-                else "Review TMB score with the oncology care team alongside tumor histology, MSI/MMR, and POLE/POLD1 status."
+                else "Review TMB score with the oncology care team alongside tumor histology, matched-normal calibration, MSI/MMR, and POLE/POLD1 status."
             ),
         )
     )
@@ -5046,6 +6419,58 @@ def build_pan_tumor_biomarker_matrix(
             f"inadequate assay to establish or rule out HER2 IHC 3+ protein expression."
         )
 
+    is_breast_hist = bool(re.search(r"\b(?:breast|mammary)\b", (resolved_tumor_type or ""), re.IGNORECASE))
+    is_nsclc_hist = bool(re.search(r"\b(?:nsclc|non[- ]small\s+cell\s+lung|lung\s+adenocarcinoma)\b", (resolved_tumor_type or ""), re.IGNORECASE))
+    erbb2_act_mut = next(
+        (
+            v
+            for v in usable_variants
+            if v["gene_u"] in {"ERBB2", "HER2"}
+            and not re.search(r"\b(?:amp|amplification|cnv|copy\s+number|gain|cn=)\b", f"{v['variant']} {v['consequence'] or ''}", re.IGNORECASE)
+        ),
+        None,
+    )
+    her2_low_detected = bool(
+        her2_obs and re.search(r"(?:(?<!\w)(?:1\+|2\+)|her2[- ]?(?:low|ultralow)\b)", her2_obs, re.IGNORECASE)
+    )
+    her2_caveats = [
+        "FDA tissue-agnostic approval of trastuzumab deruxtecan (T-DXd) requires HER2 protein overexpression by IHC (3+); DNA NGS/CNV ERBB2 copy-number testing alone is NOT an adequate substitute and cannot rule out or confirm IHC 3+ status.",
+        "In breast cancer (DESTINY-Breast04 / DESTINY-Breast06), HER2-low (IHC 1+ or IHC 2+/ISH-) and HR+ HER2-ultralow status confer FDA-approved T-DXd eligibility even when pan-tumor IHC 3+ is negative; in NSCLC, activating ERBB2 mutations confer FDA-approved T-DXd eligibility regardless of HER2 IHC score.",
+    ]
+    if is_breast_hist and her2_low_detected:
+        her2_ev = (
+            f"{her2_ev} BREAST HISTOLOGY NOTE: {her2_obs} qualifies as HER2-low / HER2-ultralow for "
+            f"indication-specific trastuzumab deruxtecan (T-DXd) evaluation despite not meeting pan-tumor IHC 3+."
+        )
+    if is_nsclc_hist and erbb2_act_mut is not None:
+        her2_ev = (
+            f"{her2_ev} NSCLC ERBB2-MUTANT NOTE: activating ERBB2 alteration ({erbb2_act_mut['variant']}) "
+            f"supports FDA-approved trastuzumab deruxtecan (T-DXd) evaluation independent of HER2 IHC 3+ status."
+        )
+    if _tumor_is_glioma(resolved_tumor_type):
+        her2_caveats.insert(
+            0,
+            "PRIMARY CNS / GLIOMA TISSUE-CONSERVATION CAVEAT: HER2 IHC 3+ overexpression is exceptionally rare in diffuse IDH-mutant/wild-type gliomas; preserve scarce stereotactic brain FFPE tissue for higher-yield CNS molecular assays unless systemic metastatic solid tumor or trial screening specifically requires HER2 IHC.",
+        )
+
+    her2_cue = (
+        (
+            "In primary CNS glioma, routine HER2 IHC 3+ testing is low-yield and tissue-conserving prioritization is favored unless required for a specific CNS-penetrant clinical trial."
+            if (_tumor_is_glioma(resolved_tumor_type) and sp.suppress_primary_cns_her2_tissue_wasting_gap)
+            else "Discuss dedicated HER2 immunohistochemistry (IHC) testing with pathology and the oncology care team rather than relying on DNA ERBB2 copy-number calls alone."
+        )
+        if her2_status in {"NOT_TESTED", "INADEQUATE_ASSAY"}
+        else (
+            "Discuss breast HER2-low / HER2-ultralow trastuzumab deruxtecan (T-DXd) eligibility with the oncology care team."
+            if (is_breast_hist and her2_low_detected)
+            else (
+                "Discuss NSCLC activating ERBB2-mutant trastuzumab deruxtecan (T-DXd) eligibility with the oncology care team."
+                if (is_nsclc_hist and erbb2_act_mut is not None)
+                else "Review documented HER2 IHC score (including gastric/biliary vs. breast scoring criteria) with pathology and the oncology care team."
+            )
+        )
+    )
+
     entries.append(
         PanTumorBiomarkerEntry(
             biomarker_id="HER2_IHC_3PLUS",
@@ -5054,16 +6479,9 @@ def build_pan_tumor_biomarker_matrix(
             assay_used=her2_assay or None,
             observed_value=her2_obs,
             evidence_summary=her2_ev,
-            histology_and_assay_caveats=[
-                "FDA tissue-agnostic approval of trastuzumab deruxtecan (T-DXd) requires HER2 protein overexpression by IHC (3+); DNA NGS/CNV ERBB2 copy-number testing alone is NOT an adequate substitute and cannot rule out or confirm IHC 3+ status.",
-                "In breast cancer (and select trials), HER2-low (IHC 1+ or IHC 2+/ISH-) or HER2-ultralow status may carry distinct indication-specific relevance beyond the pan-tumor IHC 3+ label.",
-            ],
-            therapeutic_context="FDA tissue-agnostic approval for fam-trastuzumab deruxtecan-nxki (T-DXd) in unresectable/metastatic HER2-positive (IHC 3+) solid tumors.",
-            discussion_cue=(
-                "Discuss dedicated HER2 immunohistochemistry (IHC) testing with pathology and the oncology care team rather than relying on DNA ERBB2 copy-number calls alone."
-                if her2_status in {"NOT_TESTED", "INADEQUATE_ASSAY"}
-                else "Review documented HER2 IHC score (including gastric/biliary vs. breast scoring criteria) with pathology and the oncology care team."
-            ),
+            histology_and_assay_caveats=her2_caveats,
+            therapeutic_context="FDA tissue-agnostic approval for fam-trastuzumab deruxtecan-nxki (T-DXd) in unresectable/metastatic HER2-positive (IHC 3+) solid tumors (plus breast HER2-low/ultralow and NSCLC ERBB2-mutant indications).",
+            discussion_cue=her2_cue,
         )
     )
 
@@ -5355,7 +6773,7 @@ def build_pan_tumor_biomarker_matrix(
         )
     nrg1_caveats.extend(
         [
-            "Zenocutuzumab relevance: zenocutuzumab (HER2xHER3 bispecific antibody) has FDA approval for NRG1 fusion-positive NSCLC and pancreatic adenocarcinoma (PDAC) and notable clinical activity in cholangiocarcinoma and other solid tumors.",
+            "Zenocutuzumab indication scope: zenocutuzumab-zbco (HER2xHER3 bispecific antibody) holds histology-specific FDA accelerated approval for NRG1 fusion-positive NSCLC and pancreatic adenocarcinoma (PDAC), rather than a pan-tumor tissue-agnostic label (off-label / clinical trial activity is reported in cholangiocarcinoma and other solid tumors).",
             "Strict RNA fusion requirement: NRG1 spans >1 Mb of intronic DNA; DNA-only NGS panels routinely miss NRG1 fusions, so RNA-based fusion sequencing is required to exclude NRG1 rearrangements.",
         ]
     )
@@ -5386,11 +6804,14 @@ def build_pan_tumor_biomarker_matrix(
     hrd_obs: Optional[str] = None
     hrd_ev = "No HRD genomic scar or BRCA1/2 testing documented."
 
+    is_ovarian_hist = bool(
+        re.search(r"\b(?:ovarian|ovary|fallopian\s+tube|primary\s+peritoneal)\b", (resolved_tumor_type or ""), re.IGNORECASE)
+    )
     brca_plp_var = next(
         (
             v
             for v in usable_variants
-            if v["gene_u"] in {"BRCA1", "BRCA2"}
+            if v["gene_u"] in {"BRCA1", "BRCA2", "PALB2", "RAD51C", "RAD51D"}
             and (
                 _is_pathogenic_or_oncogenic_sig(v["clinvar_sig"] or v["pathogenicity"])
                 or _is_truncating_variant(
@@ -5408,24 +6829,45 @@ def build_pan_tumor_biomarker_matrix(
     if brca_plp_var is not None:
         hrd_status = "TESTED_POSITIVE"
         hrd_obs = f"{brca_plp_var['gene']} {brca_plp_var['variant']}"
-        hrd_assay = hrd_assay or "NGS/Germline BRCA1/2"
-        hrd_ev = f"Verified pathogenic/truncating {hrd_obs} alteration detected."
+        hrd_assay = hrd_assay or "NGS/Germline HRR (BRCA1/2/PALB2/RAD51C/D)"
+        hrd_ev = f"Verified pathogenic/truncating homologous-recombination {hrd_obs} alteration detected."
     elif hrd_rec is not None:
         raw_val = str(hrd_rec.get("status") or hrd_rec.get("result") or hrd_rec.get("value") or "").strip()
         hrd_obs = raw_val or None
         gis_val = _safe_finite_float(hrd_rec.get("gis_score"))
+        loh_pct_val = _safe_finite_float(
+            hrd_rec.get("loh_score") if hrd_rec.get("loh_score") is not None else hrd_rec.get("loh_pct")
+        )
         if raw_val.upper() in {"TESTED_POSITIVE", "TESTED_NEGATIVE", "NOT_TESTED", "INADEQUATE_ASSAY"}:
             hrd_status = raw_val.upper()  # type: ignore[assignment]
             hrd_ev = f"HRD / BRCA1/2 status documented as {hrd_status}."
         elif _is_explicit_inadequate_result(raw_val):
             hrd_status = "INADEQUATE_ASSAY"
             hrd_ev = f"HRD / BRCA1/2 assay reported as {raw_val}."
-        elif (gis_val is not None and gis_val >= 42.0) or _is_explicit_positive_result(raw_val):
+        elif (
+            (gis_val is not None and gis_val >= 42.0)
+            or (loh_pct_val is not None and loh_pct_val >= 16.0)
+            or _is_explicit_positive_result(raw_val)
+        ):
             hrd_status = "TESTED_POSITIVE"
-            hrd_ev = f"HRD / BRCA1/2 positive ({raw_val or f'GIS {gis_val:g}'})."
-        elif (gis_val is not None and gis_val < 42.0) or _is_explicit_negative_result(raw_val):
+            scar_lbl = (
+                f"GIS {gis_val:g}"
+                if (gis_val is not None and gis_val >= 42.0)
+                else (f"gLOH {loh_pct_val:g}%" if (loh_pct_val is not None and loh_pct_val >= 16.0) else raw_val)
+            )
+            hrd_ev = f"HRD / BRCA1/2 positive ({raw_val or scar_lbl})."
+        elif (
+            (gis_val is not None and gis_val < 42.0)
+            or (loh_pct_val is not None and loh_pct_val < 16.0)
+            or _is_explicit_negative_result(raw_val)
+        ):
             hrd_status = "TESTED_NEGATIVE"
-            hrd_ev = f"HRD / BRCA1/2 negative/proficient ({raw_val or f'GIS {gis_val:g}'})."
+            scar_lbl = (
+                f"GIS {gis_val:g}"
+                if gis_val is not None
+                else (f"gLOH {loh_pct_val:g}%" if loh_pct_val is not None else raw_val)
+            )
+            hrd_ev = f"HRD / BRCA1/2 negative/proficient ({raw_val or scar_lbl})."
     elif notes and _has_positive_regex_hit(
         notes, re.compile(r"\b(?:hrd\s+(?:indeterminate|failed|insufficient))\b", re.IGNORECASE)
     ):
@@ -5447,25 +6889,45 @@ def build_pan_tumor_biomarker_matrix(
             re.compile(r"\b(?:hrd|homologous\s+recombination\s+deficien\w*|brca(?:1/2|[12]))\b", re.IGNORECASE),
         )
     ):
-        hrd_status = "TESTED_NEGATIVE"
-        hrd_obs = "HRD/BRCA negative (notes)"
-        hrd_ev = "HRD-negative / BRCA1/2 negative documented in clinical notes."
+        hrd_only_brca_wt_in_ovarian = (
+            is_ovarian_hist
+            and not re.search(r"\b(?:hrd|gis|loh|homologous\s+recombination)\b", notes, re.IGNORECASE)
+        )
+        if hrd_only_brca_wt_in_ovarian:
+            hrd_status = "INADEQUATE_ASSAY"
+            hrd_obs = "BRCA1/2 wild-type without genomic-scar HRD (ovarian)"
+            hrd_ev = (
+                "BRCA1/2 wild-type documented in ovarian/peritoneal/fallopian carcinoma without a "
+                "genomic-scar HRD (GIS >= 42 or gLOH >= 16%) assay; BRCA1/2 sequencing alone misses ~50% of HRD-positive ovarian tumors."
+            )
+        else:
+            hrd_status = "TESTED_NEGATIVE"
+            hrd_obs = "HRD/BRCA negative (notes)"
+            hrd_ev = "HRD-negative / BRCA1/2 negative documented in clinical notes."
     elif notes and _has_biomarker_positive_hit(
         notes,
         re.compile(
             r"\b(?:hrd[- ]?positive|homologous\s+recombination\s+deficien\w*|"
-            r"brca(?:1/2|[12])\s+(?:pathogenic|mutant|mutation|positive))"
+            r"(?:brca(?:1/2|[12])|palb2|rad51[cd])\s+(?:pathogenic|mutant|mutation|positive))"
             r"(?!\s*(?:is\s+|:\s*)?(?:negative|not\s+detected|absent))\b",
             re.IGNORECASE,
         ),
     ):
         hrd_status = "TESTED_POSITIVE"
         hrd_obs = "HRD/BRCA positive (notes)"
-        hrd_ev = "HRD-positive or pathogenic BRCA1/2 documented in clinical notes."
+        hrd_ev = "HRD-positive or pathogenic BRCA1/2/PALB2/RAD51C/D documented in clinical notes."
     elif dna_ngs_done and (not panel_genes_upper or {"BRCA1", "BRCA2"}.issubset(panel_genes_upper)):
-        hrd_status = "TESTED_NEGATIVE"
-        hrd_assay = "DNA NGS (BRCA1/2 sequenced; genomic-scar HRD not separately documented)"
-        hrd_ev = "BRCA1/2 covered on DNA NGS with no pathogenic mutation reported; separate genomic-scar HRD assay not documented."
+        if is_ovarian_hist:
+            hrd_status = "INADEQUATE_ASSAY"
+            hrd_assay = "DNA NGS (BRCA1/2 WT; genomic-scar HRD GIS/LOH required in ovarian cancer)"
+            hrd_ev = (
+                "BRCA1/2 covered on DNA NGS with no pathogenic mutation reported, but separate tissue "
+                "genomic-scar HRD (GIS/gLOH) testing is not documented in ovarian/peritoneal carcinoma."
+            )
+        else:
+            hrd_status = "TESTED_NEGATIVE"
+            hrd_assay = "DNA NGS (BRCA1/2 sequenced; genomic-scar HRD not separately documented)"
+            hrd_ev = "BRCA1/2 covered on DNA NGS with no pathogenic mutation reported; separate genomic-scar HRD assay not documented."
 
     entries.append(
         PanTumorBiomarkerEntry(
@@ -5498,6 +6960,10 @@ def build_pan_tumor_biomarker_matrix(
     pole_ev = "No POLE / POLD1 exonuclease-domain testing documented."
     non_edm_note: Optional[str] = None
 
+    ultramutator_tmb_supported = (tmb_num is not None and tmb_num >= 25.0) or bool(
+        re.search(r"\b(?:ultramutator|sbs10[ab]?)\b", notes, re.IGNORECASE)
+    )
+
     def _classify_pole_pold1_variant(v: Mapping[str, Any]) -> tuple[bool, str]:
         g_u = v["gene_u"]
         var_s = f"{v['hgvs_p'] or ''} {v['variant']}"
@@ -5515,14 +6981,24 @@ def build_pan_tumor_biomarker_matrix(
                 str(v["hgvs_p"] or v["variant"] or ""),
             )
         )
+        is_plp_edm = _is_pathogenic_or_oncogenic_sig(v["clinvar_sig"] or v["pathogenicity"])
         lo, hi = POLE_EXONUCLEASE_DOMAIN_RANGE if g_u == "POLE" else POLD1_EXONUCLEASE_DOMAIN_RANGE
         hotspots = _POLE_HOTSPOT_CODONS if g_u == "POLE" else _POLD1_HOTSPOT_CODONS
         if pos is not None and lo <= pos <= hi and not is_trunc and not is_synon:
-            hot_tag = "canonical ultramutator hotspot" if pos in hotspots else f"exonuclease domain aa {lo}-{hi}"
-            return True, f"{g_u} {v['variant']} ({hot_tag})"
+            if pos in hotspots or is_plp_edm or ultramutator_tmb_supported:
+                hot_tag = (
+                    "canonical ultramutator hotspot"
+                    if pos in hotspots
+                    else f"exonuclease domain aa {lo}-{hi} with ultramutator/pathogenic support"
+                )
+                return True, f"{g_u} {v['variant']} ({hot_tag})"
+            return (
+                False,
+                f"{g_u} {v['variant']} (non-hotspot exonuclease-domain VUS at codon {pos} without TMB >= 25 mut/Mb or SBS10 ultramutator confirmation)",
+            )
         if pos is not None:
             return False, f"{g_u} {v['variant']} (codon {pos} outside proofreading exonuclease domain aa {lo}-{hi} or truncating)"
-        if _is_pathogenic_or_oncogenic_sig(v["clinvar_sig"] or v["pathogenicity"]) and re.search(
+        if is_plp_edm and re.search(
             r"\b(?:exonuclease|edm|proofreading|ultramutator)\b",
             f"{v['variant']} {v['consequence'] or ''}",
             re.IGNORECASE,
@@ -5594,9 +7070,24 @@ def build_pan_tumor_biomarker_matrix(
                 else:
                     g_m = "POLD1" if g_raw == "POLD1" else "POLE"
                 lo, hi = POLE_EXONUCLEASE_DOMAIN_RANGE if g_m == "POLE" else POLD1_EXONUCLEASE_DOMAIN_RANGE
-                if pos_m is not None and lo <= pos_m <= hi and not is_trunc_m and not is_syn_m:
+                hotspots_m = _POLE_HOTSPOT_CODONS if g_m == "POLE" else _POLD1_HOTSPOT_CODONS
+                if (
+                    pos_m is not None
+                    and lo <= pos_m <= hi
+                    and not is_trunc_m
+                    and not is_syn_m
+                    and (pos_m in hotspots_m or ultramutator_tmb_supported or re.search(r"\b(?:pathogenic|ultramutator)\b", raw_val, re.IGNORECASE))
+                ):
                     pole_status = "TESTED_POSITIVE"
-                    pole_ev = f"{g_m} {v_m} falls within proofreading exonuclease domain (aa {lo}-{hi})."
+                    pole_ev = f"{g_m} {v_m} falls within proofreading exonuclease domain (aa {lo}-{hi}) with ultramutator support."
+                elif pos_m is not None and lo <= pos_m <= hi and not is_trunc_m and not is_syn_m:
+                    pole_status = "TESTED_NEGATIVE"
+                    non_edm_note = (
+                        f"Observed {g_m} {v_m} is a non-hotspot exonuclease-domain missense VUS (aa {lo}-{hi}) "
+                        f"without documented hypermutation (TMB >= 25 mut/Mb or SBS10); non-hotspot EDM VUSs in "
+                        f"TMB-low tumors do not confer ultramutator ICI sensitivity."
+                    )
+                    pole_ev = f"Non-hotspot POLE/POLD1 exonuclease-domain VUS without ultramutator hypermutation ({non_edm_note})."
                 else:
                     pole_status = "TESTED_NEGATIVE"
                     non_edm_note = (
@@ -5710,6 +7201,9 @@ def build_pan_tumor_biomarker_matrix(
         if e.status in {"NOT_TESTED", "INADEQUATE_ASSAY"}:
             missing_or_inadequate.append(e.biomarker_name)
 
+    if sp.suppress_primary_cns_her2_tissue_wasting_gap and _tumor_is_glioma(resolved_tumor_type):
+        missing_or_inadequate = [m for m in missing_or_inadequate if m != "HER2 IHC 3+"]
+
     return PanTumorBiomarkerMatrix(
         tumor_type=resolved_tumor_type,
         entries=entries,
@@ -5754,6 +7248,7 @@ def build_wave1_omics_and_biomarker_report(
         variants,
         default_assay_type=default_assay_type,
         default_matched_normal_sequenced=True if matched_normal_sequenced else None,
+        default_tumor_type=tumor_type,
         low_vaf_threshold=chip_low_vaf_threshold,
         min_matched_normal_depth=chip_min_normal_depth,
     )

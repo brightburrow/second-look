@@ -426,13 +426,16 @@ def test_wave1_pipeline_end_to_end_pharmacy_calculators_omics_trials_and_stage6b
     assert c_exus.total_recruiting_sites_count == 1
     assert any("GEOGRAPHIC_AVAILABILITY_CONFLICT[ZERO_US_RECRUITING_SITES]" in c for c in c_exus.exclusion_conflicts_with_patient)
     failed_quant = {chk["criterion"] for chk in c_exus.quantitative_eligibility_checks if chk["status"] == "FAIL"}
+    sched_caveats = {
+        chk["criterion"] for chk in c_exus.quantitative_eligibility_checks if chk["status"] == "SCHEDULING_CAVEAT"
+    }
     assert {
         "anc_per_ul",
         "platelets_per_ul",
         "total_bilirubin_uln_ratio",
         "qtc_ms",
-        "days_since_last_systemic_tx",
     } <= failed_quant
+    assert "days_since_last_systemic_tx" in sched_caveats
     assert any("FDA_EXPANDED_ACCESS_DISCUSSION" in cue and "21 CFR 312.310" in cue for cue in c_exus.non_trial_access_cues)
     assert any("NCI_COOPERATIVE_BASKET_DISCUSSION" in cue and "ComboMATCH" in cue for cue in c_exus.non_trial_access_cues)
 

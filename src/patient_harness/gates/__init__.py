@@ -32,6 +32,7 @@ from patient_harness.gates.pharmacology_gate import (
     evaluate_biologic_mab_adc_gate,
     evaluate_combination_gate,
     evaluate_small_molecule_gate,
+    evaluate_ungrounded_pk_candidate,
     evaluate_vaccine_or_cell_therapy_gate,
     validate_0atp_label,
 )
@@ -65,6 +66,7 @@ __all__ = [
     "evaluate_biologic_mab_adc_gate",
     "evaluate_combination_gate",
     "evaluate_small_molecule_gate",
+    "evaluate_ungrounded_pk_candidate",
     "evaluate_vaccine_or_cell_therapy_gate",
     "run_all_artifact_detectors",
     "validate_0atp_label",

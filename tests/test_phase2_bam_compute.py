@@ -691,11 +691,16 @@ def test_gcp_batch_finally_teardown_runs_on_success_failure_and_lingering_vm(tmp
     gen_dir.mkdir()
     (gen_dir / "dna_N.bam").write_bytes(b"BAM\x01")
 
-    # Case A: Clean submit -> describe SUCCEEDED -> 0 active VMs => COMPLETED & teardown_verified=True
+    # Case A: Clean upload -> submit -> describe SUCCEEDED -> download -> 0 active VMs => COMPLETED & teardown_verified=True
     calls_ok: list[list[str]] = []
+    work_ok = tmp_path / "work_ok"
 
     def runner_ok(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls_ok.append(list(cmd))
+        if cmd[1:3] == ["storage", "cp"]:
+            if cmd[-1].endswith("raw_bam_metrics_neutral.json"):
+                Path(cmd[-1]).write_text('{"neutral_metrics": {}}', encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "copied\n", "")
         if cmd[1:4] == ["batch", "jobs", "submit"]:
             return subprocess.CompletedProcess(cmd, 0, '{"name": "job-1"}', "")
         if cmd[1:4] == ["batch", "jobs", "describe"]:
@@ -708,11 +713,16 @@ def test_gcp_batch_finally_teardown_runs_on_success_failure_and_lingering_vm(tmp
         gcp_project="bio-compute-demo",
         gcp_region="us-central1",
         machine_type="n2-highmem-8",
-    ).execute(genomics_dir=gen_dir, work_dir=tmp_path / "work_ok", runner=runner_ok, job_name="stage2c-ok")
+        gcs_bucket="gs://test-stage2c-bucket",
+    ).execute(genomics_dir=gen_dir, work_dir=work_ok, runner=runner_ok, job_name="stage2c-ok")
     assert res_ok.status == "COMPLETED"
+    assert res_ok.metrics_json_path is not None and Path(res_ok.metrics_json_path).is_file()
     assert res_ok.teardown_verified is True
     assert [c[1:4] for c in calls_ok] == [
+        ["storage", "cp", str(work_ok / "stage2c_gcp_worker.py")],
+        ["storage", "cp", str(gen_dir / "dna_N.bam")],
         ["batch", "jobs", "submit"],
+        ["storage", "cp", "gs://test-stage2c-bucket/stage2c/stage2c-ok/raw_bam_metrics_neutral.json"],
         ["batch", "jobs", "describe"],
         ["compute", "instances", "list"],
     ]
@@ -722,6 +732,8 @@ def test_gcp_batch_finally_teardown_runs_on_success_failure_and_lingering_vm(tmp
 
     def runner_crash_then_cleanup(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls_fail.append(list(cmd))
+        if cmd[1:3] == ["storage", "cp"]:
+            return subprocess.CompletedProcess(cmd, 0, "copied\n", "")
         if cmd[1:4] == ["batch", "jobs", "submit"]:
             raise RuntimeError("Simulated preemption/CLI interrupt")
         if cmd[1:4] == ["batch", "jobs", "describe"]:
@@ -736,6 +748,7 @@ def test_gcp_batch_finally_teardown_runs_on_success_failure_and_lingering_vm(tmp
         gcp_project="bio-compute-demo",
         gcp_region="us-central1",
         machine_type="n2-highmem-32",
+        gcs_bucket="gs://test-stage2c-bucket",
     ).execute(
         genomics_dir=gen_dir,
         work_dir=tmp_path / "work_fail",
@@ -744,7 +757,7 @@ def test_gcp_batch_finally_teardown_runs_on_success_failure_and_lingering_vm(tmp
     )
     assert res_fail.status == "FAILED"
     assert res_fail.teardown_verified is True
-    assert [c[1:4] for c in calls_fail] == [
+    assert [c[1:4] for c in calls_fail][2:] == [
         ["batch", "jobs", "submit"],
         ["batch", "jobs", "describe"],
         ["batch", "jobs", "delete"],
@@ -753,6 +766,10 @@ def test_gcp_batch_finally_teardown_runs_on_success_failure_and_lingering_vm(tmp
 
     # Case C: Lingering active VM detected in `finally` -> teardown_verified=False + warning!
     def runner_lingering_vm(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["storage", "cp"]:
+            if cmd[-1].endswith("raw_bam_metrics_neutral.json"):
+                Path(cmd[-1]).write_text('{"neutral_metrics": {}}', encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "copied\n", "")
         if cmd[1:4] == ["batch", "jobs", "submit"]:
             return subprocess.CompletedProcess(cmd, 0, '{"name": "job-leak"}', "")
         if cmd[1:4] == ["batch", "jobs", "describe"]:
@@ -769,6 +786,7 @@ def test_gcp_batch_finally_teardown_runs_on_success_failure_and_lingering_vm(tmp
     res_leak = GcpBatchComputeBackend(
         gcp_project="bio-compute-demo",
         gcp_region="us-central1",
+        gcs_bucket="gs://test-stage2c-bucket",
     ).execute(
         genomics_dir=gen_dir,
         work_dir=tmp_path / "work_leak",
@@ -999,7 +1017,7 @@ def test_fc_slice3_bam_and_compute_regressions(tmp_path: Path) -> None:
         )
     # Valid dotted job_name escapes '.' in name~ filter regex
     r_dot = gb.execute(genomics_dir=gdir, work_dir=tmp_path / "w_dot", runner=fail_desc_404, job_name="job.v1")
-    assert r"name~job\.v1" in r_dot.command_preview[2]
+    assert any(r"name~job\.v1" in c for c in r_dot.command_preview)
 
     # FC-13: all-non-diploid high-GC bin falls back to global_median (preserving CN=0.2 deletion)
     rows = compute_gc_normalized_exon_depth(
@@ -1167,5 +1185,78 @@ def test_fc_slice3_bam_and_compute_regressions(tmp_path: Path) -> None:
     jc = rep_multi.neutral_metrics["loci"]["SAME_GENE"]["rna_splice_junctions"]["junction_counts"]
     assert "j1" in jc and "j2" in jc
     assert depth_cmds and "--reference" in depth_cmds[0] and depth_cmds[0][-1].endswith("z_rna_tumor.cram")
+
+
+def test_gcp_batch_requires_gcs_bucket_stages_indices_and_fails_without_output(tmp_path: Path) -> None:
+    gen_dir = tmp_path / "genomics"
+    (gen_dir / "tumor").mkdir(parents=True)
+    bam = gen_dir / "tumor" / "sample.bam"
+    bai = gen_dir / "tumor" / "sample.bam.bai"
+    bam.write_bytes(b"BAM\x01")
+    bai.write_bytes(b"BAI\x01")
+
+    # 1. Missing gcs_bucket refuses non-dry-run submission even with a runner (no empty VM)
+    res_no_bucket = dispatch_stage2c_compute(
+        "gcp-batch",
+        genomics_dir=gen_dir,
+        work_dir=tmp_path / "w_nobucket",
+        gcp_project="demo-proj",
+        runner=lambda cmd, **kw: (_ for _ in ()).throw(AssertionError("should not invoke gcloud")),
+    )
+    assert res_no_bucket.status == "FAILED"
+    assert any("gcs_bucket" in w for w in res_no_bucket.warnings)
+
+    # 2. Missing output JSON after download must return FAILED, never COMPLETED
+    staged_cmds: list[list[str]] = []
+
+    def runner_no_output(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        staged_cmds.append(list(cmd))
+        if cmd[1:3] == ["storage", "cp"]:
+            return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+        if cmd[1:4] == ["batch", "jobs", "submit"]:
+            return subprocess.CompletedProcess(cmd, 0, '{"name": "job-no-out"}', "")
+        if cmd[1:4] == ["batch", "jobs", "describe"]:
+            return subprocess.CompletedProcess(cmd, 0, '{"status": {"state": "SUCCEEDED"}}', "")
+        if cmd[1:4] == ["compute", "instances", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    res_no_out = dispatch_stage2c_compute(
+        "gcp-batch",
+        genomics_dir=gen_dir,
+        work_dir=tmp_path / "w_noout",
+        gcp_project="demo-proj",
+        gcs_bucket="gs://patient-genomics-bucket/case1",
+        runner=runner_no_output,
+    )
+    assert res_no_out.status == "FAILED"
+    assert res_no_out.metrics_json_path is None
+    assert any("refusing to mark COMPLETED" in w for w in res_no_out.warnings)
+    # Confirm worker + BAM + BAI were all staged under the per-job GCS prefix before submit
+    upload_dests = [c[-1] for c in staged_cmds if c[1:3] == ["storage", "cp"] and c[-1].startswith("gs://")]
+    assert any(d.endswith("/stage2c_gcp_worker.py") for d in upload_dests)
+    assert any(d.endswith("/genomics/tumor/sample.bam") for d in upload_dests)
+    assert any(d.endswith("/genomics/tumor/sample.bam.bai") for d in upload_dests)
+    assert res_no_out.job_spec is not None
+    gcs_mount = next(v["gcs"]["remotePath"] for v in res_no_out.job_spec["taskGroups"][0]["taskSpec"]["volumes"] if "gcs" in v)
+    assert gcs_mount.startswith("patient-genomics-bucket/case1/stage2c/")
+
+    # 3. Staging failure aborts before submitting the paid VM
+    submit_called = False
+
+    def runner_stage_fail(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal submit_called
+        if cmd[1:3] == ["storage", "cp"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "permission denied")
+        if cmd[1:4] == ["batch", "jobs", "submit"]:
+            submit_called = True
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    res_stage_fail = GcpBatchComputeBackend(
+        gcp_project="demo-proj", gcs_bucket="gs://patient-genomics-bucket"
+    ).execute(genomics_dir=gen_dir, work_dir=tmp_path / "w_stagefail", runner=runner_stage_fail)
+    assert res_stage_fail.status == "FAILED"
+    assert submit_called is False
+    assert res_stage_fail.teardown_verified is True
 
 

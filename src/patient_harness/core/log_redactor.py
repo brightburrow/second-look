@@ -12,6 +12,8 @@ import threading
 from typing import Any, Iterable, Sequence
 from urllib.parse import quote
 
+from patient_harness.core.phi_redactor import redact_clinical_phi
+
 
 _RUNTIME_SECRETS_LOCK = threading.Lock()
 _RUNTIME_SECRETS: set[str] = set()
@@ -72,6 +74,7 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("macos_home_path", re.compile(r"/Users/[A-Za-z0-9._-]+(?:/[^\s\"'`<>|)\],;]*)?")),
     ("linux_home_path", re.compile(r"/home/[A-Za-z0-9._-]+(?:/[^\s\"'`<>|)\],;]*)?")),
+    ("windows_home_path", re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"'`<>|)\],;]+(?:\\[^\s\"'`<>|)\],;]*)?")),
 )
 
 DEFAULT_EXCLUDE_DIRS: frozenset[str] = frozenset(
@@ -166,8 +169,14 @@ def _home_path_pattern() -> re.Pattern[str] | None:
     return re.compile(re.escape(home) + r"(?:/[^\s\"'`<>|)\],;]*)?")
 
 
-def redact_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
-    """Strip secrets, API tokens, Bearer headers, query-string keys, env assignments, and local HOME paths."""
+def redact_text(
+    text: str,
+    extra_secrets: Sequence[str] = (),
+    *,
+    redact_phi: bool = False,
+    known_names: Sequence[str] = (),
+) -> str:
+    """Strip secrets, API tokens, Bearer headers, query-string keys, env assignments, local HOME paths, and optional HIPAA PHI."""
     if not text:
         return text
     redacted = text
@@ -220,24 +229,65 @@ def redact_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
         redacted = home_pat.sub("[REDACTED_HOME]", redacted)
     for _, pattern in PATH_PATTERNS:
         redacted = pattern.sub("[REDACTED_HOME]", redacted)
+    if redact_phi:
+        redacted = redact_clinical_phi(redacted, known_names=known_names)
     return redacted
 
 
-def redact_obj(obj: Any, extra_secrets: Sequence[str] = ()) -> Any:
+def redact_obj(
+    obj: Any,
+    extra_secrets: Sequence[str] = (),
+    *,
+    redact_phi: bool = False,
+    known_names: Sequence[str] = (),
+) -> Any:
     """Recursively redact strings (including dict keys) inside dicts, lists, and tuples."""
     if isinstance(obj, str):
-        return redact_text(obj, extra_secrets=extra_secrets)
+        return redact_text(
+            obj,
+            extra_secrets=extra_secrets,
+            redact_phi=redact_phi,
+            known_names=known_names,
+        )
     if isinstance(obj, dict):
         return {
-            (redact_text(k, extra_secrets=extra_secrets) if isinstance(k, str) else k): redact_obj(
-                v, extra_secrets=extra_secrets
+            (
+                redact_text(
+                    k,
+                    extra_secrets=extra_secrets,
+                    redact_phi=redact_phi,
+                    known_names=known_names,
+                )
+                if isinstance(k, str)
+                else k
+            ): redact_obj(
+                v,
+                extra_secrets=extra_secrets,
+                redact_phi=redact_phi,
+                known_names=known_names,
             )
             for k, v in obj.items()
         }
     if isinstance(obj, list):
-        return [redact_obj(v, extra_secrets=extra_secrets) for v in obj]
+        return [
+            redact_obj(
+                v,
+                extra_secrets=extra_secrets,
+                redact_phi=redact_phi,
+                known_names=known_names,
+            )
+            for v in obj
+        ]
     if isinstance(obj, tuple):
-        return tuple(redact_obj(v, extra_secrets=extra_secrets) for v in obj)
+        return tuple(
+            redact_obj(
+                v,
+                extra_secrets=extra_secrets,
+                redact_phi=redact_phi,
+                known_names=known_names,
+            )
+            for v in obj
+        )
     return obj
 
 
@@ -342,6 +392,12 @@ def install_global_log_redactor(
     return log_filter
 
 
+_FAST_SECRET_HINT_RE = re.compile(
+    r"(?i)(?:tak_|sk-|aiza|ghp_|github_pat_|hf_|bearer\s|api[_-]?key|access_token=|token=|x-page-code|hf_token|harness_human_approval_token)"
+)
+_FAST_PATH_HINT_RE = re.compile(r"(?:/Users/|/home/|:\\Users\\)")
+
+
 def scan_text_for_leaks(
     text: str,
     source: str = "<text>",
@@ -349,13 +405,19 @@ def scan_text_for_leaks(
     check_paths: bool = True,
 ) -> list[LeakFinding]:
     """Scan a text blob for leaked secrets, bearer headers, and local HOME paths."""
+    if not text:
+        return []
     findings: list[LeakFinding] = []
     patterns: list[tuple[str, re.Pattern[str]]] = list(SECRET_PATTERNS)
+    home_str: str | None = None
     if check_paths:
         patterns.extend(PATH_PATTERNS)
         home_pat = _home_path_pattern()
         if home_pat is not None:
             patterns.append(("current_home_path", home_pat))
+            raw_home = os.path.expanduser("~")
+            if raw_home and raw_home not in {"/", "~"}:
+                home_str = raw_home
 
     runtime_secrets = get_runtime_secrets()
     runtime_probes: list[tuple[str, str]] = []
@@ -367,6 +429,8 @@ def scan_text_for_leaks(
 
     seen: set[tuple[int, str, int]] = set()
     for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line:
+            continue
         for probe, probe_name in runtime_probes:
             pos = line.find(probe)
             if pos != -1:
@@ -381,6 +445,13 @@ def scan_text_for_leaks(
                             masked_excerpt="[REDACTED_RUNTIME_SECRET]",
                         )
                     )
+        has_secret_hint = _FAST_SECRET_HINT_RE.search(line) is not None
+        has_path_hint = check_paths and (
+            _FAST_PATH_HINT_RE.search(line) is not None
+            or (home_str is not None and home_str in line)
+        )
+        if not has_secret_hint and not has_path_hint:
+            continue
         for pat_name, pattern in patterns:
             for match in pattern.finditer(line):
                 key = (lineno, pat_name, match.start())
@@ -428,12 +499,22 @@ def scan_workspace_for_leaks(
         rel = str(file_path.relative_to(base)) if file_path.is_relative_to(base) else str(file_path)
         findings.extend(scan_text_for_leaks(text, source=rel, check_paths=check_paths))
 
+    def _is_excluded_dir(dirname: str) -> bool:
+        if dirname in excluded:
+            return True
+        if "results" in excluded and (
+            dirname.startswith("results_")
+            or dirname in {"runs", "live_bio_cache", "_fetcher_cache", "http_cache"}
+        ):
+            return True
+        return False
+
     for target in targets:
         if target.is_file():
             _scan_file(target)
         elif target.is_dir():
             for dirpath, dirnames, filenames in os.walk(target):
-                dirnames[:] = sorted(d for d in dirnames if d not in excluded)
+                dirnames[:] = sorted(d for d in dirnames if not _is_excluded_dir(d))
                 for fname in sorted(filenames):
                     _scan_file(Path(dirpath) / fname)
     return findings

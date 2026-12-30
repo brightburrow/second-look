@@ -681,6 +681,13 @@ def parse_triangle_public_json(
         if "?file=later#download" in url and not text_body.strip():
             fallback_mappings[doc_id] = "broken_pdf_export_link_fallback"
             unread_items.append(f"document:{doc_id}:broken_export_link")
+        elif not text_body.strip():
+            fallback_mappings[doc_id] = (
+                "unfetched_external_link_no_inline_text" if url.strip() else "empty_document_text"
+            )
+            unread_items.append(
+                f"document:{doc_id}:{'unfetched_link' if url.strip() else 'empty_text'}"
+            )
         else:
             docs_extracted += 1
 

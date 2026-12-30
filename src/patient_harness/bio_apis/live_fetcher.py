@@ -391,6 +391,12 @@ def summarize_openfda_label(
             for s in (ddi_raw.get("in_vitro_enzyme_induction") or [])[:4]
         ],
     }
+    if ddi_raw.get("transporters_flagged"):
+        ddi_compact["transporters_flagged"] = list(ddi_raw.get("transporters_flagged") or [])[:8]
+    if ddi_raw.get("victim_ddis"):
+        ddi_compact["victim_ddis"] = [_truncate_str(str(s), 180) for s in (ddi_raw.get("victim_ddis") or [])[:3]]
+    if ddi_raw.get("perpetrator_ddis"):
+        ddi_compact["perpetrator_ddis"] = [_truncate_str(str(s), 180) for s in (ddi_raw.get("perpetrator_ddis") or [])[:3]]
 
     base: dict[str, Any] = {
         "source": "openfda_label",
@@ -809,6 +815,8 @@ class LiveBioEvidenceFetcher:
         *,
         cache_dir: Optional[str | Path] = None,
         bio_cache_dir: Optional[str | Path] = None,
+        cache_ttl_seconds: Optional[float] = None,
+        host_cache_ttl_seconds: Optional[Mapping[str, Optional[float]]] = None,
         client: Optional[BioApiClient] = None,
         credential_store: Optional[CredentialStore] = None,
         offline_only: Optional[bool] = None,
@@ -832,6 +840,10 @@ class LiveBioEvidenceFetcher:
                 "credential_store": self.credential_store,
                 "offline_only": offline_only if offline_only is not None else (False if transport is not None else None),
             }
+            if cache_ttl_seconds is not None:
+                client_kwargs["cache_ttl_seconds"] = cache_ttl_seconds
+            if host_cache_ttl_seconds is not None:
+                client_kwargs["host_cache_ttl_seconds"] = host_cache_ttl_seconds
             if transport is not None:
                 client_kwargs["http_client"] = httpx.Client(transport=transport, follow_redirects=False)
             self.client = BioApiClient(**client_kwargs)
@@ -849,6 +861,8 @@ class LiveBioEvidenceFetcher:
         po_common_kwargs: dict[str, Any] = {
             "transport": transport,
             "cache_dir": http_cache_dir,
+            "cache_ttl_seconds": self.client.cache_ttl_seconds,
+            "host_cache_ttl_seconds": self.client.host_cache_ttl_seconds,
             "rate_limiter": self.client.rate_limiter,
             "offline_only": po_offline_only,
         }
@@ -966,7 +980,7 @@ class LiveBioEvidenceFetcher:
         elif src == "gtex":
             result = self._query_gtex(q, limit=lim)
         elif src == "europepmc":
-            result = self._query_europepmc(q, limit=lim)
+            result = self._query_europepmc(q, limit=lim, **kwargs)
         elif src == "civic":
             result = self._query_civic(q, limit=lim, **kwargs)
         elif src == "cpic":
@@ -993,30 +1007,86 @@ class LiveBioEvidenceFetcher:
             return compact_response_payload(redacted, max_bytes=max_bytes)
         return redacted
 
+    @staticmethod
+    def _tag_and_quarantine_literature_items(
+        items: Sequence[Mapping[str, Any]],
+        *,
+        filter_retracted: bool,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, int]:
+        """Annotate retraction/preprint/expression-of-concern warnings and quarantine retracted search hits."""
+        kept: list[dict[str, Any]] = []
+        retracted_quarantined: list[dict[str, Any]] = []
+        preprint_count = 0
+        eoc_count = 0
+        for raw_item in items:
+            item = dict(raw_item)
+            warnings: list[str] = []
+            is_ret = bool(item.get("is_retracted", False))
+            is_prep = bool(item.get("is_preprint", False))
+            has_eoc = bool(item.get("has_expression_of_concern", False))
+            if is_ret:
+                item["quarantined_retracted"] = True
+                warnings.append("RETRACTED_PUBLICATION_DO_NOT_CITE")
+            if has_eoc:
+                eoc_count += 1
+                warnings.append("EXPRESSION_OF_CONCERN")
+            if is_prep:
+                preprint_count += 1
+                warnings.append("UNPEER_REVIEWED_PREPRINT")
+            if warnings:
+                item["evidence_warning"] = ";".join(warnings)
+            if is_ret and filter_retracted:
+                retracted_quarantined.append(item)
+            else:
+                kept.append(item)
+        return kept, retracted_quarantined, preprint_count, eoc_count
+
     def _query_ncbi_pubmed(self, q: str, *, limit: int, **kwargs: Any) -> dict[str, Any]:
         fetch_abstracts = bool(kwargs.get("fetch_abstracts", True))
+        include_retracted = bool(kwargs.get("include_retracted", False))
         if _PMID_LIST_RE.fullmatch(q):
-            articles = self.pubmed.fetch_pubmed_abstracts(q)
-            pmids = [a["pmid"] for a in articles if a.get("pmid")]
-            payload = {
+            raw_articles = self.pubmed.fetch_pubmed_abstracts(q)
+            articles, quarantined, preprints, eocs = self._tag_and_quarantine_literature_items(
+                raw_articles,
+                filter_retracted=False,
+            )
+            pmids = [a["pmid"] for a in articles if a.get("pmid") and not a.get("is_retracted")]
+            retracted_pmids = [a["pmid"] for a in articles if a.get("pmid") and a.get("is_retracted")]
+            payload: dict[str, Any] = {
                 "source": "ncbi_pubmed",
                 "query": q,
                 "mode": "pmid_lookup",
                 "count": len(articles),
                 "pmids": pmids,
                 "articles": articles,
+                "retracted_count": len(retracted_pmids),
+                "preprint_count": preprints,
             }
+            if retracted_pmids:
+                payload["retracted_pmids"] = retracted_pmids
+            if eocs:
+                payload["expression_of_concern_count"] = eocs
             for art in articles:
                 if art.get("pmid"):
                     self._write_evidence_cache("pubmed", f"pmid_{_safe_id_token(art['pmid'])}.json", art)
             return payload
 
         search_res = self.pubmed.search_pubmed(q, retmax=limit)
-        pmids = search_res["pmids"][:limit]
-        articles: list[dict[str, Any]] = []
+        pmids = list(search_res["pmids"][:limit])
+        articles = []
+        quarantined_articles: list[dict[str, Any]] = []
+        preprints = 0
+        eocs = 0
         if fetch_abstracts and pmids:
-            articles = self.pubmed.fetch_pubmed_abstracts(pmids)
-            for art in articles:
+            fetched = self.pubmed.fetch_pubmed_abstracts(pmids)
+            articles, quarantined_articles, preprints, eocs = self._tag_and_quarantine_literature_items(
+                fetched,
+                filter_retracted=not include_retracted,
+            )
+            retracted_pmid_set = {str(a.get("pmid")) for a in quarantined_articles if a.get("pmid")}
+            if retracted_pmid_set and not include_retracted:
+                pmids = [p for p in pmids if str(p) not in retracted_pmid_set]
+            for art in [*articles, *quarantined_articles]:
                 if art.get("pmid"):
                     self._write_evidence_cache("pubmed", f"pmid_{_safe_id_token(art['pmid'])}.json", art)
         payload = {
@@ -1026,7 +1096,13 @@ class LiveBioEvidenceFetcher:
             "count": search_res["count"],
             "pmids": pmids,
             "articles": articles,
+            "retracted_count": len(quarantined_articles),
+            "preprint_count": preprints,
         }
+        if quarantined_articles:
+            payload["retracted_quarantined"] = quarantined_articles
+        if eocs:
+            payload["expression_of_concern_count"] = eocs
         self._write_evidence_cache("pubmed", f"search_{_safe_slug(q)}.json", payload)
         return payload
 
@@ -1111,18 +1187,35 @@ class LiveBioEvidenceFetcher:
         drug_upper = OpenFdaClient._escape_lucene(q.strip().upper())
         total_drug_reports: Optional[int] = None
         background_total_reports: Optional[int] = None
+        primary_suspect_filtered = False
 
+        ps_search = f'patient.drug.medicinalproduct:"{drug_upper}" AND patient.drug.drugcharacterization:"1"'
+        legacy_search = f'patient.drug.medicinalproduct:"{drug_upper}"'
         try:
             drug_meta = self.client.get_json(
                 OPENFDA_FAERS_EVENT_URL,
                 params={
-                    "search": f'patient.drug.medicinalproduct:"{drug_upper}"',
+                    "search": ps_search,
                     "limit": 1,
                 },
             )
             total_drug_reports = _extract_openfda_meta_total(drug_meta)
-        except (OfflineCacheMissError, BioApiError):
+            primary_suspect_filtered = True
+        except OfflineCacheMissError:
+            try:
+                drug_meta = self.client.get_json(
+                    OPENFDA_FAERS_EVENT_URL,
+                    params={
+                        "search": legacy_search,
+                        "limit": 1,
+                    },
+                )
+                total_drug_reports = _extract_openfda_meta_total(drug_meta)
+            except (OfflineCacheMissError, BioApiError):
+                total_drug_reports = None
+        except BioApiError:
             total_drug_reports = None
+        payload["primary_suspect_drugcharacterization_1"] = primary_suspect_filtered
 
         try:
             bg_meta = self.client.get_json(
@@ -1195,36 +1288,66 @@ class LiveBioEvidenceFetcher:
         return payload
 
     def _query_openalex(self, q: str, *, limit: int, **kwargs: Any) -> dict[str, Any]:
+        include_retracted = bool(kwargs.get("include_retracted", False))
         q_low = q.lower()
         if q_low.startswith(
             ("10.", "doi:", "https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/")
         ):
             work = self.openalex.fetch_work_by_doi(q)
-            work_dict = work.model_dump(mode="json")
-            payload = {"source": "openalex", "query": q, "mode": "doi", "works": [work_dict]}
+            tagged, _, preprints, _ = self._tag_and_quarantine_literature_items(
+                [work.model_dump(mode="json")],
+                filter_retracted=False,
+            )
+            work_dict = tagged[0]
+            payload: dict[str, Any] = {
+                "source": "openalex",
+                "query": q,
+                "mode": "doi",
+                "works": [work_dict],
+                "retracted_count": 1 if work_dict.get("is_retracted") else 0,
+                "preprint_count": preprints,
+            }
             self._write_evidence_cache("openalex", f"doi_{_safe_slug(work.doi or q)}.json", work_dict)
             return payload
         pubmed_url_m = re.match(r"^https?://pubmed\.ncbi\.nlm\.nih\.gov/(\d+)/?$", q_low)
         if q_low.startswith("pmid:") or pubmed_url_m:
             pmid_q = f"PMID:{pubmed_url_m.group(1)}" if pubmed_url_m else q
             work = self.openalex.fetch_work_by_pmid(pmid_q)
-            work_dict = work.model_dump(mode="json")
-            payload = {"source": "openalex", "query": q, "mode": "pmid", "works": [work_dict]}
+            tagged, _, preprints, _ = self._tag_and_quarantine_literature_items(
+                [work.model_dump(mode="json")],
+                filter_retracted=False,
+            )
+            work_dict = tagged[0]
+            payload = {
+                "source": "openalex",
+                "query": q,
+                "mode": "pmid",
+                "works": [work_dict],
+                "retracted_count": 1 if work_dict.get("is_retracted") else 0,
+                "preprint_count": preprints,
+            }
             pmid_tok = _safe_id_token(work.pmid) if work.pmid else _safe_slug(q)
             self._write_evidence_cache("openalex", f"pmid_{pmid_tok}.json", work_dict)
             return payload
 
         works = self.openalex.search_works(q, per_page=limit, sort=kwargs.get("sort"))
-        work_dicts = [w.model_dump(mode="json") for w in works]
+        work_dicts, quarantined_works, preprints, _ = self._tag_and_quarantine_literature_items(
+            [w.model_dump(mode="json") for w in works],
+            filter_retracted=not include_retracted,
+        )
         payload = {
             "source": "openalex",
             "query": q,
             "mode": "search",
             "count": len(work_dicts),
             "works": work_dicts,
+            "retracted_count": len(quarantined_works),
+            "preprint_count": preprints,
         }
+        if quarantined_works:
+            payload["retracted_quarantined"] = quarantined_works
         self._write_evidence_cache("openalex", f"search_{_safe_slug(q)}.json", payload)
-        for wd in work_dicts:
+        for wd in [*work_dicts, *quarantined_works]:
             if wd.get("pmid"):
                 self._write_evidence_cache("openalex", f"pmid_{_safe_id_token(wd['pmid'])}.json", wd)
         return payload
@@ -1381,12 +1504,13 @@ class LiveBioEvidenceFetcher:
         self._write_evidence_cache("gtex", f"{_safe_slug(q)}.json", payload)
         return payload
 
-    def _query_europepmc(self, q: str, *, limit: int) -> dict[str, Any]:
+    def _query_europepmc(self, q: str, *, limit: int, **kwargs: Any) -> dict[str, Any]:
+        include_retracted = bool(kwargs.get("include_retracted", False))
         if _PMCID_RE.fullmatch(q):
             pmcid = q.upper()
             xml_text = self.pubmed.fetch_fulltext_xml(pmcid)
             plain = strip_xml_tags(xml_text)
-            payload = {
+            payload: dict[str, Any] = {
                 "source": "europepmc",
                 "query": pmcid,
                 "mode": "fulltext",
@@ -1398,7 +1522,11 @@ class LiveBioEvidenceFetcher:
             return payload
 
         raw = self.pubmed.search_europe_pmc(q, page_size=limit)
-        hit_count, articles = parse_europe_pmc_results(raw if isinstance(raw, Mapping) else {})
+        hit_count, raw_articles = parse_europe_pmc_results(raw if isinstance(raw, Mapping) else {})
+        articles, quarantined_articles, preprints, eocs = self._tag_and_quarantine_literature_items(
+            raw_articles,
+            filter_retracted=not include_retracted,
+        )
         payload = {
             "source": "europepmc",
             "query": q,
@@ -1406,9 +1534,15 @@ class LiveBioEvidenceFetcher:
             "hit_count": hit_count,
             "count": len(articles),
             "articles": articles,
+            "retracted_count": len(quarantined_articles),
+            "preprint_count": preprints,
         }
+        if quarantined_articles:
+            payload["retracted_quarantined"] = quarantined_articles
+        if eocs:
+            payload["expression_of_concern_count"] = eocs
         self._write_evidence_cache("europepmc", f"search_{_safe_slug(q)}.json", payload)
-        for art in articles:
+        for art in [*articles, *quarantined_articles]:
             if art.get("pmid") and art.get("abstract"):
                 self._write_evidence_cache("europepmc", f"pmid_{_safe_id_token(art['pmid'])}.json", art)
         return payload
@@ -1650,10 +1784,39 @@ class LiveBioEvidenceFetcher:
                 tumor_type=str(tumor_type).strip() if tumor_type else None,
                 reference_genome=ref_genome,
             )
+        elif not alteration:
+            clean_g = gene.strip().upper()
+            clean_t = str(tumor_type).strip() if tumor_type else None
+            data = {
+                "source": "oncokb",
+                "status": "SKIPPED_BARE_GENE_NO_ALTERATION",
+                "enabled": bool(getattr(self.oncokb, "_api_key", None)),
+                "query_type": "bare_gene_skipped",
+                "gene": clean_g,
+                "alteration": None,
+                "tumor_type": clean_t,
+                "oncogenic": None,
+                "highest_sensitive_level": None,
+                "highest_resistance_level": None,
+                "therapeutic_levels": [],
+                "resistance_levels": [],
+                "treatments": [],
+                "sensitivity_treatments": [],
+                "resistance_treatments": [],
+                "pmids": [],
+                "non_commercial_only": True,
+                "terms_url": self.oncokb.TERMS_URL if hasattr(self.oncokb, "TERMS_URL") else "https://www.oncokb.org/terms",
+                "attribution": "OncoKB (MSKCC) — non-commercial research use only; see https://www.oncokb.org/terms",
+                "message": (
+                    f"Skipped bare-gene OncoKB query for {clean_g} without a specific protein alteration, "
+                    "copy-number call, or fusion partner (avoids fabricating generic 'Oncogenic Mutations' hits)."
+                ),
+                "from_cache": False,
+            }
         else:
             data = self.oncokb.annotate_mutation(
                 gene,
-                alteration or "Oncogenic Mutations",
+                alteration,
                 tumor_type=str(tumor_type).strip() if tumor_type else None,
                 reference_genome=ref_genome,
                 consequence=kwargs.get("consequence"),

@@ -275,6 +275,294 @@ def apply_json_patches(
 
 
 _HYP_ID_MENTION_RE = re.compile(r"\b(HYP_[A-Z0-9_]{2,40})\b")
+_LOCKED_RULED_OUT_TOKEN_RE = re.compile(r"\b(?:REJECT_[A-Z0-9_]+|SUSPECTED_[A-Z0-9_]+|SILENT_[A-Z0-9_]+)\b")
+
+_SEMANTIC_ANCHOR_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "HYP",
+        "ACTION",
+        "DISCUSS",
+        "CONSIDER",
+        "CONSIDERATION",
+        "REVIEW",
+        "EVALUATE",
+        "EVALUATION",
+        "PATIENT",
+        "CARE",
+        "TEAM",
+        "CLINICAL",
+        "ONCOLOGY",
+        "TUMOR",
+        "BOARD",
+        "ORDER",
+        "PERFORM",
+        "REQUEST",
+        "PRE",
+        "AUTHORIZE",
+        "REFER",
+        "REFERRAL",
+        "TESTING",
+        "TEST",
+        "ASSAY",
+        "WITH",
+        "FROM",
+        "INTO",
+        "FOR",
+        "AND",
+        "THE",
+        "PRIOR",
+        "FUTURE",
+        "CONTINGENT",
+        "CONTINGENCY",
+        "POTENTIAL",
+        "FORMAL",
+        "STRUCTURED",
+        "FOLLOW",
+        "FOLLOWUP",
+        "MANAGEMENT",
+        "COMANAGEMENT",
+        "ARCHIVAL",
+        "TISSUE",
+        "PRIMARY",
+        "REPORT",
+        "REPORTS",
+        "STATUS",
+        "CONFIRM",
+        "CONFIRMATION",
+        "VERIFICATION",
+        "VERIFY",
+    }
+)
+
+
+def extract_hypothesis_semantic_anchors(
+    hyp: Mapping[str, Any],
+    *,
+    canonical_entity: Optional[str] = None,
+) -> set[str]:
+    """Extract distinguishing clinical topic/entity/assay anchors for a hypothesis.
+
+    Ignores generic non-directive framing verbs ('Discuss', 'Order', 'Consider', 'Care team') so
+    legitimate stylistic/non-directive rewrites pass cleanly while overwriting a DLL3 IHC or
+    DNA methylation or HLA typing hypothesis into an unrelated trial/pharmacy memo is caught.
+    """
+    sources: list[str] = []
+    if canonical_entity:
+        sources.append(str(canonical_entity))
+    hid = str(hyp.get("hypothesis_id") or "")
+    # Strip HYP_003_ prefix before tokenizing hypothesis_id
+    hid_tail = re.sub(r"^HYP_\d+_", "", hid, flags=re.IGNORECASE)
+    if hid_tail:
+        sources.append(hid_tail.replace("_", " "))
+    title = str(hyp.get("title") or "")
+    if title:
+        sources.append(title)
+
+    anchors: set[str] = set()
+    for src in sources:
+        for tok in re.findall(r"[A-Za-z][A-Za-z0-9-]{1,24}", src):
+            norm = tok.lower().strip("-")
+            if len(norm) < 3 or norm.isdigit():
+                continue
+            if norm.upper() in _SEMANTIC_ANCHOR_STOPWORDS:
+                continue
+            anchors.add(norm)
+    return anchors
+
+
+def sync_disagreement_map_channels(ledger_dict: dict[str, Any]) -> dict[str, Any]:
+    """Synchronize `disagreement_map[*].target_channel` with live `actionable_hypotheses[*].target_channel`.
+
+    Also appends a minimal `disagreement_map` tracking entry for any newly appended
+    `LANE1_SOC_AUDIT` hypothesis not yet present in `disagreement_map`.
+    """
+    hyps = ledger_dict.get("actionable_hypotheses")
+    dmap = ledger_dict.get("disagreement_map")
+    if not isinstance(hyps, list) or not isinstance(dmap, list):
+        return ledger_dict
+
+    channel_by_id: dict[str, str] = {}
+    hyp_by_id: dict[str, Mapping[str, Any]] = {}
+    for h in hyps:
+        if isinstance(h, Mapping):
+            hid = str(h.get("hypothesis_id") or "").strip()
+            tchan = str(h.get("target_channel") or "").strip()
+            if hid and tchan:
+                channel_by_id[hid] = tchan
+                hyp_by_id[hid] = h
+
+    seen_ids: set[str] = set()
+    for entry in dmap:
+        if isinstance(entry, dict):
+            hid = str(entry.get("hypothesis_id") or "").strip()
+            if hid in channel_by_id:
+                entry["target_channel"] = channel_by_id[hid]
+                seen_ids.add(hid)
+
+    for hid, h in hyp_by_id.items():
+        if hid not in seen_ids:
+            fams = [str(f) for f in (h.get("proposing_model_families") or ["gemini"])]
+            dmap.append(
+                {
+                    "hypothesis_id": hid,
+                    "lane": str(h.get("lane") or "LANE1_SOC_AUDIT"),
+                    "merged_lanes": [str(h.get("lane") or "LANE1_SOC_AUDIT")],
+                    "merged_proposal_count": 1,
+                    "canonical_entity": f"repair_append:{hid.lower()}",
+                    "consensus_status": str(h.get("consensus_status") or "SINGLE_FAMILY_DIVERGENT"),
+                    "proposing_model_families": fams,
+                    "stances_by_family": {f: "propose" for f in fams},
+                    "distinguishing_diagnostic_tests": [],
+                    "evidence_ids": [],
+                    "target_channel": channel_by_id[hid],
+                }
+            )
+    return ledger_dict
+
+
+def verify_hypothesis_semantic_anchors(
+    before_ledger: Mapping[str, Any],
+    after_ledger: Mapping[str, Any],
+    *,
+    allow_controlled_append: bool = True,
+) -> list[str]:
+    """Programmatically verify that surgical repair never cannibalizes existing hypotheses.
+
+    Enforces:
+      1. Existing `hypothesis_id`s cannot be deleted or reordered/cloned.
+      2. Every existing `hypothesis_id` must retain >=1 distinguishing semantic anchor token from
+         its pre-patch clinical topic (`canonical_entity` / `hypothesis_id` / `title`) inside its
+         post-patch `title` (and `summary`), blocking topic replacement (e.g., overwriting a
+         DLL3 IHC or DNA methylation order into an ineligible-trial or pharmacy memo).
+      3. When `allow_controlled_append=True`, new hypotheses may be appended ONLY at the tail of
+         `actionable_hypotheses` with a fresh `hypothesis_id` and `lane == "LANE1_SOC_AUDIT"`;
+         similarly, `ruled_out` may append new tail rows without deleting or stripping locked
+         forensic tokens from existing `ruled_out` rows.
+    """
+    violations: list[str] = []
+    before_hyps = before_ledger.get("actionable_hypotheses")
+    after_hyps = after_ledger.get("actionable_hypotheses")
+    if not isinstance(before_hyps, list) or not isinstance(after_hyps, list):
+        return violations
+
+    canonical_by_id: dict[str, str] = {}
+    before_dmap = before_ledger.get("disagreement_map")
+    if isinstance(before_dmap, list):
+        for row in before_dmap:
+            if isinstance(row, Mapping):
+                hid = str(row.get("hypothesis_id") or "").strip()
+                cent = str(row.get("canonical_entity") or "").strip()
+                if hid and cent:
+                    canonical_by_id[hid] = cent
+
+    before_ids = [
+        str(h.get("hypothesis_id") or "").strip()
+        for h in before_hyps
+        if isinstance(h, Mapping)
+    ]
+    after_ids = [
+        str(h.get("hypothesis_id") or "").strip()
+        for h in after_hyps
+        if isinstance(h, Mapping)
+    ]
+
+    if len(set(after_ids)) != len(after_ids):
+        violations.append("SOC_OVERCLAIM: dup hyp — duplicate hypothesis_id detected in actionable_hypotheses")
+
+    if len(after_ids) < len(before_ids):
+        missing = [hid for hid in before_ids if hid not in set(after_ids)]
+        violations.append(
+            f"TOPIC_CANNIBALIZATION: surgical patch deleted existing hypothesis_id(s): {missing}"
+        )
+        return violations
+
+    if after_ids[: len(before_ids)] != before_ids:
+        violations.append(
+            "TOPIC_CANNIBALIZATION: existing hypothesis_id ordering or identity mutated during surgical patch"
+        )
+        return violations
+
+    for idx, b_hyp in enumerate(before_hyps):
+        a_hyp = after_hyps[idx]
+        if not isinstance(b_hyp, Mapping) or not isinstance(a_hyp, Mapping):
+            continue
+        hid = str(b_hyp.get("hypothesis_id") or f"index_{idx}")
+        b_title = str(b_hyp.get("title") or "")
+        a_title = str(a_hyp.get("title") or "")
+        b_sum = str(b_hyp.get("summary") or "")
+        a_sum = str(a_hyp.get("summary") or "")
+        if b_title == a_title and b_sum == a_sum:
+            continue
+
+        anchors = extract_hypothesis_semantic_anchors(
+            b_hyp,
+            canonical_entity=canonical_by_id.get(hid),
+        )
+        if not anchors:
+            continue
+        after_blob = f"{a_title} {a_sum}".lower()
+        after_title_low = a_title.lower()
+        # Require at least one semantic anchor preserved in post-patch title (or >=2 in title+summary)
+        matched_in_title = {
+            anc for anc in anchors if anc in after_title_low or (len(anc) >= 5 and anc[:5] in after_title_low)
+        }
+        matched_anywhere = {
+            anc for anc in anchors if anc in after_blob or (len(anc) >= 5 and anc[:5] in after_blob)
+        }
+        min_needed_anywhere = 1 if len(anchors) == 1 else 2
+        if not matched_in_title and len(matched_anywhere) < min_needed_anywhere:
+            violations.append(
+                f"TOPIC_CANNIBALIZATION: {hid} repurposed away from semantic anchors "
+                f"{sorted(anchors)[:6]} (new title: {a_title!r})"
+            )
+
+    # Check any appended tail hypotheses
+    appended_hyps = after_hyps[len(before_ids) :]
+    if appended_hyps:
+        if not allow_controlled_append:
+            violations.append(
+                f"SOC_OVERCLAIM: add hyp — appending new actionable_hypotheses forbidden ({len(appended_hyps)} added)"
+            )
+        else:
+            for new_h in appended_hyps:
+                if not isinstance(new_h, Mapping):
+                    violations.append("SCHEMA_VIOLATION: appended hypothesis is not an object")
+                    continue
+                new_hid = str(new_h.get("hypothesis_id") or "").strip()
+                new_lane = str(new_h.get("lane") or "").strip()
+                if not new_hid:
+                    violations.append("SCHEMA_VIOLATION: appended hypothesis missing hypothesis_id")
+                if new_lane != "LANE1_SOC_AUDIT":
+                    violations.append(
+                        f"SOC_OVERCLAIM: controlled repair append permits only LANE1_SOC_AUDIT safety items, got {new_lane!r} for {new_hid!r}"
+                    )
+
+    # Check ruled_out preservation + controlled tail append
+    before_ro = before_ledger.get("ruled_out")
+    after_ro = after_ledger.get("ruled_out")
+    if isinstance(before_ro, list) and isinstance(after_ro, list):
+        if len(after_ro) < len(before_ro):
+            violations.append("RULED_OUT_DELETION: surgical patch deleted existing ruled_out entries")
+        else:
+            if len(after_ro) > len(before_ro) and not allow_controlled_append:
+                violations.append("RULED_OUT_LENGTH_CHANGED: appending ruled_out entries disabled")
+            for r_idx, b_row in enumerate(before_ro):
+                a_row = after_ro[r_idx]
+                if not isinstance(b_row, Mapping) or not isinstance(a_row, Mapping):
+                    continue
+                if str(b_row.get("candidate") or "") != str(a_row.get("candidate") or ""):
+                    violations.append(
+                        f"RULED_OUT_CANDIDATE_MUTATED: ruled_out[{r_idx}].candidate cannot be overwritten"
+                    )
+                locked_tokens = set(_LOCKED_RULED_OUT_TOKEN_RE.findall(str(b_row.get("reason") or "")))
+                after_tokens = set(_LOCKED_RULED_OUT_TOKEN_RE.findall(str(a_row.get("reason") or "")))
+                missing_toks = sorted(locked_tokens - after_tokens)
+                if missing_toks:
+                    violations.append(
+                        f"RULED_OUT_TOKEN_STRIPPED: ruled_out[{r_idx}].reason stripped deterministic token(s) {missing_toks}"
+                    )
+
+    return violations
 
 
 def _extract_mentioned_hypothesis_ids(diagnostics: Sequence[PatchDiagnostic]) -> set[str]:
@@ -481,6 +769,9 @@ class SurgicalPatchEngine:
         input_packet_path: Optional[str] = None,
         enforce_allowed_paths: bool = True,
         post_patch_validator: Optional[Callable[[dict[str, Any], dict[str, Any]], Sequence[str]]] = None,
+        enforce_semantic_anchors: bool = False,
+        allow_controlled_append: bool = True,
+        auto_sync_disagreement_map: bool = False,
         timeout_s: float = 300.0,
     ) -> PatchRepairResult:
         """Run surgical JSON-patch repair up to `max_attempts` while logging turn-1 MistakeEvents."""
@@ -577,30 +868,50 @@ class SurgicalPatchEngine:
                 def _guarded_post_validator(
                     step_before: dict[str, Any], candidate: dict[str, Any]
                 ) -> Sequence[str]:
-                    assert post_patch_validator is not None
-                    step_violations = [
-                        str(v)
-                        for v in post_patch_validator(
-                            copy.deepcopy(step_before), copy.deepcopy(candidate)
+                    if auto_sync_disagreement_map:
+                        sync_disagreement_map_channels(candidate)
+                    violations_acc: list[str] = []
+                    if enforce_semantic_anchors:
+                        violations_acc.extend(
+                            verify_hypothesis_semantic_anchors(
+                                copy.deepcopy(initial_baseline),
+                                copy.deepcopy(candidate),
+                                allow_controlled_append=allow_controlled_append,
+                            )
                         )
-                        if str(v).strip()
-                    ]
-                    if step_violations:
-                        return step_violations
-                    return [
-                        str(v)
-                        for v in post_patch_validator(
-                            copy.deepcopy(initial_baseline), copy.deepcopy(candidate)
+                    if post_patch_validator is not None:
+                        step_violations = [
+                            str(v)
+                            for v in post_patch_validator(
+                                copy.deepcopy(step_before), copy.deepcopy(candidate)
+                            )
+                            if str(v).strip()
+                        ]
+                        if step_violations:
+                            violations_acc.extend(step_violations)
+                            return violations_acc
+                        violations_acc.extend(
+                            str(v)
+                            for v in post_patch_validator(
+                                copy.deepcopy(initial_baseline), copy.deepcopy(candidate)
+                            )
+                            if str(v).strip()
                         )
-                        if str(v).strip()
-                    ]
+                    return violations_acc
 
+                use_validator = (
+                    post_patch_validator is not None
+                    or enforce_semantic_anchors
+                    or auto_sync_disagreement_map
+                )
                 candidate_state = apply_json_patches(
                     current,
                     parsed_ops,
                     allowed_paths=allowed,
-                    post_patch_validator=_guarded_post_validator if post_patch_validator is not None else None,
+                    post_patch_validator=_guarded_post_validator if use_validator else None,
                 )
+                if auto_sync_disagreement_map:
+                    sync_disagreement_map_channels(candidate_state)
                 current = candidate_state
                 applied_all.extend(parsed_ops)
                 last_attempt_error = None

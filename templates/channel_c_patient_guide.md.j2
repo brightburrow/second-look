@@ -5,17 +5,16 @@
 ## Your Question
 
 > {{ ledger.patient_question }}
-{% if ledger.patient_safety_profile.acute_red_flags %}
+{% if prompt_contact_alerts %}
 
 ---
 
-## Important Notice for Prompt Care-Team Contact
+## When to Contact Your Care Team Promptly
 
-Some findings in your records may warrant prompt review with your oncology care team:
-{% for flag in ledger.patient_safety_profile.acute_red_flags %}
-- {{ flag | clean_patient_flag }}
+Some items noted in your records are helpful to check on promptly with your oncology clinic (rather than waiting for a distant routine visit). If you have new or worsening symptoms, contact your oncology team or on-call clinic right away:
+{% for flag in prompt_contact_alerts %}
+- {{ flag }}
 {% endfor %}
-Please contact your care team promptly to review these items.
 {% endif %}
 
 ---
@@ -25,6 +24,9 @@ Please contact your care team promptly to review these items.
 - **Documents Reviewed:** {{ ledger.coverage_manifest.docs_extracted }} of {{ ledger.coverage_manifest.docs_total }} clinical documents included in this review.
 {% if active_medications %}
 - **Current Therapies Noted:** {% for med in active_medications %}{{ med.canonical_name }}{% if med.dose_and_schedule and med.dose_and_schedule | lower != 'unspecified' %} ({{ med.dose_and_schedule }}){% endif %}{% if not loop.last %}; {% endif %}{% endfor %}.
+{% endif %}
+{% if germline_support_callout %}
+- **Inherited Genetics & Counseling Support:** {{ germline_support_callout }}
 {% endif %}
 {% if channel_a_takeaways %}
 - **Key Points for Discussion with Your Care Team:**

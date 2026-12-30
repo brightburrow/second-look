@@ -113,6 +113,13 @@ _FORBIDDEN_INPUT_DIRS: tuple[Path, ...] = (
     Path.home() / ".ssh",
     Path.home() / ".aws",
     Path.home() / ".gnupg",
+    Path.home() / ".config",
+    Path.home() / ".kube",
+    Path.home() / ".docker",
+    Path.home() / ".azure",
+    Path.home() / ".gemini",
+    Path.home() / ".claude",
+    Path.home() / ".second-look",
     Path.home() / ".config" / "second-look",
     Path.home() / ".config" / "patient-frontier-harness",
 )
@@ -164,16 +171,54 @@ def _is_forbidden_local_input(path: Path, *, repo_root: Optional[Path] = None) -
         resolved = path.resolve()
     except OSError:
         return True
+    low_name = resolved.name.lower()
+    if low_name == ".netrc" or (
+        (low_name == ".env" or low_name.startswith(".env."))
+        and low_name not in {".env.example", ".env.sample", ".env.template"}
+    ):
+        return True
+    blocked_part_names = {
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".config",
+        ".kube",
+        ".docker",
+        ".azure",
+        ".gemini",
+        ".claude",
+        ".second-look",
+    }
+    effective_repo_root: Optional[Path] = None
+    try:
+        effective_repo_root = (repo_root if repo_root is not None else REPO_ROOT).resolve()
+    except OSError:
+        effective_repo_root = None
+
+    inside_repo_root = bool(
+        effective_repo_root is not None
+        and (resolved == effective_repo_root or resolved.is_relative_to(effective_repo_root))
+    )
+    parts_to_check = (
+        resolved.relative_to(effective_repo_root).parts  # type: ignore[arg-type]
+        if inside_repo_root
+        else resolved.parts
+    )
+    if any(part.lower() in blocked_part_names for part in parts_to_check):
+        return True
     for fdir in _FORBIDDEN_INPUT_DIRS:
         try:
             fres = fdir.resolve()
         except OSError:
             continue
+        if inside_repo_root and effective_repo_root is not None and effective_repo_root.is_relative_to(fres):
+            # Allow workspace directories when REPO_ROOT itself resides under a scratch subdir (e.g. ~/.gemini/antigravity/scratch/...)
+            continue
         if resolved == fres or resolved.is_relative_to(fres):
             return True
     forbidden_files = list(_FORBIDDEN_INPUT_FILES)
-    if repo_root is not None:
-        forbidden_files.append(repo_root / ".env")
+    if effective_repo_root is not None:
+        forbidden_files.append(effective_repo_root / ".env")
     for ffile in forbidden_files:
         try:
             if resolved == ffile.resolve():
@@ -330,6 +375,22 @@ def _parse_multipart_form(
         elif name is not None:
             fields[str(name)] = bytes(payload).decode("utf-8", errors="replace").strip()
     return fields, files
+
+
+def _count_authenticated_model_families(credential_store: Optional[CredentialStore] = None) -> int:
+    """Count distinct model families (`gemini`, `claude`, `openai`, `kimi`) with valid credentials."""
+    store = credential_store if credential_store is not None else CredentialStore()
+    direct_keys = get_direct_api_key_availability(credential_store=store)
+    families_found = 0
+    if direct_keys.get("GEMINI_API_KEY") == "FOUND" or direct_keys.get("GOOGLE_API_KEY") == "FOUND":
+        families_found += 1
+    if direct_keys.get("ANTHROPIC_API_KEY") == "FOUND":
+        families_found += 1
+    if direct_keys.get("OPENAI_API_KEY") == "FOUND":
+        families_found += 1
+    if direct_keys.get("MOONSHOT_API_KEY") == "FOUND":
+        families_found += 1
+    return families_found
 
 
 def _build_health_payload(credential_store: Optional[CredentialStore] = None) -> dict[str, Any]:
@@ -562,12 +623,46 @@ def _enrich_ingestion_summary_and_gaps(
     return redact_obj(summary), redact_obj(workup_gaps), redact_obj(comparability_hints)
 
 
+def _dir_has_deliverables(d: Path) -> bool:
+    if not d.is_dir():
+        return False
+    for p in d.iterdir():
+        if p.is_file() and p.suffix.lower() in ALLOWED_ARTIFACT_EXTENSIONS:
+            return True
+    figs = d / "figures"
+    if figs.is_dir():
+        for p in figs.iterdir():
+            if p.is_file() and p.suffix.lower() in ALLOWED_ARTIFACT_EXTENSIONS:
+                return True
+    return False
+
+
+def _final_ledger_preflight_failed(final_dir: Path) -> bool:
+    ledger_path = final_dir / "case_ledger.json"
+    if not ledger_path.is_file():
+        return False
+    try:
+        raw = json.loads(ledger_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    preflight = raw.get("preflight_report")
+    return isinstance(preflight, dict) and preflight.get("passed") is False
+
+
 def _discover_job_reports_and_artifacts(
     job_id: str,
     run_dir: Path,
     runs_dir: Path,
+    *,
+    allow_drafts: bool = False,
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
-    """Read report Markdown texts and list safe downloadable artifacts strictly inside `run_dir`."""
+    """Read report Markdown texts and list safe downloadable artifacts strictly inside `run_dir`.
+
+    Only verified `final/` deliverables are returned by default; unverified `drafts/`
+    are never served as finished reports unless a caller explicitly sets `allow_drafts=True`.
+    """
     runs_resolved = runs_dir.resolve()
     run_resolved = run_dir.resolve()
     if not run_resolved.is_relative_to(runs_resolved) or not run_resolved.is_dir():
@@ -576,23 +671,10 @@ def _discover_job_reports_and_artifacts(
     final_dir = run_resolved / "final"
     drafts_dir = run_resolved / "drafts"
 
-    def _dir_has_deliverables(d: Path) -> bool:
-        if not d.is_dir():
-            return False
-        for p in d.iterdir():
-            if p.is_file() and p.suffix.lower() in ALLOWED_ARTIFACT_EXTENSIONS:
-                return True
-        figs = d / "figures"
-        if figs.is_dir():
-            for p in figs.iterdir():
-                if p.is_file() and p.suffix.lower() in ALLOWED_ARTIFACT_EXTENSIONS:
-                    return True
-        return False
-
     active_dir = (
         final_dir
         if _dir_has_deliverables(final_dir)
-        else (drafts_dir if drafts_dir.is_dir() else None)
+        else (drafts_dir if (allow_drafts and drafts_dir.is_dir()) else None)
     )
     if active_dir is None:
         return {}, []
@@ -648,8 +730,11 @@ def _resolve_safe_artifact_file(
     run_dir: Path,
     runs_dir: Path,
     raw_filename: str,
+    *,
+    allow_drafts: bool = False,
+    allow_final: bool = True,
 ) -> tuple[int, Optional[Path], str]:
-    """Resolve an artifact path strictly inside `run_dir/final` or `run_dir/drafts`.
+    """Resolve an artifact path strictly inside verified `run_dir/final` (never `drafts/` by default).
 
     Returns `(http_status, path_or_none, error_message)`.
     """
@@ -691,7 +776,19 @@ def _resolve_safe_artifact_file(
             f"Disallowed artifact extension {ext!r}; only .md, .pdf, and .png are served.",
         )
 
-    for sub in ("final", "drafts"):
+    allowed_subs: list[str] = []
+    if allow_final:
+        allowed_subs.append("final")
+    if allow_drafts:
+        allowed_subs.append("drafts")
+    if not allowed_subs:
+        return (
+            HTTPStatus.FORBIDDEN,
+            None,
+            "Verified final reports are unavailable because this run did not pass all checks.",
+        )
+
+    for sub in allowed_subs:
         base_dir = run_resolved / sub
         if not base_dir.is_dir():
             continue
@@ -711,6 +808,26 @@ def _resolve_safe_artifact_file(
                 return HTTPStatus.FORBIDDEN, None, "Artifact escapes allowed deliverable folder."
             if cand_resolved.is_file():
                 return HTTPStatus.OK, cand_resolved, ""
+
+    if not allow_drafts:
+        draft_base = run_resolved / "drafts"
+        if draft_base.is_dir():
+            draft_resolved = draft_base.resolve()
+            if draft_resolved.is_relative_to(run_resolved):
+                draft_cands = [draft_resolved.joinpath(*rel_parts)]
+                if len(rel_parts) == 1 and ext == ".png":
+                    draft_cands.append(draft_resolved / "figures" / rel_parts[0])
+                for cand in draft_cands:
+                    try:
+                        cand_resolved = cand.resolve()
+                    except OSError:
+                        continue
+                    if cand_resolved.is_relative_to(draft_resolved) and cand_resolved.is_file():
+                        return (
+                            HTTPStatus.FORBIDDEN,
+                            None,
+                            "Unverified draft artifacts are blocked from the patient report viewer.",
+                        )
 
     return HTTPStatus.NOT_FOUND, None, "Artifact not found."
 
@@ -1344,6 +1461,7 @@ def render_index_html(csrf_token: str) -> str:
   let stagedFiles = [];
   let latestReports = {{}};
   let latestArtifacts = [];
+  let latestReportMeta = {{ verified: false, status: "", draftsAvailable: false, errorMessage: "" }};
   let pollTimer = null;
 
   const dropzone = document.getElementById("dropzone");
@@ -1578,6 +1696,24 @@ def render_index_html(csrf_token: str) -> str:
   function renderReportView() {{
     const text = latestReports[activeReportTab];
     if (!text) {{
+      if (
+        !latestReportMeta.verified &&
+        (latestReportMeta.status === "FAILED" ||
+          latestReportMeta.status === "HALTED_ESCALATION" ||
+          latestReportMeta.status === "PAUSED_QUOTA")
+      ) {{
+        const reason = latestReportMeta.errorMessage || latestReportMeta.status;
+        const draftNote = latestReportMeta.draftsAvailable
+          ? " Unverified working files remain in drafts/ on disk; treat them as unchecked and do not rely on them clinically."
+          : "";
+        reportBody.innerHTML =
+          '<p style="color:#8b1e1e;font-weight:600;">No verified final reports were published (' +
+          escHtml(reason) +
+          ').' +
+          escHtml(draftNote) +
+          '</p>';
+        return;
+      }}
       reportBody.innerHTML = '<p style="color:#4b615d;">No report available for this tab yet.</p>';
     }} else {{
       reportBody.innerHTML = renderMarkdownSafe(text);
@@ -1828,15 +1964,23 @@ def render_index_html(csrf_token: str) -> str:
       renderWorkupGaps(data.workup_completeness_gaps || (data.ingestion_summary && data.ingestion_summary.workup_completeness_gaps));
       renderComparabilityHints(data.imaging_comparability_hints || (data.ingestion_summary && data.ingestion_summary.imaging_comparability_hints));
       renderStages(data.stages_summary);
-      if (data.artifacts) {{
-        renderArtifacts(data.artifacts);
-        renderFigures(data.artifacts, data.swimmer_timeline_url);
-      }}
-      if (data.reports) {{
-        latestReports = data.reports;
-        renderReportView();
-      }}
       const st = data.status || "RUNNING";
+      latestReportMeta = {{
+        verified: Boolean(data.reports_verified),
+        status: st,
+        draftsAvailable: Boolean(data.unverified_drafts_available),
+        errorMessage: data.error_message || data.paused_reason || ""
+      }};
+      if (data.reports_verified) {{
+        renderArtifacts(data.artifacts || []);
+        renderFigures(data.artifacts || [], data.swimmer_timeline_url);
+        latestReports = data.reports || {{}};
+      }} else {{
+        renderArtifacts([]);
+        renderFigures([], null);
+        latestReports = {{}};
+      }}
+      renderReportView();
       if (st === "COMPLETED") {{
         setStatus("Second Look completed for '" + (data.case_id || jobId) + "'.", "ok");
         ingestCheckBtn.disabled = false;
@@ -1868,6 +2012,7 @@ def render_index_html(csrf_token: str) -> str:
     if (pollTimer) {{ window.clearTimeout(pollTimer); pollTimer = null; }}
     latestReports = {{}};
     latestArtifacts = [];
+    latestReportMeta = {{ verified: false, status: "", draftsAvailable: false, errorMessage: "" }};
     renderReportView();
     renderFigures([], null);
     renderArtifacts([]);
@@ -2163,7 +2308,22 @@ class SecondLookLocalServer(ThreadingHTTPServer):
         payload["workup_completeness_gaps"] = workup_gaps
         payload["imaging_comparability_hints"] = comparability_hints
 
-        reports, artifacts = _discover_job_reports_and_artifacts(clean_id, run_dir, self.runs_dir)
+        effective_status = str(payload.get("status") or "")
+        final_dir = run_dir / "final"
+        is_verified_completed = (
+            effective_status == "COMPLETED"
+            and payload.get("preflight_passed") is not False
+            and not _final_ledger_preflight_failed(final_dir)
+        )
+        drafts_available = _dir_has_deliverables(run_dir / "drafts")
+        if is_verified_completed:
+            reports, artifacts = _discover_job_reports_and_artifacts(
+                clean_id, run_dir, self.runs_dir, allow_drafts=False
+            )
+            has_verified = bool(reports or artifacts)
+        else:
+            reports, artifacts = {}, []
+            has_verified = False
         figures = [art for art in artifacts if art.get("kind") == "figure"]
         swimmer_art = next(
             (
@@ -2177,6 +2337,9 @@ class SecondLookLocalServer(ThreadingHTTPServer):
         payload["artifacts"] = artifacts
         payload["figures"] = figures
         payload["swimmer_timeline_url"] = swimmer_art["url"] if swimmer_art is not None else None
+        payload["reports_verified"] = has_verified
+        payload["reports_source"] = "final" if has_verified else "none"
+        payload["unverified_drafts_available"] = bool(drafts_available and not is_verified_completed)
         return redact_obj(payload)
 
 
@@ -2390,6 +2553,10 @@ class SecondLookRequestHandler(BaseHTTPRequestHandler):
                     "Please provide uploaded files, a folder_path, a website url, or a join_txt source."
                 )
 
+            default_multi_model = (
+                model_slug is None
+                and _count_authenticated_model_families(self.server.credential_store) >= 2
+            )
             return {
                 "folder_path": resolved_folder,
                 "source_url": url_raw,
@@ -2400,7 +2567,7 @@ class SecondLookRequestHandler(BaseHTTPRequestHandler):
                 "policy_mode_override": policy_mode,
                 "case_id_override": case_id_raw,
                 "model_slug_override": model_slug,
-                "multi_model": _parse_bool_field(fields.get("multi_model"), default=False),
+                "multi_model": _parse_bool_field(fields.get("multi_model"), default=default_multi_model),
                 "ingest_only": _parse_bool_field(fields.get("ingest_only"), default=False),
                 "live_bio_pull": _parse_bool_field(fields.get("live_bio_pull"), default=False),
                 "staged_files": staged_names,
@@ -2485,6 +2652,8 @@ class SecondLookRequestHandler(BaseHTTPRequestHandler):
             run_dir,
             self.server.runs_dir,
             raw_filename,
+            allow_final=bool(snap.get("reports_verified")),
+            allow_drafts=False,
         )
         if status_code != HTTPStatus.OK or resolved_path is None:
             self._send_json(status_code, {"error": err_msg})

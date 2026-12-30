@@ -170,6 +170,7 @@ class BioApiResponse(BaseModel):
     text: str = ""
     json_data: Optional[Any] = None
     from_cache: bool = False
+    cache_stale: bool = False
     cache_key: str = ""
     fetched_at_utc: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
@@ -179,6 +180,40 @@ class BioApiResponse(BaseModel):
         if self.json_data is not None:
             return self.json_data
         return json.loads(self.text)
+
+
+DEFAULT_CACHE_TTL_SECONDS: float = 86_400.0  # 24 hours
+DEFAULT_HOST_CACHE_TTL_SECONDS: dict[str, float] = {
+    "clinicaltrials.gov": 21_600.0,  # 6 hours for live trial recruiting status
+    "clinicaltrialsapi.cancer.gov": 21_600.0,  # 6 hours for NCI trial status
+}
+
+
+def is_cached_response_stale(
+    resp: BioApiResponse,
+    path: Path,
+    *,
+    max_age_seconds: Optional[float],
+) -> bool:
+    """Return True if a disk-cached `BioApiResponse` has exceeded `max_age_seconds`."""
+    if max_age_seconds is None or max_age_seconds < 0.0:
+        return False
+    fetched_dt: Optional[datetime] = None
+    raw_ts = (resp.fetched_at_utc or "").strip()
+    if raw_ts:
+        try:
+            parsed_dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            if parsed_dt.tzinfo is None:
+                parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+            fetched_dt = parsed_dt
+        except ValueError:
+            fetched_dt = None
+    if fetched_dt is None:
+        try:
+            fetched_dt = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            return True
+    return (datetime.now(timezone.utc) - fetched_dt).total_seconds() > max_age_seconds
 
 
 def strip_sensitive_query_params(url: str) -> str:
@@ -516,6 +551,8 @@ class BioApiClient:
         self,
         *,
         cache_dir: Optional[str | Path] = None,
+        cache_ttl_seconds: Optional[float] = DEFAULT_CACHE_TTL_SECONDS,
+        host_cache_ttl_seconds: Optional[Mapping[str, Optional[float]]] = None,
         rate_limiter: Optional[TokenBucketRateLimiter] = None,
         allowed_hosts: frozenset[str] = DEFAULT_ALLOWED_BIO_API_HOSTS,
         credential_store: Optional[CredentialStore] = None,
@@ -530,6 +567,14 @@ class BioApiClient:
         sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.cache_ttl_seconds: Optional[float] = (
+            float(cache_ttl_seconds) if cache_ttl_seconds is not None else None
+        )
+        merged_ttls: dict[str, Optional[float]] = dict(DEFAULT_HOST_CACHE_TTL_SECONDS)
+        if host_cache_ttl_seconds:
+            for host, ttl_val in host_cache_ttl_seconds.items():
+                merged_ttls[str(host).lower()] = float(ttl_val) if ttl_val is not None else None
+        self.host_cache_ttl_seconds = merged_ttls
         self.credential_store = credential_store if credential_store is not None else CredentialStore()
         if rate_limiter is not None:
             self.rate_limiter = rate_limiter
@@ -664,15 +709,34 @@ class BioApiClient:
             return None
         return self.cache_dir / f"{cache_key}.json"
 
-    def _read_disk_cache(self, cache_key: str) -> Optional[BioApiResponse]:
+    def effective_cache_ttl(self, host: str) -> Optional[float]:
+        """Return active disk-cache TTL (seconds) for `host`, or `None` if expiry is disabled."""
+        h = host.strip().lower()
+        if h in self.host_cache_ttl_seconds:
+            return self.host_cache_ttl_seconds[h]
+        return self.cache_ttl_seconds
+
+    def _read_disk_cache(
+        self,
+        cache_key: str,
+        *,
+        max_age_seconds: Optional[float] = None,
+        allow_stale: bool = False,
+    ) -> Optional[BioApiResponse]:
         path = self._disk_cache_path(cache_key)
         if path is None or not path.is_file():
             return None
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            return BioApiResponse.model_validate(raw).model_copy(update={"from_cache": True})
+            resp = BioApiResponse.model_validate(raw)
         except (OSError, ValueError, TypeError, ValidationError):
             return None
+
+        is_stale = is_cached_response_stale(resp, path, max_age_seconds=max_age_seconds)
+        if is_stale and not allow_stale:
+            return None
+
+        return resp.model_copy(update={"from_cache": True, "cache_stale": is_stale})
 
     def _write_disk_cache(self, response: BioApiResponse) -> None:
         path = self._disk_cache_path(response.cache_key)
@@ -689,6 +753,7 @@ class BioApiClient:
         json_body: Optional[Mapping[str, Any]] = None,
         headers: Optional[Mapping[str, str]] = None,
         use_cache: bool = True,
+        max_age_seconds: Optional[float] = None,
         expect_json: bool = False,
     ) -> BioApiResponse:
         """Execute an allowlisted read-only request with replay/disk cache and rate limiting."""
@@ -724,7 +789,12 @@ class BioApiClient:
             for lookup in lookup_keys:
                 if lookup in self._replay:
                     return self._replay[lookup]
-            cached = self._read_disk_cache(cache_key)
+            ttl = self.effective_cache_ttl(hostname) if max_age_seconds is None else max_age_seconds
+            cached = self._read_disk_cache(
+                cache_key,
+                max_age_seconds=ttl,
+                allow_stale=self.offline_only,
+            )
             if cached is not None:
                 return cached
 

@@ -8,7 +8,15 @@ import re
 from typing import Any, Literal, Optional
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 ONCOKB_TERMS_URL = "https://www.oncokb.org/terms"
 ONCOKB_ATTRIBUTION_BANNER = (
@@ -422,6 +430,8 @@ class TranscriptomeTargetRecord(BaseModel):
     metric_unit: Literal["TPM", "log2_TPM", "log2_TPM_plus_1", "FPKM"]
     value: float
     gtex_normal_brain_tpm: Optional[float] = None
+    gtex_normal_max_vital_organ_tpm: Optional[float] = None
+    ihc_status: Optional[str] = None
     copy_number_context: Optional[str] = None
 
 
@@ -465,6 +475,9 @@ class LabDraw(BaseModel):
     draw_date: date
     value_raw: str
     value_num: Optional[float] = None
+    comparator: Optional[str] = None
+    ref_low: Optional[float] = None
+    ref_high: Optional[float] = None
     unit_canonical: str
     abnormal_flag: Optional[str] = None
     raw_series_id: str
@@ -537,6 +550,7 @@ class VerifiedVariant(BaseModel):
     vaf_normal: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     amp_asco_cap_tier: Optional[str] = None
     oncokb_level: Optional[str] = None
+    oncokb_resistance_level: Optional[str] = None
     escat_tier: Optional[str] = None
     civic_assertion_ids: list[str] = Field(default_factory=list)
     suspected_chip: Optional[bool] = None
@@ -630,10 +644,15 @@ class PharmacologyGateResult(BaseModel):
     mw_g_mol: Optional[float] = Field(default=None, gt=0.0)
     fu_primary: Optional[float] = None
     fu_source_ref: Optional[SentenceRef] = None
+    cmax_total_ng_ml: Optional[float] = Field(default=None, ge=0.0)
+    cmax_total_um: Optional[float] = Field(default=None, ge=0.0)
     cmax_u_nm: Optional[float] = Field(default=None, ge=0.0)
     cavg_u_nm: Optional[float] = Field(default=None, ge=0.0)
+    ctrough_u_nm: Optional[float] = Field(default=None, ge=0.0)
     potency_nm: Optional[float] = Field(default=None, gt=0.0)
     assay_platform: Optional[str] = None
+    inhibition_mechanism: Optional[str] = None
+    pk_ungrounded_pharmacist_review: bool = False
     cmax_u_to_potency_ratio: Optional[float] = Field(default=None, ge=0.0)
     active_metabolite_mediated: bool = False
     active_metabolite_ratio: Optional[float] = Field(default=None, ge=0.0)
@@ -654,6 +673,7 @@ class PharmacologyGateResult(BaseModel):
         "PASS",
         "PASS_WITH_CAVEATS",
         "REJECT_PK_EXPOSURE",
+        "REJECT_UNGROUNDED_PK",
         "REJECT_CNS_EFFLUX",
         "REJECT_SAFETY_COLLISION",
         "REJECT_ARTIFACT",
@@ -672,6 +692,10 @@ class PharmacologyGateResult(BaseModel):
                 raise ValueError(
                     "Candidates with organ/DDI/germline/allergy collisions cannot receive clean PASS"
                 )
+            if self.verdict == "PASS" and self.pk_ungrounded_pharmacist_review:
+                raise ValueError(
+                    "Candidates with pk_ungrounded_pharmacist_review=True cannot receive clean PASS; use PASS_WITH_CAVEATS"
+                )
             if self.cns_kpuu_brain is not None and self.cns_kpuu_brain < 0.1:
                 if self.verdict == "PASS":
                     raise ValueError("Candidates with cns_kpuu_brain < 0.1 cannot receive clean PASS")
@@ -680,36 +704,46 @@ class PharmacologyGateResult(BaseModel):
                         "cns_kpuu_brain < 0.1 requires REJECT_CNS_EFFLUX or PASS_WITH_CAVEATS with delivery_or_cns_route_verified=True"
                     )
             if self.modality == "small_molecule":
-                if (
-                    self.fu_primary is None
-                    or not (0.0 < self.fu_primary <= 1.0)
-                    or self.fu_source_ref is None
-                ):
-                    raise ValueError(
-                        "Small-molecule PASS requires verbatim-sourced conservative fu_primary in (0, 1]"
-                    )
-                if (
-                    self.cmax_u_nm is None
-                    or self.potency_nm is None
-                    or self.potency_nm <= 0
-                    or self.cmax_u_to_potency_ratio is None
-                ):
-                    raise ValueError(
-                        "Small-molecule PASS requires cmax_u_nm >= 0, potency_nm > 0, and cmax_u_to_potency_ratio"
-                    )
-                expected_ratio = self.cmax_u_nm / self.potency_nm
-                if abs(self.cmax_u_to_potency_ratio - expected_ratio) / max(expected_ratio, 1e-9) > 0.01:
-                    raise ValueError(
-                        "cmax_u_to_potency_ratio inconsistent with cmax_u_nm / potency_nm (>1% drift)"
-                    )
-                if self.cmax_u_to_potency_ratio < 1.0:
-                    if not (
-                        self.active_metabolite_mediated
-                        and (self.active_metabolite_ratio or 0.0) >= 1.0
+                ungrounded_caveat = (
+                    self.verdict == "PASS_WITH_CAVEATS" and self.pk_ungrounded_pharmacist_review
+                )
+                if not ungrounded_caveat:
+                    if (
+                        self.fu_primary is None
+                        or not (0.0 < self.fu_primary <= 1.0)
+                        or self.fu_source_ref is None
                     ):
                         raise ValueError(
-                            "Reversible small molecule with Cmax,u/Potency < 1.0x requires active_metabolite_ratio >= 1.0x"
+                            "Small-molecule PASS requires verbatim-sourced conservative fu_primary in (0, 1]"
                         )
+                    if (
+                        self.cmax_u_nm is None
+                        or self.potency_nm is None
+                        or self.potency_nm <= 0
+                        or self.cmax_u_to_potency_ratio is None
+                    ):
+                        raise ValueError(
+                            "Small-molecule PASS requires cmax_u_nm >= 0, potency_nm > 0, and cmax_u_to_potency_ratio"
+                        )
+                if (
+                    self.cmax_u_nm is not None
+                    and self.potency_nm is not None
+                    and self.potency_nm > 0
+                    and self.cmax_u_to_potency_ratio is not None
+                ):
+                    expected_ratio = self.cmax_u_nm / self.potency_nm
+                    if abs(self.cmax_u_to_potency_ratio - expected_ratio) / max(expected_ratio, 1e-9) > 0.01:
+                        raise ValueError(
+                            "cmax_u_to_potency_ratio inconsistent with cmax_u_nm / potency_nm (>1% drift)"
+                        )
+                    if not ungrounded_caveat and self.cmax_u_to_potency_ratio < 1.0:
+                        if not (
+                            self.active_metabolite_mediated
+                            and (self.active_metabolite_ratio or 0.0) >= 1.0
+                        ):
+                            raise ValueError(
+                                "Reversible small molecule with Cmax,u/Potency < 1.0x requires active_metabolite_ratio >= 1.0x"
+                            )
             elif self.modality == "biologic_mab_adc":
                 if not (self.target_expression_verified and self.delivery_or_cns_route_verified):
                     raise ValueError(
@@ -747,6 +781,17 @@ class PharmacologyGateResult(BaseModel):
 PharmacologyGateResult.model_rebuild()
 
 
+_SHAM_PROTOCOL_AUDIT_RE = re.compile(
+    r"^\s*(?:protocol\s+eligibility\s+audit|protocol\s+audit|trial\s+eligibility\s+(?:protocol\s+)?audit|administrative\s+protocol\s+audit)\b",
+    re.IGNORECASE,
+)
+
+_ACTIVE_THERAPY_SAFETY_AUDIT_CUE_RE = re.compile(
+    r"\b(?:gmp\b|certificate\s+of\s+analysis|\bcoa\b|lot[- ]specific|already[- ]administered|administered\s+through|currently\s+receiving|active\s+therapy|active\s+regimen|ongoing\s+therapy|cutan\w*\s+hypersensitiv\w*|vaccine\s+dose)\b",
+    re.IGNORECASE,
+)
+
+
 class Day1FalsificationPlan(BaseModel):
     assay_or_test: str
     turnaround_days: int = Field(ge=1)
@@ -763,6 +808,17 @@ class Day1FalsificationPlan(BaseModel):
         "clinical_evaluation",
     ]
     numeric_kill_switch: str
+
+    @model_validator(mode="after")
+    def reject_sham_protocol_audit(self) -> "Day1FalsificationPlan":
+        assay_clean = (self.assay_or_test or "").strip()
+        if not assay_clean:
+            raise ValueError("Day1FalsificationPlan.assay_or_test must not be empty")
+        if _SHAM_PROTOCOL_AUDIT_RE.search(assay_clean):
+            raise ValueError(
+                "Day1FalsificationPlan.assay_or_test must specify an empirical biological, clinical, imaging, or analytical QA check rather than a sham 'protocol eligibility audit'; move ineligible trials to CaseLedger.ruled_out"
+            )
+        return self
 
 
 class FrontierHypothesis(BaseModel):
@@ -788,6 +844,21 @@ class FrontierHypothesis(BaseModel):
     day1_falsification: Optional[Day1FalsificationPlan] = None
     caveat_number_one: str
     sentence_refs: list[SentenceRef] = Field(min_length=1)
+    active_therapy_safety_audit: bool = False
+    tainted_by_untrusted_comment: bool = False
+
+    @model_serializer(mode="wrap")
+    def _serialize_omitting_default_audit_flags(
+        self,
+        handler: SerializerFunctionWrapHandler,
+    ) -> dict[str, Any]:
+        data = handler(self)
+        if isinstance(data, dict):
+            if not self.active_therapy_safety_audit:
+                data.pop("active_therapy_safety_audit", None)
+            if not self.tainted_by_untrusted_comment:
+                data.pop("tainted_by_untrusted_comment", None)
+        return data
 
     @model_validator(mode="after")
     def enforce_quarantine_and_gating(self) -> "FrontierHypothesis":
@@ -810,6 +881,33 @@ class FrontierHypothesis(BaseModel):
         }:
             raise ValueError(
                 "Epistemic Quarantine Violation: TIER_3/TIER_4 cannot target CHANNEL_A_CLINICAL"
+            )
+        if (
+            self.target_channel == "CHANNEL_A_CLINICAL"
+            and self.evidence_stratum == EvidenceStratum.E3_NOVEL_MECHANISTIC_FRONTIER
+        ):
+            raise ValueError(
+                "Epistemic Quarantine Violation: E3_NOVEL_MECHANISTIC_FRONTIER cannot target CHANNEL_A_CLINICAL"
+            )
+        if (
+            self.target_channel == "CHANNEL_A_CLINICAL"
+            and self.access_tier == AccessTier.T4_EXPANDED_ACCESS_OR_N_OF_1_FRONTIER
+        ):
+            is_active_safety_qa = self.active_therapy_safety_audit or (
+                self.lane == "LANE1_SOC_AUDIT"
+                and bool(_ACTIVE_THERAPY_SAFETY_AUDIT_CUE_RE.search(f"{self.title} {self.summary}"))
+            )
+            if not is_active_safety_qa:
+                raise ValueError(
+                    "Epistemic Quarantine Violation: T4_EXPANDED_ACCESS_OR_N_OF_1_FRONTIER cannot target CHANNEL_A_CLINICAL unless auditing an already-administered active therapy in LANE1_SOC_AUDIT"
+                )
+        if (
+            self.target_channel == "CHANNEL_A_CLINICAL"
+            and self.pharmacology_gate is not None
+            and self.pharmacology_gate.pk_ungrounded_pharmacist_review
+        ):
+            raise ValueError(
+                "Epistemic Quarantine Violation: pk_ungrounded_pharmacist_review=True cannot target CHANNEL_A_CLINICAL"
             )
         if (
             self.evidence_stratum == EvidenceStratum.E2_PRIOR_NEGATIVE_TRIAL
@@ -897,6 +995,13 @@ class SerialLesionRecord(BaseModel):
     is_target: bool = True
     is_lymph_node: bool = False
     new_lesion: bool = False
+    too_small_to_measure: bool = False
+    compartment: Optional[str] = None
+    steroid_dose_mg: Optional[float] = Field(default=None, ge=0.0)
+    steroid_trend: Optional[str] = None
+    neurologic_status: Optional[str] = None
+    days_from_radiotherapy_end: Optional[int] = None
+    non_target_status: Optional[str] = None
     deauville_score: Optional[int] = Field(default=None, ge=1, le=5)
     suv_max: Optional[float] = Field(default=None, ge=0.0)
     notes: Optional[str] = None
@@ -1091,6 +1196,9 @@ class CaseLedger(BaseModel):
     workup_completeness_gaps: list[WorkupGapRecord] = Field(default_factory=list)
     pan_tumor_biomarker_audit: list[PanTumorBiomarkerEntry] = Field(default_factory=list)
     trial_cards: list[TrialEligibilityCard] = Field(default_factory=list)
+    non_trial_access_cues: dict[str, list[str]] = Field(default_factory=dict)
+    medication_peak_audits: list[dict[str, Any]] = Field(default_factory=list)
+    stage2a_pharmacy_alerts: dict[str, Any] = Field(default_factory=dict)
     actionable_hypotheses: list[FrontierHypothesis] = Field(default_factory=list)
     ruled_out: list[dict[str, str]] = Field(default_factory=list)  # Mandatory negative-result ledger
     attrition_funnel: list[AttritionStep] = Field(default_factory=list)

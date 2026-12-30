@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,9 +13,12 @@ from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 from patient_harness.core.log_redactor import get_runtime_secrets
+from patient_harness.core.phi_redactor import redact_clinical_phi, redact_clinical_phi_obj
+from patient_harness.core.policy import PolicyViolationError, parse_policy_mode
 from patient_harness.schemas.contracts import (
     MISTAKE_DETECTOR_CODES,
     MISTAKE_TAXONOMY_CODES,
+    CasePolicyMode,
     MistakeEvent,
 )
 
@@ -125,15 +129,54 @@ def _sanitize_packet_path(
     return redact_secrets_and_paths(cleaned)
 
 
+def _is_private_policy(policy_mode: Optional[CasePolicyMode | str]) -> bool:
+    if policy_mode is None:
+        return False
+    return parse_policy_mode(policy_mode) == CasePolicyMode.PRIVATE_CASE
+
+
+def _infer_private_case_from_disk(case_id: str, base_dirs: Sequence[Path]) -> bool:
+    """Detect PRIVATE_CASE governance from sibling run_state.json or case_ledger.json when available."""
+    for base in base_dirs:
+        candidates = (
+            base / "state" / "run_state.json",
+            base / "run_state.json",
+            base / "drafts" / "case_ledger.json",
+            base / "final" / "case_ledger.json",
+            base / "case_ledger.json",
+            base / "runs" / case_id / "state" / "run_state.json",
+            base / case_id / "state" / "run_state.json",
+        )
+        for cand in candidates:
+            if not cand.is_file():
+                continue
+            try:
+                raw = json.loads(cand.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(raw, Mapping) and str(raw.get("policy_mode") or "") == CasePolicyMode.PRIVATE_CASE.value:
+                if not raw.get("case_id") or str(raw.get("case_id")) == case_id:
+                    return True
+    return False
+
+
 def sanitize_mistake_event(
     event: MistakeEvent | Mapping[str, Any],
     *,
     workspace_root: Optional[Path] = None,
+    policy_mode: Optional[CasePolicyMode | str] = None,
+    known_phi_names: Sequence[str] = (),
 ) -> MistakeEvent:
     """Return a validated ``MistakeEvent`` with sanitized excerpt (<=1000 chars), reason, and packet path."""
+    is_private = _is_private_policy(policy_mode)
     if isinstance(event, MistakeEvent):
-        sanitized_excerpt = sanitize_excerpt(event.bad_output_excerpt, max_length=1000)
-        sanitized_reason = redact_secrets_and_paths(event.verifier_reason)
+        raw_excerpt = event.bad_output_excerpt
+        raw_reason = event.verifier_reason
+        if is_private:
+            raw_excerpt = redact_clinical_phi(raw_excerpt, known_names=known_phi_names)
+            raw_reason = redact_clinical_phi(raw_reason, known_names=known_phi_names)
+        sanitized_excerpt = sanitize_excerpt(raw_excerpt, max_length=1000)
+        sanitized_reason = redact_secrets_and_paths(raw_reason)
         if not sanitized_reason.strip():
             sanitized_reason = "Unspecified verifier failure"
         sanitized_packet_path = _sanitize_packet_path(
@@ -149,10 +192,19 @@ def sanitize_mistake_event(
         return MistakeEvent.model_validate(updated.model_dump())
 
     raw = dict(event)
+    row_policy = raw.pop("policy_mode", None)
+    if row_policy is not None and policy_mode is None:
+        is_private = _is_private_policy(row_policy)
     if "bad_output_excerpt" in raw and raw["bad_output_excerpt"] is not None:
-        raw["bad_output_excerpt"] = sanitize_excerpt(str(raw["bad_output_excerpt"]), max_length=1000)
+        exc_txt = str(raw["bad_output_excerpt"])
+        if is_private:
+            exc_txt = redact_clinical_phi(exc_txt, known_names=known_phi_names)
+        raw["bad_output_excerpt"] = sanitize_excerpt(exc_txt, max_length=1000)
     if "verifier_reason" in raw and raw["verifier_reason"] is not None:
-        cleaned_reason = redact_secrets_and_paths(str(raw["verifier_reason"]))
+        rsn_txt = str(raw["verifier_reason"])
+        if is_private:
+            rsn_txt = redact_clinical_phi(rsn_txt, known_names=known_phi_names)
+        cleaned_reason = redact_secrets_and_paths(rsn_txt)
         raw["verifier_reason"] = cleaned_reason if cleaned_reason.strip() else "Unspecified verifier failure"
     if "input_packet_path" in raw and raw["input_packet_path"] is not None:
         raw["input_packet_path"] = _sanitize_packet_path(
@@ -195,6 +247,8 @@ class MistakeLedger:
         *,
         runs_dir: Optional[str | Path] = None,
         telemetry_path: Optional[str | Path] = None,
+        policy_mode: Optional[CasePolicyMode | str] = None,
+        known_phi_names: Sequence[str] = (),
     ) -> None:
         self.workspace_root = Path(workspace_root)
         self.case_id = case_id
@@ -204,6 +258,10 @@ class MistakeLedger:
             if telemetry_path is not None
             else (self.workspace_root / "telemetry" / "mistakes.jsonl")
         )
+        self.policy_mode: Optional[CasePolicyMode] = (
+            parse_policy_mode(policy_mode) if policy_mode is not None else None
+        )
+        self.known_phi_names: tuple[str, ...] = tuple(known_phi_names)
         self._thread_lock = threading.Lock()
 
     def case_ledger_path(self, case_id: Optional[str] = None) -> Path:
@@ -246,14 +304,30 @@ class MistakeLedger:
         event: MistakeEvent | Mapping[str, Any],
         *,
         write_workspace_telemetry: bool = True,
+        policy_mode: Optional[CasePolicyMode | str] = None,
     ) -> MistakeEvent:
-        """Sanitize, validate, and durably append ``event`` to case and workspace JSONL ledgers."""
-        sanitized = sanitize_mistake_event(event, workspace_root=self.workspace_root)
+        """Sanitize, validate, and durably append ``event`` to case (and non-private workspace) JSONL ledgers."""
+        effective_policy = policy_mode if policy_mode is not None else self.policy_mode
+        if effective_policy is None and isinstance(event, Mapping) and event.get("policy_mode") is not None:
+            effective_policy = event.get("policy_mode")
+        is_private = _is_private_policy(effective_policy)
+
+        sanitized = sanitize_mistake_event(
+            event,
+            workspace_root=self.workspace_root,
+            policy_mode=effective_policy,
+            known_phi_names=self.known_phi_names,
+        )
         serialized = sanitized.model_dump_json()
 
         case_path = self.case_ledger_path(sanitized.case_id)
         self._append_jsonl_locked(case_path, serialized)
-        if write_workspace_telemetry and self.telemetry_path.resolve() != case_path.resolve():
+        # HIPAA isolation: NEVER mirror PRIVATE_CASE events to workspace-global telemetry/mistakes.jsonl
+        if (
+            write_workspace_telemetry
+            and not is_private
+            and self.telemetry_path.resolve() != case_path.resolve()
+        ):
             self._append_jsonl_locked(self.telemetry_path, serialized)
         return sanitized
 
@@ -265,10 +339,15 @@ class MistakeLedger:
         events: Sequence[MistakeEvent | Mapping[str, Any]],
         *,
         write_workspace_telemetry: bool = True,
+        policy_mode: Optional[CasePolicyMode | str] = None,
     ) -> list[MistakeEvent]:
         """Sanitize and record a batch of mistake events in order."""
         return [
-            self.record(ev, write_workspace_telemetry=write_workspace_telemetry)
+            self.record(
+                ev,
+                write_workspace_telemetry=write_workspace_telemetry,
+                policy_mode=policy_mode,
+            )
             for ev in events
         ]
 
@@ -561,6 +640,9 @@ def export_vf_fixture(
     reference_reply: str = "",
     gold: Optional[dict[str, Any]] = None,
     base_dirs: Sequence[Path] = (),
+    policy_mode: Optional[CasePolicyMode | str] = None,
+    allow_deidentified_private_export: bool = False,
+    known_phi_names: Sequence[str] = (),
 ) -> Path:
     """Export an ``exportable_as_vf_fixture=True`` ``MistakeEvent`` as a self-contained
     ``PatientOncologyTaskData``-compatible JSON fixture for Phase 2 ``verifiers.v1`` Tasksets.
@@ -570,16 +652,6 @@ def export_vf_fixture(
             f"MistakeEvent '{event.event_id}' has exportable_as_vf_fixture=False and cannot be exported"
         )
 
-    raw_packet_path = event.input_packet_path
-    sanitized_ev = sanitize_mistake_event(event)
-    payload: dict[str, Any] = {
-        "case_id": sanitized_ev.case_id,
-        "stage": sanitized_ev.stage,
-        "detector": sanitized_ev.detector,
-        "taxonomy_code": sanitized_ev.taxonomy_code,
-    }
-    source_text = ""
-
     out_dir_resolved = Path(output_dir).resolve()
     safe_parent_bases = [
         p
@@ -587,6 +659,35 @@ def export_vf_fixture(
         if p not in _UNSAFE_ROOT_DIRS and len(p.parts) > 2
     ]
     effective_bases = tuple(dict.fromkeys([*base_dirs, *safe_parent_bases]))
+
+    is_private = _is_private_policy(policy_mode) or (
+        policy_mode is None and _infer_private_case_from_disk(event.case_id, effective_bases)
+    )
+    if is_private and not allow_deidentified_private_export:
+        raise PolicyViolationError(
+            f"Refusing to export verifiers.v1 fixture for PRIVATE_CASE '{event.case_id}' "
+            "without allow_deidentified_private_export=True."
+        )
+
+    raw_packet_path = event.input_packet_path
+    sanitized_ev = sanitize_mistake_event(
+        event,
+        policy_mode=(CasePolicyMode.PRIVATE_CASE if is_private else policy_mode),
+        known_phi_names=known_phi_names,
+    )
+    exported_case_id = (
+        f"private_{hashlib.sha256(sanitized_ev.case_id.encode('utf-8')).hexdigest()[:10]}"
+        if is_private
+        else sanitized_ev.case_id
+    )
+    payload: dict[str, Any] = {
+        "case_id": exported_case_id,
+        "stage": sanitized_ev.stage,
+        "detector": sanitized_ev.detector,
+        "taxonomy_code": sanitized_ev.taxonomy_code,
+    }
+    source_text = ""
+
     packet_path = _resolve_existing_packet_path(raw_packet_path, effective_bases)
     if packet_path is None:
         packet_path = _resolve_existing_packet_path(sanitized_ev.input_packet_path, effective_bases)
@@ -595,6 +696,11 @@ def export_vf_fixture(
         try:
             parsed_packet = json.loads(raw_text)
             sanitized_packet = sanitize_json_payload(parsed_packet)
+            if is_private:
+                sanitized_packet = redact_clinical_phi_obj(
+                    sanitized_packet,
+                    known_names=known_phi_names,
+                )
             if isinstance(sanitized_packet, dict):
                 payload["input_packet"] = sanitized_packet
             else:
@@ -602,10 +708,12 @@ def export_vf_fixture(
             source_text = json.dumps(sanitized_packet, indent=2, sort_keys=True)
         except json.JSONDecodeError:
             source_text = redact_secrets_and_paths(raw_text)
+            if is_private:
+                source_text = redact_clinical_phi(source_text, known_names=known_phi_names)
             payload["input_packet_text"] = source_text
 
     fixture_id = (
-        f"vf_{_slugify_fixture_part(sanitized_ev.case_id)}_"
+        f"vf_{_slugify_fixture_part(exported_case_id)}_"
         f"{_slugify_fixture_part(sanitized_ev.taxonomy_code)}_"
         f"{_slugify_fixture_part(sanitized_ev.event_id)}"
     )
@@ -620,6 +728,10 @@ def export_vf_fixture(
     if gold:
         default_gold.update(gold)
 
+    clean_ref_reply = redact_secrets_and_paths(reference_reply)
+    if is_private:
+        clean_ref_reply = redact_clinical_phi(clean_ref_reply, known_names=known_phi_names)
+
     fixture_doc: dict[str, Any] = {
         "schema_version": "verifiers.v1",
         "task_data_type": "PatientOncologyTaskData",
@@ -627,8 +739,12 @@ def export_vf_fixture(
         "kind": _taxonomy_to_kind(sanitized_ev.taxonomy_code),
         "subset_group": sanitized_ev.detector.lower(),
         "event_id": sanitized_ev.event_id,
-        "timestamp_utc": sanitized_ev.timestamp_utc.isoformat(),
-        "case_id": sanitized_ev.case_id,
+        "timestamp_utc": (
+            f"{sanitized_ev.timestamp_utc.year:04d}-01-01T00:00:00+00:00"
+            if is_private
+            else sanitized_ev.timestamp_utc.isoformat()
+        ),
+        "case_id": exported_case_id,
         "stage": sanitized_ev.stage,
         "detector": sanitized_ev.detector,
         "taxonomy_code": sanitized_ev.taxonomy_code,
@@ -645,10 +761,12 @@ def export_vf_fixture(
         "bad_output_excerpt": sanitized_ev.bad_output_excerpt,
         "verifier_reason": sanitized_ev.verifier_reason,
         "gold": default_gold,
-        "reference_reply": redact_secrets_and_paths(reference_reply),
+        "reference_reply": clean_ref_reply,
     }
 
     safe_doc = sanitize_json_payload(fixture_doc)
+    if is_private:
+        safe_doc = redact_clinical_phi_obj(safe_doc, known_names=known_phi_names)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{fixture_id}.json"
@@ -663,6 +781,9 @@ def export_vf_fixture_by_id(
     *,
     reference_reply: str = "",
     gold: Optional[dict[str, Any]] = None,
+    policy_mode: Optional[CasePolicyMode | str] = None,
+    allow_deidentified_private_export: bool = False,
+    known_phi_names: Sequence[str] = (),
 ) -> Path:
     """Lookup ``event_id`` inside ``ledger_path`` and export it as a ``verifiers.v1`` JSON fixture."""
     resolved_ledger = _resolve_ledger_file(ledger_path).resolve()
@@ -676,5 +797,8 @@ def export_vf_fixture_by_id(
                 reference_reply=reference_reply,
                 gold=gold,
                 base_dirs=search_bases,
+                policy_mode=policy_mode,
+                allow_deidentified_private_export=allow_deidentified_private_export,
+                known_phi_names=known_phi_names,
             )
     raise KeyError(f"MistakeEvent '{event_id}' not found in {ledger_path}")

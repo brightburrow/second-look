@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import html
+import json
 import math
+from pathlib import Path
 import re
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Literal, Mapping, Optional, Sequence
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -62,14 +64,17 @@ _IN_VITRO_CUE_RE = re.compile(
 )
 _ENZYME_INDUCTION_RE = re.compile(
     r"\b(?:cyp[0-9][a-z][0-9]+|ugt[0-9][a-z][0-9]+|induc(?:e|ed|er|es|ing|tion)|"
-    r"inhibit(?:s|ed|or|ion)|transporter|p-gp|bcrp|oatp)\b",
+    r"inhibit(?:s|ed|or|ion)|transporter|p-gp|abcb1|bcrp|abcg2|oatp1b1|oatp1b3|oatp|"
+    r"oct2|slc22a2|mate1|mate2-k|slc47a1|slc47a2|oat1|oat3|bsep|mrp2)\b",
     re.IGNORECASE,
 )
 _CLINICAL_PK_CUE_RE = re.compile(
     r"\b(?:clinical\s+(?:study|studies|trial|drug\s+interaction|pk|pharmacokinetic)|"
     r"healthy\s+(?:subjects|volunteers)|patients|co-?administ(?:ered|ration)|"
     r"no\s+clinically\s+significant\s+differences?|did\s+not\s+(?:significantly\s+)?(?:alter|affect|change)|"
-    r"\bAUC\b|\bCmax\b|omeprazole|lamotrigine|midazolam|repaglinide|fluconazole)\b",
+    r"\bAUC\b|\bCmax\b|omeprazole|lamotrigine|midazolam|repaglinide|fluconazole|"
+    r"apixaban|rivaroxaban|phenytoin|carbamazepine|voriconazole|posaconazole|"
+    r"atorvastatin|rosuvastatin|ondansetron|fentanyl|digoxin|metformin|warfarin|rifampin|ketoconazole|itraconazole)\b",
     re.IGNORECASE,
 )
 _TESTED_NEGATIVE_RE = re.compile(
@@ -166,15 +171,19 @@ class StudyDesignAuditResult(BaseModel):
 
 
 class FdaDdiSeparationResult(BaseModel):
-    """Strict separation between clinical human PK/tested-negative DDIs, gastric-pH interactions, and *in vitro* induction."""
+    """Strict separation between clinical human PK/tested-negative DDIs, victim vs perpetrator DDIs, gastric-pH interactions, and *in vitro* induction."""
 
     model_config = ConfigDict(extra="forbid")
 
     drug_name: str
     clinical_pk_and_tested_negative_ddis: list[str] = Field(default_factory=list)
+    clinical_human_ddis: list[str] = Field(default_factory=list)
+    victim_ddis: list[str] = Field(default_factory=list)
+    perpetrator_ddis: list[str] = Field(default_factory=list)
     tested_negative_substrates: list[str] = Field(default_factory=list)
     in_vitro_enzyme_induction: list[str] = Field(default_factory=list)
     in_vitro_enzymes_flagged: list[str] = Field(default_factory=list)
+    transporters_flagged: list[str] = Field(default_factory=list)
     gastric_ph_acid_reducing_interactions: list[str] = Field(default_factory=list)
     has_gastric_ph_interaction: bool = False
     other_ddi_notes: list[str] = Field(default_factory=list)
@@ -190,9 +199,13 @@ class FaersTermResult(BaseModel):
     d_other_other: int = Field(ge=0)
     prr: Optional[float] = None
     ror: Optional[float] = None
+    ror_ci95_lower: Optional[float] = None
+    ror_ci95_upper: Optional[float] = None
     p_value: float = Field(ge=0.0, le=1.0)
     bh_fdr: float = Field(ge=0.0, le=1.0)
     significant: bool
+    signal_direction: Literal["elevated", "under_reported", "null"] = "null"
+    is_indication_or_admin_confounder: bool = False
     plot_color: str
 
 
@@ -216,10 +229,13 @@ class GnomadV4Record(BaseModel):
     max_pop_af: float = Field(ge=0.0, le=1.0)
     max_pop_ancestry: str
     subpop_afs: dict[str, float] = Field(default_factory=dict)
+    subpop_ans: dict[str, int] = Field(default_factory=dict)
     hom_count: int = Field(ge=0)
-    is_rare_all_ancestry: bool  # max(subpop_af) < 1e-4
+    is_rare_all_ancestry: bool  # max(subpop_af) < 1e-4 across well-powered populations (AN >= 2000)
     is_grch37_ref_minor_flag: bool  # global_af > 0.80
     is_retrocopy_psv_flag: bool     # global_af > 0.05 and hom_count == 0
+    is_canonical_chip_locus: bool = False
+    exempt_from_germline_af_dismissal: bool = False
 
 
 class PeptideAlignmentResult(BaseModel):
@@ -244,6 +260,8 @@ class GtexExpressionRecord(BaseModel):
     v8_lcl_tpm: Optional[float] = None
     normal_brain_max_tpm: Optional[float] = None
     recommended_assay_route: str
+    calibrated_assay_route: str = "minigene_or_tissue_biopsy_required"
+    lcl_rt_pcr_5tpm_eligible: bool = False
 
 
 _XML_BLOCK_TAGS: frozenset[str] = frozenset(
@@ -293,6 +311,20 @@ def strip_xml_tags(xml_text: str) -> str:
     return _strip_xml_tags(xml_text)
 
 
+_PREPRINT_SERVER_RE = re.compile(
+    r"\b(?:biorxiv|medrxiv|research\s+square|ssrn|chemrxiv|preprints\.org|arxiv)\b",
+    re.IGNORECASE,
+)
+_RETRACTED_TITLE_RE = re.compile(
+    r"^\s*(?:\[\s*retracted\s*\]|retracted\s*(?:article|paper)?\s*:|retraction\s*(?:notice|of)?\s*:|withdrawn\s*:)",
+    re.IGNORECASE,
+)
+_EOC_TITLE_RE = re.compile(
+    r"^\s*(?:\[\s*expression\s+of\s+concern\s*\]|expression\s+of\s+concern\s*:)",
+    re.IGNORECASE,
+)
+
+
 def parse_europe_pmc_results(payload: Mapping[str, Any]) -> tuple[int, list[dict[str, Any]]]:
     """Parse Europe PMC REST search JSON payload into `(hit_count, normalized_articles)`."""
     try:
@@ -321,6 +353,38 @@ def parse_europe_pmc_results(payload: Mapping[str, Any]) -> tuple[int, list[dict
             cited_by = int(item.get("citedByCount") or 0)
         except (TypeError, ValueError):
             cited_by = 0
+        source_db = str(item.get("source") or "").strip()
+
+        pub_types: list[str] = []
+        pt_list_obj = item.get("pubTypeList")
+        if isinstance(pt_list_obj, Mapping):
+            raw_pts = pt_list_obj.get("pubType")
+            if isinstance(raw_pts, list):
+                pub_types.extend(str(p).strip() for p in raw_pts if str(p).strip())
+            elif isinstance(raw_pts, str) and raw_pts.strip():
+                pub_types.append(raw_pts.strip())
+        elif isinstance(item.get("pubType"), str) and str(item.get("pubType")).strip():
+            pub_types.append(str(item["pubType"]).strip())
+        pt_low_blob = " | ".join(p.lower() for p in pub_types)
+
+        is_retracted = (
+            str(item.get("isRetracted") or "").strip().upper() in {"Y", "TRUE", "YES"}
+            or any(
+                tok in pt_low_blob
+                for tok in ("retracted publication", "retraction of publication", "retraction notice", "retracted")
+            )
+            or bool(_RETRACTED_TITLE_RE.search(title))
+        )
+        has_eoc = (
+            "expression of concern" in pt_low_blob
+            or bool(_EOC_TITLE_RE.search(title))
+        )
+        is_preprint = (
+            source_db.upper() == "PPR"
+            or "preprint" in pt_low_blob
+            or bool(_PREPRINT_SERVER_RE.search(journal))
+        )
+
         articles.append(
             {
                 "pmid": pmid,
@@ -333,7 +397,11 @@ def parse_europe_pmc_results(payload: Mapping[str, Any]) -> tuple[int, list[dict
                 "authors": authors,
                 "is_open_access": is_oa,
                 "cited_by_count": cited_by,
-                "source_db": str(item.get("source") or ""),
+                "source_db": source_db,
+                "publication_types": pub_types,
+                "is_retracted": is_retracted,
+                "is_preprint": is_preprint,
+                "has_expression_of_concern": has_eoc,
             }
         )
     return hit_count, articles
@@ -571,9 +639,12 @@ def parse_fda_label_ddi(
             raw_blocks.append(val)
 
     clinical_ddis: list[str] = []
+    victim_ddis: list[str] = []
+    perpetrator_ddis: list[str] = []
     tested_neg_substrates: set[str] = set()
     in_vitro_list: list[str] = []
     in_vitro_enzymes: set[str] = set()
+    transporters_flagged: set[str] = set()
     gastric_ph_list: list[str] = []
     seen_gastric_ph: set[str] = set()
     other_notes: list[str] = []
@@ -590,8 +661,90 @@ def parse_fda_label_ddi(
         "metformin",
         "bupropion",
         "efavirenz",
+        "apixaban",
+        "rivaroxaban",
+        "phenytoin",
+        "carbamazepine",
+        "voriconazole",
+        "posaconazole",
+        "atorvastatin",
+        "rosuvastatin",
+        "ondansetron",
+        "fentanyl",
     )
-    enzyme_re = re.compile(r"\b(?:CYP[0-9][A-Z][0-9]+|UGT[0-9][A-Z][0-9]+)\b", re.IGNORECASE)
+    enzyme_re = re.compile(
+        r"\b(?:CYP[0-9][A-Z][0-9]+|UGT[0-9][A-Z][0-9]+|P-gp|ABCB1|BCRP|ABCG2|"
+        r"OATP1B1|OATP1B3|OCT2|MATE1|MATE2-K)\b",
+        re.IGNORECASE,
+    )
+    transporter_re = re.compile(
+        r"\b(?:P-gp|ABCB1|BCRP|ABCG2|OATP1B1|OATP1B3|OCT2|MATE1|MATE2-K)\b",
+        re.IGNORECASE,
+    )
+    drug_tok = re.escape(resolved_drug.strip()) if resolved_drug and resolved_drug != "unknown_drug" else ""
+    perpetrator_substrates_alt = "|".join(re.escape(s) for s in known_substrates)
+
+    def _canonical_enz_or_transporter(raw_tok: str) -> str:
+        up = raw_tok.strip().upper()
+        if up == "P-GP":
+            return "P-gp"
+        return up
+
+    def _classify_clinical_ddi_direction(clause_text: str) -> None:
+        """Split positive clinical human DDI sentences into victim vs perpetrator liabilities."""
+        if _TESTED_NEGATIVE_RE.search(clause_text):
+            return
+        low = clause_text.lower()
+        is_victim = False
+        is_perpetrator = False
+
+        # Heading / explicit directional framing
+        if re.search(r"\beffects?\s+of\s+other\s+drugs\s+on\b", low):
+            is_victim = True
+        if drug_tok and re.search(rf"\beffects?\s+of\s+{drug_tok}\s+on\s+other\s+drugs\b", low):
+            is_perpetrator = True
+
+        # Victim cues: CYP/transporter inhibitors or inducers altering resolved_drug exposure/dosage
+        if re.search(
+            r"\b(?:strong|moderate|weak|potent)?\s*(?:cyp[0-9a-z]+|ugt[0-9a-z]+|p-gp|abcb1|bcrp|abcg2|oatp[0-9a-z]*)\s+"
+            r"(?:inhibitors?|inducers?)\b",
+            low,
+        ):
+            is_victim = True
+        if drug_tok and re.search(
+            rf"\b(?:increas\w*|decreas\w*|reduc\w*|elevat\w*|alter\w*|lower\w*)\s+(?:the\s+)?"
+            rf"(?:plasma\s+)?(?:concentrations?|exposure|auc|cmax)\s+of\s+{drug_tok}\b|"
+            rf"\b{drug_tok}\s+(?:auc|cmax|exposure|plasma\s+concentrations?)\s+(?:was\s+|were\s+|is\s+|may\s+be\s+)?"
+            rf"(?:increas\w*|decreas\w*|reduc\w*|elevat\w*|lower\w*)|"
+            rf"\b(?:reduce|increase|modify|adjust)\s+(?:the\s+)?{drug_tok}\s+dos(?:e|age)\b",
+            low,
+        ):
+            is_victim = True
+
+        # Perpetrator cues: resolved_drug inhibiting/inducing enzymes/transporters or altering substrate exposure
+        if re.search(
+            rf"\b(?:inhibits?|induces?|is\s+an?\s+(?:inhibitor|inducer)\s+of)\s+"
+            r"(?:cyp[0-9a-z]+|ugt[0-9a-z]+|p-gp|abcb1|bcrp|abcg2|oatp1b1|oatp1b3|oct2|mate1|mate2-k)\b",
+            low,
+        ) and not re.search(r"\b(?:cyp[0-9a-z]+|p-gp)\s+(?:inhibitors?|inducers?)\s+(?:such\s+as|e\.g\.)", low):
+            is_perpetrator = True
+        if re.search(
+            rf"\b(?:increas\w*|decreas\w*|reduc\w*|elevat\w*|alter\w*|lower\w*)\s+"
+            rf"(?:[^.;]{{0,50}}\b)?(?:concentrations?|exposure|auc|cmax)\s+of\s+"
+            rf"(?:concomitant\s+|co-?administered\s+|sensitive\s+)?"
+            rf"(?:(?:cyp[0-9a-z]+|ugt[0-9a-z]+|p-gp|abcb1|bcrp|abcg2|oatp1b1|oatp1b3|oct2|mate1|mate2-k)\s+substrates?|{perpetrator_substrates_alt})\b|"
+            rf"\b(?:{perpetrator_substrates_alt}|sensitive\s+(?:cyp[0-9a-z]+|p-gp|bcrp|oatp[0-9a-z]*)\s+substrates?)\b"
+            rf"[^.;]{{0,55}}\b(?:auc|cmax|exposure|concentrations?)\s+(?:was\s+|were\s+|is\s+)?"
+            rf"(?:increas\w*|decreas\w*|reduc\w*|elevat\w*|lower\w*)|"
+            r"\bavoid\s+concomitant\s+use[^.;]{0,60}\bsensitive\s+(?:cyp[0-9a-z]+|p-gp|bcrp|oatp[0-9a-z]*|oct2|mate[0-9a-z-]*)\s+substrates?\b",
+            low,
+        ):
+            is_perpetrator = True
+
+        if is_victim and clause_text not in victim_ddis:
+            victim_ddis.append(clause_text)
+        if is_perpetrator and clause_text not in perpetrator_ddis:
+            perpetrator_ddis.append(clause_text)
 
     clause_split_re = re.compile(
         r"\s*(?:;|\b(?:but|however|whereas|although|while)\b)\s*",
@@ -605,6 +758,8 @@ def parse_fda_label_ddi(
             gastric_ph_list.append(text)
 
     for sent in _split_label_sentences(raw_blocks):
+        for tm in transporter_re.findall(sent):
+            transporters_flagged.add(_canonical_enz_or_transporter(tm))
         is_in_vitro = _IN_VITRO_CUE_RE.search(sent) is not None
         is_enzyme = _ENZYME_INDUCTION_RE.search(sent) is not None
         is_clinical = _CLINICAL_PK_CUE_RE.search(sent) is not None
@@ -633,7 +788,7 @@ def parse_fda_label_ddi(
                     elif c_iv and (c_enz or not c_clin):
                         in_vitro_list.append(clause)
                         for em in enzyme_re.findall(clause):
-                            in_vitro_enzymes.add(em.upper())
+                            in_vitro_enzymes.add(_canonical_enz_or_transporter(em))
                         matched_any = True
                     elif c_clin or c_neg:
                         clinical_ddis.append(clause)
@@ -642,9 +797,12 @@ def parse_fda_label_ddi(
                             for sub in known_substrates:
                                 if sub in c_low:
                                     tested_neg_substrates.add(sub)
+                        else:
+                            _classify_clinical_ddi_direction(clause)
                         matched_any = True
                     elif c_enz:
                         other_notes.append(clause)
+                        _classify_clinical_ddi_direction(clause)
                         matched_any = True
                 if matched_any:
                     continue
@@ -654,7 +812,7 @@ def parse_fda_label_ddi(
         elif is_in_vitro and (is_enzyme or not is_clinical):
             in_vitro_list.append(sent)
             for em in enzyme_re.findall(sent):
-                in_vitro_enzymes.add(em.upper())
+                in_vitro_enzymes.add(_canonical_enz_or_transporter(em))
         elif is_clinical or is_tested_neg:
             clinical_ddis.append(sent)
             if is_tested_neg:
@@ -662,8 +820,11 @@ def parse_fda_label_ddi(
                 for sub in known_substrates:
                     if sub in s_low:
                         tested_neg_substrates.add(sub)
+            else:
+                _classify_clinical_ddi_direction(sent)
         elif is_enzyme:
             other_notes.append(sent)
+            _classify_clinical_ddi_direction(sent)
 
     # Also scan Section 2 (dosage_and_administration) strictly for positive gastric-pH / antacid staggering guidance
     dosage_blocks: list[str] = []
@@ -679,9 +840,13 @@ def parse_fda_label_ddi(
     return FdaDdiSeparationResult(
         drug_name=resolved_drug,
         clinical_pk_and_tested_negative_ddis=clinical_ddis,
+        clinical_human_ddis=list(clinical_ddis),
+        victim_ddis=victim_ddis,
+        perpetrator_ddis=perpetrator_ddis,
         tested_negative_substrates=sorted(tested_neg_substrates),
         in_vitro_enzyme_induction=in_vitro_list,
         in_vitro_enzymes_flagged=sorted(in_vitro_enzymes),
+        transporters_flagged=sorted(transporters_flagged),
         gastric_ph_acid_reducing_interactions=gastric_ph_list,
         has_gastric_ph_interaction=bool(gastric_ph_list),
         other_ddi_notes=other_notes,
@@ -794,17 +959,31 @@ def compute_faers_bh_fdr(
     return [float(min(1.0, max(0.0, q))) for q in q_values]
 
 
+_FAERS_INDICATION_OR_ADMIN_PT_RE = re.compile(
+    r"^(?:disease\s+progression|malignant\s+neoplasm\s+progression|neoplasm\s+progression|"
+    r"cancer\s+progression|tumou?r\s+progression|death|off\s+label\s+use|"
+    r"product\s+use\s+in\s+unapproved\s+indication|product\s+use\s+issue|drug\s+ineffective|"
+    r"therapy\s+non-responder|intentional\s+product\s+use\s+issue)$",
+    re.IGNORECASE,
+)
+
+
+def is_faers_indication_or_admin_pt(preferred_term: str) -> bool:
+    """Return True when a FAERS MedDRA PT represents underlying cancer progression, death, or administrative off-label coding."""
+    return bool(_FAERS_INDICATION_OR_ADMIN_PT_RE.match(" ".join((preferred_term or "").split()).strip()))
+
+
 def audit_faers_panel(
     contingency_rows: Sequence[Mapping[str, Any]],
     *,
     alpha: float = 0.05,
+    min_cases: int = 3,
 ) -> list[FaersTermResult]:
-    """Audit 100% of FAERS MedDRA PTs with Fisher exact + BH-FDR, retaining ALL `q >= 0.05` rows.
+    """Audit 100% of FAERS MedDRA PTs with one-sided enrichment Fisher exact + BH-FDR, retaining ALL `q >= 0.05` rows.
 
-    Each input row provides:
-      - `preferred_term` (or `pt` / `term`)
-      - `a_drug_event` (`a`), `b_drug_other` (`b`), `c_other_event` (`c`), `d_other_other` (`d`)
-      - Optional precomputed `p_value` (if omitted, computed via `scipy.stats.fisher_exact`).
+    Requires positive disproportionality (`a >= min_cases`, `PRR > 1.0`, and `ROR 95% CI lower > 1.0`)
+    before marking `significant = True` so under-reported terms (`PRR < 1.0`) are never misclassified
+    as positive adverse-event signals.
     """
     if not contingency_rows:
         return []
@@ -829,14 +1008,26 @@ def audit_faers_panel(
         if denom_drug > 0 and denom_other > 0 and c > 0:
             prr = round((a / denom_drug) / (c / denom_other), 4)
         ror: Optional[float] = None
+        ror_lo: Optional[float] = None
+        ror_hi: Optional[float] = None
         if b > 0 and c > 0:
-            ror = round((a * d) / (b * c), 4)
+            raw_ror = (a * d) / (b * c)
+            ror = round(raw_ror, 4)
+            if a > 0 and d > 0:
+                ln_ror = math.log(raw_ror)
+                se = math.sqrt((1.0 / a) + (1.0 / b) + (1.0 / c) + (1.0 / d))
+                ror_lo = round(math.exp(ln_ror - 1.959963984540054 * se), 4)
+                ror_hi = round(math.exp(ln_ror + 1.959963984540054 * se), 4)
 
         if row.get("p_value") is not None:
             pval = float(row["p_value"])
         else:
-            _, pval_raw = fisher_exact([[a, b], [c, d]], alternative="two-sided")
+            # One-sided positive enrichment test (H1: OR > 1) prevents under-reported events (PRR < 1)
+            # from receiving small p/q values and false-positive red signal flags.
+            _, pval_raw = fisher_exact([[a, b], [c, d]], alternative="greater")
             pval = float(pval_raw)
+
+        _, pval_less = fisher_exact([[a, b], [c, d]], alternative="less")
 
         raw_pvals.append(pval)
         parsed.append(
@@ -848,7 +1039,11 @@ def audit_faers_panel(
                 "d": d,
                 "prr": prr,
                 "ror": ror,
+                "ror_lo": ror_lo,
+                "ror_hi": ror_hi,
                 "p_value": pval,
+                "p_less": float(pval_less),
+                "is_confounder": is_faers_indication_or_admin_pt(pt),
             }
         )
 
@@ -856,19 +1051,38 @@ def audit_faers_panel(
 
     results: list[FaersTermResult] = []
     for item, q_val in zip(parsed, q_values):
-        sig = q_val < alpha
+        prr_v = item["prr"]
+        ror_lo_v = item["ror_lo"]
+        a_v = item["a"]
+        c_v = item["c"]
+        positive_enrichment = (
+            a_v >= max(1, int(min_cases))
+            and ((prr_v is not None and prr_v > 1.0) or (c_v == 0 and a_v >= max(1, int(min_cases))))
+            and (ror_lo_v is None or ror_lo_v > 1.0)
+        )
+        sig = (q_val < alpha) and positive_enrichment
+        if positive_enrichment and q_val < alpha:
+            direction: Literal["elevated", "under_reported", "null"] = "elevated"
+        elif prr_v is not None and prr_v < 1.0 and item["p_less"] < alpha:
+            direction = "under_reported"
+        else:
+            direction = "null"
         results.append(
             FaersTermResult(
                 preferred_term=item["preferred_term"],
-                a_drug_event=item["a"],
+                a_drug_event=a_v,
                 b_drug_other=item["b"],
-                c_other_event=item["c"],
+                c_other_event=c_v,
                 d_other_other=item["d"],
-                prr=item["prr"],
+                prr=prr_v,
                 ror=item["ror"],
+                ror_ci95_lower=ror_lo_v,
+                ror_ci95_upper=item["ror_hi"],
                 p_value=item["p_value"],
                 bh_fdr=q_val,
                 significant=sig,
+                signal_direction=direction,
+                is_indication_or_admin_confounder=item["is_confounder"],
                 plot_color=FAERS_SIGNIFICANT_COLOR if sig else FAERS_NON_SIGNIFICANT_COLOR,
             )
         )
@@ -1098,6 +1312,29 @@ def parse_pubmed_efetch_xml(xml_text: str) -> list[dict[str, Any]]:
             for pt in article_el.findall(".//Article/PublicationTypeList/PublicationType")
             if "".join(pt.itertext()).strip()
         ]
+        ref_types = [
+            (cc.attrib.get("RefType") or "").strip().lower()
+            for cc in article_el.findall(".//MedlineCitation/CommentsCorrectionsList/CommentsCorrections")
+            if (cc.attrib.get("RefType") or "").strip()
+        ]
+        pt_low_set = {pt.lower() for pt in pub_types}
+        is_retracted = (
+            any(
+                tok in pt_low_set
+                for tok in ("retracted publication", "retraction of publication", "retraction notice")
+            )
+            or any(rt in {"retractionin", "retractionof"} for rt in ref_types)
+            or bool(_RETRACTED_TITLE_RE.search(title))
+        )
+        has_eoc = (
+            any("expression of concern" in pt for pt in pt_low_set)
+            or any(rt in {"expressionofconcernin", "expressionofconcernfor"} for rt in ref_types)
+            or bool(_EOC_TITLE_RE.search(title))
+        )
+        is_preprint = (
+            any("preprint" in pt for pt in pt_low_set)
+            or bool(_PREPRINT_SERVER_RE.search(journal))
+        )
 
         articles.append(
             {
@@ -1110,6 +1347,9 @@ def parse_pubmed_efetch_xml(xml_text: str) -> list[dict[str, Any]]:
                 "doi": doi,
                 "pmcid": pmcid,
                 "publication_types": pub_types,
+                "is_retracted": is_retracted,
+                "is_preprint": is_preprint,
+                "has_expression_of_concern": has_eoc,
             }
         )
     return articles
@@ -1221,25 +1461,67 @@ class OpenFdaClient:
         )
 
     def fetch_openfda_label(self, drug_name: str, *, limit: int = 1) -> dict[str, Any]:
-        """Fetch structured openFDA drug label (generic fallback to brand) with DDI separation."""
+        """Fetch structured openFDA drug label (preferring HUMAN PRESCRIPTION DRUG, generic fallback to brand) with DDI separation."""
         clean = drug_name.strip()
         escaped = self._escape_lucene(clean.lower())
+        eff_limit = max(1, int(limit))
+        payload: Optional[Mapping[str, Any]] = None
+
+        # Prefer HUMAN PRESCRIPTION DRUG SPLs first; fall back cleanly on offline fixture cache miss or 404
+        rx_generic_q = f'openfda.generic_name:"{escaped}" AND openfda.product_type:"HUMAN PRESCRIPTION DRUG"'
         try:
             payload = self.bio_client.get_json(
                 OPENFDA_LABEL_URL,
-                params={"search": f'openfda.generic_name:"{escaped}"', "limit": max(1, int(limit))},
+                params={"search": rx_generic_q, "limit": eff_limit},
             )
+        except OfflineCacheMissError:
+            payload = None
         except BioApiError as exc:
-            if isinstance(exc, OfflineCacheMissError) or "HTTP 404" not in str(exc):
+            if "HTTP 404" not in str(exc):
                 raise
-            payload = self.bio_client.get_json(
-                OPENFDA_LABEL_URL,
-                params={"search": f'openfda.brand_name:"{escaped}"', "limit": max(1, int(limit))},
-            )
+            payload = None
+
+        if payload is None:
+            try:
+                payload = self.bio_client.get_json(
+                    OPENFDA_LABEL_URL,
+                    params={"search": f'openfda.generic_name:"{escaped}"', "limit": eff_limit},
+                )
+            except BioApiError as exc:
+                if isinstance(exc, OfflineCacheMissError) or "HTTP 404" not in str(exc):
+                    raise
+                rx_brand_q = f'openfda.brand_name:"{escaped}" AND openfda.product_type:"HUMAN PRESCRIPTION DRUG"'
+                try:
+                    payload = self.bio_client.get_json(
+                        OPENFDA_LABEL_URL,
+                        params={"search": rx_brand_q, "limit": eff_limit},
+                    )
+                except (OfflineCacheMissError, BioApiError) as brand_exc:
+                    if not isinstance(brand_exc, OfflineCacheMissError) and "HTTP 404" not in str(brand_exc):
+                        raise
+                    payload = self.bio_client.get_json(
+                        OPENFDA_LABEL_URL,
+                        params={"search": f'openfda.brand_name:"{escaped}"', "limit": eff_limit},
+                    )
+
         results = payload.get("results") if isinstance(payload, Mapping) else []
-        first = results[0] if (isinstance(results, list) and results and isinstance(results[0], Mapping)) else {}
+        valid_results = [r for r in (results or []) if isinstance(r, Mapping)]
+        first: Mapping[str, Any] = {}
+        if valid_results:
+            first = next(
+                (
+                    r
+                    for r in valid_results
+                    if any(
+                        "HUMAN PRESCRIPTION DRUG" in str(pt).upper()
+                        for pt in ((r.get("openfda") or {}).get("product_type") or [])
+                    )
+                ),
+                valid_results[0],
+            )
         openfda = first.get("openfda") if isinstance(first.get("openfda"), Mapping) else {}
-        ddi = parse_fda_label_ddi(payload, drug_name=clean)
+        selected_payload = {"results": [first]} if first else payload
+        ddi = parse_fda_label_ddi(selected_payload, drug_name=clean)
 
         def _as_list(key: str) -> list[str]:
             val = first.get(key)
@@ -1253,6 +1535,7 @@ class OpenFdaClient:
             "drug_name": clean,
             "generic_names": list((openfda or {}).get("generic_name") or []),
             "brand_names": list((openfda or {}).get("brand_name") or []),
+            "product_types": list((openfda or {}).get("product_type") or []),
             "boxed_warning": _as_list("boxed_warning"),
             "indications_and_usage": _as_list("indications_and_usage"),
             "dosage_and_administration": _as_list("dosage_and_administration"),
@@ -1270,12 +1553,44 @@ class OpenFdaClient:
         payload = self.fetch_drug_label(drug_name)
         return parse_fda_label_ddi(payload, drug_name=drug_name)
 
-    def fetch_faers_counts(self, drug_name: str, *, limit: int = 100) -> dict[str, Any]:
+    @classmethod
+    def _build_primary_suspect_faers_drug_clause(cls, drug_name: str) -> str:
+        escaped_up = cls._escape_lucene(drug_name.strip().upper())
+        return (
+            f'(patient.drug.openfda.generic_name.exact:"{escaped_up}" '
+            f'OR patient.drug.medicinalproduct:"{escaped_up}") '
+            f'AND patient.drug.drugcharacterization:"1"'
+        )
+
+    def fetch_faers_counts(
+        self,
+        drug_name: str,
+        *,
+        limit: int = 100,
+        primary_suspect_only: bool = True,
+    ) -> dict[str, Any]:
         escaped = self._escape_lucene(drug_name.strip().upper())
+        legacy_search = f'patient.drug.medicinalproduct:"{escaped}"'
+        if primary_suspect_only:
+            ps_search = self._build_primary_suspect_faers_drug_clause(drug_name)
+            try:
+                return self.bio_client.get_json(
+                    OPENFDA_FAERS_URL,
+                    params={
+                        "search": ps_search,
+                        "count": "patient.reaction.reactionmeddrapt.exact",
+                        "limit": limit,
+                    },
+                )
+            except OfflineCacheMissError:
+                pass
+            except BioApiError as exc:
+                if "HTTP 404" not in str(exc):
+                    raise
         return self.bio_client.get_json(
             OPENFDA_FAERS_URL,
             params={
-                "search": f'patient.drug.medicinalproduct:"{escaped}"',
+                "search": legacy_search,
                 "count": "patient.reaction.reactionmeddrapt.exact",
                 "limit": limit,
             },
@@ -1288,20 +1603,32 @@ class OpenFdaClient:
         *,
         limit: int = 25,
     ) -> dict[str, Any]:
-        """Fetch top openFDA FAERS MedDRA reaction counts plus optional targeted reaction counts."""
+        """Fetch top openFDA FAERS Primary-Suspect MedDRA reaction counts plus deduplicated targeted reaction counts."""
         clean = drug_name.strip()
         payload = self.fetch_faers_counts(clean, limit=max(1, int(limit)))
         raw_results = payload.get("results") if isinstance(payload, Mapping) else []
         top_reactions: list[dict[str, Any]] = []
+        indication_confounded_terms: list[str] = []
         lookup_by_low: dict[str, int] = {}
+        orig_term_by_low: dict[str, str] = {}
         for item in raw_results or []:
             if not isinstance(item, Mapping):
                 continue
             term = str(item.get("term") or "").strip()
             cnt = int(item.get("count") or 0)
             if term:
-                top_reactions.append({"term": term, "count": cnt})
+                is_conf = is_faers_indication_or_admin_pt(term)
+                if is_conf:
+                    indication_confounded_terms.append(term)
+                top_reactions.append(
+                    {
+                        "term": term,
+                        "count": cnt,
+                        "is_indication_or_admin_confounder": is_conf,
+                    }
+                )
                 lookup_by_low[term.lower()] = cnt
+                orig_term_by_low[term.lower()] = term
 
         req_list: list[str] = []
         if isinstance(reactions, str):
@@ -1310,27 +1637,73 @@ class OpenFdaClient:
             req_list = [str(r).strip() for r in reactions if str(r).strip()]
 
         requested_counts: dict[str, int] = {}
+        requested_pt_breakdown: dict[str, dict[str, int]] = {}
+        ps_drug_clause = self._build_primary_suspect_faers_drug_clause(clean)
+        legacy_drug_clause = f'patient.drug.medicinalproduct:"{self._escape_lucene(clean.upper())}"'
+
         for rx in req_list:
             rx_low = rx.lower()
             if rx_low in lookup_by_low:
                 requested_counts[rx] = lookup_by_low[rx_low]
+                requested_pt_breakdown[rx] = {orig_term_by_low[rx_low]: lookup_by_low[rx_low]}
                 continue
-            partial_hits = [cnt for term_l, cnt in lookup_by_low.items() if rx_low in term_l]
-            if partial_hits:
-                requested_counts[rx] = sum(partial_hits)
-                continue
-            # Targeted openFDA count query if reaction was outside top-N table
-            try:
-                sub_payload = self.bio_client.get_json(
-                    OPENFDA_FAERS_URL,
-                    params={
-                        "search": (
-                            f'patient.drug.medicinalproduct:"{self._escape_lucene(clean.upper())}" '
-                            f'AND patient.reaction.reactionmeddrapt.exact:"{self._escape_lucene(rx.upper())}"'
-                        ),
-                        "limit": 1,
-                    },
+            matched_subterms = [
+                (orig_term_by_low[term_l], cnt)
+                for term_l, cnt in lookup_by_low.items()
+                if rx_low in term_l
+            ]
+            if matched_subterms:
+                requested_pt_breakdown[rx] = {pt_name: cnt for pt_name, cnt in matched_subterms}
+                if len(matched_subterms) == 1:
+                    requested_counts[rx] = matched_subterms[0][1]
+                    continue
+                # Never sum overlapping MedDRA PTs (which double-counts ICSRs carrying multiple PTs):
+                # query deduplicated OR-union ICSR total when available, otherwise report conservative max(single-PT) floor.
+                or_pts = " OR ".join(
+                    f'patient.reaction.reactionmeddrapt.exact:"{self._escape_lucene(pt_name.upper())}"'
+                    for pt_name, _ in matched_subterms
                 )
+                union_total: Optional[int] = None
+                try:
+                    union_payload = self.bio_client.get_json(
+                        OPENFDA_FAERS_URL,
+                        params={"search": f"{ps_drug_clause} AND ({or_pts})", "limit": 1},
+                    )
+                    meta = union_payload.get("meta") if isinstance(union_payload, Mapping) else {}
+                    res_meta = meta.get("results") if isinstance(meta, Mapping) else {}
+                    union_total = int((res_meta.get("total") if isinstance(res_meta, Mapping) else 0) or 0)
+                except OfflineCacheMissError:
+                    union_total = None
+                except BioApiError as exc:
+                    if "HTTP 404" in str(exc):
+                        union_total = 0
+                    else:
+                        raise
+                requested_counts[rx] = (
+                    union_total if union_total is not None else max(cnt for _, cnt in matched_subterms)
+                )
+                continue
+
+            # Targeted openFDA count query if reaction was outside top-N table
+            rx_clause = f'patient.reaction.reactionmeddrapt.exact:"{self._escape_lucene(rx.upper())}"'
+            try:
+                try:
+                    sub_payload = self.bio_client.get_json(
+                        OPENFDA_FAERS_URL,
+                        params={"search": f"{ps_drug_clause} AND {rx_clause}", "limit": 1},
+                    )
+                except OfflineCacheMissError:
+                    sub_payload = self.bio_client.get_json(
+                        OPENFDA_FAERS_URL,
+                        params={"search": f"{legacy_drug_clause} AND {rx_clause}", "limit": 1},
+                    )
+                except BioApiError as ps_exc:
+                    if "HTTP 404" not in str(ps_exc):
+                        raise
+                    sub_payload = self.bio_client.get_json(
+                        OPENFDA_FAERS_URL,
+                        params={"search": f"{legacy_drug_clause} AND {rx_clause}", "limit": 1},
+                    )
                 meta = sub_payload.get("meta") if isinstance(sub_payload, Mapping) else {}
                 res_meta = meta.get("results") if isinstance(meta, Mapping) else {}
                 total = int((res_meta.get("total") if isinstance(res_meta, Mapping) else 0) or 0)
@@ -1343,7 +1716,9 @@ class OpenFdaClient:
         return {
             "drug_name": clean,
             "top_reactions": top_reactions,
+            "indication_confounded_terms": indication_confounded_terms,
             "requested_reactions": requested_counts,
+            "requested_reaction_pt_breakdown": requested_pt_breakdown,
             "raw": payload,
         }
 
@@ -1471,12 +1846,52 @@ class ClinVarGnomadClient:
                     return 0
         return 0
 
+    # Canonical CHIP genes & somatic hotspots that frequently appear in gnomAD blood cohorts due to age-related clonal hematopoiesis
+    _CANONICAL_CHIP_GENES: frozenset[str] = frozenset({"DNMT3A", "JAK2", "TET2", "ASXL1"})
+    _CANONICAL_CHIP_HOTSPOT_COORDS: frozenset[str] = frozenset(
+        {
+            # DNMT3A p.R882H / p.R882C (GRCh38 & GRCh37)
+            "2-25234373-C-T",
+            "2-25234374-G-A",
+            "2-25457242-C-T",
+            "2-25457243-G-A",
+            # JAK2 p.V617F (GRCh38 & GRCh37)
+            "9-5073770-G-T",
+        }
+    )
+    _CANONICAL_CHIP_HOTSPOT_PROTEIN_RE = re.compile(
+        r"\b(?:R882[HCPS]|Arg882(?:His|Cys|Pro|Ser)|V617F|Val617Phe)\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _is_canonical_chip_hotspot_or_gene(
+        cls,
+        variant_id: str,
+        *,
+        gene: Optional[str] = None,
+        hgvs_p: Optional[str] = None,
+    ) -> bool:
+        norm_vid = re.sub(r"^CHR", "", variant_id.strip().upper()).replace(":", "-").replace(">", "-")
+        if norm_vid in cls._CANONICAL_CHIP_HOTSPOT_COORDS:
+            return True
+        g_up = (gene or "").strip().upper()
+        if g_up in {"DNMT3A", "JAK2"} and hgvs_p and cls._CANONICAL_CHIP_HOTSPOT_PROTEIN_RE.search(hgvs_p):
+            return True
+        if g_up in cls._CANONICAL_CHIP_GENES:
+            return True
+        return False
+
     def fetch_gnomad_v4(
         self,
         variant_id: str,
         *,
         dataset: str = "gnomad_r4",
         rare_cutoff: float = 1e-4,
+        min_subpop_an: int = 2000,
+        gene: Optional[str] = None,
+        hgvs_p: Optional[str] = None,
+        origin: Optional[str] = None,
     ) -> GnomadV4Record:
         query = (
             "query VariantAF($variantId: String!, $datasetId: DatasetId!) { "
@@ -1538,24 +1953,35 @@ class ClinVarGnomadClient:
             pid: (pop_ac[pid] / pop_an[pid]) if pop_an[pid] > 0 else 0.0
             for pid in sorted(pop_an)
         }
-        if subpop_afs:
-            max_pop_ancestry = max(subpop_afs, key=lambda k: subpop_afs[k])
-            max_pop_af = subpop_afs[max_pop_ancestry]
+        # Require pop_an >= min_subpop_an (default 2000) for max_pop_af so tiny bottleneck/low-coverage
+        # denominators do not inflate population AF; fall back to global_af if no subpop meets AN >= 2000.
+        an_floor = max(1, int(min_subpop_an))
+        eligible_subpops = {pid: af for pid, af in subpop_afs.items() if pop_an.get(pid, 0) >= an_floor}
+        if eligible_subpops:
+            max_pop_ancestry = max(eligible_subpops, key=lambda k: eligible_subpops[k])
+            max_pop_af = eligible_subpops[max_pop_ancestry]
         else:
             max_pop_ancestry = "global"
             max_pop_af = global_af
 
+        resolved_vid = str(variant.get("variant_id") or variant_id)
+        is_chip = self._is_canonical_chip_hotspot_or_gene(resolved_vid, gene=gene, hgvs_p=hgvs_p)
+        exempt_somatic_chip = is_chip and (origin or "").strip().lower() in {"", "somatic", "unknown"}
+
         return GnomadV4Record(
-            variant_id=str(variant.get("variant_id") or variant_id),
+            variant_id=resolved_vid,
             gnomad_dataset=dataset,
             global_af=global_af,
             max_pop_af=max_pop_af,
             max_pop_ancestry=max_pop_ancestry,
             subpop_afs=subpop_afs,
+            subpop_ans={pid: pop_an[pid] for pid in sorted(pop_an)},
             hom_count=hom_total,
-            is_rare_all_ancestry=max_pop_af < rare_cutoff,
+            is_rare_all_ancestry=(max_pop_af < rare_cutoff) or exempt_somatic_chip,
             is_grch37_ref_minor_flag=global_af > 0.80,
             is_retrocopy_psv_flag=(global_af > 0.05 and hom_total == 0),
+            is_canonical_chip_locus=is_chip,
+            exempt_from_germline_af_dismissal=exempt_somatic_chip,
         )
 
     def search_gnomad_variant(
@@ -1785,7 +2211,25 @@ class GtexClient:
         )
         return _extract_match(payload) or clean
 
-    def fetch_blood_and_lcl_tpm(self, gencode_id_or_gene: str) -> GtexExpressionRecord:
+    @staticmethod
+    def _load_calibrated_lcl_min_tpm() -> float:
+        cal_path = Path(__file__).resolve().parents[3] / "config" / "calibration_thresholds.json"
+        try:
+            raw = json.loads(cal_path.read_text(encoding="utf-8"))
+            if isinstance(raw, Mapping) and raw.get("lcl_expressed_min_tpm") is not None:
+                val = float(raw["lcl_expressed_min_tpm"])
+                if math.isfinite(val) and val > 0.0:
+                    return val
+        except (OSError, ValueError, TypeError):
+            pass
+        return 5.0
+
+    def fetch_blood_and_lcl_tpm(
+        self,
+        gencode_id_or_gene: str,
+        *,
+        min_lcl_tpm: Optional[float] = None,
+    ) -> GtexExpressionRecord:
         gene = gencode_id_or_gene.strip()
         gencode_id_v10 = gene
         gencode_id_v8 = gene
@@ -1808,13 +2252,16 @@ class GtexClient:
         )
         t10 = self._extract_tissues(v10_data)
         t8 = self._extract_tissues(v8_data)
-        return self._build_record(gene, t10, t8)
+        return self._build_record(gene, t10, t8, min_lcl_tpm=min_lcl_tpm)
 
-    @staticmethod
+    @classmethod
     def _build_record(
+        cls,
         gene: str,
         t10: Mapping[str, float],
         t8: Mapping[str, float],
+        *,
+        min_lcl_tpm: Optional[float] = None,
     ) -> GtexExpressionRecord:
         v10_blood = t10.get("Whole_Blood")
         v10_lcl = t10.get("Cells_EBV-transformed_lymphocytes")
@@ -1828,11 +2275,21 @@ class GtexClient:
         ]
         brain_max = max(brain_vals) if brain_vals else None
 
+        calibrated_cutoff = cls._load_calibrated_lcl_min_tpm()
         blood_best = max((x for x in (v10_blood, v8_blood) if x is not None), default=0.0)
         lcl_best = max((x for x in (v10_lcl, v8_lcl) if x is not None), default=0.0)
-        if blood_best >= 1.0:
+
+        if blood_best >= calibrated_cutoff:
+            calibrated_route = "peripheral_blood_rt_pcr"
+        elif lcl_best >= calibrated_cutoff:
+            calibrated_route = "lcl_ebv_rt_pcr"
+        else:
+            calibrated_route = "minigene_or_tissue_biopsy_required"
+
+        eff_cutoff = float(min_lcl_tpm) if min_lcl_tpm is not None else 1.0
+        if blood_best >= eff_cutoff:
             route = "peripheral_blood_rt_pcr"
-        elif lcl_best >= 1.0:
+        elif lcl_best >= eff_cutoff:
             route = "lcl_ebv_rt_pcr"
         else:
             route = "minigene_or_tissue_biopsy_required"
@@ -1845,6 +2302,8 @@ class GtexClient:
             v8_lcl_tpm=v8_lcl,
             normal_brain_max_tpm=brain_max,
             recommended_assay_route=route,
+            calibrated_assay_route=calibrated_route,
+            lcl_rt_pcr_5tpm_eligible=(blood_best >= calibrated_cutoff or lcl_best >= calibrated_cutoff),
         )
 
     def fetch_tissue_expression(
@@ -1852,8 +2311,9 @@ class GtexClient:
         gencode_id_or_gene: str,
         *,
         top_n: int = 15,
+        min_lcl_tpm: Optional[float] = None,
     ) -> dict[str, Any]:
-        """Resolve version-matched GENCODE IDs (v39 for GTEx v10, v26 for GTEx v8) and return TPMs."""
+        """Resolve version-matched GENCODE IDs (v39 for GTEx v10, v26 for GTEx v8) and return TPMs (defaulting to calibrated 5.0 TPM cutoff)."""
         raw_query = gencode_id_or_gene.strip()
         gencode_id_v10 = self.resolve_gencode_id(raw_query, gencode_version="v39")
         v10_data = self.bio_client.get_json(
@@ -1878,7 +2338,8 @@ class GtexClient:
         except (OfflineCacheMissError, BioApiError):
             t8 = {}
 
-        rec = self._build_record(raw_query, t10, t8)
+        eff_cutoff = self._load_calibrated_lcl_min_tpm() if min_lcl_tpm is None else float(min_lcl_tpm)
+        rec = self._build_record(raw_query, t10, t8, min_lcl_tpm=eff_cutoff)
         primary_tissues = t10 if t10 else t8
         brain_tissues_v10 = {
             k: v

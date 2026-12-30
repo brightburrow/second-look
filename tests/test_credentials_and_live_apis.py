@@ -1374,7 +1374,9 @@ def test_live_fetcher_openfda_faers_real_denominators_and_offline_graceful_fallb
     )
     fetcher_min = LiveBioEvidenceFetcher(client=bio_minimal, credential_store=store)
     out_min = fetcher_min.query("openfda_faers", "temozolomide", limit=1)
-    assert out_min["top_reactions"] == [{"term": "NAUSEA", "count": 12}]
+    assert out_min["top_reactions"] == [
+        {"term": "NAUSEA", "count": 12, "is_indication_or_admin_confounder": False}
+    ]
     assert "total_drug_reports" not in out_min
     assert "background_total_reports" not in out_min
     assert "contingency_rows" not in out_min
@@ -1628,4 +1630,100 @@ def test_new_bio_query_sources_gnomad_uniprot_gtex_europepmc_and_no_network_guar
                 offline_fetcher.query(src, q, limit=1)
     assert offline_fetcher.client.network_calls_made == 0
     assert all(c.network_calls_made == 0 for c in offline_fetcher._precision_clients)
+
+
+def test_bio_api_disk_cache_ttl_expires_stale_trial_status(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from patient_harness.bio_apis.precision_oncology import NciTrialsClient
+    from patient_harness.bio_apis.rate_limiter import BioApiResponse, build_cache_key
+
+    cache_dir = tmp_path / "http_cache"
+    store = _make_isolated_store(tmp_path / "empty_store")
+    ct_url = "https://clinicaltrials.gov/api/v2/studies/NCT05564377"
+    ct_key = build_cache_key("GET", ct_url)
+    old_ts = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
+    stale_resp = BioApiResponse(
+        url=ct_url,
+        status_code=200,
+        headers={"content-type": "application/json"},
+        text='{"protocolSection":{"statusModule":{"overallStatus":"RECRUITING"}}}',
+        json_data={"protocolSection": {"statusModule": {"overallStatus": "RECRUITING"}}},
+        cache_key=ct_key,
+        fetched_at_utc=old_ts,
+    )
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / f"{ct_key}.json").write_text(stale_resp.model_dump_json(), encoding="utf-8")
+
+    # 1. Online client MUST expire stale clinicaltrials.gov entry (>6h) and re-fetch fresh status
+    live_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal live_calls
+        live_calls += 1
+        return httpx.Response(
+            200, json={"protocolSection": {"statusModule": {"overallStatus": "TERMINATED"}}}
+        )
+
+    online = BioApiClient(
+        cache_dir=cache_dir,
+        credential_store=store,
+        offline_only=False,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    refreshed = online.get(ct_url)
+    assert live_calls == 1
+    assert refreshed.from_cache is False
+    assert refreshed.cache_stale is False
+    assert refreshed.json_data["protocolSection"]["statusModule"]["overallStatus"] == "TERMINATED"
+
+    # Subsequent call within TTL hits cache cleanly without hitting network
+    cached_fresh = online.get(ct_url)
+    assert live_calls == 1
+    assert cached_fresh.from_cache is True
+    assert cached_fresh.cache_stale is False
+
+    # 2. Offline mode keeps expired fixture usable for reproducibility, flagged cache_stale=True
+    offline_cache = tmp_path / "offline_cache"
+    offline_cache.mkdir()
+    (offline_cache / f"{ct_key}.json").write_text(stale_resp.model_dump_json(), encoding="utf-8")
+    offline = BioApiClient(cache_dir=offline_cache, credential_store=store, offline_only=True)
+    offline_resp = offline.get(ct_url)
+    assert offline_resp.from_cache is True
+    assert offline_resp.cache_stale is True
+
+    # 3. NciTrialsClient (precision_oncology.py) also expires stale clinicaltrialsapi.cancer.gov entries
+    nci_url = "https://clinicaltrialsapi.cancer.gov/api/v2/trials/NCT05564377"
+    nci_key = build_cache_key("GET", nci_url)
+    nci_cache = tmp_path / "nci_cache"
+    nci_cache.mkdir()
+    nci_stale = BioApiResponse(
+        url=nci_url,
+        status_code=200,
+        headers={"content-type": "application/json"},
+        text='{"current_trial_status":"Active"}',
+        json_data={"current_trial_status": "Active"},
+        cache_key=nci_key,
+        fetched_at_utc=old_ts,
+    )
+    (nci_cache / f"nci_trials_{nci_key}.json").write_text(nci_stale.model_dump_json(), encoding="utf-8")
+    nci_calls = 0
+
+    def nci_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal nci_calls
+        nci_calls += 1
+        return httpx.Response(200, json={"current_trial_status": "Closed to Accrual"})
+
+    nci_client = NciTrialsClient(
+        cache_dir=nci_cache,
+        credential_store=store,
+        offline_only=False,
+        transport=httpx.MockTransport(nci_handler),
+    )
+    nci_data, nci_from_cache = nci_client._get_json(nci_url)
+    assert nci_calls == 1
+    assert nci_from_cache is False
+    assert nci_data["current_trial_status"] == "Closed to Accrual"
+    nci_client.close()
+    online.close()
+    offline.close()
 

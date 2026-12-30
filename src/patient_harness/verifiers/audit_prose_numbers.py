@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
-from typing import Literal, Mapping, Optional
+from typing import Literal, Mapping, Optional, Sequence
 
 from patient_harness.ingest.lab_normalizer import (
     DEFAULT_LAB_SYNONYMS,
@@ -533,10 +533,57 @@ def _index_trial_card(index: CanonicalTruthIndex, tc: Any) -> None:
         index.ingest_free_text(sr.hydrated_verbatim)
 
 
-def build_canonical_truth_index(ledger: CaseLedger) -> CanonicalTruthIndex:
-    """Walk every canonical field of ``CaseLedger`` to assemble allowed numbers/IDs/windows."""
+def _ledger_has_primary_truth_sources(
+    ledger: CaseLedger,
+    *,
+    source_sentences: Optional[Mapping[str, Mapping[int, str]]] = None,
+    extra_grounded_texts: Sequence[str] = (),
+) -> bool:
+    return bool(
+        source_sentences
+        or extra_grounded_texts
+        or ledger.lab_audits
+        or ledger.verified_variants
+        or ledger.medications
+        or ledger.imaging_and_pathology_findings
+        or ledger.trial_cards
+        or ledger.transcriptome_targets
+        or ledger.immunomonitoring_assays
+        or ledger.pathology_specimens
+        or ledger.prior_radiation_courses
+        or ledger.lesion_measurements
+        or ledger.response_assessments
+    )
+
+
+def build_canonical_truth_index(
+    ledger: CaseLedger,
+    *,
+    exclude_hypothesis_self_whitelist: bool = True,
+    source_sentences: Optional[Mapping[str, Mapping[int, str]]] = None,
+    extra_grounded_texts: Sequence[str] = (),
+) -> CanonicalTruthIndex:
+    """Walk canonical Stage 1-3 truth sources of ``CaseLedger`` to assemble allowed numbers/IDs/windows.
+
+    When ``exclude_hypothesis_self_whitelist=True`` (the default), free-text prose inside
+    ``ledger.actionable_hypotheses`` (``title``, ``summary``, ``caveat_number_one``, free-text
+    falsification strings), ``ledger.disagreement_map``, and ``ledger.ruled_out`` is NEVER
+    ingested into ``CanonicalTruthIndex``, preventing Stage 4/6 LLM hallucinations from
+    self-whitelisting themselves.
+    """
     index = CanonicalTruthIndex()
     index.ingest_free_text(ledger.patient_question)
+
+    if source_sentences:
+        for doc_map in source_sentences.values():
+            if isinstance(doc_map, Mapping):
+                for sent_txt in doc_map.values():
+                    if isinstance(sent_txt, str):
+                        index.ingest_free_text(sent_txt)
+
+    for extra_txt in extra_grounded_texts:
+        if extra_txt:
+            index.ingest_free_text(extra_txt)
 
     # Coverage manifest
     cm = ledger.coverage_manifest
@@ -599,6 +646,8 @@ def build_canonical_truth_index(ledger: CaseLedger) -> CanonicalTruthIndex:
         for draw in audit.all_draws:
             index.add_date(draw.draw_date)
             index.add_number(draw.value_num)
+            index.add_number(getattr(draw, "ref_low", None))
+            index.add_number(getattr(draw, "ref_high", None))
             index.ingest_free_text(draw.value_raw)
         for year_key, stats in audit.by_year.items():
             if re.fullmatch(r"(?:19|20)\d{2}", year_key):
@@ -659,7 +708,9 @@ def build_canonical_truth_index(ledger: CaseLedger) -> CanonicalTruthIndex:
     for rec in ledger.transcriptome_targets:
         index.add_number(rec.value)
         index.add_number(rec.gtex_normal_brain_tpm)
+        index.add_number(getattr(rec, "gtex_normal_max_vital_organ_tpm", None))
         index.ingest_free_text(rec.copy_number_context)
+        index.ingest_free_text(getattr(rec, "ihc_status", None))
 
     # Immunomonitoring assays (structured peptide -> subset -> SI map)
     for assay in ledger.immunomonitoring_assays:
@@ -738,42 +789,97 @@ def build_canonical_truth_index(ledger: CaseLedger) -> CanonicalTruthIndex:
         index.ingest_free_text(bm.therapeutic_context)
         index.ingest_free_text(bm.discussion_cue)
 
-    # Trial cards
+    # Trial cards & deterministic Stage 2A/3B auxiliary tables
     for tc in ledger.trial_cards:
         _index_trial_card(index, tc)
 
-    # Actionable hypotheses
+    for cues in (getattr(ledger, "non_trial_access_cues", None) or {}).values():
+        if isinstance(cues, Sequence) and not isinstance(cues, (str, bytes)):
+            for cue in cues:
+                if isinstance(cue, str):
+                    index.ingest_free_text(cue)
+
+    for peak_row in getattr(ledger, "medication_peak_audits", None) or ():
+        if isinstance(peak_row, Mapping):
+            for pv in peak_row.values():
+                if isinstance(pv, (int, float)) and not isinstance(pv, bool):
+                    index.add_number(pv)
+                elif isinstance(pv, str):
+                    index.ingest_free_text(pv)
+
+    pharm_alerts = getattr(ledger, "stage2a_pharmacy_alerts", None)
+    if isinstance(pharm_alerts, Mapping):
+        def _ingest_struct(node: Any) -> None:
+            if isinstance(node, (int, float)) and not isinstance(node, bool):
+                index.add_number(node)
+            elif isinstance(node, str):
+                index.ingest_free_text(node)
+            elif isinstance(node, Mapping):
+                for v in node.values():
+                    _ingest_struct(v)
+            elif isinstance(node, (list, tuple)):
+                for v in node:
+                    _ingest_struct(v)
+        _ingest_struct(pharm_alerts)
+
+    # Actionable hypotheses: index ONLY deterministic Stage 3B/5A sub-objects & verified quotes
+    # unless exclude_hypothesis_self_whitelist=False is explicitly requested.
     for hyp in ledger.actionable_hypotheses:
-        index.ingest_free_text(hyp.title)
-        index.ingest_free_text(hyp.summary)
-        index.ingest_free_text(hyp.caveat_number_one)
+        if not exclude_hypothesis_self_whitelist:
+            index.ingest_free_text(hyp.title)
+            index.ingest_free_text(hyp.summary)
+            index.ingest_free_text(hyp.caveat_number_one)
         if hyp.pharmacology_gate is not None:
             _index_pharmacology_gate(index, hyp.pharmacology_gate)
+            for extra_pk_attr in ("cmax_total_ng_ml", "cmax_total_um", "ctrough_u_nm"):
+                index.add_number(getattr(hyp.pharmacology_gate, extra_pk_attr, None))
         for tc in hyp.trial_cards:
             _index_trial_card(index, tc)
         if hyp.day1_falsification is not None:
             index.add_number(hyp.day1_falsification.turnaround_days)
-            index.ingest_free_text(hyp.day1_falsification.assay_or_test)
-            index.ingest_free_text(hyp.day1_falsification.numeric_kill_switch)
+            if not exclude_hypothesis_self_whitelist:
+                index.ingest_free_text(hyp.day1_falsification.assay_or_test)
+                index.ingest_free_text(hyp.day1_falsification.numeric_kill_switch)
         for sr in hyp.sentence_refs:
-            index.ingest_free_text(sr.hydrated_verbatim)
+            if sr.provenance == "THIRD_PARTY_AGENT_COMMENT":
+                continue
+            if source_sentences and sr.doc_id in source_sentences:
+                doc_sents = source_sentences[sr.doc_id]
+                for sid in sr.sentence_ids:
+                    if sid in doc_sents:
+                        index.ingest_free_text(doc_sents[sid])
+            else:
+                index.ingest_free_text(sr.hydrated_verbatim)
 
-    # Disagreement map, ruled out, attrition & provenance
-    for row in ledger.disagreement_map:
-        for val in row.values():
-            if isinstance(val, str):
-                index.ingest_free_text(val)
-            elif isinstance(val, list):
-                for item in val:
-                    if isinstance(item, str):
-                        index.ingest_free_text(item)
-            elif isinstance(val, dict):
-                for sub_v in val.values():
-                    if isinstance(sub_v, str):
-                        index.ingest_free_text(sub_v)
-    for row in ledger.ruled_out:
-        for val in row.values():
-            index.ingest_free_text(val)
+    # Disagreement map & ruled_out free text are excluded by default to prevent self-whitelisting
+    if not exclude_hypothesis_self_whitelist:
+        for row in ledger.disagreement_map:
+            for val in row.values():
+                if isinstance(val, str):
+                    index.ingest_free_text(val)
+                elif isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, str):
+                            index.ingest_free_text(item)
+                elif isinstance(val, dict):
+                    for sub_v in val.values():
+                        if isinstance(sub_v, str):
+                            index.ingest_free_text(sub_v)
+        for row in ledger.ruled_out:
+            for val in row.values():
+                if isinstance(val, str):
+                    index.ingest_free_text(val)
+    else:
+        # Even when free-text self-whitelisting is disabled, allow explicit NCT IDs
+        # named as ruled-out candidate identifiers so offline local runs can render
+        # "Ruled-Out & Debunked Claims" bullets without whitelisting free-text numbers.
+        for row in ledger.ruled_out:
+            if isinstance(row, Mapping):
+                for cand_key in ("candidate", "entity_name", "target_entity", "nct_id", "id"):
+                    cand_val = row.get(cand_key)
+                    if isinstance(cand_val, str):
+                        for m in _NCT_RE.finditer(cand_val):
+                            index.allowed_nct_ids.add(m.group(0).upper())
     for step in ledger.attrition_funnel:
         index.add_number(step.n_in)
         index.add_number(step.n_dropped)
@@ -1782,11 +1888,23 @@ def audit_prose_numbers(
     *,
     channel: str = "UNKNOWN",
     truth_index: Optional[CanonicalTruthIndex] = None,
+    exclude_hypothesis_self_whitelist: bool = True,
+    source_sentences: Optional[Mapping[str, Mapping[int, str]]] = None,
+    extra_grounded_texts: Sequence[str] = (),
 ) -> ProseNumericAuditResult:
     """Audit rendered prose against ``CaseLedger`` for ungrounded numbers, rounding drift,
     IDs (NCT/PMID/genomic coords), partial-year lab windows, and swapped immunomonitoring SIs.
     """
-    index = truth_index if truth_index is not None else build_canonical_truth_index(ledger)
+    index = (
+        truth_index
+        if truth_index is not None
+        else build_canonical_truth_index(
+            ledger,
+            exclude_hypothesis_self_whitelist=exclude_hypothesis_self_whitelist,
+            source_sentences=source_sentences,
+            extra_grounded_texts=extra_grounded_texts,
+        )
+    )
     findings: list[ProseNumericFinding] = []
     checked_ncts: list[str] = []
     checked_pmids: list[str] = []
@@ -1849,6 +1967,19 @@ def audit_prose_numbers(
 
     # 6. Standalone numeric & percentage membership (with ROUND_HALF_UP drift diagnosis)
     prose_for_num_mask = prose
+    if channel.upper() in {"B", "PDF_B"}:
+        # Channel B structured Day1Falsification assay rejection cutoffs (e.g. "H-score < 50") are
+        # assay thresholds, not patient clinical measurements; mask ONLY the exact rendered
+        # `**Numeric Kill-Switch:** <cutoff>` clause on Channel B without whitelisting Channel A.
+        for hyp in ledger.actionable_hypotheses:
+            d1 = hyp.day1_falsification
+            if d1 is not None and d1.numeric_kill_switch and d1.numeric_kill_switch.strip():
+                ks_txt = d1.numeric_kill_switch.strip()
+                prose_for_num_mask = re.sub(
+                    rf"(?:\*\*Numeric\s+Kill-Switch:\*\*|Numeric\s+Kill-Switch:)\s*{re.escape(ks_txt)}",
+                    _blank_span,
+                    prose_for_num_mask,
+                )
     if ledger.case_id and len(ledger.case_id) >= 3:
         prose_for_num_mask = re.sub(
             rf"(?<![A-Za-z0-9_]){re.escape(ledger.case_id)}(?![A-Za-z0-9_])",
@@ -1935,9 +2066,18 @@ def audit_prose_numbers(
 def audit_channels_prose_numbers(
     ledger: CaseLedger,
     channel_texts: Mapping[str, str],
+    *,
+    exclude_hypothesis_self_whitelist: bool = True,
+    source_sentences: Optional[Mapping[str, Mapping[int, str]]] = None,
+    extra_grounded_texts: Sequence[str] = (),
 ) -> ProseNumericAuditResult:
     """Audit multiple rendered channels (A, B, C) sharing a single ``CanonicalTruthIndex``."""
-    truth_index = build_canonical_truth_index(ledger)
+    truth_index = build_canonical_truth_index(
+        ledger,
+        exclude_hypothesis_self_whitelist=exclude_hypothesis_self_whitelist,
+        source_sentences=source_sentences,
+        extra_grounded_texts=extra_grounded_texts,
+    )
     all_findings: list[ProseNumericFinding] = []
     total_checked = 0
     all_ncts: list[str] = []

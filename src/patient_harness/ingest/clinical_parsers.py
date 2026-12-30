@@ -400,6 +400,9 @@ CCDA_SECTION_LOINC_MAP: dict[str, str] = {
     "47519-4": "procedures",
     # Vital Signs
     "8716-3": "vitals",
+    # Functional Status & Social History
+    "47420-5": "functional_status",
+    "29762-2": "social_history",
     # Narrative Clinical Notes
     "11506-3": "narrative_progress",
     "11488-4": "narrative_consult",
@@ -455,6 +458,7 @@ class CcdaParseResult:
     procedures: list[dict[str, Any]] = field(default_factory=list)
     vitals: list[dict[str, Any]] = field(default_factory=list)
     latest_vitals: dict[str, Any] = field(default_factory=dict)
+    patient_demographics: dict[str, Any] = field(default_factory=dict)
     narrative_notes: list[dict[str, Any]] = field(default_factory=list)
     rendered_text: str = ""
     warnings: list[str] = field(default_factory=list)
@@ -632,6 +636,10 @@ def _classify_ccda_section(code: Optional[str], title: str) -> Optional[str]:
         return "procedures"
     if "vital" in t:
         return "vitals"
+    if "functional status" in t or "performance status" in t:
+        return "functional_status"
+    if "social history" in t:
+        return "social_history"
     if "progress" in t:
         return "narrative_progress"
     if "consult" in t:
@@ -764,34 +772,153 @@ def _parse_reference_range(obs: ET.Element) -> tuple[Optional[float], Optional[f
     return ref_low, ref_high, ref_text
 
 
+_LEADING_COMPARATOR_RE = re.compile(r"^\s*([<>]=?|≤|≥)\s*(-?\d+(?:\.\d+)?)\s*$")
+
+
+def _normalize_comparator_token(raw_comp: str) -> str:
+    c = raw_comp.strip()
+    if c == "≤":
+        return "<="
+    if c == "≥":
+        return ">="
+    return c
+
+
 def _extract_ccda_observation_value(
     obs: ET.Element,
     id_map: Mapping[str, str],
-) -> tuple[str, Optional[float], str]:
+) -> tuple[str, Optional[float], str, Optional[str]]:
     val_el = _find_child(obs, "value")
     if val_el is None:
-        return "", None, ""
+        return "", None, "", None
     if "value" in val_el.attrib:
         raw_v = val_el.attrib["value"].strip()
         unit = (val_el.attrib.get("unit") or "").strip()
         if unit == "1":
             unit = ""
-        return raw_v, _try_float(raw_v), unit
+        cm = _LEADING_COMPARATOR_RE.match(raw_v)
+        if cm:
+            comp = _normalize_comparator_token(cm.group(1))
+            return f"{comp}{cm.group(2)}", _try_float(cm.group(2)), unit, comp
+        return raw_v, _try_float(raw_v), unit, None
     if val_el.attrib.get("displayName"):
-        return val_el.attrib["displayName"].strip(), None, ""
+        return val_el.attrib["displayName"].strip(), None, "", None
     low_el = _find_child(val_el, "low")
     high_el = _find_child(val_el, "high")
     if low_el is not None or high_el is not None:
         lo = (low_el.attrib.get("value") if low_el is not None else "") or ""
         hi = (high_el.attrib.get("value") if high_el is not None else "") or ""
+        lo = lo.strip()
+        hi = hi.strip()
         unit = (
             (low_el.attrib.get("unit") if low_el is not None else None)
             or (high_el.attrib.get("unit") if high_el is not None else None)
             or ""
         ).strip()
-        return f"{lo}-{hi}".strip("-"), None, unit
+        if unit == "1":
+            unit = ""
+        if lo and not hi:
+            inc_attr = (low_el.attrib.get("inclusive") if low_el is not None else None)
+            comp = ">=" if (inc_attr is not None and inc_attr.strip().lower() == "true") else ">"
+            return f"{comp}{lo}", _try_float(lo), unit, comp
+        if hi and not lo:
+            inc_attr = (high_el.attrib.get("inclusive") if high_el is not None else None)
+            comp = "<=" if (inc_attr is not None and inc_attr.strip().lower() == "true") else "<"
+            return f"{comp}{hi}", _try_float(hi), unit, comp
+        if lo and hi:
+            return f"{lo}-{hi}", None, unit, None
+        return "", None, unit, None
     txt = _resolve_text_ref(val_el, id_map)
-    return txt, _try_float(txt), ""
+    cm = _LEADING_COMPARATOR_RE.match(txt)
+    if cm:
+        comp = _normalize_comparator_token(cm.group(1))
+        return f"{comp}{cm.group(2)}", _try_float(cm.group(2)), "", comp
+    return txt, _try_float(txt), "", None
+
+
+def _extract_hipaa_safe_ccda_demographics(
+    root: ET.Element,
+    doc_date_iso: Optional[str],
+) -> dict[str, Any]:
+    """Extract ONLY HIPAA Safe Harbor compliant sex and capped integer age (<= 90) from <recordTarget>.
+
+    NEVER extracts or stores PatientName, MRN/id, full birthTime/DOB string, address, or telecom.
+    """
+    demo: dict[str, Any] = {}
+    rec_target = _find_child(root, "recordTarget")
+    if rec_target is None:
+        return demo
+    pat_role = _find_child(rec_target, "patientRole")
+    if pat_role is None:
+        return demo
+    patient = _find_child(pat_role, "patient")
+    if patient is None:
+        return demo
+
+    gender_el = _find_child(patient, "administrativeGenderCode")
+    if gender_el is not None:
+        gcode = (gender_el.attrib.get("code") or "").strip().upper()
+        gdisp = (gender_el.attrib.get("displayName") or "").strip().lower()
+        if gcode in {"F", "FEMALE"} or gdisp == "female":
+            demo["sex"] = "female"
+        elif gcode in {"M", "MALE"} or gdisp == "male":
+            demo["sex"] = "male"
+        elif gcode in {"UN", "O", "OTHER"} or gdisp in {"other", "undifferentiated"}:
+            demo["sex"] = "other"
+
+    birth_el = _find_child(patient, "birthTime")
+    if birth_el is not None:
+        raw_bt = re.sub(r"[^0-9]", "", (birth_el.attrib.get("value") or "").strip())
+        if len(raw_bt) >= 4:
+            try:
+                byear = int(raw_bt[:4])
+                bmonth = int(raw_bt[4:6]) if len(raw_bt) >= 6 else 1
+                bday = int(raw_bt[6:8]) if len(raw_bt) >= 8 else 1
+                if not (1 <= bmonth <= 12):
+                    bmonth = 1
+                if not (1 <= bday <= 31):
+                    bday = 1
+                ref_dt = date.today()
+                if doc_date_iso:
+                    try:
+                        ref_dt = date.fromisoformat(doc_date_iso[:10])
+                    except ValueError:
+                        pass
+                raw_age = ref_dt.year - byear
+                if len(raw_bt) >= 6 and (ref_dt.month, ref_dt.day) < (bmonth, bday):
+                    raw_age -= 1
+                if 0 <= raw_age <= 125:
+                    if raw_age >= 90:
+                        demo["age_years"] = 90
+                        demo["age_capped_90_plus"] = True
+                        demo["age_years_or_bracket"] = "90+"
+                    else:
+                        demo["age_years"] = raw_age
+                        demo["age_years_or_bracket"] = str(raw_age)
+            except ValueError:
+                pass
+    return demo
+
+
+def _extract_performance_status_from_text(text: str, target_demo: dict[str, Any]) -> None:
+    if not text:
+        return
+    if "ecog_ps" not in target_demo:
+        m_ecog = re.search(
+            r"\bECOG(?:\s+performance\s+status|\s+PS|\s+score)?\s*(?:is|of|[:=\-])?\s*([0-5])\b",
+            text,
+            re.IGNORECASE,
+        )
+        if m_ecog:
+            target_demo["ecog_ps"] = int(m_ecog.group(1))
+    if "kps_score" not in target_demo:
+        m_kps = re.search(
+            r"\b(?:KPS|Karnofsky(?:\s+performance)?(?:\s+(?:status|score))?)\s*(?:is|of|[:=\-])?\s*(100|[1-9]0)(?!\d)\s*%?",
+            text,
+            re.IGNORECASE,
+        )
+        if m_kps:
+            target_demo["kps_score"] = int(m_kps.group(1))
 
 
 def _is_ccda_root(root: ET.Element) -> bool:
@@ -885,6 +1012,7 @@ def parse_ccda_xml(
         document_title=doc_title or "HL7 C-CDA Clinical Document",
         document_date=doc_date,
         document_type_code=doc_type_code,
+        patient_demographics=_extract_hipaa_safe_ccda_demographics(root, doc_date),
     )
 
     # Handle rare <nonXMLBody> plain text C-CDA
@@ -990,6 +1118,7 @@ def parse_ccda_xml(
 
         # --- Medications (10160-0, 10183-2) ---
         elif sec_kind == "medications":
+            before_meds = len(result.medications)
             for entry in entries:
                 for sub_admin in _iter_desc(entry, "substanceAdministration"):
                     if _is_negated(sub_admin):
@@ -1061,9 +1190,19 @@ def parse_ccda_xml(
                     if note_txt and note_txt.lower() != med_name.lower():
                         med_rec["notes"] = note_txt
                     result.medications.append(med_rec)
+            if len(result.medications) == before_meds and sec_narrative:
+                result.narrative_notes.append(
+                    {
+                        "section_code": sec_code or "10160-0",
+                        "section_title": sec_title,
+                        "category": "medications_narrative",
+                        "text": sec_narrative,
+                    }
+                )
 
         # --- Allergies / Adverse Reactions (48765-2) ---
         elif sec_kind == "allergies":
+            before_allergies = len(result.allergies)
             for entry in entries:
                 # Focus on allergy intolerance observations (avoid double-counting nested reaction/severity obs)
                 top_acts = _find_children(entry, "act")
@@ -1147,9 +1286,19 @@ def parse_ccda_xml(
                             "text": "; ".join(summary_parts),
                         }
                     )
+            if len(result.allergies) == before_allergies and sec_narrative:
+                result.narrative_notes.append(
+                    {
+                        "section_code": sec_code or "48765-2",
+                        "section_title": sec_title,
+                        "category": "allergies_narrative",
+                        "text": sec_narrative,
+                    }
+                )
 
         # --- Lab Results (30954-2) ---
         elif sec_kind == "labs":
+            before_labs = len(result.labs)
             for entry in entries:
                 organizers = _find_children(entry, "organizer")
                 obs_pairs: list[tuple[ET.Element, Optional[str]]] = []
@@ -1170,7 +1319,7 @@ def parse_ccda_xml(
                     analyte, loinc_code, _ = _extract_code_display(_find_child(obs, "code"), id_map)
                     if not analyte:
                         continue
-                    val_str, val_num, unit = _extract_ccda_observation_value(obs, id_map)
+                    val_str, val_num, unit, comparator = _extract_ccda_observation_value(obs, id_map)
                     if not val_str:
                         continue
                     obs_dt, _ = _extract_effective_dates(obs)
@@ -1201,6 +1350,8 @@ def parse_ccda_xml(
                     }
                     if val_num is not None:
                         lab_rec["value_num"] = val_num
+                    if comparator:
+                        lab_rec["comparator"] = comparator
                     if ref_low is not None:
                         lab_rec["low"] = ref_low
                     if ref_high is not None:
@@ -1212,9 +1363,19 @@ def parse_ccda_xml(
                     if loinc_code:
                         lab_rec["loinc_code"] = loinc_code
                     result.labs.append(lab_rec)
+            if len(result.labs) == before_labs and sec_narrative:
+                result.narrative_notes.append(
+                    {
+                        "section_code": sec_code or "30954-2",
+                        "section_title": sec_title,
+                        "category": "labs_narrative",
+                        "text": sec_narrative,
+                    }
+                )
 
         # --- Procedures (47519-4) ---
         elif sec_kind == "procedures":
+            before_procs = len(result.procedures)
             for entry in entries:
                 proc_nodes: list[ET.Element] = []
                 for tag_name in ("procedure", "act", "observation"):
@@ -1245,9 +1406,19 @@ def parse_ccda_xml(
                             "status": status,
                         }
                     )
+            if len(result.procedures) == before_procs and sec_narrative:
+                result.narrative_notes.append(
+                    {
+                        "section_code": sec_code or "47519-4",
+                        "section_title": sec_title,
+                        "category": "procedures_narrative",
+                        "text": sec_narrative,
+                    }
+                )
 
         # --- Vital Signs (8716-3) ---
         elif sec_kind == "vitals":
+            before_vitals = len(result.vitals)
             for entry in entries:
                 organizers = _find_children(entry, "organizer")
                 vital_pairs: list[tuple[ET.Element, Optional[str]]] = []
@@ -1266,7 +1437,7 @@ def parse_ccda_xml(
                     if _is_negated(obs):
                         continue
                     vdisp, vloinc, _ = _extract_code_display(_find_child(obs, "code"), id_map)
-                    vstr, vnum, vunit = _extract_ccda_observation_value(obs, id_map)
+                    vstr, vnum, vunit, _ = _extract_ccda_observation_value(obs, id_map)
                     if not vdisp or not vstr:
                         continue
                     obs_dt, _ = _extract_effective_dates(obs)
@@ -1288,10 +1459,54 @@ def parse_ccda_xml(
                         vrec["canonical_key"] = canon_key
                         vrec["canonical_value"] = canon_val
                     result.vitals.append(vrec)
+            if len(result.vitals) == before_vitals and sec_narrative:
+                result.narrative_notes.append(
+                    {
+                        "section_code": sec_code or "8716-3",
+                        "section_title": sec_title,
+                        "category": "vitals_narrative",
+                        "text": sec_narrative,
+                    }
+                )
+
+        # --- Functional Status (47420-5) & Social History (29762-2) ---
+        elif sec_kind in {"functional_status", "social_history"}:
+            entry_lines: list[str] = []
+            for entry in entries:
+                for obs in _iter_desc(entry, "observation"):
+                    if _is_negated(obs):
+                        continue
+                    odisp, oloinc, _ = _extract_code_display(_find_child(obs, "code"), id_map)
+                    ostr, onum, ounit, _ = _extract_ccda_observation_value(obs, id_map)
+                    if not ostr:
+                        ostr, _, _ = _extract_code_display(_find_child(obs, "value"), id_map)
+                    if odisp or ostr:
+                        combined_line = f"{odisp}: {ostr} {ounit}".strip(" :")
+                        entry_lines.append(combined_line)
+                        if sec_kind == "functional_status":
+                            if oloinc == "89247-1" and onum is not None and 0 <= int(onum) <= 5:
+                                result.patient_demographics["ecog_ps"] = int(onum)
+                            elif oloinc == "89243-0" and onum is not None and 0 <= int(onum) <= 100:
+                                result.patient_demographics["kps_score"] = int(onum)
+                            else:
+                                _extract_performance_status_from_text(combined_line, result.patient_demographics)
+            body_text = sec_narrative or "\n".join(dict.fromkeys(entry_lines))
+            if sec_kind == "functional_status" and body_text:
+                _extract_performance_status_from_text(body_text, result.patient_demographics)
+            if body_text:
+                result.narrative_notes.append(
+                    {
+                        "section_code": sec_code or ("47420-5" if sec_kind == "functional_status" else "29762-2"),
+                        "section_title": sec_title,
+                        "category": sec_kind,
+                        "text": body_text,
+                    }
+                )
 
         # --- Narrative Notes (Progress 11506-3, Consult 11488-4, Discharge 18842-5, Rad/Path) ---
         elif sec_kind.startswith("narrative_"):
             if sec_narrative:
+                _extract_performance_status_from_text(sec_narrative, result.patient_demographics)
                 result.narrative_notes.append(
                     {
                         "section_code": sec_code or "",
@@ -2742,6 +2957,24 @@ _VARIANT_VAF_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+_NON_FUSION_HYPHEN_PREFIXES: frozenset[str] = frozenset(
+    {
+        "PD", "MSI", "MS", "MMR", "TMB", "HRD", "MSK", "HLA", "CA", "CT", "PET",
+        "MRI", "NON", "HIGH", "LOW", "FULL", "NEXT", "CELL", "REAL", "SUB", "PRE",
+        "POST", "ANTI", "CO", "EX", "IN", "DE", "RE", "BI", "TRI", "PAN", "ALL",
+        "KI", "B", "T", "NK", "X", "IL", "IFN", "TNF", "TGF", "IGF", "COVID", "SARS",
+    }
+)
+
+_CANONICAL_SINGLE_FUSION_GENES: frozenset[str] = frozenset(
+    {
+        "ALK", "ROS1", "RET", "NTRK1", "NTRK2", "NTRK3", "FGFR1", "FGFR2", "FGFR3",
+        "NRG1", "BRAF", "MET", "EGFR", "PDGFRA", "PDGFRB", "ABL1", "ERG", "EWSR1",
+        "NUTM1", "TFE3", "PRKACA", "PIK3CA", "RAF1", "MYB", "MAML2",
+    }
+)
+
+
 @dataclass
 class NgsPdfMetadata:
     """Deterministic metadata extracted from a commercial or generic molecular NGS PDF."""
@@ -2761,6 +2994,9 @@ class NgsPdfMetadata:
     specimen_collection_date: Optional[str] = None
     decalcification_method: Optional[str] = None
     variant_vafs: list[dict[str, Any]] = field(default_factory=list)
+    fusions: list[dict[str, Any]] = field(default_factory=list)
+    copy_number_alterations: list[dict[str, Any]] = field(default_factory=list)
+    pdl1_status: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -3010,7 +3246,23 @@ def extract_ngs_pdf_metadata(
         if decalc_prose_m:
             meta.decalcification_method = decalc_prose_m.group(1).strip()
 
-    # 8. Variant VAFs
+    # 8. Variant VAFs (prevent 100x sub-1% ctDNA / %-header inflation!)
+    has_pct_vaf_header = bool(
+        re.search(
+            r"(?:\b(?:VAF|MAF|AF|Allele\s*Freq(?:uency)?|Variant\s*Allele\s*Freq(?:uency)?)\s*\(\s*%\s*\)|"
+            r"%\s*(?:VAF|MAF|cfDNA|ctDNA)\b)",
+            text,
+            re.IGNORECASE,
+        )
+    )
+    has_decimal_vaf_header = bool(
+        re.search(
+            r"\b(?:VAF|MAF|AF|Allele\s*Freq(?:uency)?)\s*\(\s*(?:fraction|decimal)\s*\)",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
     seen_vafs: set[tuple[str, str]] = set()
     for pat in _VARIANT_VAF_LINE_PATTERNS:
         for m in pat.finditer(text):
@@ -3023,13 +3275,26 @@ def extract_ngs_pdf_metadata(
             val = _try_float(raw_num)
             if val is None or val < 0.0:
                 continue
+            span_txt = m.group(0)
+            explicit_decimal_on_line = bool(
+                re.search(r"\b(?:fraction|decimal)\b", span_txt, re.IGNORECASE)
+            ) or has_decimal_vaf_header
             if has_pct:
                 if val > 100.0:
                     continue
-                vaf_pct = round(val, 2)
-                vaf_frac = round(val / 100.0, 4)
+                vaf_pct = round(val, 4) if val < 1.0 else round(val, 2)
+                vaf_frac = round(val / 100.0, 6 if val < 1.0 else 4)
             else:
-                if val <= 1.0:
+                treat_as_percent = (
+                    (meta.assay_type == "CTDNA_LIQUID" or has_pct_vaf_header)
+                    and not explicit_decimal_on_line
+                )
+                if treat_as_percent:
+                    if val > 100.0:
+                        continue
+                    vaf_pct = round(val, 4) if val < 1.0 else round(val, 2)
+                    vaf_frac = round(val / 100.0, 6 if val < 1.0 else 4)
+                elif (0.0 < val < 1.0) or (explicit_decimal_on_line and 0.0 <= val <= 1.0):
                     vaf_frac = round(val, 4)
                     vaf_pct = round(val * 100.0, 2)
                 elif val <= 100.0:
@@ -3050,6 +3315,176 @@ def extract_ngs_pdf_metadata(
                 }
             )
 
+    # 9. Gene Fusions / Rearrangements (partnered GENE1-GENE2 / GENE1::GENE2 and single-gene fusions)
+    seen_fusions: set[str] = set()
+    neg_fusion_re = re.compile(
+        r"\b(?:no|not|none|negative\s+for|without|absent|undetected|no\s+evidence\s+of)\b",
+        re.IGNORECASE,
+    )
+    post_neg_fusion_re = re.compile(
+        r"^\s*[:=\-(]?\s*(?:negative|not\s+detected|none|absent|wild[- ]?type|normal)\b",
+        re.IGNORECASE,
+    )
+    for raw_line in text.splitlines():
+        line_s = raw_line.strip()
+        if not line_s:
+            continue
+        # 9a. HGVS double-colon GENE1::GENE2 or hyphenated GENE1-GENE2 with fusion/rearrangement context
+        for fm in re.finditer(
+            r"\b([A-Z][A-Z0-9]{1,9})(::|-)([A-Z][A-Z0-9]{1,9})\b",
+            line_s,
+        ):
+            g1, sep, g2 = fm.group(1), fm.group(2), fm.group(3)
+            if g1 == g2:
+                continue
+            if g1 in _NON_GENE_TOKENS or g2 in _NON_GENE_TOKENS:
+                continue
+            if g1 in _NON_FUSION_HYPHEN_PREFIXES or g2 in {"HIGH", "LOW", "POSITIVE", "NEGATIVE", "CDX", "SEQ"}:
+                continue
+            if sep == "-" and not re.search(
+                r"\b(?:fusion|rearrangement|translocation|chimeric|transcript|exon\s*\d+)\b",
+                line_s,
+                re.IGNORECASE,
+            ):
+                continue
+            prefix_ctx = line_s[max(0, fm.start() - 32) : fm.start()]
+            suffix_ctx = line_s[fm.end() : fm.end() + 36]
+            if neg_fusion_re.search(prefix_ctx) or post_neg_fusion_re.match(suffix_ctx):
+                continue
+            fusion_name = f"{g1}-{g2}"
+            if fusion_name not in seen_fusions:
+                seen_fusions.add(fusion_name)
+                meta.fusions.append(
+                    {
+                        "fusion": fusion_name,
+                        "gene_5p": g1,
+                        "gene_3p": g2,
+                        "status": "DETECTED",
+                    }
+                )
+
+        # 9b. Single-gene fusion / rearrangement calls (e.g., "ALK rearrangement detected", "FGFR2 fusion positive")
+        for sm in re.finditer(
+            r"\b([A-Z][A-Z0-9]{1,9})\s+(?:gene\s+)?(?:fusion|rearrangement)\b",
+            line_s,
+            re.IGNORECASE,
+        ):
+            sgene = sm.group(1).upper()
+            if sgene not in _CANONICAL_SINGLE_FUSION_GENES:
+                continue
+            if any(sgene in (f["gene_5p"], f["gene_3p"]) for f in meta.fusions):
+                continue
+            prefix_ctx = line_s[max(0, sm.start() - 32) : sm.start()]
+            suffix_ctx = line_s[sm.end() : sm.end() + 40]
+            if neg_fusion_re.search(prefix_ctx) or post_neg_fusion_re.match(suffix_ctx):
+                continue
+            if re.search(r"^\s*(?:panel|testing|assay|analysis|coverage)\b", suffix_ctx, re.IGNORECASE):
+                continue
+            fusion_key = f"{sgene}_FUSION"
+            if fusion_key not in seen_fusions:
+                seen_fusions.add(fusion_key)
+                meta.fusions.append(
+                    {
+                        "fusion": f"{sgene} fusion",
+                        "gene_5p": sgene,
+                        "gene_3p": None,
+                        "status": "DETECTED",
+                    }
+                )
+
+    # 10. Copy Number Alterations (amplifications and homozygous deletions / deep losses)
+    seen_cnas: set[tuple[str, str]] = set()
+    for raw_line in text.splitlines():
+        line_s = raw_line.strip()
+        if not line_s:
+            continue
+        for am in re.finditer(
+            r"\b([A-Z][A-Z0-9]{1,9})\s+(?:gene\s+)?(?:focal\s+|high[- ]level\s+)?amplification\b",
+            line_s,
+            re.IGNORECASE,
+        ):
+            agene = am.group(1).upper()
+            if agene in _NON_GENE_TOKENS or agene in _NON_FUSION_HYPHEN_PREFIXES or not am.group(1)[0].isupper():
+                continue
+            prefix_ctx = line_s[max(0, am.start() - 28) : am.start()]
+            suffix_ctx = line_s[am.end() : am.end() + 36]
+            if neg_fusion_re.search(prefix_ctx) or post_neg_fusion_re.match(suffix_ctx):
+                continue
+            cn_m = re.search(
+                r"(?:\bCN\b|copy\s*number)\s*[:=\-]?\s*(\d+(?:\.\d+)?)",
+                line_s,
+                re.IGNORECASE,
+            )
+            cn_val = _try_float(cn_m.group(1)) if cn_m else None
+            ckey = (agene, "AMPLIFICATION")
+            if ckey not in seen_cnas:
+                seen_cnas.add(ckey)
+                cna_entry: dict[str, Any] = {"gene": agene, "alteration_type": "AMPLIFICATION"}
+                if cn_val is not None:
+                    cna_entry["copy_number"] = round(cn_val, 2)
+                meta.copy_number_alterations.append(cna_entry)
+
+        for dm in re.finditer(
+            r"\b([A-Z][A-Z0-9]{1,9})\s+(?:gene\s+)?(?:homozygous\s+deletion|biallelic\s+(?:deletion|loss)|deep\s+deletion|copy\s+number\s+loss)\b",
+            line_s,
+            re.IGNORECASE,
+        ):
+            dgene = dm.group(1).upper()
+            if dgene in _NON_GENE_TOKENS or dgene in {"MLH1", "PMS2", "MSH2", "MSH6"} or not dm.group(1)[0].isupper():
+                continue
+            prefix_ctx = line_s[max(0, dm.start() - 28) : dm.start()]
+            suffix_ctx = line_s[dm.end() : dm.end() + 36]
+            if neg_fusion_re.search(prefix_ctx) or post_neg_fusion_re.match(suffix_ctx):
+                continue
+            ckey = (dgene, "DELETION")
+            if ckey not in seen_cnas:
+                seen_cnas.add(ckey)
+                meta.copy_number_alterations.append({"gene": dgene, "alteration_type": "HOMOZYGOUS_DELETION"})
+
+    # 11. PD-L1 IHC (TPS / CPS / IC + antibody clone)
+    pdl1_m = re.search(
+        r"\bPD-?L1\b([^\n]{0,120})",
+        text,
+        re.IGNORECASE,
+    )
+    if pdl1_m:
+        pdl1_ctx = pdl1_m.group(0)
+        score_m = re.search(
+            r"\b(TPS|CPS|IC|Tumor\s+Proportion\s+Score|Combined\s+Positive\s+Score)\b"
+            r"\s*[:=\-(]?\s*([<>]=?|≤|≥)?\s*(\d{1,3}(?:\.\d+)?)\s*%?",
+            pdl1_ctx,
+            re.IGNORECASE,
+        ) or re.search(
+            r"[:=\-]\s*([<>]=?|≤|≥)?\s*(\d{1,3}(?:\.\d+)?)\s*%",
+            pdl1_ctx,
+        )
+        clone_m = re.search(r"\b(22C3|28-8|SP263|SP142|73-10)\b", pdl1_ctx, re.IGNORECASE)
+        if score_m:
+            if score_m.lastindex and score_m.lastindex >= 3:
+                raw_metric = score_m.group(1).strip().upper()
+                if "TUMOR PROPORTION" in raw_metric:
+                    metric_lbl = "TPS"
+                elif "COMBINED POSITIVE" in raw_metric:
+                    metric_lbl = "CPS"
+                else:
+                    metric_lbl = raw_metric
+                comp_tok = _normalize_comparator_token(score_m.group(2)) if score_m.group(2) else None
+                sval = _try_float(score_m.group(3))
+            else:
+                metric_lbl = "PERCENT"
+                comp_tok = _normalize_comparator_token(score_m.group(1)) if score_m.group(1) else None
+                sval = _try_float(score_m.group(2))
+            if sval is not None and 0.0 <= sval <= 100.0:
+                pdl1_dict: dict[str, Any] = {
+                    "metric": metric_lbl,
+                    "value": round(sval, 2),
+                }
+                if comp_tok:
+                    pdl1_dict["comparator"] = comp_tok
+                if clone_m:
+                    pdl1_dict["clone"] = clone_m.group(1).upper()
+                meta.pdl1_status = pdl1_dict
+
     # Determine whether this text represents a genuine NGS / molecular pathology report
     signal_count = sum(
         1
@@ -3061,6 +3496,9 @@ def extract_ngs_pdf_metadata(
             meta.hrd_score is not None or meta.hrd_status is not None,
             meta.tumor_purity_pct is not None,
             bool(meta.variant_vafs),
+            bool(meta.fusions),
+            bool(meta.copy_number_alterations),
+            meta.pdl1_status is not None,
         )
         if flag
     )
@@ -3073,7 +3511,14 @@ def extract_ngs_pdf_metadata(
         )
     )
     if signal_count >= 2 or (meta.vendor_detected != "UNKNOWN" and signal_count >= 1) or (
-        has_ngs_keyword and (bool(meta.variant_vafs) or meta.tmb_mut_per_mb is not None or meta.msi_status != "UNKNOWN")
+        has_ngs_keyword
+        and (
+            bool(meta.variant_vafs)
+            or bool(meta.fusions)
+            or bool(meta.copy_number_alterations)
+            or meta.tmb_mut_per_mb is not None
+            or meta.msi_status != "UNKNOWN"
+        )
     ):
         meta.is_ngs_report = True
         if meta.vendor_detected == "UNKNOWN":

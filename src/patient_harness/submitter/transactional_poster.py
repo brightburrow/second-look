@@ -21,6 +21,7 @@ from patient_harness.core.log_redactor import (
     redact_text,
     register_runtime_secret,
 )
+from patient_harness.core.phi_redactor import contains_residual_hipaa_phi
 from patient_harness.core.policy import (
     PolicyViolationError,
     assert_triangle_publish_allowed,
@@ -325,6 +326,19 @@ def _build_envelope_for_triage(
         for q_err in validate_single_sentence_quote(q):
             validation_errors.append(f"TRIANGLE_QUOTE_INVALID:{q_err}")
 
+    # Enforce HIPAA Safe Harbor residual PHI blocking on outgoing public board payloads & verbatim quotes
+    phi_hits: list[str] = []
+    for s in (*_iter_payload_strings(payload), *quotes):
+        phi_hits.extend(
+            contains_residual_hipaa_phi(
+                s,
+                allow_public_board_event_dates=True,
+                preserve_terms_urls=False,
+            )
+        )
+    for hit in dict.fromkeys(phi_hits):
+        validation_errors.append(f"TRIANGLE_RESIDUAL_HIPAA_PHI:{hit}")
+
     return TriangleDryRunEnvelope(
         finding_id=td.finding_id,
         disposition=td.disposition,
@@ -416,6 +430,17 @@ def run_triangle_dry_run(
             for q in quotes:
                 for q_err in validate_single_sentence_quote(q):
                     errs.append(f"TRIANGLE_QUOTE_INVALID:{q_err}")
+            extra_phi_hits: list[str] = []
+            for s in (*_iter_payload_strings(payload), *quotes):
+                extra_phi_hits.extend(
+                    contains_residual_hipaa_phi(
+                        s,
+                        allow_public_board_event_dates=True,
+                        preserve_terms_urls=False,
+                    )
+                )
+            for hit in dict.fromkeys(extra_phi_hits):
+                errs.append(f"TRIANGLE_RESIDUAL_HIPAA_PHI:{hit}")
 
             disposition = str(raw_env.get("disposition") or "NEW_PROPOSAL")
             env = TriangleDryRunEnvelope(
@@ -953,6 +978,17 @@ class TriangleWriteClient:
         for quote in verbatim_quotes:
             for q_err in validate_single_sentence_quote(quote):
                 payload_errs.append(f"TRIANGLE_QUOTE_INVALID:{q_err}")
+        live_phi_hits: list[str] = []
+        for s in (*_iter_payload_strings(payload), *verbatim_quotes):
+            live_phi_hits.extend(
+                contains_residual_hipaa_phi(
+                    s,
+                    allow_public_board_event_dates=True,
+                    preserve_terms_urls=False,
+                )
+            )
+        for hit in dict.fromkeys(live_phi_hits):
+            payload_errs.append(f"TRIANGLE_RESIDUAL_HIPAA_PHI:{hit}")
         if payload_errs:
             raise ValueError("; ".join(payload_errs))
 

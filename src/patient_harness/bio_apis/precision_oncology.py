@@ -41,12 +41,15 @@ from patient_harness.bio_apis.literature_and_fda import parse_fda_label_ddi
 from patient_harness.bio_apis.rate_limiter import (
     BioApiError,
     BioApiResponse,
+    DEFAULT_CACHE_TTL_SECONDS,
+    DEFAULT_HOST_CACHE_TTL_SECONDS,
     DEFAULT_USER_AGENT,
     HostNotAllowedError,
     OfflineCacheMissError,
     TokenBucketRateLimiter,
     _is_readonly_graphql_query,
     build_cache_key,
+    is_cached_response_stale,
     normalize_url_with_params,
     sanitize_url_and_params,
     strip_sensitive_query_params,
@@ -63,6 +66,7 @@ from patient_harness.grounding.ontology_tables import (
     CPIC_PGX_TABLE,
     lookup_cpic_gene,
     resolve_hgnc_symbol,
+    resolve_oncotree_code,
 )
 from patient_harness.schemas.contracts import SentenceRef, TrialEligibilityCard
 
@@ -189,7 +193,9 @@ CPIC_LEVEL_A_FALLBACK_TABLE: dict[str, dict[str, Any]] = {
             {"allele": "*2A (c.1905+1G>A, rs3918290)", "function": "No function", "activity_value": 0.0},
             {"allele": "*13 (c.1679T>G, rs55886062)", "function": "No function", "activity_value": 0.0},
             {"allele": "c.2846A>T (rs67376798)", "function": "Decreased function", "activity_value": 0.5},
-            {"allele": "HapB3 (c.1129-5923C>G, rs75017182)", "function": "Decreased function", "activity_value": 0.5},
+            {"allele": "HapB3 causal intronic (c.1129-5923C>G, rs75017182)", "function": "Decreased function", "activity_value": 0.5},
+            {"allele": "HapB3 exonic proxy (c.1236G>A, rs56038477 — incomplete LD with c.1129-5923C>G)", "function": "Decreased function (proxy)", "activity_value": 0.5},
+            {"allele": "c.557A>G (p.Tyr186Cys, rs115232898)", "function": "Decreased function", "activity_value": 0.5},
         ],
         "clinical_summary": (
             "DPYD decreased- or no-function variants (activity score 0-1.5) substantially elevate risk "
@@ -550,6 +556,8 @@ class _PrecisionOncologyHttpBase:
         *,
         transport: Optional[httpx.BaseTransport] = None,
         cache_dir: Optional[Path | str] = None,
+        cache_ttl_seconds: Optional[float] = DEFAULT_CACHE_TTL_SECONDS,
+        host_cache_ttl_seconds: Optional[Mapping[str, Optional[float]]] = None,
         timeout_s: float = 20.0,
         rate_limiter: Optional[TokenBucketRateLimiter] = None,
         offline_only: Optional[bool] = None,
@@ -561,6 +569,14 @@ class _PrecisionOncologyHttpBase:
     ) -> None:
         self._transport = transport
         self.cache_dir: Optional[Path] = Path(cache_dir) if cache_dir is not None else None
+        self.cache_ttl_seconds: Optional[float] = (
+            float(cache_ttl_seconds) if cache_ttl_seconds is not None else None
+        )
+        merged_ttls: dict[str, Optional[float]] = dict(DEFAULT_HOST_CACHE_TTL_SECONDS)
+        if host_cache_ttl_seconds:
+            for host, ttl_val in host_cache_ttl_seconds.items():
+                merged_ttls[str(host).lower()] = float(ttl_val) if ttl_val is not None else None
+        self.host_cache_ttl_seconds = merged_ttls
         self.timeout_s = float(timeout_s)
         self._offline_only_override = offline_only
         self.max_retries = max(0, int(max_retries))
@@ -631,15 +647,32 @@ class _PrecisionOncologyHttpBase:
             return None
         return self.cache_dir / f"{self.SOURCE_ID}_{cache_key}.json"
 
-    def _read_disk_cache(self, cache_key: str) -> Optional[BioApiResponse]:
+    def effective_cache_ttl(self, host: str) -> Optional[float]:
+        """Return active disk-cache TTL (seconds) for `host`, or `None` if expiry is disabled."""
+        h = host.strip().lower()
+        if h in self.host_cache_ttl_seconds:
+            return self.host_cache_ttl_seconds[h]
+        return self.cache_ttl_seconds
+
+    def _read_disk_cache(
+        self,
+        cache_key: str,
+        *,
+        max_age_seconds: Optional[float] = None,
+        allow_stale: bool = False,
+    ) -> Optional[BioApiResponse]:
         path = self._disk_cache_path(cache_key)
         if path is None or not path.is_file():
             return None
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            return BioApiResponse.model_validate(raw).model_copy(update={"from_cache": True})
+            resp = BioApiResponse.model_validate(raw)
         except (OSError, ValueError, TypeError, ValidationError):
             return None
+        is_stale = is_cached_response_stale(resp, path, max_age_seconds=max_age_seconds)
+        if is_stale and not allow_stale:
+            return None
+        return resp.model_copy(update={"from_cache": True, "cache_stale": is_stale})
 
     def _write_disk_cache(self, response: BioApiResponse) -> None:
         path = self._disk_cache_path(response.cache_key)
@@ -669,6 +702,7 @@ class _PrecisionOncologyHttpBase:
         headers: Optional[Mapping[str, str]] = None,
         auth_headers: Optional[Mapping[str, str]] = None,
         use_cache: bool = True,
+        max_age_seconds: Optional[float] = None,
         expect_json: bool = True,
         max_response_bytes: Optional[int] = None,
     ) -> BioApiResponse:
@@ -698,7 +732,12 @@ class _PrecisionOncologyHttpBase:
         )
 
         if use_cache:
-            cached = self._read_disk_cache(cache_key)
+            ttl = self.effective_cache_ttl(hostname) if max_age_seconds is None else max_age_seconds
+            cached = self._read_disk_cache(
+                cache_key,
+                max_age_seconds=ttl,
+                allow_stale=self._is_offline_blocked(),
+            )
             if cached is not None:
                 return cached
 
@@ -1452,6 +1491,334 @@ class CpicClient(_PrecisionOncologyHttpBase):
 
 
 # ---------------------------------------------------------------------------
+# 2B. Deterministic CPIC PGx Diplotype -> Activity Score / Phenotype & CYP2D6 Phenoconversion
+# ---------------------------------------------------------------------------
+
+CYP2D6_STRONG_INHIBITORS: frozenset[str] = frozenset(
+    {
+        "fluoxetine",
+        "paroxetine",
+        "bupropion",
+        "quinidine",
+        "cinacalcet",
+        "terbinafine",
+    }
+)
+CYP2D6_MODERATE_INHIBITORS: frozenset[str] = frozenset(
+    {
+        "duloxetine",
+        "sertraline",
+        "mirabegron",
+        "abiraterone",
+        "cimetidine",
+        "amiodarone",
+        "celecoxib",
+    }
+)
+_CYP2D6_ALLELE_ACTIVITY: dict[str, float] = {
+    "*1": 1.0,
+    "*2": 1.0,
+    "*33": 1.0,
+    "*35": 1.0,
+    "*9": 0.5,
+    "*17": 0.5,
+    "*29": 0.5,
+    "*41": 0.5,
+    "*10": 0.25,
+    "*36": 0.0,
+    "*3": 0.0,
+    "*4": 0.0,
+    "*5": 0.0,
+    "*6": 0.0,
+    "*7": 0.0,
+    "*8": 0.0,
+    "*11": 0.0,
+    "*12": 0.0,
+    "*14": 0.0,
+    "*15": 0.0,
+    "*1xN": 2.0,
+    "*2xN": 2.0,
+    "*1XN": 2.0,
+    "*2XN": 2.0,
+    "*1x2": 2.0,
+    "*2x2": 2.0,
+}
+
+
+def _cyp2d6_phenotype_from_as(activity_score: float) -> str:
+    if activity_score <= 0.0:
+        return "Poor Metabolizer"
+    if activity_score <= 1.0:
+        return "Intermediate Metabolizer"
+    if activity_score <= 2.25:
+        return "Normal Metabolizer"
+    return "Ultrarapid Metabolizer"
+
+
+def apply_cyp2d6_phenoconversion(
+    genotype_activity_score: float,
+    concomitant_medications: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Adjust CYP2D6 genotype Activity Score for strong (0.0x) and moderate (0.5x) CYP2D6 inhibitors."""
+    if not math.isfinite(genotype_activity_score) or genotype_activity_score < 0.0:
+        raise ValueError(f"Invalid CYP2D6 genotype_activity_score: {genotype_activity_score!r}")
+    strong_hits: list[str] = []
+    moderate_hits: list[str] = []
+    for raw_med in concomitant_medications:
+        m_low = str(raw_med or "").strip().lower()
+        if not m_low:
+            continue
+        for inh in CYP2D6_STRONG_INHIBITORS:
+            if re.search(rf"\b{re.escape(inh)}\b", m_low) and inh not in strong_hits:
+                strong_hits.append(inh)
+        for inh in CYP2D6_MODERATE_INHIBITORS:
+            if re.search(rf"\b{re.escape(inh)}\b", m_low) and inh not in moderate_hits:
+                moderate_hits.append(inh)
+
+    factor = 0.0 if strong_hits else (0.5 if moderate_hits else 1.0)
+    eff_as = round(float(genotype_activity_score) * factor, 4)
+    geno_pheno = _cyp2d6_phenotype_from_as(float(genotype_activity_score))
+    eff_pheno = _cyp2d6_phenotype_from_as(eff_as)
+    phenoconverted = geno_pheno != eff_pheno
+    note = (
+        f"CYP2D6 phenoconversion detected: concomitant inhibitor(s) ({', '.join(strong_hits + moderate_hits)}) "
+        f"reduce genotype Activity Score {genotype_activity_score:g} ({geno_pheno}) by {factor:g}x to "
+        f"effective Activity Score {eff_as:g} ({eff_pheno}); discuss endoxifen/prodrug bioactivation "
+        f"and drug-interaction impact with oncology pharmacy."
+        if (strong_hits or moderate_hits)
+        else f"No CYP2D6 inhibitor phenoconversion identified (Activity Score {eff_as:g}, {eff_pheno})."
+    )
+    return {
+        "gene": "CYP2D6",
+        "genotype_activity_score": round(float(genotype_activity_score), 4),
+        "genotype_phenotype": geno_pheno,
+        "phenoconversion_factor": factor,
+        "effective_activity_score": eff_as,
+        "effective_phenotype": eff_pheno,
+        "phenoconverted": phenoconverted,
+        "strong_inhibitors_active": strong_hits,
+        "moderate_inhibitors_active": moderate_hits,
+        "clinical_note": note,
+    }
+
+
+def translate_pgx_diplotype_to_phenotype(
+    gene: str,
+    *,
+    diplotype: Optional[str] = None,
+    observed_variants: Sequence[str] = (),
+    tandem_repeat_alleles: Optional[Mapping[str, int]] = None,
+    assay_modality: Optional[str] = None,
+    concomitant_medications: Sequence[str] = (),
+    variants_phased: bool = False,
+) -> dict[str, Any]:
+    """Deterministically translate PGx star diplotypes, HGVS/rsID calls, or Stage 2C repeat reads into CPIC phenotypes."""
+    clean_gene = gene.strip().upper()
+    warnings: list[str] = []
+    dip_norm = (diplotype or "").strip()
+    obs_list = [str(v).strip() for v in observed_variants if str(v).strip()]
+    obs_blob = " ; ".join([dip_norm, *obs_list])
+    assay_low = (assay_modality or "").strip().lower()
+
+    if clean_gene == "DPYD":
+        is_exome_only = any(tok in assay_low for tok in ("wes", "exome")) and "wgs" not in assay_low
+        if is_exome_only:
+            warnings.append(
+                "DPYD_EXOME_INTRONIC_BLIND_SPOT: Exome-only sequencing does not reliably cover causal "
+                "deep-intronic HapB3 variant c.1129-5923C>G (rs75017182); discuss targeted DPYD genotyping."
+            )
+
+        has_c1236 = bool(re.search(r"c\.1236G>A|rs56038477|p\.Glu412=", obs_blob, re.IGNORECASE))
+        has_c1129 = bool(re.search(r"c\.1129-5923C>G|rs75017182", obs_blob, re.IGNORECASE))
+        if has_c1236 and not has_c1129:
+            warnings.append(
+                "DPYD_HAPB3_PROXY_INCOMPLETE_LD: Exonic proxy c.1236G>A (rs56038477) detected without direct "
+                "verification of causal intronic c.1129-5923C>G (rs75017182); incomplete linkage disequilibrium "
+                "(r^2 < 1 across ancestries) risks unnecessary fluoropyrimidine dose reduction if c.1129-5923C>G is wild-type."
+            )
+
+        defect_activities: list[tuple[str, float]] = []
+
+        def _count_hits(pattern: str) -> int:
+            if not re.search(pattern, obs_blob, re.IGNORECASE):
+                return 0
+            if re.search(rf"(?:{pattern})[^;]*(?:hom|1/1|1\|1|biallelic)", obs_blob, re.IGNORECASE) or (
+                dip_norm and len(re.findall(pattern, dip_norm, re.IGNORECASE)) >= 2
+            ):
+                return 2
+            return 1
+
+        for label, pat, act_v in (
+            ("*2A (c.1905+1G>A)", r"\*2A|c\.1905\+1G>A|rs3918290", 0.0),
+            ("*13 (c.1679T>G)", r"\*13\b|c\.1679T>G|p\.Ile560Ser|rs55886062", 0.0),
+            ("c.2846A>T", r"c\.2846A>T|p\.Asp949Val|rs67376798", 0.5),
+            ("c.557A>G (p.Tyr186Cys)", r"c\.557A>G|p\.Tyr186Cys|p\.Y186C|rs115232898", 0.5),
+        ):
+            for _ in range(_count_hits(pat)):
+                defect_activities.append((label, act_v))
+
+        hapb3_copies = max(
+            _count_hits(r"HapB3|c\.1129-5923C>G|rs75017182"),
+            _count_hits(r"c\.1236G>A|rs56038477"),
+        )
+        for _ in range(hapb3_copies):
+            hap_lbl = "HapB3 (c.1129-5923C>G)" if has_c1129 else "HapB3 proxy (c.1236G>A)"
+            defect_activities.append((hap_lbl, 0.5))
+
+        selected = defect_activities[:2]
+        while len(selected) < 2:
+            selected.append(("*1 (Reference)", 1.0))
+        total_as = round(selected[0][1] + selected[1][1], 2)
+        if total_as >= 2.0:
+            pheno = "Normal Metabolizer"
+        elif total_as >= 1.0:
+            pheno = "Intermediate Metabolizer"
+        else:
+            pheno = "Poor Metabolizer"
+
+        return {
+            "gene": "DPYD",
+            "inferred_diplotype": dip_norm or f"{selected[0][0]} / {selected[1][0]}",
+            "activity_score": total_as,
+            "phenotype": pheno,
+            "warnings": warnings,
+        }
+
+    if clean_gene == "UGT1A1":
+        dec_alleles: list[str] = []
+        if isinstance(tandem_repeat_alleles, Mapping) and tandem_repeat_alleles:
+            ta6 = int(tandem_repeat_alleles.get("TA6", 0))
+            ta7 = int(tandem_repeat_alleles.get("TA7", 0)) + int(tandem_repeat_alleles.get("TA8", 0))
+            tot_ta = ta6 + ta7
+            if tot_ta >= 10:
+                ta7_frac = ta7 / float(tot_ta)
+                if ta7_frac >= 0.80:
+                    dec_alleles.extend(["*28 (TA7)", "*28 (TA7)"])
+                elif ta7_frac >= 0.20:
+                    dec_alleles.append("*28 (TA7)")
+
+        if not dec_alleles and dip_norm:
+            parts = [p.strip() for p in dip_norm.split("/") if p.strip()]
+            for p in parts:
+                if any(tok in p.upper() for tok in ("*28", "*6", "*80", "*37", "TA7", "TA8")):
+                    dec_alleles.append(p)
+
+        if not dip_norm:
+            if not dec_alleles:
+                if re.search(r"(?:\*28|rs8175347|TA7)[^;]*(?:hom|1/1|1\|1|TA7/TA7)", obs_blob, re.IGNORECASE):
+                    dec_alleles.extend(["*28", "*28"])
+                elif re.search(r"\*28|rs8175347|TA7", obs_blob, re.IGNORECASE):
+                    dec_alleles.append("*28")
+            if re.search(r"(?:\*6\b|c\.211G>A|p\.Gly71Arg|p\.G71R|rs4148323)[^;]*(?:hom|1/1|1\|1)", obs_blob, re.IGNORECASE):
+                dec_alleles.extend(["*6", "*6"])
+            elif re.search(r"\*6\b|c\.211G>A|p\.Gly71Arg|p\.G71R|rs4148323", obs_blob, re.IGNORECASE):
+                dec_alleles.append("*6")
+
+        n_dec = min(2, len(dec_alleles))
+        if n_dec == 0:
+            pheno = "Normal Metabolizer"
+            inf_dip = dip_norm or "*1/*1"
+        elif n_dec == 1:
+            pheno = "Intermediate Metabolizer"
+            inf_dip = dip_norm or f"*1/{dec_alleles[0]}"
+        else:
+            pheno = "Poor Metabolizer"
+            inf_dip = dip_norm or f"{dec_alleles[0]}/{dec_alleles[1]}"
+        return {
+            "gene": "UGT1A1",
+            "inferred_diplotype": inf_dip,
+            "decreased_function_allele_count": n_dec,
+            "phenotype": pheno,
+            "warnings": warnings,
+        }
+
+    if clean_gene == "TPMT":
+        has_460 = bool(re.search(r"c\.460G>A|p\.Ala154Thr|rs1800460|\*3B", obs_blob, re.IGNORECASE))
+        has_719 = bool(re.search(r"c\.719A>G|p\.Tyr240Cys|rs1142345|\*3C", obs_blob, re.IGNORECASE))
+        has_238 = bool(re.search(r"c\.238G>C|p\.Ala80Pro|rs1800462|\*2\b", obs_blob, re.IGNORECASE))
+
+        if has_460 and has_719 and not variants_phased and not dip_norm:
+            warnings.append(
+                "TPMT_CIS_TRANS_PHASING_REQUIRED: Unphased heterozygous c.460G>A (rs1800460) and c.719A>G "
+                "(rs1142345) cannot distinguish cis *1/*3A (Intermediate Metabolizer) from trans *3B/*3C "
+                "(Poor Metabolizer with ~10-fold thiopurine dose reduction requirement); discuss phenotypic "
+                "erythrocyte TPMT enzyme activity or phased PGx testing prior to thiopurine therapy."
+            )
+            return {
+                "gene": "TPMT",
+                "inferred_diplotype": "*1/*3A_or_*3B/*3C_unphased",
+                "phenotype": "Indeterminate (Cis *1/*3A Intermediate vs Trans *3B/*3C Poor Metabolizer)",
+                "phasing_ambiguous": True,
+                "warnings": warnings,
+            }
+
+        if dip_norm:
+            parts = [p.strip().upper() for p in dip_norm.split("/") if p.strip()]
+            lof = sum(1 for p in parts if p in {"*2", "*3A", "*3B", "*3C", "*4"})
+        else:
+            lof = (1 if (has_460 and has_719 and variants_phased) else (int(has_460) + int(has_719))) + int(has_238)
+            if re.search(r"hom|1/1|1\|1", obs_blob, re.IGNORECASE) and lof >= 1:
+                lof = 2
+        lof = min(2, lof)
+        pheno = "Normal Metabolizer" if lof == 0 else ("Intermediate Metabolizer" if lof == 1 else "Poor Metabolizer")
+        return {
+            "gene": "TPMT",
+            "inferred_diplotype": dip_norm or ("*1/*1" if lof == 0 else ("*1/*3A" if (has_460 and has_719) else f"*1/LoF({lof})")),
+            "no_function_allele_count": lof,
+            "phenotype": pheno,
+            "phasing_ambiguous": False,
+            "warnings": warnings,
+        }
+
+    if clean_gene == "NUDT15":
+        if dip_norm:
+            parts = [p.strip().upper() for p in dip_norm.split("/") if p.strip()]
+            lof = sum(1 for p in parts if p in {"*2", "*3", "*4", "*5", "*6", "*9"})
+        else:
+            has_c415 = bool(re.search(r"\*3\b|\*2\b|c\.415C>T|p\.Arg139Cys|p\.R139C|rs116855232", obs_blob, re.IGNORECASE))
+            lof = 2 if (has_c415 and re.search(r"hom|1/1|1\|1", obs_blob, re.IGNORECASE)) else (1 if has_c415 else 0)
+        pheno = "Normal Metabolizer" if lof == 0 else ("Intermediate Metabolizer" if lof == 1 else "Poor Metabolizer")
+        return {
+            "gene": "NUDT15",
+            "inferred_diplotype": dip_norm or ("*1/*1" if lof == 0 else ("*1/*3" if lof == 1 else "*3/*3")),
+            "no_function_allele_count": lof,
+            "phenotype": pheno,
+            "warnings": warnings,
+        }
+
+    if clean_gene == "CYP2D6":
+        parts = [p.strip() for p in (dip_norm or "*1/*1").split("/") if p.strip()]
+        if len(parts) == 1:
+            parts = [parts[0], "*1"]
+        total_geno_as = 0.0
+        for al in parts[:2]:
+            al_clean = al.upper().replace(" ", "")
+            if al_clean in _CYP2D6_ALLELE_ACTIVITY:
+                total_geno_as += _CYP2D6_ALLELE_ACTIVITY[al_clean]
+            elif re.match(r"^\*[12]X(\d+)$", al_clean):
+                copies = int(re.match(r"^\*[12]X(\d+)$", al_clean).group(1))  # type: ignore[union-attr]
+                total_geno_as += float(copies)
+            else:
+                warnings.append(f"CYP2D6_UNKNOWN_ALLELE_DEFAULTED:{al}")
+                total_geno_as += 1.0
+        pheno_conv = apply_cyp2d6_phenoconversion(total_geno_as, concomitant_medications)
+        if pheno_conv["phenoconverted"]:
+            warnings.append(pheno_conv["clinical_note"])
+        return {
+            "gene": "CYP2D6",
+            "inferred_diplotype": dip_norm or "*1/*1",
+            "genotype_activity_score": pheno_conv["genotype_activity_score"],
+            "genotype_phenotype": pheno_conv["genotype_phenotype"],
+            "activity_score": pheno_conv["effective_activity_score"],
+            "phenotype": pheno_conv["effective_phenotype"],
+            "phenoconversion": pheno_conv,
+            "warnings": warnings,
+        }
+
+    raise ValueError(f"Unsupported PGx gene {gene!r} for deterministic diplotype translation")
+
+
+# ---------------------------------------------------------------------------
 # 3. ClinPGx REST API Client (`https://api.clinpgx.org`, successor to PharmGKB)
 # ---------------------------------------------------------------------------
 
@@ -2069,6 +2436,109 @@ class EnsemblRestClient(_PrecisionOncologyHttpBase):
             "mappings_count": len(candidates),
             "from_cache": from_cache,
         }
+
+    def fetch_region_sequence(
+        self,
+        chrom: str,
+        start_1b: int,
+        end_1b: Optional[int] = None,
+        *,
+        species: str = "human",
+        coord_system_version: str = "GRCh38",
+        strand: int = 1,
+        use_cache: bool = True,
+    ) -> dict[str, Any]:
+        """Fetch 1-based closed genomic reference sequence via Ensembl REST `/sequence/region/{species}/{region}`."""
+        clean_species = species.strip().lower()
+        if not _SAFE_SPECIES_RE.fullmatch(clean_species):
+            raise ValueError(f"Invalid species for Ensembl sequence/region: {species!r}")
+        if isinstance(start_1b, bool) or int(start_1b) < 1:
+            raise ValueError(f"start_1b must be >= 1, got {start_1b!r}")
+        s_i = int(start_1b)
+        e_i = int(end_1b) if end_1b is not None else s_i
+        if e_i < s_i or (e_i - s_i) > 10_000:
+            raise ValueError(f"Invalid sequence span {s_i}..{e_i} (require start <= end and span <= 10,000 bp)")
+        bare_chrom = _normalize_ensembl_chrom(chrom)
+        build_norm = _normalize_ensembl_build(coord_system_version)
+        strand_i = -1 if int(strand) < 0 else 1
+        region = f"{bare_chrom}:{s_i}..{e_i}:{strand_i}"
+        url = f"{ENSEMBL_REST_BASE_URL}/sequence/region/{clean_species}/{region}"
+        payload, from_cache = self._get_json(
+            url,
+            params={"coord_system_version": build_norm},
+            headers={"Accept": "application/json"},
+            use_cache=use_cache,
+        )
+        seq = str(payload.get("seq") or "").strip().upper() if isinstance(payload, Mapping) else ""
+        return {
+            "source": "ensembl_vep",
+            "mode": "sequence_region",
+            "species": clean_species,
+            "assembly": build_norm,
+            "chrom": _format_target_chrom(bare_chrom, build_norm),
+            "start_1b": s_i,
+            "end_1b": e_i,
+            "sequence": seq,
+            "from_cache": from_cache,
+        }
+
+
+def make_ensembl_sequence_fetcher(
+    client: EnsemblRestClient,
+    *,
+    species: str = "human",
+    coord_system_version: str = "GRCh38",
+    use_cache: bool = True,
+) -> Callable[[str, int, int], Optional[str]]:
+    """Adapt `EnsemblRestClient.fetch_region_sequence` to `liftover_coordinate(..., target_sequence_fetcher=...)`."""
+
+    def _fetcher(chrom: str, start_1b: int, end_1b: int) -> Optional[str]:
+        res = client.fetch_region_sequence(
+            chrom,
+            start_1b,
+            end_1b,
+            species=species,
+            coord_system_version=coord_system_version,
+            use_cache=use_cache,
+        )
+        seq = str(res.get("sequence") or "").strip().upper()
+        return seq or None
+
+    return _fetcher
+
+
+def verify_grch38_liftover_ref_base(
+    client: EnsemblRestClient,
+    chrom: str,
+    pos_1b: int,
+    expected_ref: str,
+    *,
+    species: str = "human",
+    use_cache: bool = True,
+) -> dict[str, Any]:
+    """Verify `observed_ref == expected_ref` on GRCh38 via Ensembl `/sequence/region/human`."""
+    exp = expected_ref.strip().upper()
+    if not exp or pos_1b < 1:
+        raise ValueError("expected_ref must be non-empty and pos_1b >= 1")
+    end_1b = pos_1b + len(exp) - 1
+    res = client.fetch_region_sequence(
+        chrom,
+        pos_1b,
+        end_1b,
+        species=species,
+        coord_system_version="GRCh38",
+        use_cache=use_cache,
+    )
+    obs = str(res.get("sequence") or "")
+    ok = obs == exp
+    return {
+        "chrom": res["chrom"],
+        "pos_1b": pos_1b,
+        "expected_ref": exp,
+        "observed_ref": obs or None,
+        "ref_base_verified": ok,
+        "from_cache": res["from_cache"],
+    }
 
 
 def make_ensembl_assembly_mapper(
@@ -2975,6 +3445,8 @@ class NciTrialsClient(_PrecisionOncologyHttpBase):
         credential_store: Optional[CredentialStore] = None,
         transport: Optional[httpx.BaseTransport] = None,
         cache_dir: Optional[Path | str] = None,
+        cache_ttl_seconds: Optional[float] = DEFAULT_CACHE_TTL_SECONDS,
+        host_cache_ttl_seconds: Optional[Mapping[str, Optional[float]]] = None,
         timeout_s: float = 20.0,
         rate_limiter: Optional[TokenBucketRateLimiter] = None,
         offline_only: Optional[bool] = None,
@@ -2983,6 +3455,8 @@ class NciTrialsClient(_PrecisionOncologyHttpBase):
         super().__init__(
             transport=transport,
             cache_dir=cache_dir,
+            cache_ttl_seconds=cache_ttl_seconds,
+            host_cache_ttl_seconds=host_cache_ttl_seconds,
             timeout_s=timeout_s,
             rate_limiter=rate_limiter,
             offline_only=offline_only,
@@ -3253,6 +3727,8 @@ class OncoKbClient(_PrecisionOncologyHttpBase):
         credential_store: Optional[CredentialStore] = None,
         transport: Optional[httpx.BaseTransport] = None,
         cache_dir: Optional[Path | str] = None,
+        cache_ttl_seconds: Optional[float] = DEFAULT_CACHE_TTL_SECONDS,
+        host_cache_ttl_seconds: Optional[Mapping[str, Optional[float]]] = None,
         timeout_s: float = 20.0,
         rate_limiter: Optional[TokenBucketRateLimiter] = None,
         offline_only: Optional[bool] = None,
@@ -3261,6 +3737,8 @@ class OncoKbClient(_PrecisionOncologyHttpBase):
         super().__init__(
             transport=transport,
             cache_dir=cache_dir,
+            cache_ttl_seconds=cache_ttl_seconds,
+            host_cache_ttl_seconds=host_cache_ttl_seconds,
             timeout_s=timeout_s,
             rate_limiter=rate_limiter,
             offline_only=offline_only,
@@ -3467,7 +3945,8 @@ class OncoKbClient(_PrecisionOncologyHttpBase):
         clean_alt = alteration.strip()
         if not clean_alt:
             raise ValueError("OncoKB alteration must be non-empty")
-        clean_tumor = (tumor_type or "").strip() or None
+        clean_tumor_raw = (tumor_type or "").strip() or None
+        clean_tumor = resolve_oncotree_code(clean_tumor_raw) or clean_tumor_raw
 
         if not self._api_key:
             return self._skipped_envelope(
@@ -3525,7 +4004,8 @@ class OncoKbClient(_PrecisionOncologyHttpBase):
                 f"Invalid OncoKB copyNameAlterationType {copy_name_alteration_type!r}; "
                 "expected AMPLIFICATION, DELETION, GAIN, or LOSS"
             )
-        clean_tumor = (tumor_type or "").strip() or None
+        clean_tumor_raw = (tumor_type or "").strip() or None
+        clean_tumor = resolve_oncotree_code(clean_tumor_raw) or clean_tumor_raw
 
         if not self._api_key:
             return self._skipped_envelope(
@@ -3580,7 +4060,8 @@ class OncoKbClient(_PrecisionOncologyHttpBase):
             raise ValueError(f"Invalid gene symbols for OncoKB SV: {gene_a!r}, {gene_b!r}")
         sv_type = structural_variant_type.strip().upper()
         alt_label = f"{clean_a}-{clean_b} {sv_type}" if clean_a != clean_b else f"{clean_a} {sv_type}"
-        clean_tumor = (tumor_type or "").strip() or None
+        clean_tumor_raw = (tumor_type or "").strip() or None
+        clean_tumor = resolve_oncotree_code(clean_tumor_raw) or clean_tumor_raw
 
         if not self._api_key:
             return self._skipped_envelope(
@@ -4198,12 +4679,16 @@ __all__ = [
     "CivicClient",
     "ClinPgxClient",
     "CpicClient",
+    "CYP2D6_MODERATE_INHIBITORS",
+    "CYP2D6_STRONG_INHIBITORS",
     "DailyMedClient",
     "EnsemblRestClient",
     "NciTrialsClient",
     "OncoKbClient",
+    "apply_cyp2d6_phenoconversion",
     "lookup_cpic_fallback",
     "make_ensembl_assembly_mapper",
+    "make_ensembl_sequence_fetcher",
     "nci_trial_to_eligibility_card",
     "parse_dailymed_spl_xml",
     "summarize_cbioportal_payload",
@@ -4215,4 +4700,6 @@ __all__ = [
     "summarize_nci_trials_payload",
     "summarize_oncokb_payload",
     "summarize_precision_oncology_payload",
+    "translate_pgx_diplotype_to_phenotype",
+    "verify_grch38_liftover_ref_base",
 ]

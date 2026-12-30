@@ -9,7 +9,9 @@ exact `ref == seq[pos_1b]` (`ref_base_verified`) against local reference sequenc
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import csv
 import gzip
+import io
 import math
 import os
 from pathlib import Path
@@ -94,6 +96,11 @@ class VcfVariantRecord(BaseModel):
     format_keys: list[str] = Field(default_factory=list)
     samples: dict[str, SampleCallMetrics] = Field(default_factory=dict)
     genome_build: Literal["GRCh37", "GRCh38", "UNKNOWN"] = "UNKNOWN"
+    tumor_sample_name: Optional[str] = None
+    normal_sample_name: Optional[str] = None
+    csq_fields: list[str] = Field(default_factory=list)
+    ann_fields: list[str] = Field(default_factory=list)
+    bcsq_fields: list[str] = Field(default_factory=list)
 
     @property
     def coord_str(self) -> str:
@@ -109,7 +116,28 @@ class ParsedVcfFile(BaseModel):
     reference_header: Optional[str] = None
     contigs: dict[str, Optional[int]] = Field(default_factory=dict)
     sample_names: list[str] = Field(default_factory=list)
+    tumor_sample_name: Optional[str] = None
+    normal_sample_name: Optional[str] = None
+    csq_fields: list[str] = Field(default_factory=list)
+    ann_fields: list[str] = Field(default_factory=list)
+    bcsq_fields: list[str] = Field(default_factory=list)
     variants: list[VcfVariantRecord] = Field(default_factory=list)
+
+
+class ParsedCnvRecord(BaseModel):
+    """Structured copy-number alteration row parsed from `.cnv.tsv` / `.cnv.csv` tables."""
+
+    gene: str
+    chrom: Optional[str] = None
+    start_1b: Optional[int] = Field(default=None, ge=1)
+    end_1b: Optional[int] = Field(default=None, ge=1)
+    copy_number: float = Field(ge=0.0)
+    log2_ratio: Optional[float] = None
+    call_type: Literal["AMP", "GAIN", "HOMDEL", "HETLOSS", "LOH", "NEUTRAL"] = "NEUTRAL"
+    baf: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    loh: Optional[bool] = None
+    pipeline: Optional[str] = None
+    source_path: Optional[str] = None
 
 
 class LiftoverInterval(BaseModel):
@@ -317,6 +345,8 @@ class LiftoverResult(BaseModel):
     ref_base_verified: bool
     observed_target_ref: Optional[str] = None
     failure_reason: Optional[str] = None
+    reanchored_5prime: bool = False
+    reanchored_5prime_coord: Optional[str] = None
 
 
 class GenomicsArchiveScanResult(BaseModel):
@@ -326,6 +356,8 @@ class GenomicsArchiveScanResult(BaseModel):
     root_dir: str
     archive_files: list[str] = Field(default_factory=list)
     vcf_files: list[str] = Field(default_factory=list)
+    cnv_files: list[str] = Field(default_factory=list)
+    parsed_cnv_records: list[ParsedCnvRecord] = Field(default_factory=list)
     excluded_junk_files: list[str] = Field(default_factory=list)
     checksum_status: dict[str, Literal["PASS", "FAIL", "UNCHECKED"]] = Field(default_factory=dict)
     checksum_failures: list[str] = Field(default_factory=list)
@@ -523,6 +555,13 @@ def detect_genome_build(
     return "UNKNOWN"
 
 
+_INFO_PIPE_FORMAT_RE = re.compile(r"Format:\s*([A-Za-z0-9_|\s]+)", re.IGNORECASE)
+_INFO_SNPEFF_FORMAT_RE = re.compile(
+    r"Functional annotations:\s*['\"]?([A-Za-z0-9_.|\s/]+)['\"]?",
+    re.IGNORECASE,
+)
+
+
 def parse_vcf_text(
     vcf_text: str,
     *,
@@ -533,6 +572,11 @@ def parse_vcf_text(
     reference_header: Optional[str] = None
     contigs: dict[str, Optional[int]] = {}
     sample_names: list[str] = []
+    tumor_sample_name: Optional[str] = None
+    normal_sample_name: Optional[str] = None
+    csq_fields: list[str] = []
+    ann_fields: list[str] = []
+    bcsq_fields: list[str] = []
     raw_rows: list[tuple[str, int, str, str, str, Optional[float], str, dict[str, Any], list[str], dict[str, SampleCallMetrics]]] = []
     chroms_seen: list[str] = []
 
@@ -541,10 +585,38 @@ def parse_vcf_text(
         if not line.strip():
             continue
         if line.startswith("##"):
+            low_hdr = line.lower()
             if line.startswith("##fileformat="):
                 fileformat = line.split("=", 1)[1].strip()
             elif line.startswith("##reference="):
                 reference_header = line.split("=", 1)[1].strip()
+            elif low_hdr.startswith("##tumor_sample="):
+                tumor_sample_name = line.split("=", 1)[1].strip().strip('"')
+            elif low_hdr.startswith("##normal_sample="):
+                normal_sample_name = line.split("=", 1)[1].strip().strip('"')
+            elif low_hdr.startswith("##sample=<") and line.endswith(">"):
+                inner = line[len("##SAMPLE=<") : -1]
+                s_id_m = re.search(r"(?:^|,)ID=([^,>]+)", inner)
+                if s_id_m:
+                    s_id = s_id_m.group(1).strip().strip('"')
+                    low_inner = inner.lower()
+                    if any(tok in low_inner for tok in ("normal", "germline", "blood", "control")) and not normal_sample_name:
+                        normal_sample_name = s_id
+                    elif any(tok in low_inner for tok in ("tumor", "tumour", "somatic", "neoplasm")) and not tumor_sample_name:
+                        tumor_sample_name = s_id
+            elif low_hdr.startswith("##info=<"):
+                if "id=csq," in low_hdr:
+                    fm = _INFO_PIPE_FORMAT_RE.search(line)
+                    if fm:
+                        csq_fields = [tok.strip().rstrip('">') for tok in fm.group(1).split("|") if tok.strip()]
+                elif "id=ann," in low_hdr:
+                    fm = _INFO_SNPEFF_FORMAT_RE.search(line) or _INFO_PIPE_FORMAT_RE.search(line)
+                    if fm:
+                        ann_fields = [tok.strip().rstrip("'\">") for tok in fm.group(1).split("|") if tok.strip()]
+                elif "id=bcsq," in low_hdr:
+                    fm = _INFO_PIPE_FORMAT_RE.search(line)
+                    if fm:
+                        bcsq_fields = [tok.strip().rstrip('">') for tok in fm.group(1).split("|") if tok.strip()]
             else:
                 m = _CONTIG_RE.match(line)
                 if m:
@@ -631,6 +703,11 @@ def parse_vcf_text(
                 format_keys=fmt_keys,
                 samples=samples_map,
                 genome_build=build,
+                tumor_sample_name=tumor_sample_name,
+                normal_sample_name=normal_sample_name,
+                csq_fields=list(csq_fields),
+                ann_fields=list(ann_fields),
+                bcsq_fields=list(bcsq_fields),
             )
         )
 
@@ -641,6 +718,11 @@ def parse_vcf_text(
         reference_header=reference_header,
         contigs=contigs,
         sample_names=sample_names,
+        tumor_sample_name=tumor_sample_name,
+        normal_sample_name=normal_sample_name,
+        csq_fields=csq_fields,
+        ann_fields=ann_fields,
+        bcsq_fields=bcsq_fields,
         variants=variants,
     )
 
@@ -893,6 +975,128 @@ def _parse_assembly_mapper_result(
     return norm_chrom, pos_int, norm_strand
 
 
+def _reanchor_minus_strand_indel(
+    *,
+    tgt_chrom: str,
+    target_of_src_pos: int,
+    src_ref_u: str,
+    src_alt_u: str,
+    reference_windows: Optional[Mapping[str, ReferenceWindowValue]],
+    target_sequence_fetcher: Optional[Callable[[str, int, int], Optional[str]]],
+) -> tuple[int, str, str, bool, Optional[str], bool, Optional[str]]:
+    """Re-anchor a minus-strand lifted VCF indel onto its true 5' target-strand padding base.
+
+    Returns `(tgt_pos, tgt_ref, tgt_alt, ref_base_verified, observed_ref, reanchored_5prime, failure_reason)`.
+    """
+    # Strip shared 5' source-strand padding prefix (leaving pure deleted/inserted event alleles)
+    max_prefix = min(len(src_ref_u), len(src_alt_u))
+    prefix_len = 0
+    while prefix_len < max_prefix and src_ref_u[prefix_len] == src_alt_u[prefix_len]:
+        prefix_len += 1
+
+    if prefix_len == 0:
+        # Complex delins with no shared 5' padding base: whole span inverts cleanly
+        tgt_pos = target_of_src_pos - (len(src_ref_u) - 1)
+        if tgt_pos < 1:
+            raise ValueError(
+                f"Minus-strand liftover yielded invalid 1-based target coordinate {tgt_chrom}:{tgt_pos}"
+            )
+        tgt_ref = reverse_complement(src_ref_u)
+        tgt_alt = reverse_complement(src_alt_u)
+        if reference_windows is not None:
+            ver = verify_ref_base(tgt_chrom, tgt_pos, tgt_ref, reference_windows)
+            return tgt_pos, tgt_ref, tgt_alt, ver.ref_base_verified, ver.observed_ref, False, ver.failure_reason
+        if target_sequence_fetcher is not None:
+            fetched = target_sequence_fetcher(tgt_chrom, tgt_pos, tgt_pos + len(tgt_ref) - 1)
+            if fetched:
+                obs = fetched.strip().upper()
+                ok = obs == tgt_ref
+                return (
+                    tgt_pos,
+                    tgt_ref,
+                    tgt_alt,
+                    ok,
+                    obs,
+                    False,
+                    None if ok else f"REF mismatch at {tgt_chrom}:{tgt_pos}: expected '{tgt_ref}', reference has '{obs}'",
+                )
+        return (
+            tgt_pos,
+            tgt_ref,
+            tgt_alt,
+            False,
+            None,
+            False,
+            "Minus-strand complex indel liftover requires target reference sequence verification",
+        )
+
+    trimmed_ref = src_ref_u[prefix_len:]
+    trimmed_alt = src_alt_u[prefix_len:]
+    rc_trimmed_ref = reverse_complement(trimmed_ref)
+    rc_trimmed_alt = reverse_complement(trimmed_alt)
+    event_tgt_start = target_of_src_pos - prefix_len - len(trimmed_ref) + 1
+    anchor_pos = event_tgt_start - 1
+
+    if anchor_pos < 1:
+        raise ValueError(
+            f"Minus-strand indel liftover yielded invalid 5' anchor position {tgt_chrom}:{anchor_pos}"
+        )
+
+    needed_end = anchor_pos + len(rc_trimmed_ref)
+    # Try local reference_windows first (fetching slightly upstream to enable left-normalization if present)
+    effective_windows: dict[str, ReferenceWindowValue] = {}
+    if reference_windows is not None:
+        effective_windows = dict(reference_windows)
+    elif target_sequence_fetcher is not None:
+        fetch_start = max(1, anchor_pos - 16)
+        fetched_seq = target_sequence_fetcher(tgt_chrom, fetch_start, needed_end)
+        if fetched_seq:
+            effective_windows = {tgt_chrom: (fetch_start, fetched_seq.strip().upper())}
+
+    if effective_windows:
+        anchor_check = verify_ref_base(tgt_chrom, anchor_pos, "N", effective_windows)
+        if anchor_check.observed_ref and len(anchor_check.observed_ref) == 1:
+            anchor_base = anchor_check.observed_ref
+            tgt_pos = anchor_pos
+            tgt_ref = anchor_base + rc_trimmed_ref
+            tgt_alt = anchor_base + rc_trimmed_alt
+            # Left-normalize across homopolymers while upstream base is covered in local window
+            while tgt_pos > 1 and len(tgt_ref) > 0 and len(tgt_alt) > 0 and tgt_ref[-1] == tgt_alt[-1]:
+                prev_check = verify_ref_base(tgt_chrom, tgt_pos - 1, "N", effective_windows)
+                if not prev_check.observed_ref:
+                    break
+                prev_base = prev_check.observed_ref
+                tgt_ref = prev_base + tgt_ref[:-1]
+                tgt_alt = prev_base + tgt_alt[:-1]
+                tgt_pos -= 1
+            ver = verify_ref_base(tgt_chrom, tgt_pos, tgt_ref, effective_windows)
+            return (
+                tgt_pos,
+                tgt_ref,
+                tgt_alt,
+                ver.ref_base_verified,
+                ver.observed_ref,
+                True,
+                ver.failure_reason,
+            )
+
+    # Without target sequence at `anchor_pos`, fail closed (`ref_base_verified=False`) rather than
+    # silently emitting a right-padded / 1-bp-shifted VCF indel.
+    fallback_pos = max(1, target_of_src_pos - (len(src_ref_u) - 1))
+    return (
+        fallback_pos,
+        reverse_complement(src_ref_u),
+        reverse_complement(src_alt_u),
+        False,
+        None,
+        False,
+        (
+            f"Minus-strand indel liftover at {tgt_chrom}:{anchor_pos} requires target reference sequence "
+            "to re-anchor the 5' VCF padding base; ref_base_verified=False"
+        ),
+    )
+
+
 def liftover_coordinate(
     chrom: str,
     pos_1b: int,
@@ -902,6 +1106,8 @@ def liftover_coordinate(
     source_build: Literal["GRCh37", "GRCh38"] = "GRCh37",
     target_build: Literal["GRCh37", "GRCh38"] = "GRCh38",
     reference_windows: Optional[Mapping[str, ReferenceWindowValue]] = None,
+    target_sequence_fetcher: Optional[Callable[[str, int, int], Optional[str]]] = None,
+    reanchor_minus_strand_indels: bool = False,
     intervals: Optional[Sequence[LiftoverInterval]] = None,
     assembly_mapper: Optional[Callable[..., Any]] = None,
     config_path: Optional[Path | str] = None,
@@ -918,6 +1124,7 @@ def liftover_coordinate(
     """
     ref_u = ref.strip().upper()
     alt_u = alt.strip().upper()
+    is_indel = len(ref_u) != len(alt_u)
     src_chrom_norm = normalize_chrom(chrom, source_build)
     src_coord = f"{src_chrom_norm}:{pos_1b}:{ref_u}>{alt_u}"
 
@@ -926,6 +1133,8 @@ def liftover_coordinate(
         tgt_pos = pos_1b
         tgt_ref = ref_u
         tgt_alt = alt_u
+        mapped_strand: Literal["+", "-"] = "+"
+        target_of_src_pos = pos_1b
     else:
         effective_intervals = (
             tuple(intervals)
@@ -939,21 +1148,26 @@ def liftover_coordinate(
                 break
 
         if matched_interval is not None:
+            mapped_strand = matched_interval.strand
             if source_build == "GRCh37":
                 tgt_chrom = normalize_chrom(matched_interval.grch38_chrom, "GRCh38")
                 if matched_interval.strand == "+":
-                    tgt_pos = matched_interval.grch38_start + (pos_1b - matched_interval.grch37_start)
+                    target_of_src_pos = matched_interval.grch38_start + (pos_1b - matched_interval.grch37_start)
+                    tgt_pos = target_of_src_pos
                     tgt_ref, tgt_alt = ref_u, alt_u
                 else:
-                    tgt_pos = matched_interval.grch38_end - (pos_1b - matched_interval.grch37_start) - (len(ref_u) - 1)
+                    target_of_src_pos = matched_interval.grch38_end - (pos_1b - matched_interval.grch37_start)
+                    tgt_pos = target_of_src_pos - (len(ref_u) - 1)
                     tgt_ref, tgt_alt = reverse_complement(ref_u), reverse_complement(alt_u)
             else:
                 tgt_chrom = normalize_chrom(matched_interval.grch37_chrom, "GRCh37")
                 if matched_interval.strand == "+":
-                    tgt_pos = matched_interval.grch37_start + (pos_1b - matched_interval.grch38_start)
+                    target_of_src_pos = matched_interval.grch37_start + (pos_1b - matched_interval.grch38_start)
+                    tgt_pos = target_of_src_pos
                     tgt_ref, tgt_alt = ref_u, alt_u
                 else:
-                    tgt_pos = matched_interval.grch37_end - (pos_1b - matched_interval.grch38_start) - (len(ref_u) - 1)
+                    target_of_src_pos = matched_interval.grch37_end - (pos_1b - matched_interval.grch38_start)
+                    tgt_pos = target_of_src_pos - (len(ref_u) - 1)
                     tgt_ref, tgt_alt = reverse_complement(ref_u), reverse_complement(alt_u)
         elif assembly_mapper is not None:
             raw_mapped = assembly_mapper(src_chrom_norm, pos_1b, source_build, target_build)
@@ -962,10 +1176,11 @@ def liftover_coordinate(
                 raise ValueError(
                     f"assembly_mapper could not map {source_build} {src_chrom_norm}:{pos_1b} to {target_build}"
                 )
-            tgt_chrom, raw_tgt_pos, strand = validated
-            if strand == "-":
+            tgt_chrom, raw_tgt_pos, mapped_strand = validated
+            target_of_src_pos = raw_tgt_pos
+            if mapped_strand == "-":
                 tgt_pos = raw_tgt_pos - (len(ref_u) - 1)
-                if tgt_pos < 1:
+                if not is_indel and tgt_pos < 1:
                     raise ValueError(
                         f"Minus-strand liftover yielded invalid 1-based target coordinate {tgt_chrom}:{tgt_pos}"
                     )
@@ -980,7 +1195,63 @@ def liftover_coordinate(
                 f"`offline_fallback_caches.liftover_intervals` in config/oncology_multiomic.yaml"
             )
 
+    if source_build != target_build and mapped_strand == "-" and is_indel:
+        (
+            re_pos,
+            re_ref,
+            re_alt,
+            re_verified_ok,
+            re_observed_ref,
+            reanchored,
+            fail_reason,
+        ) = _reanchor_minus_strand_indel(
+            tgt_chrom=tgt_chrom,
+            target_of_src_pos=target_of_src_pos,
+            src_ref_u=ref_u,
+            src_alt_u=alt_u,
+            reference_windows=reference_windows,
+            target_sequence_fetcher=target_sequence_fetcher,
+        )
+        re_coord = f"{tgt_chrom}:{re_pos}:{re_ref}>{re_alt}" if reanchored else None
+        if reanchor_minus_strand_indels or target_sequence_fetcher is not None or reference_windows is None:
+            return LiftoverResult(
+                source_build=source_build,
+                target_build=target_build,
+                source_coord=src_coord,
+                target_chrom=tgt_chrom,
+                target_pos_1b=re_pos,
+                target_ref=re_ref,
+                target_alt=re_alt,
+                target_coord=f"{tgt_chrom}:{re_pos}:{re_ref}>{re_alt}",
+                ref_base_verified=re_verified_ok,
+                observed_target_ref=re_observed_ref,
+                failure_reason=fail_reason,
+                reanchored_5prime=reanchored,
+                reanchored_5prime_coord=re_coord,
+            )
+        ver_span = verify_ref_base(tgt_chrom, tgt_pos, tgt_ref, reference_windows)
+        return LiftoverResult(
+            source_build=source_build,
+            target_build=target_build,
+            source_coord=src_coord,
+            target_chrom=tgt_chrom,
+            target_pos_1b=tgt_pos,
+            target_ref=tgt_ref,
+            target_alt=tgt_alt,
+            target_coord=f"{tgt_chrom}:{tgt_pos}:{tgt_ref}>{tgt_alt}",
+            ref_base_verified=ver_span.ref_base_verified,
+            observed_target_ref=ver_span.observed_ref,
+            failure_reason=ver_span.failure_reason,
+            reanchored_5prime=False,
+            reanchored_5prime_coord=re_coord,
+        )
+
     tgt_coord = f"{tgt_chrom}:{tgt_pos}:{tgt_ref}>{tgt_alt}"
+
+    if reference_windows is None and target_sequence_fetcher is not None:
+        fetched_seq = target_sequence_fetcher(tgt_chrom, tgt_pos, tgt_pos + len(tgt_ref) - 1)
+        if fetched_seq:
+            reference_windows = {tgt_chrom: (tgt_pos, fetched_seq.strip().upper())}
 
     if reference_windows is None:
         return LiftoverResult(
@@ -1011,6 +1282,191 @@ def liftover_coordinate(
         observed_target_ref=ver.observed_ref,
         failure_reason=ver.failure_reason,
     )
+
+
+def _infer_cnv_call_type(
+    raw_call: Optional[str],
+    copy_number: float,
+    loh_flag: Optional[bool],
+) -> Literal["AMP", "GAIN", "HOMDEL", "HETLOSS", "LOH", "NEUTRAL"]:
+    tok = re.sub(r"[^A-Z0-9]+", "_", (raw_call or "").strip().upper()).strip("_")
+    if tok in {"HOMDEL", "HOM_DEL", "HOMOZYGOUS_DELETION", "DEEP_DELETION", "DEL_HOM", "BIALLELIC_LOSS"}:
+        return "HOMDEL"
+    if tok in {"AMP", "AMPLIFICATION", "HIGH_AMP", "FOCAL_AMP"}:
+        return "AMP"
+    if tok in {"GAIN", "LOW_GAIN", "DUP", "DUPLICATION"}:
+        return "GAIN"
+    if tok in {"LOH", "CN_LOH", "CNLOH", "COPY_NEUTRAL_LOH"}:
+        return "LOH"
+    if tok in {"HETLOSS", "HET_LOSS", "LOSS", "HEMI_DEL", "HETEROZYGOUS_DELETION", "SHALLOW_DELETION"}:
+        return "HOMDEL" if copy_number < 0.8 else "HETLOSS"
+    if copy_number < 0.8:
+        return "HOMDEL"
+    if copy_number < 1.5:
+        return "HETLOSS"
+    if copy_number >= 6.0:
+        return "AMP"
+    if copy_number >= 3.0:
+        return "GAIN"
+    if loh_flag:
+        return "LOH"
+    return "NEUTRAL"
+
+
+def parse_cnv_table_text(
+    text: str,
+    *,
+    delimiter: Optional[str] = None,
+    source_path: Optional[str] = None,
+) -> list[ParsedCnvRecord]:
+    """Parse `.cnv.tsv` / `.cnv.csv` text into typed `ParsedCnvRecord` rows."""
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if not lines:
+        return []
+    delim = delimiter
+    if delim is None:
+        if source_path and str(source_path).lower().endswith(".csv"):
+            delim = ","
+        elif "\t" in lines[0]:
+            delim = "\t"
+        else:
+            delim = ","
+    reader = csv.DictReader(io.StringIO("\n".join(lines)), delimiter=delim)
+    records: list[ParsedCnvRecord] = []
+    for raw_row in reader:
+        if not raw_row:
+            continue
+        row = {(k or "").strip().lower(): (v or "").strip() for k, v in raw_row.items() if k is not None}
+        gene = (
+            row.get("gene")
+            or row.get("gene_symbol")
+            or row.get("hugo_symbol")
+            or row.get("symbol")
+            or row.get("target")
+            or ""
+        ).strip()
+        if not gene or gene == ".":
+            continue
+
+        log2_val: Optional[float] = None
+        for l2_key in ("log2", "log2_ratio", "log2_copy_ratio", "logr"):
+            if row.get(l2_key) not in {None, "", ".", "NA", "nan", "NaN"}:
+                try:
+                    parsed_l2 = float(row[l2_key])
+                    if math.isfinite(parsed_l2):
+                        log2_val = parsed_l2
+                        break
+                except ValueError:
+                    pass
+
+        cn_val: Optional[float] = None
+        for cn_key in ("copy_number", "cn", "total_cn", "tcn", "estimated_copy_number", "abs_cn"):
+            if row.get(cn_key) not in {None, "", ".", "NA", "nan", "NaN"}:
+                try:
+                    parsed_cn = float(row[cn_key])
+                    if math.isfinite(parsed_cn) and parsed_cn >= 0.0:
+                        cn_val = parsed_cn
+                        break
+                except ValueError:
+                    pass
+        if cn_val is None and log2_val is not None:
+            cn_val = round(2.0 * (2.0 ** log2_val), 4)
+        if cn_val is None:
+            continue
+
+        baf_val: Optional[float] = None
+        for baf_key in ("baf", "b_allele_freq", "maf"):
+            if row.get(baf_key) not in {None, "", ".", "NA", "nan", "NaN"}:
+                try:
+                    parsed_baf = float(row[baf_key])
+                    if 0.0 <= parsed_baf <= 1.0:
+                        baf_val = parsed_baf
+                        break
+                except ValueError:
+                    pass
+
+        loh_val: Optional[bool] = None
+        raw_loh = row.get("loh") or row.get("is_loh") or ""
+        if raw_loh.lower() in {"true", "1", "yes", "loh", "cnloh"}:
+            loh_val = True
+        elif raw_loh.lower() in {"false", "0", "no"}:
+            loh_val = False
+        elif baf_val is not None and (baf_val >= 0.85 or baf_val <= 0.15) and cn_val >= 1.5:
+            loh_val = True
+
+        chrom_val = row.get("chrom") or row.get("chromosome") or row.get("chr") or None
+        start_val: Optional[int] = None
+        end_val: Optional[int] = None
+        for sk in ("start", "start_1b", "loc.start", "pos_start"):
+            if row.get(sk, "").isdigit() and int(row[sk]) >= 1:
+                start_val = int(row[sk])
+                break
+        for ek in ("end", "end_1b", "loc.end", "pos_end"):
+            if row.get(ek, "").isdigit() and int(row[ek]) >= 1:
+                end_val = int(row[ek])
+                break
+
+        raw_call = row.get("call_type") or row.get("call") or row.get("status") or row.get("alteration") or None
+        call_type = _infer_cnv_call_type(raw_call, cn_val, loh_val)
+        pipeline_val = row.get("pipeline") or row.get("caller") or row.get("source") or None
+
+        records.append(
+            ParsedCnvRecord(
+                gene=gene.upper(),
+                chrom=chrom_val,
+                start_1b=start_val,
+                end_1b=end_val,
+                copy_number=cn_val,
+                log2_ratio=log2_val,
+                call_type=call_type,
+                baf=baf_val,
+                loh=loh_val,
+                pipeline=pipeline_val,
+                source_path=source_path,
+            )
+        )
+    return records
+
+
+def parse_cnv_table_file(cnv_path: Path | str) -> list[ParsedCnvRecord]:
+    """Parse a local `.cnv.tsv` or `.cnv.csv` file into structured `ParsedCnvRecord` records."""
+    path = Path(cnv_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"CNV table file not found: {path}")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return parse_cnv_table_text(text, source_path=str(path))
+
+
+def pair_cnv_records_with_rna(
+    cnv_records: Sequence[ParsedCnvRecord],
+    *,
+    rna_tpm_by_gene: Optional[Mapping[str, float]] = None,
+    rna_read_count_by_gene: Optional[Mapping[str, int]] = None,
+    gtex_normal_tpm_by_gene: Optional[Mapping[str, float]] = None,
+) -> list[dict[str, Any]]:
+    """Convert parsed `ParsedCnvRecord` entries into `CnvExpressionInput`-compatible dicts."""
+    tpm_norm = {k.strip().upper(): float(v) for k, v in (rna_tpm_by_gene or {}).items()}
+    rc_norm = {k.strip().upper(): int(v) for k, v in (rna_read_count_by_gene or {}).items()}
+    gtex_norm = {k.strip().upper(): float(v) for k, v in (gtex_normal_tpm_by_gene or {}).items()}
+    paired: list[dict[str, Any]] = []
+    for rec in cnv_records:
+        g = rec.gene.strip().upper()
+        if g not in tpm_norm:
+            continue
+        paired.append(
+            {
+                "gene": g,
+                "copy_number": rec.copy_number,
+                "call_type": rec.call_type,
+                "pipeline": rec.pipeline or "cnv_table",
+                "rna_read_count": rc_norm.get(g),
+                "approx_tpm": tpm_norm[g],
+                "gtex_normal_brain_tpm": gtex_norm.get(g),
+                "baf": rec.baf,
+                "loh": rec.loh,
+            }
+        )
+    return paired
 
 
 def _is_genomics_archive(path: Path) -> bool:
@@ -1071,9 +1527,12 @@ def scan_genomics_archive(
 
     archive_files: list[str] = []
     vcf_files: list[str] = []
+    cnv_files: list[str] = []
+    parsed_cnv_records: list[ParsedCnvRecord] = []
     checksum_status: dict[str, Literal["PASS", "FAIL", "UNCHECKED"]] = {}
     checksum_failures: list[str] = []
     detected_builds: dict[str, str] = {}
+    cnv_parsed_ok = 0
 
     for fpath in candidate_files:
         rel = fpath.relative_to(root).as_posix()
@@ -1093,6 +1552,16 @@ def scan_genomics_archive(
                 detected_builds[rel] = parsed.genome_build
             except Exception as exc:
                 unread_items.append(f"vcf_parse_error:{rel}:{exc}")
+        elif low.endswith(".cnv.tsv") or low.endswith(".cnv.csv"):
+            cnv_files.append(rel)
+            try:
+                recs = parse_cnv_table_file(fpath)
+                for cnv_rec in recs:
+                    cnv_rec.source_path = rel
+                parsed_cnv_records.extend(recs)
+                cnv_parsed_ok += 1
+            except Exception as exc:
+                unread_items.append(f"cnv_parse_error:{rel}:{exc}")
 
     modalities_present: list[str] = []
     modalities_absent: list[str] = []
@@ -1101,6 +1570,8 @@ def scan_genomics_archive(
     has_fastq = any(f.lower().endswith((".fastq", ".fastq.gz", ".fq", ".fq.gz", ".tar.gz")) for f in archive_files)
     for mod, present in (("vcf", has_vcf), ("bam_cram", has_bam), ("fastq_archive", has_fastq)):
         (modalities_present if present else modalities_absent).append(mod)
+    if cnv_files:
+        modalities_present.append("cnv")
 
     manifest = CoverageManifest(
         case_id=case_id,
@@ -1108,8 +1579,8 @@ def scan_genomics_archive(
         docs_total=len(vcf_files),
         docs_extracted=len([v for v in vcf_files if v in detected_builds]),
         docs_ocr_fallback=0,
-        tables_total=0,
-        tables_downloaded=0,
+        tables_total=len(cnv_files),
+        tables_downloaded=cnv_parsed_ok,
         tables_413_capped=[],
         raw_archives_md5_verified=checksum_status,
         fallback_mappings={},
@@ -1123,6 +1594,8 @@ def scan_genomics_archive(
         root_dir=str(root),
         archive_files=archive_files,
         vcf_files=vcf_files,
+        cnv_files=cnv_files,
+        parsed_cnv_records=parsed_cnv_records,
         excluded_junk_files=excluded_junk,
         checksum_status=checksum_status,
         checksum_failures=checksum_failures,

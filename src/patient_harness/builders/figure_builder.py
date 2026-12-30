@@ -287,12 +287,12 @@ def build_lab_trajectory_figure(
                     oy = min(y1, py1) - max(y0, py0)
                     if ox > -0.008 and oy > -0.012:
                         pen += 20.0 + max(ox, 0.0) * max(oy, 0.0) * 100.0
-                # Penalize colliding with neighboring scatter dots (prevents labels covering adjacent markers)
+                # Penalize colliding with neighboring scatter dots (prevents labels covering stacked inpatient burst markers)
                 for j_idx, (pfx, pfy) in enumerate(all_pt_fracs):
                     if j_idx == own_idx:
                         continue
-                    if (x0 - 0.015) <= pfx <= (x1 + 0.015) and (y0 - 0.035) <= pfy <= (y1 + 0.035):
-                        pen += 6.0
+                    if (x0 - 0.018) <= pfx <= (x1 + 0.018) and (y0 - 0.045) <= pfy <= (y1 + 0.045):
+                        pen += 18.0
                 return pen
 
             for k_idx in key_indices:
@@ -301,6 +301,11 @@ def build_lab_trajectory_figure(
                 val_k = vals[k_idx]
                 frac_x = (dt_k - dates[0]).days / float(total_days)
                 frac_y = (val_k - y_min) / float(y_span)
+                burst_neighbors = sum(
+                    1
+                    for j_idx, (pfx, _) in enumerate(all_pt_fracs)
+                    if j_idx != k_idx and abs(pfx - frac_x) <= 0.028
+                )
                 in_callout_zone = bool(
                     audit.suspected_analytical_lab_offset and frac_x < 0.65 and val_k >= y_max - 0.25 * y_span
                 )
@@ -312,27 +317,38 @@ def build_lab_trajectory_figure(
                     cands = [
                         (-6, 8, "right"),
                         (-6, -14, "right"),
-                        (-12, 12, "right"),
-                        (-12, -16, "right"),
+                        (-14, 14, "right"),
+                        (-14, -18, "right"),
+                        (-24, 18, "right"),
+                        (-24, -22, "right"),
                     ]
                     if prefer_below:
-                        cands = [cands[1], cands[0], cands[3], cands[2]]
+                        cands = [cands[1], cands[0], cands[3], cands[2], cands[5], cands[4]]
                 elif frac_x <= 0.12:
-                    # Keep leftmost labels strictly inside the left spine
+                    # Keep leftmost labels strictly inside the left spine (with wide lateral callouts for inpatient bursts)
                     cands = [
                         (6, 8, "left"),
                         (6, -14, "left"),
-                        (12, 12, "left"),
-                        (12, -16, "left"),
+                        (14, 14, "left"),
+                        (14, -18, "left"),
+                        (24, 16, "left"),
+                        (24, -20, "left"),
+                        (34, 12, "left"),
+                        (34, -16, "left"),
                     ]
                     if prefer_below:
-                        cands = [cands[1], cands[0], cands[3], cands[2]]
+                        cands = [cands[1], cands[0], cands[3], cands[2], cands[5], cands[4], cands[7], cands[6]]
+                    if burst_neighbors >= 2:
+                        # Prefer lateral callout offsets right away when stacked inpatient burst points exist at x ~= 0
+                        cands = cands[4:] + cands[:4]
                 elif dt_k in start_dates_set:
                     cands = [
                         (-8, -14 if prefer_below else 8, "right"),
                         (-8, 10 if prefer_below else -14, "right"),
                         (8, -14 if prefer_below else 8, "left"),
                         (8, 10 if prefer_below else -14, "left"),
+                        (-22, -18 if prefer_below else 14, "right"),
+                        (22, -18 if prefer_below else 14, "left"),
                     ]
                 else:
                     y_pri = -14 if prefer_below else 8
@@ -344,7 +360,13 @@ def build_lab_trajectory_figure(
                         (10, y_pri, "left"),
                         (-10, y_alt, "right"),
                         (10, y_alt, "left"),
+                        (22, y_pri, "left"),
+                        (-22, y_pri, "right"),
+                        (22, y_alt, "left"),
+                        (-22, y_alt, "right"),
                     ]
+                    if burst_neighbors >= 2:
+                        cands = cands[6:] + cands[:6]
 
                 best_ox, best_oy, best_ha = cands[0]
                 best_box = _annot_box_frac(frac_x, frac_y, best_ox, best_oy, best_ha, len(v_str))
@@ -359,6 +381,7 @@ def build_lab_trajectory_figure(
                         best_box = cand_box
                         best_pen = cand_pen
 
+                use_leader = abs(best_ox) >= 18 or abs(best_oy) >= 18
                 ax.annotate(
                     v_str,
                     (dt_k, val_k),
@@ -368,6 +391,11 @@ def build_lab_trajectory_figure(
                     fontsize=8,
                     fontweight="bold",
                     color="#263238",
+                    arrowprops=(
+                        {"arrowstyle": "-", "color": "#90A4AE", "lw": 0.65, "shrinkA": 0, "shrinkB": 3}
+                        if use_leader
+                        else None
+                    ),
                 )
                 placed_boxes.append(best_box)
 
@@ -1289,6 +1317,60 @@ def _swimmer_classify_event_kind(kind_raw: str, label: str, assay_type: str = ""
     return "biopsy"
 
 
+_INLINE_DATE_RE = re.compile(
+    r"\b(\d{4}-\d{2}-\d{2}|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},\s+\d{4})\b",
+    re.IGNORECASE,
+)
+
+
+def _swimmer_extract_dates_from_text(text: Any) -> list[date]:
+    s = str(text or "")
+    found: list[date] = []
+    for m in _INLINE_DATE_RE.finditer(s):
+        dt = _swimmer_parse_date(m.group(1))
+        if dt is not None and dt not in found:
+            found.append(dt)
+    return sorted(found)
+
+
+def _swimmer_fallback_med_start_date(
+    ledger: Optional[CaseLedger],
+    med_name: str,
+    source_note: Any,
+) -> Optional[date]:
+    """Infer a fallback treatment start date from `source_note`, `medication_peak_audits`, or clinical SentenceRefs."""
+    note_dates = _swimmer_extract_dates_from_text(source_note)
+    if note_dates:
+        return note_dates[0]
+    if ledger is None:
+        return None
+    name_tokens = [
+        tok.lower()
+        for tok in re.findall(r"[A-Za-z0-9]{4,}", med_name)
+        if tok.lower() not in {"cancer", "vaccine", "vaccines", "peptide", "therapy"}
+    ]
+    if not name_tokens and med_name.strip():
+        name_tokens = [med_name.strip().lower()[:6]]
+
+    for peak in getattr(ledger, "medication_peak_audits", None) or []:
+        if isinstance(peak, Mapping):
+            pm = str(peak.get("medication") or peak.get("canonical_name") or "").lower()
+            if any(nt in pm for nt in name_tokens):
+                dt = _swimmer_parse_date(peak.get("start_date") or peak.get("peak_date") or peak.get("date"))
+                if dt is not None:
+                    return dt
+
+    matched_dates: list[date] = []
+    for hyp in ledger.actionable_hypotheses:
+        for sr in hyp.sentence_refs:
+            if sr.provenance in {"CLINICAL_RECORD", "DONOR_VERIFIED_UPDATE"} and sr.hydrated_verbatim:
+                vlow = sr.hydrated_verbatim.lower()
+                if any(nt in vlow for nt in name_tokens):
+                    matched_dates.extend(_swimmer_extract_dates_from_text(sr.hydrated_verbatim))
+    return min(matched_dates) if matched_dates else None
+
+
 def _swimmer_extract_treatments(
     ledger: Optional[CaseLedger],
     treatments: Optional[Sequence[Any]],
@@ -1350,10 +1432,14 @@ def _swimmer_extract_treatments(
         if start_d is None:
             if holds:
                 start_d = holds[0]
+            elif restarts:
+                start_d = restarts[0]
             elif end_d is not None:
                 start_d = end_d
             else:
-                continue
+                start_d = _swimmer_fallback_med_start_date(ledger, name, row.get("source_note"))
+                if start_d is None:
+                    continue
         if end_d is not None and end_d < start_d:
             start_d, end_d = end_d, start_d
 
@@ -1564,6 +1650,25 @@ def _swimmer_extract_procedures(
                         "label": finding.summary,
                     }
                 )
+        if not raw_items:
+            for hyp in ledger.actionable_hypotheses:
+                for sr in hyp.sentence_refs:
+                    if sr.provenance in {"CLINICAL_RECORD", "DONOR_VERIFIED_UPDATE"} and sr.hydrated_verbatim:
+                        m_proc = re.search(
+                            r"\b(craniotomy|resection|biopsy|lobectomy|colectomy|whipple|nephrectomy|mastectomy)\b",
+                            sr.hydrated_verbatim,
+                            re.IGNORECASE,
+                        )
+                        if m_proc:
+                            dts = _swimmer_extract_dates_from_text(sr.hydrated_verbatim)
+                            if dts:
+                                raw_items.append(
+                                    {
+                                        "event_date": dts[0],
+                                        "category": "PROCEDURE",
+                                        "label": m_proc.group(1).capitalize(),
+                                    }
+                                )
 
     out: list[dict[str, Any]] = []
     seen_keys: set[tuple[date, str]] = set()
