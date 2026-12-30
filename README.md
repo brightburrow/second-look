@@ -36,7 +36,7 @@
 
 ### For patients
 
-After a short appointment, many patients leave with records scattered across portals and PDFs: clinic notes, scan reports, years of blood tests, pathology and genetic reports, and sometimes raw tumor sequencing files. A careful side-by-side review of all of it catches data errors, reads every clinical trial's fine print, and notices tests that haven't been done. That kind of review mostly happens at large cancer centers. Second Look tries to make it available to anyone.
+Over the course of cancer care, records pile up across different portals and PDFs: clinic notes, scan reports, years of blood tests, pathology and genetic results, and sometimes raw tumor sequencing files. Appointments are rarely long enough to put all of those pieces side by side—checking for lab or genetic errors, spotting tests that haven't been run, and reading the fine print on clinical trials. That level of review usually takes a specialist team at a major cancer center. Second Look brings a structured, checkable version of that review to your own computer, so you can walk into your next visit with clear questions for your doctors.
 
 1. **It reads your records as they are.** You can give it a folder or ZIP file containing any of these, without reformatting:
    - PDFs, including scanned ones and genetic testing (NGS) reports
