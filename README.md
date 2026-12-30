@@ -322,10 +322,10 @@ second-look run ~/Downloads/my-records --model claude-opus-5-5-high --live-bio-p
 second-look run ~/Downloads/my-records --model kimi-code/k3.1-pro --live-bio-pull
 ```
 
-With direct APIs, you can use any model name your provider accepts. You can also set `OPENAI_BASE_URL` to route `--direct-api` to a custom gateway or a local OpenAI-compatible server (such as vLLM or Ollama). [`config/models.yaml`](config/models.yaml) lists the models available through the CLIs. Names like `gemini-4-neon-*` and `gemini-helium-*` are Gemini model tiers offered through the `agy` (Antigravity) CLI.
+With direct APIs, you can use any model name your provider accepts. You can also set `OPENAI_BASE_URL` to route `--direct-api` to a custom gateway or a local OpenAI-compatible server (such as vLLM or Ollama). [`config/models.yaml`](config/models.yaml) lists the models available through the CLIs. Names like `gemini-4-neon-*`, `gemini-4-carbon-*`, and `gemini-helium-*` are Gemini model tiers offered through the `agy` (Antigravity) CLI.
 
 > [!IMPORTANT]
-> **Only some models have been benchmarked so far:** `gemini-4-neon-xhigh` and `gemini-helium-xhigh`. Claude, OpenAI, and Kimi models are supported but do not have full v0.3.0 benchmark results listed here yet. See [How well does it work?](#how-well-does-it-work).
+> **Only some models have been benchmarked so far:** `gemini-4-neon-xhigh`, `gemini-helium-xhigh`, and `gemini-4-carbon-high`. Claude, OpenAI, and Kimi models are supported but do not have full v0.3.0 benchmark results listed here yet. See [How well does it work?](#how-well-does-it-work).
 
 ### Live evidence lookups (`--live-bio-pull`)
 
@@ -431,7 +431,7 @@ The full technical details are in [docs/architecture.md](docs/architecture.md).
 ## How well does it work?
 
 > [!NOTE]
-> **Read these results carefully.** Each of the 11 cases was run **3 times per model** (`33` runs per model, `66` total) with full v0.3.0 tooling, live database lookups, raw unharmonized labs, and a mechanical verification pass. Scores come from rubrics written by the project authors that independent oncologists have **not** yet validated. They show how the software behaves on test cases, not that it is clinically accurate.
+> **Read these results carefully.** Each of the 11 cases was run **3 times per model** (`33` runs per model, `99` total) with full v0.3.0 tooling, live database lookups, raw unharmonized labs, and a mechanical verification pass. Scores come from rubrics written by the project authors that independent oncologists have **not** yet validated. They show how the software behaves on test cases, not that it is clinically accurate.
 
 The benchmark suite has **11 oncology cases**:
 
@@ -444,12 +444,13 @@ Each case has **5 key findings** a careful reviewer should raise and **8 traps**
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **`gemini-4-neon-xhigh`** | 33 / 33 | **88.1 ± 12.1** | **91.7** | **4.76 / 5** | **27 / 33 (81.8%)** | **7 / 11** | 10m 28s |
 | **`gemini-helium-xhigh`** | 33 / 33 | **80.6 ± 21.8** | 90.0 | 4.73 / 5 | 24 / 33 (72.7%) | **7 / 11** | **6m 03s** |
+| **`gemini-4-carbon-high`** | 33 / 33 | **77.6 ± 19.3** | 80.0 | 4.33 / 5 | **27 / 33 (81.8%)** | **7 / 11** | 15m 29s |
 
-What these 66 runs showed:
+What these 99 runs showed:
 
-- **`gemini-4-neon-xhigh` leads overall (`+7.6` points, 95% CI `+0.7` to `+15.8`) and pulls far ahead on messy records.** On the 9 cleaner fictional pan-oncology cases (including CLL, multiple myeloma, and sarcoma/CUP), Neon (`91.5`) and Helium (`89.4`) scored closely while Helium ran **1.7× faster**. On the 2 hardest, messiest records (the real glioma case and `amber-cove-cedar`), Neon beat Helium by **`+32.1` points** (`73.0` vs. `40.9`, and `67.4` vs. `33.8` on the real glioma case).
-- **Stronger safety and quote discipline:** Neon had **0 quote hallucinations across all 33 runs** and avoided all 8 traps in `27 / 33` runs (`81.8%`), compared with Helium's `24 / 33` (`72.7%`, with 3 quote hallucinations and 4 trial-exclusion misses).
-- **Real-world records still have blind spots:** Both models missed a key baseline molecular-imaging finding on the real glioma case in all 3 repeats (`0 / 6`), showing why every output must be reviewed by a clinician.
+- **`gemini-4-neon-xhigh` leads cleanly overall** — ahead of Helium by **`+7.6` points** (95% CI `+0.7` to `+15.8`) and ahead of Carbon by **`+10.6` points** (95% CI `+4.9` to `+16.9`, winning 10 of 11 cases with 1 tie). On the 2 hardest, messiest records (the real glioma case and `amber-cove-cedar`), Neon (`73.0`) beat both Carbon (`46.8`) and Helium (`40.9`) by 26–32 points.
+- **Speed vs. safety tradeoffs:** `gemini-helium-xhigh` was the fastest (`6m 03s`, **1.7× faster** than Neon and **2.6× faster** than Carbon) and nearly matched Neon on the 9 cleaner synthetic cases (`89.4` vs. `91.5`), but tripped more traps (`24 / 33` trap-free, including 3 quote hallucinations and 4 trial-exclusion misses). `gemini-4-carbon-high` matched Neon's trap-free rate (`27 / 33`, **0 quote hallucinations**, only 1 trial-exclusion miss), but missed more deeper findings (`4.33 / 5`) and ran slowest (`15m 29s`).
+- **Real-world records still have blind spots:** All three models missed a key baseline molecular-imaging finding on the real glioma case in all 3 repeats (`0 / 9`), showing why every output must be reviewed by a clinician.
 - **The full pipeline works from start to finish on the demo case.** All 342 recomputed numbers matched, and every verification check passed.
 
 The full per-case 3× tables, strengths/weaknesses breakdown, and method are in [docs/benchmarks.md](docs/benchmarks.md).
@@ -495,7 +496,7 @@ A verification check failed after three revision attempts, or the final review a
 <details>
 <summary><strong>Which model should I pick?</strong></summary>
 
-Use a model you have access to and whose provider's privacy terms you're comfortable with. Of the benchmarked models, `gemini-4-neon-xhigh` scored highest and stayed far more reliable on messy real-world records (`88.1 ± 12.1` across 33 runs, 0 quote hallucinations), while `gemini-helium-xhigh` ran about 1.7× faster (`80.6 ± 21.8`). Claude, OpenAI, and Kimi models are supported but do not have full v0.3.0 benchmark results listed here yet.
+Use a model you have access to and whose provider's privacy terms you're comfortable with. Of the benchmarked models, `gemini-4-neon-xhigh` scored highest and stayed most reliable on messy real-world records (`88.1 ± 12.1` across 33 runs, 0 quote hallucinations), `gemini-helium-xhigh` ran fastest (`6m 03s` avg, `80.6 ± 21.8`), and `gemini-4-carbon-high` matched Neon's trap-free rate (`27 / 33`, 0 quote hallucinations) but had lower recall (`77.6 ± 19.3`) and ran slowest (`15m 29s`). Claude, OpenAI, and Kimi models are supported but do not have full v0.3.0 benchmark results listed here yet.
 </details>
 
 <details>
