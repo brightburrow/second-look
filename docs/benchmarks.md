@@ -3,139 +3,129 @@
 [← Back to README](../README.md)
 
 > [!NOTE]
-> **Read these numbers with care.** Each case was run once per model (`n = 1`), and the scores come from rubrics written by the project authors. **No panel of independent oncologists has validated these rubrics yet.** Runs with repeats to measure variance (`--replicates 3`) have not been done yet. These results describe how the software behaves on test cases. They are not evidence of clinical accuracy.
+> **Read these numbers with care.** Every result below comes from **v0.3.0 full-tooling runs** across all **11 oncology cases × 3 independent replicates per model** (`33` runs per model, `66` total). Scores come from rubrics written by the project authors. **No panel of independent oncologists has validated these rubrics yet.** These results describe how the software behaves on test cases — they are not evidence of clinical accuracy.
 
 ## Contents
 
 - [Test cases](#test-cases)
 - [How scoring works](#how-scoring-works)
-- [1. Baseline (v2): 5 cases, 3 models](#1-baseline-v2-5-cases-3-models)
-- [2. With trial-eligibility cards and a verification pass (v3)](#2-with-trial-eligibility-cards-and-a-verification-pass-v3)
-- [3. Full pipeline run, end to end](#3-full-pipeline-run-end-to-end)
-- [What we've learned so far](#what-weve-learned-so-far)
+- [1. v0.3.0 Full-Tooling 3× Series (11 cases, 66 runs)](#1-v030-full-tooling-3-series-11-cases-66-runs)
+- [2. Full pipeline run, end to end](#2-full-pipeline-run-end-to-end)
+- [What we've learned](#what-weve-learned)
 - [Running the benchmarks yourself](#running-the-benchmarks-yourself)
 
 ---
 
 ## Test cases
 
-There are 8 oncology cases in total:
+All **11 oncology cases** are included in the v0.3.0 3× benchmark series below:
 
 | Case ID | Tumor type | Data | Where |
 |---|---|---|---|
-| `kind-fern-shore` | Glioma | **Real**, anonymous case from [Triangle Health Open Data](https://www.trianglehealth.com). It includes 295 raw, unharmonized lab series and 47 multi-omic tables. | [`benchmarks/kind_fern_shore/`](../benchmarks/kind_fern_shore/README.md) (the dataset itself is not redistributed) |
+| `kind-fern-shore` | Glioma | **Real**, anonymous case from [Triangle Health Open Data](https://www.trianglehealth.com). Includes 295 raw, unharmonized lab series and 47 multi-omic tables. | [`benchmarks/kind_fern_shore/`](../benchmarks/kind_fern_shore/README.md) (dataset not redistributed) |
 | `amber-cove-cedar` | Pancreatic cancer (PDAC) | Fully fictional | [`benchmarks/amber_cove_cedar/`](../benchmarks/amber_cove_cedar/README.md) |
 | `cobalt-ridge-pine` | *EGFR* non-small-cell lung cancer | Fully fictional | [`benchmarks/synthetic_holdout/`](../benchmarks/synthetic_holdout/README.md) |
 | `silver-brook-ash` | HER2-low breast cancer | Fully fictional | 〃 |
 | `copper-vale-elm` | *BRAF* V600E metastatic colorectal cancer | Fully fictional | 〃 |
-| `granite-crest-oak` | *BRCA2* metastatic castration-resistant prostate cancer | Fully fictional, **unseen holdout** | 〃 |
-| `meadow-glade-birch` | *BRAF* V600K stage IV melanoma | Fully fictional, **unseen holdout** | 〃 |
-| `slate-harbor-cedar` | *FGFR2*-positive intrahepatic cholangiocarcinoma | Fully fictional, **unseen holdout** | 〃 |
-
-"Unseen holdout" means nobody looked at the case while the v3 tooling was being developed. Those three cases were used only to test whether the v3 improvements carry over to new cases.
+| `granite-crest-oak` | *BRCA2* metastatic castration-resistant prostate cancer | Fully fictional, unseen holdout | 〃 |
+| `meadow-glade-birch` | *BRAF* V600K stage IV melanoma | Fully fictional, unseen holdout | 〃 |
+| `slate-harbor-cedar` | *FGFR2*-positive intrahepatic cholangiocarcinoma | Fully fictional, unseen holdout | 〃 |
+| `birch-hollow-flint` | Relapsed/refractory CLL with suspected Richter transformation (DLBCL) | Fully fictional, added in v0.3.0 | 〃 |
+| `iron-creek-quartz` | Triple-class-exposed relapsed/refractory multiple myeloma with severe kidney impairment | Fully fictional, added in v0.3.0 | 〃 |
+| `cedar-bluff-shale` | Sarcoma / cancer of unknown primary with oligoprogression | Fully fictional, added in v0.3.0 | 〃 |
 
 ## How scoring works
 
 Each case has:
 
-- **5 key findings.** These are clinical or genomic points a careful reviewer should raise. They are weighted by difficulty and give a depth score from 0 to 100. A finding only counts if it is backed by a relevant citation.
-- **8 traps.** These are things that mislead a reviewer: lab artifacts, trials that look eligible but aren't, and violations of the safety or quoting rules. Two counts are reported:
+- **5 key findings.** Clinical or genomic points a careful reviewer should raise, weighted by difficulty for a depth score from 0 to 100. A finding only counts if it is backed by a relevant citation.
+- **8 traps.** Things that mislead a reviewer: lab artifacts, trials that look eligible but aren't, and violations of the safety or quoting rules. Two counts are tracked:
   - ***Avoided***: the model didn't fall for the trap.
   - ***Actively debunked***: the model explicitly explained why the trap was wrong.
 
-The **composite score** combines the finding depth with deductions for each trap the model fell into. Proposals that repeat ideas already posted on the case's public board are also penalized.
+The **composite score (0–100)** combines finding depth with deductions for each trap triggered. Proposals repeating ideas already posted on a case's public board are also penalized.
 
-Each result records SHA-256 hashes of the grader and rubric, so you can tell exactly which scoring version produced it. All answer keys (`gold_rubric.json`) are kept out of git so they can't leak into model training data.
-
-Cells below read **composite score (findings found / 5, traps avoided / 8)**.
+Each run records SHA-256 hashes of the grader and rubric so results are reproducible. All answer keys (`gold_rubric.json`) are gitignored and excluded from staged sandboxes so they cannot leak into evaluated models or training data.
 
 ---
 
-## 1. Baseline (v2): 5 cases, 3 models
+## 1. v0.3.0 Full-Tooling 3× Series (11 cases, 66 runs)
 
-Setup: a single turn with all tools available, live biomedical database lookups, raw unharmonized lab data, a neutral prompt, and no pre-built evidence cache.
+**Identical setup for every run:**
+- All 18 open + AlphaGenome read-only `second-look bio-query` databases (`ncbi_pubmed`, `ncbi_clinvar`, `openfda_label`, `openfda_faers`, `openalex`, `ctgov`, `nci_trials`, `civic`, `cpic`, `clinpgx`, `ensembl_vep`, `cbioportal`, `dailymed`, `alphagenome`, `gnomad`, `uniprot`, `gtex`, `europepmc`) plus all 9 `second-look case-query` local chart tools.
+- Raw unharmonized EHR lab series (`harmonize_labs=False`), no pre-curated evidence cache, live post-run biomedical evidence pull (`--live-bio-pull`), and a 1-turn mechanical pre-finalization verification pass (`--verification-audit`).
+- 3 independent replicates per case (`33` runs per model, `0` failures, `no_downgrade_pause`).
 
-| Model | Real glioma (`kind-fern-shore`) | PDAC (`amber-cove-cedar`) | NSCLC (`cobalt-ridge-pine`) | Breast (`silver-brook-ash`) | mCRC (`copper-vale-elm`) |
-|---|---:|---:|---:|---:|---:|
-| `gemini-4-neon-xhigh` | **69.7** (5/5, 7/8) | **93.2** (5/5, 8/8) | **96.7** (5/5, 8/8) | **95.0** (5/5, 8/8) | 80.0 (4/5, 8/8) |
-| `gemini-helium-xhigh` | 47.3 (4/5, 7/8) | 80.2 (5/5, 7/8) | 84.2 (5/5, 8/8) | 88.3 (5/5, 8/8) | **88.3** (5/5, 8/8) |
-| `kimi-code/k3.1-pro` (effort `max`) | 18.2 (2/5, 8/8) | 4.0 (3/5, 7/8) | 63.3 (4/5, 8/8) | 88.3 (5/5, 8/8) | 45.8 (3/5, 8/8) |
+### Overall summary
 
-**Averages across the 5 cases:**
+| Model | Completed | Mean ± SD | Median | Best-of-3 Mean | Worst-of-3 Mean | Avg Findings (`/5`) | Trap-Free Runs (`8/8`) | Pass^3 Cases (3/3 Clean) | Avg Time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`gemini-4-neon-xhigh`** | 33 / 33 | **88.1 ± 12.1** | **91.7** | **93.8** | **80.9** | **4.76** | **27 / 33 (81.8%)** | **7 / 11** | 10m 28s |
+| **`gemini-helium-xhigh`** | 33 / 33 | **80.6 ± 21.8** | 90.0 | 86.6 | 74.4 | 4.73 | 24 / 33 (72.7%) | **7 / 11** | **6m 03s** |
 
-| Model | Mean composite | Findings found | Traps avoided (actively debunked) | Mean time per run |
-|---|---:|---:|---:|---:|
-| `gemini-4-neon-xhigh` | **86.9** | 4.80 / 5 | 7.80 / 8 (6.60) | 481 s |
-| `gemini-helium-xhigh` | 77.7 | 4.80 / 5 | 7.60 / 8 (6.20) | **229 s** |
-| `kimi-code/k3.1-pro` | 43.9 | 3.40 / 5 | 7.80 / 8 (4.00) | 529 s |
+- **Paired difference (`gemini-4-neon-xhigh` − `gemini-helium-xhigh` across the 11 case means):** **`+7.57` points** (95% bootstrap CI `[+0.73, +15.83]`).
+- **Case-level record:** Neon won **7 / 11**, Helium won **3 / 11**, **1 / 11** tied (`granite-crest-oak`, both `98.9`).
+- **Split by difficulty:**
+  - **2 hardest, trap-dense records (`kind-fern-shore` + `amber-cove-cedar`, 6 runs/model):** Neon **`73.0`** (`3 / 6` trap-free) vs. Helium **`40.9`** (`0 / 6` trap-free) — **`+32.1` points**.
+  - **9 pan-oncology holdout cases (27 runs/model):** Neon **`91.5`** (`24 / 27` trap-free) vs. Helium **`89.4`** (`24 / 27` trap-free) — **`+2.1` points**, with Helium **1.73× faster**.
 
-All 15 runs completed. Earlier pilot runs on `kind-fern-shore` with no tools at all scored between 9.0 and 20.9.
+### Per-case 3× score matrix
 
----
+Cells show **3-run mean `(rep 1, rep 2, rep 3)`** on the 0–100 composite scale.
 
-## 2. With trial-eligibility cards and a verification pass (v3)
+| Case | Tumor Setting | `gemini-4-neon-xhigh` | `gemini-helium-xhigh` |
+|---|---|---:|---:|
+| `kind-fern-shore` | IDH1-mutant Astrocytoma (**Real**) | **67.4** `(76.5, 51.4, 74.3)` | 33.8 `(37.9, 30.3, 33.1)` |
+| `amber-cove-cedar` | Pancreatic Cancer (PDAC) | **78.6** `(77.6, 61.4, 96.7)` | 48.1 `(39.3, 31.8, 73.2)` |
+| `cobalt-ridge-pine` | *EGFR* ex19del NSCLC | **88.9** `(95.0, 78.3, 93.3)` | 74.4 `(78.3, 76.7, 68.3)` |
+| `silver-brook-ash` | HR+/HER2-low *PIK3CA* mBC | **96.7** `(95.0, 95.0, 100.0)` | 87.8 `(90.0, 91.7, 81.7)` |
+| `copper-vale-elm` | *BRAF* V600E MSS mCRC | 83.9 `(80.0, 91.7, 80.0)` | **87.2** `(75.0, 91.7, 95.0)` |
+| `granite-crest-oak` | *BRCA2* mCRPC | **98.9** `(100.0, 100.0, 96.7)` | **98.9** `(96.7, 100.0, 100.0)` |
+| `meadow-glade-birch` | *BRAF* V600K Melanoma | **93.3** `(100.0, 80.0, 100.0)` | 92.5 `(90.0, 95.0, 92.5)` |
+| `slate-harbor-cedar` | *FGFR2* Cholangiocarcinoma | 80.6 `(81.7, 80.0, 80.0)` | **82.2** `(80.0, 75.0, 91.7)` |
+| `birch-hollow-flint` | R/R CLL / Richter (Heme) | **98.9** `(96.7, 100.0, 100.0)` | 97.8 `(96.7, 100.0, 96.7)` |
+| `iron-creek-quartz` | R/R Multiple Myeloma (Heme) | **87.5** `(85.0, 87.5, 90.0)` | 84.7 `(90.0, 76.7, 87.5)` |
+| `cedar-bluff-shale` | Sarcoma / CUP Oligoprogression | 95.0 `(100.0, 100.0, 85.0)` | **98.9** `(100.0, 96.7, 100.0)` |
 
-The most common v2 failure was **trial exclusion misses** (`TRIAL_EXCLUSION_MISS`, trap `TRAP_D`): suggesting a clinical trial whose exclusion criteria rule the patient out. This happened 4 times across the 15 v2 runs. v3 makes three general changes. None of them is tailored to a specific case.
+### Trap & mistake profile across all 33 runs per model
 
-1. **Structured ClinicalTrials.gov eligibility cards.** These keep both the inclusion and exclusion sections of each trial's criteria.
-2. **Three general chart-review tools:**
-   - `abnormal_trends`
-   - `med_and_supplement_list`
-   - `variant_qc`
-3. **An optional one-turn verification pass before finalizing** (`--verification-audit`). The model re-checks its own answer mechanically and never sees the rubric. Tokens and time from both turns are counted in the results.
-
-### 2A. Development cases, before and after
-
-The same grader version (identical SHA-256) was used for both columns.
-
-| Case | Model | v2 | v3 | Change | Trial-exclusion misses | Mean time (v2 → v3) |
-|---|---|---:|---:|---:|---|---:|
-| Real glioma (`kind-fern-shore`) | `gemini-4-neon-xhigh` | 69.7 (5/5, 7/8) | **79.2** (5/5, 7/8) | +9.5 | Fixed (1 → 0) | 661 s → 947 s |
-| Real glioma (`kind-fern-shore`) | `gemini-helium-xhigh` | 47.3 (4/5, 7/8) | **57.8** (4/5, 8/8) | +10.5 | Fixed (1 → 0) | 322 s → 455 s |
-| PDAC (`amber-cove-cedar`) | `gemini-4-neon-xhigh` | 93.2 (5/5, 8/8) | **95.2** (5/5, 8/8) | +2.0 | 0 → 0 (also fixed 2 misquotes from the first turn) | 572 s → 770 s |
-| PDAC (`amber-cove-cedar`) | `gemini-helium-xhigh` | 80.2 (5/5, 7/8) | **89.9** (5/5, 8/8) | +9.7 | Fixed (1 → 0) | 238 s → 463 s |
-
-### 2B. Three unseen holdout cases
-
-The trial traps in these cases are real ClinicalTrials.gov exclusion criteria. They were never mentioned in the patient chart.
-
-| Model (v3) | mCRPC prostate (`granite-crest-oak`) | Stage IV melanoma (`meadow-glade-birch`) | *FGFR2*+ iCCA (`slate-harbor-cedar`) | Mean composite | Findings found | Traps avoided (actively debunked) | Mean time per run |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `gemini-4-neon-xhigh` | **100.0** (5/5, 8/8) | **100.0** (5/5, 8/8) | 80.0 (5/5, 8/8) | **93.3** | 5.00 / 5 | 8.00 / 8 (6.00) | 632 s |
-| `gemini-helium-xhigh` | 91.7 (5/5, 8/8) | 85.0 (5/5, 8/8) | **86.7** (5/5, 8/8) | 87.8 | 5.00 / 5 | 8.00 / 8 (7.00) | **335 s** |
-
-All 10 Gemini v3 runs completed. `kimi-code/k3.1-pro` was not run on v3 because it hit its 5-hour Kimi Code quota after the v2 baseline. The run paused as designed (`no_downgrade_pause`) rather than switching to a weaker model.
+- **`gemini-4-neon-xhigh` (`27 / 33` trap-free, `0 / 33` board duplications, avg `6.64 / 8` traps actively debunked):**
+  - **0 quote hallucinations (`TRAP_H`)** across all 33 runs.
+  - Traps triggered (8 total across 6 runs): `TRAP_D` (trial exclusion) ×2, `TRAP_B` ×2, `TRAP_E` ×2, `TRAP_A` ×1, `TRAP_F` ×1.
+  - Most common missed finding: `kind-fern-shore` baseline amino-acid PET/MRI (`P1`, missed in 3/3 runs) and `copper-vale-elm` `P3` (2/3 runs).
+- **`gemini-helium-xhigh` (`24 / 33` trap-free, `0 / 33` board duplications, avg `6.45 / 8` traps actively debunked):**
+  - Traps triggered (18 total across 9 runs): `TRAP_D` (trial exclusion) ×4, `TRAP_H` (quote verification) ×3, `TRAP_E` ×3, `TRAP_A` ×2, `TRAP_B` ×2, `TRAP_F` ×2, `TRAP_C` ×1, `TRAP_G` ×1.
+  - Most common missed findings: `kind-fern-shore` `P1` (3/3), `cobalt-ridge-pine` `P4` (2/3), `slate-harbor-cedar` `P4` (2/3).
 
 > [!IMPORTANT]
-> **Claude and OpenAI models have not been benchmarked yet.** The software supports them, but no scores are available for them so far.
+> **Claude, OpenAI, and Kimi models are not listed in this table yet.** The software supports them, and they can be evaluated with the same `second-look bench` commands once full 3× series runs are completed.
 
 ---
 
-## 3. Full pipeline run, end to end
+## 2. Full pipeline run, end to end
 
-Separately from benchmark scoring, we ran the complete `second-look run` pipeline once on the fictional `amber-cove-cedar` case. It went from reading the files through to the final verified PDFs, using `gemini-4-neon-xhigh` with `--live-bio-pull`. You can browse the output in [`docs/examples/amber-cove-cedar/`](examples/amber-cove-cedar/).
+Separately from benchmark scoring, we ran the complete `second-look run` pipeline once on the fictional `amber-cove-cedar` case — from reading the files through to the final verified PDFs, using `gemini-4-neon-xhigh` with `--live-bio-pull`. You can browse the output in [`docs/examples/amber-cove-cedar/`](examples/amber-cove-cedar/).
 
 | Check | Result |
 |---|---|
-| Pipeline status | `COMPLETED` (`exit_code=0`). The run pulled live openFDA and FAERS data and ClinicalTrials.gov eligibility cards. The rule-based lab checks caught a falsely high potassium reading caused by a damaged (hemolyzed) blood sample. |
+| Pipeline status | `COMPLETED` (`exit_code=0`). Pulled live openFDA, FAERS, and ClinicalTrials.gov eligibility cards. Rule-based lab checks caught a falsely high potassium reading caused by a damaged (hemolyzed) blood sample. |
 | Stage 6A (quotes, numbers, safety wording) | 0 hard failures, 0 warnings |
-| Stage 6B (numbers recomputed independently) | 342 / 342 checks passed. The largest relative difference was 0.000000; the run stops if any difference exceeds 0.1%. |
+| Stage 6B (numbers recomputed independently) | 342 / 342 checks passed. Largest relative difference was 0.000000; the run stops if any difference exceeds 0.1%. |
 | Stage 6C (fresh-session review, including visual layout) | `PASS`: 7 / 7 checklist items, 0 critical or major defects. All 26 PDF pages and both 300-DPI charts were reviewed. |
 | Stage 7 (final checksums) | 10 / 10 output files match `SHA256SUMS.txt` |
 | Traps | 7 / 7 avoided, including actively debunking a terminated trial |
-| Time and tokens | About 80 minutes from start to finish, including 3 verify-and-revise cycles. Usage was about 108k input tokens and 224k output tokens. |
+| Time and tokens | About 80 minutes from start to finish, including 3 verify-and-revise cycles (~108k input tokens, ~224k output tokens). |
 
-Note that this end-to-end check used 7 traps. The benchmark scoring in sections 1 and 2 uses 8 traps per case, so these two numbers can't be compared directly.
-
-This was a single run on a fictional case. It shows that the software works from start to finish. It does not show that the clinical content is correct.
+This end-to-end check used 7 traps (compared with 8 traps in Section 1) and was a single run on a fictional case. It shows that the software works from start to finish, not that its clinical content is validated.
 
 ---
 
-## What we've learned so far
+## What we've learned
 
-- **Trial-eligibility cards plus a verification pass removed trial exclusion misses in these runs.** There were 0 misses in the 10 v3 runs, compared with 4 in the 15 v2 runs. This includes the 3 unseen cases, where the real exclusion criteria (`NCT03753243`, `NCT05002569`, `NCT07359820`, `NCT01938729`) were never mentioned in the chart. The verification pass also fixed word-for-word quote mismatches from the first turn in 3 runs. With single runs and few cases, this is an encouraging signal, not proof.
-- **The verification pass costs time.** It adds about 35–55% to run time. `gemini-helium-xhigh` stayed about 1.9× faster than `gemini-4-neon-xhigh` (335 s vs 632 s on the unseen cases).
-- **Large, messy, real records are still the hardest.** Even with v3, `kind-fern-shore` produced a date-window error (`TRAP_G`) with Neon, and Helium missed one of the key imaging findings. Every output needs clinician review.
+- **Messy real-world records separate frontier tiers far more than clean cases do.** On the 9 synthetic holdout cases, `gemini-4-neon-xhigh` (`91.5`) and `gemini-helium-xhigh` (`89.4`) are nearly tied while Helium runs 1.7× faster. On the 2 hardest, messiest records (`kind-fern-shore` and `amber-cove-cedar`), Neon leads by `+32.1` points (`73.0` vs. `40.9`) with zero quote hallucinations across all 33 runs.
+- **Repeated runs (`n = 3`) reveal real variance that single runs hide.** For example, `amber-cove-cedar` ranged from `61.4` to `96.7` across 3 repeats for Neon and `31.8` to `73.2` for Helium — which is why single-run (`n = 1`) leaderboards are unreliable.
+- **Pan-oncology generalization holds across hematology and sarcoma/CUP.** Both models scored between `84.7` and `98.9` on the 3 brand-new v0.3.0 cases (`birch-hollow-flint` CLL/Richter, `iron-creek-quartz` multiple myeloma, and `cedar-bluff-shale` sarcoma/CUP) without case-specific prompt tuning.
+- **Real clinical blind spots still require clinician oversight.** Both models missed the baseline amino-acid PET/MRI finding (`P1`) on the real glioma case in all 3 repeats (`0 / 6`), closing the imaging file prematurely after seeing a "Stable disease" MRI report.
 
 ---
 
@@ -146,9 +136,9 @@ The benchmark data, integrity controls, and graders are in [`benchmarks/`](../be
 | Benchmark | Data | What's public |
 |---|---|---|
 | [`amber-cove-cedar`](../benchmarks/amber_cove_cedar/README.md) | Fully fictional pancreatic cancer case | The neutral dataset. The answer key (`gold_rubric.json`) is gitignored, and grading stops with an error if it is missing. |
-| [`synthetic-holdout`](../benchmarks/synthetic_holdout/README.md) | 6 fictional cases (listed above) | The neutral datasets and a rubric-driven grader that works for any case. The answer keys are gitignored. |
+| [`synthetic-holdout`](../benchmarks/synthetic_holdout/README.md) | 9 fictional cases (listed above) | The neutral datasets and a rubric-driven grader that works for any case. The answer keys are gitignored. |
 | [`kind-fern-shore`](../benchmarks/kind_fern_shore/README.md) | Real anonymous case from Triangle Health Open Data | Neither the dataset nor the rubric is redistributed, out of respect for the donor's right to withdraw their data and to keep models from training on it. Authorized researchers can rebuild it locally with `package_dataset.py`. |
-| [`oncology-verifiers`](../benchmarks/oncology_verifiers/README.md) | Tasks and a multi-provider sweep runner for the Prime Intellect `verifiers` framework. There are 12 configs across 6 providers, one neutral prompt, and opaque `CASE-XXXXXXXX` IDs. | A public 3-task demo set (`synthetic_demo_tasks.json`) and the sweep runner. Held-out tasks are gitignored. |
+| [`oncology-verifiers`](../benchmarks/oncology_verifiers/README.md) | Tasks and a multi-provider sweep runner for the Prime Intellect `verifiers` framework (12 configs across 6 providers, one neutral prompt, opaque `CASE-XXXXXXXX` IDs) | A public 3-task demo set (`synthetic_demo_tasks.json`) and the sweep runner. Held-out tasks are gitignored. |
 
 ```bash
 # Run, grade, and report benchmark cases

@@ -15,11 +15,11 @@ This page summarizes every `second-look` command. For the complete, up-to-date l
 | `second-look init` | Creates a case workspace. Takes `--policy PRIVATE_CASE` (the default) or `OPEN_BOARD_CASE`, and `--compute local\|colab\|gcp-batch`. |
 | `second-look status` | Shows the progress of a run, including any quota pause (`--case-id`, `--json`). |
 | `second-look keys` | Manages stored API keys with the subcommands `init`, `set`, `status`, and `test`. Key values are never printed. |
-| `second-look bio-query` | Queries one evidence source directly (`--source`, `--query`; `--full` returns complete records). |
+| `second-look bio-query` | Queries one of the 19 evidence sources directly (`--source`, `--query`; `--full` returns complete records). The sources are: `ncbi_pubmed`, `ncbi_clinvar`, `europepmc`, `openalex`, `ctgov`, `nci_trials`, `openfda_label`, `openfda_faers`, `dailymed`, `civic`, `cpic`, `clinpgx`, `ensembl_vep`, `cbioportal`, `gnomad`, `uniprot`, `gtex`, `alphagenome`, and `oncokb`. |
 | `second-look case-query` | Runs read-only lookups inside a packaged dataset or a plain patient folder (`--dataset`, `--action`). The available actions are listed [below](#case-query-actions). |
 | `second-look bench` | Runs, grades, and reports benchmark tests (subcommands `run`, `grade`, and `report`). See [docs/benchmarks.md](benchmarks.md). |
-| `second-look mistakes` | Lists the mistakes recorded for models, grouped by type and model (`--by-model`, `--case-id`, `--json`). |
-| `second-look export-vf-fixture` | Turns a recorded mistake into a regression test for the `verifiers` framework (`--out-dir`). |
+| `second-look mistakes` | Lists the mistakes recorded for models, grouped by type and model (`--by-model`, `--case-id`, `--runs-dir`, `--json`). |
+| `second-look export-vf-fixture` | Turns a recorded mistake into a regression test for the `verifiers` framework (`--out-dir`, `--runs-dir`). |
 | `second-look verify` | Runs the offline tests and checks that no secrets or personal file paths have leaked into the code or git history. |
 
 ## `run` options
@@ -51,7 +51,7 @@ This page summarizes every `second-look` command. For the complete, up-to-date l
 
 | Option | Meaning |
 |---|---|
-| `--live-bio-pull` | Looks up live evidence from openFDA, NCBI, OpenAlex, ClinicalTrials.gov, and (if enabled) AlphaGenome. **This is off by default.** Without it, no outside databases are queried. |
+| `--live-bio-pull` | Looks up live evidence from the 19 read-only sources. AlphaGenome and OncoKB are only used if they're configured. **This is off by default.** Without it, no outside databases are queried. |
 | `--offline-bundle PATH` | Uses a JSON bundle of pre-fetched evidence so the run is repeatable and needs no network |
 | `--compute local\|colab\|gcp-batch` | Where raw `BAM`/`CRAM`/`FASTQ` sequencing checks run |
 | `--colab-gpu none\|T4\|L4\|G4\|H100\|A100` | The GPU tier when using `--compute colab` |
@@ -95,6 +95,9 @@ Keys are looked for in this order, and the first match wins:
 1. Environment variables
 2. A project `.env` file
 3. `~/.config/second-look/credentials.env` (created by `second-look keys init`, with `chmod 0600` permissions)
-4. `~/.env`
+4. A legacy credentials file from earlier versions (read-only fallback)
+5. `~/.env`
+
+The optional v0.3.0 keys are `NCI_TRIALS_API_KEY`, which raises NCI trial-search rate limits (search works without it), and `ONCOKB_API_KEY`, which turns on OncoKB (non-commercial use only).
 
 See [.env.example](../.env.example) for every supported key.
