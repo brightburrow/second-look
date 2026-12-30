@@ -903,11 +903,10 @@ class _PrecisionOncologyHttpBase:
 # ---------------------------------------------------------------------------
 
 _CIVIC_EVIDENCE_QUERY = """
-query CivicVariantEvidence($geneName: String!, $molecularProfileName: String, $diseaseName: String, $first: Int!) {
+query CivicVariantEvidence($molecularProfileName: String!, $diseaseName: String, $first: Int!) {
   evidenceItems(
     first: $first
     status: ACCEPTED
-    geneName: $geneName
     molecularProfileName: $molecularProfileName
     diseaseName: $diseaseName
   ) {
@@ -926,13 +925,12 @@ query CivicVariantEvidence($geneName: String!, $molecularProfileName: String, $d
       disease { id name doid }
       therapies { id name ncitId }
       therapyInteractionType
-      source { id citationId sourceType pmid pmcId citation }
+      source { id citationId sourceType pmcId citation }
     }
   }
   assertions(
     first: $first
     status: ACCEPTED
-    geneName: $geneName
     molecularProfileName: $molecularProfileName
     diseaseName: $diseaseName
   ) {
@@ -1017,8 +1015,7 @@ class CivicClient(_PrecisionOncologyHttpBase):
             )
 
         variables: dict[str, Any] = {
-            "geneName": clean_gene,
-            "molecularProfileName": mp_query,
+            "molecularProfileName": mp_query or clean_gene,
             "diseaseName": clean_disease,
             "first": first,
         }

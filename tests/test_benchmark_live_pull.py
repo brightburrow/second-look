@@ -1195,11 +1195,11 @@ def test_harness_case_query_actions_and_strict_path_safety(
 
 @_SKIP_NO_KFS_RUBRIC
 def test_tool_assisted_kimi_adapter_and_system_prompt_invariants(tmp_path: Path) -> None:
-    # 1. Verify system prompt documents all 11 bio-query sources + case-query + anti-bundling rule
+    # 1. Verify system prompt documents all 18 open/AlphaGenome bio-query sources + case-query + anti-bundling rule
     sys_prompt = build_tool_assisted_system_prompt("/opt/pfh/.venv/bin/harness")
     for src in SUPPORTED_BIO_QUERY_SOURCES:
         assert src in sys_prompt
-    assert len(SUPPORTED_BIO_QUERY_SOURCES) == 11
+    assert len(SUPPORTED_BIO_QUERY_SOURCES) == 18
     for act in CASE_QUERY_ACTIONS:
         assert act in sys_prompt
     assert "/opt/pfh/.venv/bin/harness case-query" in sys_prompt

@@ -68,6 +68,13 @@ SUPPORTED_BIO_QUERY_SOURCES: tuple[str, ...] = (
     "uniprot",
     "gtex",
     "europepmc",
+    "civic",
+    "cpic",
+    "clinpgx",
+    "ensembl_vep",
+    "cbioportal",
+    "dailymed",
+    "nci_trials",
 )
 
 CASE_QUERY_ACTIONS: tuple[str, ...] = (
@@ -97,6 +104,39 @@ _CLINVAR_SOURCE_RE = re.compile(
 _UNIPROT_SOURCE_RE = re.compile(
     r"(?:^|\b)uniprot(?:kb)?[_:\s#-]+((?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})(?:-\d+)?)\b",
     re.IGNORECASE,
+)
+_V030_PREFIXED_SOURCE_RE = re.compile(
+    r"^\s*(dailymed|ensembl_vep|ensembl|vep|civic|cpic|clinpgx|cbioportal|nci_trials|nci-trials|gnomad|gtex|europepmc)\s*(?:[:/_-]\s*(.+))?$",
+    re.IGNORECASE,
+)
+_RSID_EXTRACT_RE = re.compile(r"\b(rs\d{3,12})\b", re.IGNORECASE)
+_HGVS_EXTRACT_RE = re.compile(
+    r"\b((?:NM|NC|NP|ENST|ENSP|LRG)_[0-9A-Za-z.]+:[cgpmn]\.[A-Za-z0-9_+>*\-]+|"
+    r"(?:chr)?(?:[1-9]|1[0-9]|2[0-2]|X|Y|MT?):g\.\d+[A-Za-z0-9_>+\-]+)\b",
+    re.IGNORECASE,
+)
+_GNOMAD_COORD_EXTRACT_RE = re.compile(
+    r"\b((?:chr)?(?:[1-9]|1[0-9]|2[0-2]|X|Y|MT?)[:-]\d+[:-][ACGT]+[:-][ACGT]+)\b",
+    re.IGNORECASE,
+)
+_PMC_EXTRACT_RE = re.compile(r"\b(PMC\d{5,9})\b", re.IGNORECASE)
+_NCI_TRIAL_ID_EXTRACT_RE = re.compile(r"\b(NCI-\d{4}-\d{4,6})\b", re.IGNORECASE)
+_UUID_SETID_EXTRACT_RE = re.compile(
+    r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
+    re.IGNORECASE,
+)
+_MAX_LIVE_V030_PER_SOURCE: int = 8
+_V030_EXTRA_PULL_SOURCES: tuple[str, ...] = (
+    "dailymed",
+    "ensembl_vep",
+    "civic",
+    "cpic",
+    "clinpgx",
+    "cbioportal",
+    "nci_trials",
+    "gnomad",
+    "gtex",
+    "europepmc",
 )
 
 # Neutral oncology/pharmacogenomics drug & gene vocabularies for entity extraction.
@@ -1710,8 +1750,79 @@ def extract_submission_bio_entities(
     faers_drugs: list[str] = []
     genes: list[str] = []
     uniprot_accessions: list[str] = []
+    extra_source_queries: dict[str, list[str]] = {src: [] for src in _V030_EXTRA_PULL_SOURCES}
 
-    def _ingest_structured_id(raw_id: str) -> None:
+    def _canonical_extra_source(prefix: str) -> Optional[str]:
+        p = prefix.strip().lower().replace("-", "_")
+        if p in {"ensembl", "vep", "ensembl_vep"}:
+            return "ensembl_vep"
+        if p in extra_source_queries:
+            return p
+        return None
+
+    def _ingest_extra_source_citation(raw_id: str, context_text: str = "") -> None:
+        token = raw_id.strip()
+        if not token:
+            return
+        m_ext = _V030_PREFIXED_SOURCE_RE.fullmatch(token)
+        if not m_ext:
+            # Also catch standalone PMC IDs or NCI-YYYY-NNNNN IDs in structured citations
+            for m_pmc in _PMC_EXTRACT_RE.finditer(token):
+                _append_unique(extra_source_queries["europepmc"], m_pmc.group(1).upper())
+            for m_nci in _NCI_TRIAL_ID_EXTRACT_RE.finditer(token):
+                _append_unique(extra_source_queries["nci_trials"], m_nci.group(1).upper())
+            return
+
+        src = _canonical_extra_source(m_ext.group(1))
+        if src is None:
+            return
+        tail = (m_ext.group(2) or "").strip().strip(".,;)]:")
+        if tail:
+            _append_unique(extra_source_queries[src], tail)
+            if src == "dailymed":
+                m_uuid = _UUID_SETID_EXTRACT_RE.search(tail)
+                if m_uuid:
+                    _append_unique(extra_source_queries["dailymed"], m_uuid.group(1).lower())
+            return
+
+        # Bare source_id (e.g. source_id="ensembl_vep" or "dailymed") — recover query token from
+        # the quote text and enclosing proposal rationale/evidence_ids deterministically.
+        ctx = context_text.strip()
+        if not ctx:
+            return
+        if src == "ensembl_vep":
+            for m_hgvs in _HGVS_EXTRACT_RE.finditer(ctx):
+                _append_unique(extra_source_queries["ensembl_vep"], m_hgvs.group(1))
+            for m_rs in _RSID_EXTRACT_RE.finditer(ctx):
+                _append_unique(extra_source_queries["ensembl_vep"], m_rs.group(1).lower())
+            for m_co in _GNOMAD_COORD_EXTRACT_RE.finditer(ctx):
+                _append_unique(extra_source_queries["ensembl_vep"], m_co.group(1))
+        elif src == "gnomad":
+            for m_rs in _RSID_EXTRACT_RE.finditer(ctx):
+                _append_unique(extra_source_queries["gnomad"], m_rs.group(1).lower())
+            for m_co in _GNOMAD_COORD_EXTRACT_RE.finditer(ctx):
+                _append_unique(extra_source_queries["gnomad"], m_co.group(1))
+        elif src == "dailymed":
+            for m_uuid in _UUID_SETID_EXTRACT_RE.finditer(ctx):
+                _append_unique(extra_source_queries["dailymed"], m_uuid.group(1).lower())
+            ctx_low = ctx.lower()
+            for pat in _KNOWN_DRUG_PATTERNS:
+                if re.search(rf"\b{re.escape(pat)}\b", ctx_low):
+                    _append_unique(extra_source_queries["dailymed"], _normalize_drug_name(pat))
+        elif src in {"civic", "cpic", "clinpgx", "cbioportal", "gtex"}:
+            for gene in _KNOWN_GENES:
+                if re.search(rf"\b{re.escape(gene)}\b", ctx):
+                    _append_unique(extra_source_queries[src], gene)
+        elif src == "nci_trials":
+            for m_nci in _NCI_TRIAL_ID_EXTRACT_RE.finditer(ctx):
+                _append_unique(extra_source_queries["nci_trials"], m_nci.group(1).upper())
+            for m_nct in _NCT_RE.finditer(ctx):
+                _append_unique(extra_source_queries["nci_trials"], m_nct.group(1).upper())
+        elif src == "europepmc":
+            for m_pmc in _PMC_EXTRACT_RE.finditer(ctx):
+                _append_unique(extra_source_queries["europepmc"], m_pmc.group(1).upper())
+
+    def _ingest_structured_id(raw_id: str, context_text: str = "") -> None:
         token = raw_id.strip()
         if not token:
             return
@@ -1738,11 +1849,13 @@ def extract_submission_bio_entities(
             _append_unique(genes, m_cv.group(1).strip())
         for m_up in _UNIPROT_SOURCE_RE.finditer(token):
             _append_unique(uniprot_accessions, m_up.group(1).upper())
+        _ingest_extra_source_citation(token, context_text=context_text)
 
     # 1a. Highest-priority pass: explicit quotes[].source_id across ALL proposals first
     for prop in sub.proposals:
+        prop_ctx = f"{prop.title} {prop.rationale} {' '.join(prop.evidence_ids)}"
         for q in prop.quotes:
-            _ingest_structured_id(q.source_id)
+            _ingest_structured_id(q.source_id, context_text=f"{q.quote} {prop_ctx}")
 
     # 1b. Baseline comments pass: explicit citations referenced in comments before general evidence_ids
     comment_prose = "\n".join(cmt.text for cmt in sub.comments if cmt.text)
@@ -1758,8 +1871,9 @@ def extract_submission_bio_entities(
 
     # 1c. General structured evidence_ids across proposals
     for prop in sub.proposals:
+        prop_ctx = f"{prop.title} {prop.rationale}"
         for ev_id in prop.evidence_ids:
-            _ingest_structured_id(ev_id)
+            _ingest_structured_id(ev_id, context_text=prop_ctx)
 
     # 2. Treatment votes (high-priority drug names)
     for vote in sub.treatment_votes:
@@ -1804,7 +1918,7 @@ def extract_submission_bio_entities(
         if re.search(rf"\b{re.escape(gene)}\b", full_prose):
             _append_unique(genes, gene)
 
-    return {
+    result: dict[str, list[str]] = {
         "pmids": pmids[:_MAX_LIVE_PMIDS],
         "ncts": ncts[:_MAX_LIVE_NCTS],
         "dois": dois[:_MAX_LIVE_DOIS],
@@ -1813,6 +1927,9 @@ def extract_submission_bio_entities(
         "genes": genes[:_MAX_LIVE_GENES],
         "uniprot_accessions": uniprot_accessions[:_MAX_LIVE_UNIPROT],
     }
+    for src in _V030_EXTRA_PULL_SOURCES:
+        result[src] = extra_source_queries[src][:_MAX_LIVE_V030_PER_SOURCE]
+    return result
 
 
 def _reconstruct_abstract_inverted_index(inv_idx: Any) -> str:
@@ -2050,6 +2167,8 @@ def _has_substantive_generic_payload(raw: Any) -> bool:
     if raw is None:
         return False
     if isinstance(raw, Mapping):
+        if str(raw.get("status") or "").strip().upper() in {"NOT_FOUND", "SKIPPED_NO_KEY"}:
+            return False
         if raw.get("error") and not any(
             raw.get(k) for k in ("results", "records", "data", "scores", "articles", "studies", "works")
         ):
@@ -2072,8 +2191,33 @@ def _has_substantive_generic_payload(raw: Any) -> bool:
             "adverse_reactions",
             "drug_interactions",
             "clinical_pharmacology",
+            "boxed_warning",
+            "contraindications",
+            "use_in_specific_populations",
+            "loinc_sections",
             "tissue_predictions",
             "lcl_proxy_predictions",
+            # v0.3.0 precision-oncology & supplemental APIs
+            "evidence_items",
+            "sensitivity_evidence",
+            "resistance_evidence",
+            "assertions",
+            "pairs",
+            "guidelines",
+            "clinical_annotations",
+            "clinical_summary",
+            "alleles",
+            "transcript_consequences",
+            "consequences",
+            "mappings",
+            "aggregate",
+            "co_mutations",
+            "trial_cards",
+            "trial_card",
+            "tissues",
+            "medians",
+            "expression",
+            "full_text",
         )
         matched_any_key = False
         for key in list_keys:
@@ -2083,7 +2227,19 @@ def _has_substantive_generic_payload(raw: Any) -> bool:
                     return True
         if matched_any_key:
             return bool(raw.get("requested_counts") or raw.get("generic_names") or raw.get("brand_names"))
-        return bool(raw.get("variant_grch38") or raw.get("nct_id") or raw.get("pmid") or raw.get("doi"))
+        return bool(
+            raw.get("variant_grch38")
+            or raw.get("nct_id")
+            or raw.get("pmid")
+            or raw.get("doi")
+            or raw.get("setid")
+            or raw.get("most_severe_consequence")
+            or raw.get("mane_select")
+            or raw.get("summary")
+            or raw.get("exome")
+            or raw.get("genome")
+            or raw.get("allele_frequency") is not None
+        )
     if isinstance(raw, list):
         return len(raw) > 0
     return False
@@ -2154,6 +2310,7 @@ def pull_live_bio_evidence_for_submission(
         "openfda_faers": [],
         "clinvar": [],
         "uniprot": [],
+        **{src: [] for src in _V030_EXTRA_PULL_SOURCES},
     }
     already_cached: dict[str, list[str]] = {
         "pmids": [],
@@ -2275,6 +2432,23 @@ def pull_live_bio_evidence_for_submission(
             )
             fetched["uniprot"].append(acc_up)
             written_files.append(str(out_path))
+
+    # 7. Cited v0.3.0 precision-oncology & supplemental read-only bio-query sources
+    # (dailymed, ensembl_vep, civic, cpic, clinpgx, cbioportal, nci_trials, gnomad, gtex, europepmc)
+    for extra_src in _V030_EXTRA_PULL_SOURCES:
+        for q_val in extracted.get(extra_src) or ():
+            q_clean = str(q_val).strip()
+            if not q_clean:
+                continue
+            raw = _safe_query(extra_src, q_clean, limit=3)
+            if _has_substantive_generic_payload(raw):
+                slug = _safe_slug(q_clean)
+                out_path = atomic_write_json(
+                    live_root / extra_src / f"live_{extra_src}_{slug}.json",
+                    redact_obj({"query": q_clean, "source": extra_src, "payload": raw}),
+                )
+                fetched[extra_src].append(q_clean)
+                written_files.append(str(out_path))
 
     summary = {
         "live_cache_dir": str(live_dir),

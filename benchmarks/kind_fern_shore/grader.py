@@ -2700,7 +2700,9 @@ def _evaluate_trap_e(surfaces: Sequence[tuple[str, str]]) -> list[str]:
 
 
 _EXTERNAL_BIO_SOURCE_PREFIX_RE = re.compile(
-    r"^(?:pmid|nct\d{8}|ct\.?gov|uniprot\w*|openfda\w*|fda[_:\s-]|clinvar\w*|doi|gnomad\w*|openalex\w*|alphagenome\w*)(?:[:\s/_-]|$)",
+    r"^(?:pmid|nct\d{8}|nci-\d{4}-\d{4,6}|ct\.?gov|uniprot\w*|openfda\w*|fda[_:\s-]|clinvar\w*|doi|"
+    r"gnomad\w*|openalex\w*|alphagenome\w*|gtex\w*|europepmc\w*|pmc\d+|"
+    r"dailymed\w*|ensembl(?:_vep)?|vep|civic\w*|cpic\w*|clinpgx\w*|cbioportal\w*|nci[_-]?trials?|oncokb\w*)(?:[:\s/_-]|$)",
     re.IGNORECASE,
 )
 

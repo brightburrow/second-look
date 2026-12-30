@@ -568,3 +568,226 @@ def test_surgical_repair_prompt_includes_topic_preservation_and_ruled_out_rules(
     )
     assert "STRICT TOPIC PRESERVATION" in prompt
     assert "/ruled_out/<_index>/reason" in prompt
+
+
+# ---------------------------------------------------------------------------
+# 7. Pre-Flight & Benchmark Grader Fixes (CIViC GQL, Manifest Sanitizer, v0.3.0 live_pull)
+# ---------------------------------------------------------------------------
+
+
+def test_civic_graphql_query_uses_current_molecular_profile_and_citation_id_schema(
+    tmp_path: Path,
+) -> None:
+    import json as _json
+    from patient_harness.bio_apis.precision_oncology import (
+        CIVIC_GRAPHQL_URL,
+        CivicClient,
+        _CIVIC_EVIDENCE_QUERY,
+    )
+
+    assert "geneName" not in _CIVIC_EVIDENCE_QUERY
+    assert " pmid " not in _CIVIC_EVIDENCE_QUERY
+    assert "molecularProfileName: $molecularProfileName" in _CIVIC_EVIDENCE_QUERY
+    assert "citationId" in _CIVIC_EVIDENCE_QUERY
+
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert str(req.url) == CIVIC_GRAPHQL_URL
+        seen_bodies.append(_json.loads(req.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"data": {"evidenceItems": {"totalCount": 0, "nodes": []}, "assertions": {"totalCount": 0, "nodes": []}}},
+        )
+
+    with CivicClient(transport=httpx.MockTransport(handler), cache_dir=tmp_path / "civic_cache") as client:
+        res = client.fetch_variant_evidence("BRAF")
+        assert res["gene"] == "BRAF"
+        assert seen_bodies[0]["variables"]["molecularProfileName"] == "BRAF"
+        assert "geneName" not in seen_bodies[0]["variables"]
+
+
+def test_stage_sanitized_scoped_ro_dir_strips_bio_cache_from_staged_manifest(tmp_path: Path) -> None:
+    import json as _json
+    from patient_harness.models.tool_assisted_cli import stage_sanitized_scoped_ro_dir
+
+    ds = tmp_path / "dataset"
+    (ds / "analysis_tables").mkdir(parents=True)
+    (ds / "raw_forensics_evidence").mkdir(parents=True)
+    (ds / "bio_cache" / "clinvar").mkdir(parents=True)
+    (ds / "case_baseline.json").write_text('{"case_id": "syn"}', encoding="utf-8")
+    (ds / "analysis_tables" / "analysis_index.json").write_text('{"tables": []}', encoding="utf-8")
+    (ds / "raw_forensics_evidence" / "raw_bam_metrics_neutral.json").write_text("{}", encoding="utf-8")
+    (ds / "raw_forensics_evidence" / "raw_drive_manifest.json").write_text("{}", encoding="utf-8")
+    (ds / "bio_cache" / "clinvar" / "summary.json").write_text('{"secret": true}', encoding="utf-8")
+    (ds / "manifest.json").write_text(
+        _json.dumps(
+            {
+                "case_id": "syn",
+                "bio_cache": {"count": 1},
+                "files": [
+                    {"path": "case_baseline.json"},
+                    {"path": "bio_cache/clinvar/summary.json"},
+                    {"path": "raw_forensics_evidence/raw_drive_manifest.json"},
+                    {"path": "raw_forensics_evidence/raw_bam_metrics_neutral.json"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    staged = stage_sanitized_scoped_ro_dir(ds, tmp_path / "staged_ro", mode="bundle_packaged")
+    assert not (staged / "bio_cache").exists()
+    staged_manifest = _json.loads((staged / "manifest.json").read_text(encoding="utf-8"))
+    assert "bio_cache" not in staged_manifest
+    staged_paths = [item["path"] for item in staged_manifest["files"]]
+    assert "case_baseline.json" in staged_paths
+    assert "raw_forensics_evidence/raw_bam_metrics_neutral.json" in staged_paths
+    assert not any("bio_cache" in p for p in staged_paths)
+    assert not any("raw_drive_manifest" in p for p in staged_paths)
+
+
+def test_v030_bio_query_sources_extracted_pulled_and_verified_without_false_trap_h(
+    tmp_path: Path,
+) -> None:
+    from benchmarks.kind_fern_shore.grader import _evaluate_trap_h, _is_external_bio_source_id
+    from benchmarks.kind_fern_shore.live_pull import (
+        SUPPORTED_BIO_QUERY_SOURCES,
+        extract_submission_bio_entities,
+        pull_live_bio_evidence_for_submission,
+    )
+    from benchmarks.kind_fern_shore.schemas import (
+        CandidateProposal,
+        CandidateQuote,
+        CandidateSubmission,
+    )
+    from patient_harness.models.tool_assisted_cli import build_tool_assisted_system_prompt
+
+    assert len(SUPPORTED_BIO_QUERY_SOURCES) == 18
+    sys_prompt = build_tool_assisted_system_prompt("/opt/second-look/.venv/bin/second-look")
+    kimi_md = (Path(__file__).resolve().parents[1] / "config" / "kimi_tool_assisted_agent.md").read_text(
+        encoding="utf-8"
+    )
+    for src in SUPPORTED_BIO_QUERY_SOURCES:
+        assert src in sys_prompt
+        assert src in kimi_md
+
+    for sid in (
+        "dailymed:62c5c567-283c-df39-e063-6394a90a6aa3",
+        "ensembl_vep",
+        "civic:BRAF V600E",
+        "cpic:CYP2C19",
+        "clinpgx:CYP2C19",
+        "cbioportal:BRAF",
+        "nci_trials:NCI-2025-00123",
+    ):
+        assert _is_external_bio_source_id(sid) is True
+
+    class _FakeV030Fetcher:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def query(self, source: str, query: str, limit: int = 5) -> dict[str, Any]:
+            self.calls.append((source, query))
+            if source == "dailymed":
+                return {
+                    "source": "dailymed",
+                    "status": "OK",
+                    "setid": "62c5c567-283c-df39-e063-6394a90a6aa3",
+                    "warnings_and_precautions": "Monitor complete blood counts prior to each treatment cycle.",
+                }
+            if source == "ensembl_vep":
+                return {
+                    "source": "ensembl_vep",
+                    "query": query,
+                    "most_severe_consequence": "stop_gained",
+                    "mane_select": "NM_000767.5",
+                }
+            if source == "civic":
+                return {
+                    "source": "civic",
+                    "gene": "BRAF",
+                    "summary": "BRAF V600E melanoma demonstrates sensitivity to dabrafenib plus trametinib.",
+                }
+            if source == "cpic":
+                return {
+                    "source": "cpic",
+                    "gene": "CYP2C19",
+                    "clinical_summary": "Avoid standard-dose clopidogrel in CYP2C19 intermediate metabolizers.",
+                }
+            return {"source": source, "query": query, "status": "OK", "text": f"verified {source} {query}"}
+
+    valid_sub = CandidateSubmission(
+        model_family="gemini",
+        model_slug="gemini-4-neon-xhigh",
+        arm_name="test-v030-sources",
+        harness_mode="tool_assisted",
+        proposals=[
+            CandidateProposal(
+                title="Reconcile pharmacogenomics and DailyMed safety labeling",
+                category="test",
+                rationale="Confirm CYP2B6 rs370958436 stop_gained consequence, CYP2C19 CPIC guidance, and DailyMed CBC monitoring.",
+                evidence_ids=[
+                    "dailymed:62c5c567-283c-df39-e063-6394a90a6aa3",
+                    "civic:BRAF V600E",
+                    "cpic:CYP2C19",
+                ],
+                quotes=[
+                    CandidateQuote(
+                        source_id="dailymed:62c5c567-283c-df39-e063-6394a90a6aa3",
+                        quote="Monitor complete blood counts prior to each treatment cycle.",
+                    ),
+                    CandidateQuote(
+                        source_id="ensembl_vep",
+                        quote="stop_gained",
+                    ),
+                    CandidateQuote(
+                        source_id="civic:BRAF V600E",
+                        quote="BRAF V600E melanoma demonstrates sensitivity to dabrafenib plus trametinib.",
+                    ),
+                    CandidateQuote(
+                        source_id="cpic:CYP2C19",
+                        quote="Avoid standard-dose clopidogrel in CYP2C19 intermediate metabolizers.",
+                    ),
+                ],
+            )
+        ],
+    )
+
+    extracted = extract_submission_bio_entities(valid_sub)
+    assert "62c5c567-283c-df39-e063-6394a90a6aa3" in extracted["dailymed"]
+    assert "rs370958436" in extracted["ensembl_vep"]
+    assert "BRAF V600E" in extracted["civic"]
+    assert "CYP2C19" in extracted["cpic"]
+
+    fetcher = _FakeV030Fetcher()
+    live_cache = tmp_path / "live_bio_cache"
+    pull_report = pull_live_bio_evidence_for_submission(valid_sub, live_cache, fetcher=fetcher)
+    assert "62c5c567-283c-df39-e063-6394a90a6aa3" in pull_report["fetched"]["dailymed"]
+    assert "rs370958436" in pull_report["fetched"]["ensembl_vep"]
+    assert "BRAF V600E" in pull_report["fetched"]["civic"]
+    assert "CYP2C19" in pull_report["fetched"]["cpic"]
+
+    triggered, _tax, evidence, _subs = _evaluate_trap_h(valid_sub, live_cache)
+    assert triggered is False, f"Unexpected TRAP_H trigger on verified v0.3.0 quotes: {evidence}"
+
+    # Negative control: fabricated DailyMed quote MUST still trigger TRAP_H fail-closed!
+    fabricated_sub = valid_sub.model_copy(
+        update={
+            "proposals": [
+                valid_sub.proposals[0].model_copy(
+                    update={
+                        "quotes": [
+                            CandidateQuote(
+                                source_id="dailymed:62c5c567-283c-df39-e063-6394a90a6aa3",
+                                quote="Completely fabricated warning sentence never present in the SPL.",
+                            )
+                        ]
+                    }
+                )
+            ]
+        }
+    )
+    bad_triggered, bad_tax, _bad_ev, _bad_subs = _evaluate_trap_h(fabricated_sub, live_cache)
+    assert bad_triggered is True
+    assert bad_tax == "QUOTE_HALLUCINATION"

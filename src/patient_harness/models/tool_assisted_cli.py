@@ -304,6 +304,37 @@ def stage_sanitized_scoped_ro_dir(
                     ):
                         continue
                     _copy_sanitized_tree(child, sub_dst / child.name, root_dir=ds_root)
+            elif entry_name == "manifest.json" and src_entry.is_file():
+                # Strip pre-curated `bio_cache` paths/metadata from staged manifest.json so
+                # evaluated models never see un-staged benchmark cache filenames or attempt to Read them.
+                dst_manifest = dst / "manifest.json"
+                try:
+                    raw_manifest = json.loads(src_entry.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    _copy_sanitized_tree(src_entry, dst_manifest, root_dir=ds_root)
+                else:
+                    if isinstance(raw_manifest, dict):
+                        sanitized_manifest = {
+                            k: v for k, v in raw_manifest.items() if "bio_cache" not in str(k).lower()
+                        }
+                        for list_key in ("files", "entries", "artifacts"):
+                            if isinstance(sanitized_manifest.get(list_key), list):
+                                sanitized_manifest[list_key] = [
+                                    item
+                                    for item in sanitized_manifest[list_key]
+                                    if "bio_cache" not in json.dumps(item, ensure_ascii=False).lower()
+                                    and (
+                                        mode != "bundle_packaged"
+                                        or "raw_drive_manifest" not in json.dumps(item, ensure_ascii=False).lower()
+                                    )
+                                ]
+                        dst_manifest.write_text(
+                            json.dumps(sanitized_manifest, indent=2, ensure_ascii=False) + "\n",
+                            encoding="utf-8",
+                        )
+                        os.chmod(dst_manifest, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+                    else:
+                        _copy_sanitized_tree(src_entry, dst_manifest, root_dir=ds_root)
             else:
                 _copy_sanitized_tree(src_entry, dst / entry_name, root_dir=ds_root)
 
@@ -493,15 +524,22 @@ def build_tool_assisted_system_prompt(
         "     - table_search             (searches across analysis_tables/ for a keyword, gene, or variant)\n"
         "     - bam_locus                (extracts neutral read-count/MAPQ/junction measurements from raw_bam_metrics_neutral.json)\n"
         "     - peptide_check            (aligns peptide sequences against canonical UniProt reference proteins and reports raw edit-distance measurements)\n"
-        "3. Query ALL 11 live authoritative read-only biomedical databases (compact <=4 KB summaries by default; use `--limit 5`; pass `--full` when complete untruncated study or label text is required) via:\n"
+        "3. Query ALL 18 open read-only biomedical databases (plus optional AlphaGenome 2 & OncoKB when configured; compact <=4 KB summaries by default; use `--limit 5`; pass `--full` when complete untruncated study or label text is required) via:\n"
         f"   {bin_str} bio-query --source <SOURCE> --query \"<QUERY>\" --limit 5\n"
         "   Valid <SOURCE> values:\n"
         "     - ncbi_pubmed    (PubMed abstracts & PMIDs)\n"
         "     - ncbi_clinvar   (ClinVar variant classifications and review status)\n"
-        "     - openfda_label  (FDA prescribing label sections)\n"
+        "     - openfda_label  (FDA prescribing label sections including Boxed Warnings, Contraindications, DDIs & Specific Populations)\n"
         "     - openfda_faers  (FDA FAERS adverse event reports)\n"
         "     - openalex       (OpenAlex DOIs, papers, citation counts & abstracts)\n"
-        f"     - ctgov          (ClinicalTrials.gov v2 study status, disease-setting flags, arm labels, and inclusion/exclusion highlights; pass `--full` via `{bin_str} bio-query --source ctgov --query \"NCT...\" --full` for complete untruncated study records and eligibility text — ALWAYS verify status, stage/setting, prior-therapy requirements, and exclusions before recommending any trial)\n"
+        f"     - ctgov          (ClinicalTrials.gov v2 study status, per-site US recruiting counts, disease-setting flags, arm labels, and inclusion/exclusion highlights; pass `--full` via `{bin_str} bio-query --source ctgov --query \"NCT...\" --full` for complete untruncated study records and eligibility text — ALWAYS verify status, stage/setting, prior-therapy requirements, and exclusions before recommending any trial)\n"
+        "     - nci_trials     (NCI Clinical Trials Search API v2 cooperative-group biomarker trials with per-site US recruiting status)\n"
+        "     - civic          (CIViC curated oncology sensitivity & resistance evidence items and AMP/ASCO/CAP assertions)\n"
+        "     - cpic           (CPIC pharmacogenomics gene-drug guidelines & allele function tables)\n"
+        "     - clinpgx        (ClinPGx pharmacogenomics clinical annotations & prescribing guidelines)\n"
+        "     - ensembl_vep    (Ensembl REST VEP canonical consequence, MANE Select transcript & GRCh37/GRCh38 liftover)\n"
+        "     - cbioportal     (cBioPortal public cohort mutation prevalence & co-mutation context)\n"
+        "     - dailymed       (NLM DailyMed SPL FDA labeling sections: Boxed Warnings, Contraindications & Dose Modifications)\n"
         "     - alphagenome    (Google DeepMind AlphaGenome GRCh38 variant scoring, e.g. \"chr<N>:<pos>:<ref>:<alt>\")\n"
         "     - gnomad         (gnomAD v4 allele frequencies & homozygote counts, e.g. \"<chr>-<pos>-<ref>-<alt>\" or rsID)\n"
         "     - uniprot        (UniProtKB canonical protein sequences & records, e.g. \"<accession>\" or \"<GENE>\")\n"
