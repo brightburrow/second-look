@@ -13,6 +13,8 @@
 ## Contents
 
 - [What it does](#what-it-does)
+  - [For patients](#for-patients)
+  - [For clinicians and medical researchers](#for-clinicians-and-medical-researchers)
 - [What's new in v0.3.0](#whats-new-in-v030)
 - [Example output](#example-output)
 - [Who it's for](#whos-it-for)
@@ -32,6 +34,8 @@
 
 ## What it does
 
+### For patients
+
 After a short appointment, many patients leave with records scattered across portals and PDFs: clinic notes, scan reports, years of blood tests, pathology and genetic reports, and sometimes raw tumor sequencing files. A careful side-by-side review of all of it catches data errors, reads every clinical trial's fine print, and notices tests that haven't been done. That kind of review mostly happens at large cancer centers. Second Look tries to make it available to anyone.
 
 1. **It reads your records as they are.** You can give it a folder or ZIP file containing any of these, without reformatting:
@@ -43,29 +47,31 @@ After a short appointment, many patients leave with records scattered across por
    - the descriptive information stored with scan files: dates, scan type, and body part, never the images themselves
 2. **It checks the data before trusting it.** Ordinary code, not AI, does the following:
    - catches the same blood test listed under different names, results that shift between labs, and readings caused by how a sample was handled
-   - grades abnormal lab results on the standard cancer-care side-effect scale (CTCAE)
-   - runs common dosing and organ-function calculations
-   - spots likely false alarms in genetic results, including blood-cell mutations that can be mistaken for tumor mutations
-   - notes which standard biomarker tests are missing
-   - measures change across serial scans using the standard response rules
+   - highlights urgent lab values or scan-report phrases that may warrant prompt contact with your care team
+   - grades abnormal lab results on the standard cancer-care side-effect scale (CTCAE) and runs common dosing and organ-function calculations
+   - checks for common medication hazards, such as stomach-acid medicines that block oral cancer drugs, supplements that interfere with lab tests, or missing pre-treatment safety screenings
+   - spots likely false alarms in genetic results—including mix-ups from look-alike copies of genes, extra gene copies that aren't actually active, blood-cell mutations mistaken for tumor mutations, and findings on tumor tests that could be inherited
+   - notes which standard biomarker tests are missing (or couldn't be detected by the panel used) and measures change across serial scans using the standard response rules
 3. **It looks up current evidence** (optional) in up to **19 public medical and research databases**. These include published research, clinical trial listings from ClinicalTrials.gov and the National Cancer Institute, official FDA drug labels, cancer-variant and pharmacogenomic guidelines, and tumor-mutation data from large patient cohorts.
 4. **It uses one AI model you choose** (Gemini, Claude, OpenAI, or Kimi) to review the case across **seven areas that a cancer-center tumor board covers**. It looks for:
    - **tests not yet done** that could clarify risk, staging, or treatment options
+   - **overlooked targeted options** matched to your tumor's biomarkers, including drugs approved across tumor types or in another cancer
    - **clinical trials worth asking about**, checked against lab cutoffs, age, past treatment, and whether a nearby US site is actually recruiting
-   - **other ways to get a drug** when no trial fits, such as FDA expanded access
+   - **other ways to access a matched drug** when no trial fits, such as FDA expanded access or national precision-oncology registries
    - **trials that only *appear* to fit**
    - **medication interactions**, including supplements and stomach-acid medicines, and inherited differences in how your body processes drugs
    - **side effects, surgery or radiation options, and supportive care** that may merit a specialist or tumor-board discussion
-   - **alarming results that are probably errors**, listed separately with the reasoning
+   - **alarming results that are probably errors**, listed separately with the reasoning—and when current treatment is already working well, it supports **staying the course** rather than suggesting changes for their own sake
 5. **It checks its own work.**
-   - Every quote is matched word for word against its source.
-   - Every number is recomputed independently. That includes lab statistics, dosing calculations, and scan measurements. A difference of more than 0.1% stops the run.
+   - Early-stage research ideas are kept out of your doctor's Clinical Brief and placed only in the Research Dossier.
+   - Every quote is matched word for word against its source, and every citation is checked.
+   - Every number is recomputed independently. That includes lab statistics, dosing calculations, side-effect statistics, and scan measurements. A difference of more than 0.1% stops the run.
    - Any wording that tells you to start, stop, or change a treatment is blocked.
    - A fresh AI session then reviews the finished draft.
 6. **It writes three reports:**
-   - a plain-language **Patient Guide** with a checklist of records and tests to request
-   - a **Clinical Brief** for your oncology team that opens with a one-page tumor-board summary
-   - a detailed **Research Dossier**
+   - a plain-language **Patient Guide** with prioritized questions and a checklist of records and tests to request
+   - a **Clinical Brief** for your oncology team—containing only verified clinical and genetic findings—that opens with a one-page tumor-board summary
+   - a detailed **Research Dossier** for specialists, holding full trial-eligibility details, ruled-out ideas, and early-stage research concepts
 
    A treatment timeline chart, lab and FDA charts, and a citation list come with them. Everything is saved only on your computer.
 
@@ -75,6 +81,22 @@ Second Look does **not** diagnose, prescribe, or decide anything. It prepares qu
 > **Not supported yet:**
 > - **Scan images.** Second Look reads written radiology *reports* and the descriptive information stored in scan files (DICOM headers). It uses them to build an imaging timeline and to flag scans that may not be directly comparable. It never looks at or interprets the MRI, CT, or PET images themselves.
 > - **Windows.** It is not tested on Windows (see the [FAQ](#troubleshooting-and-faq)).
+
+### For clinicians and medical researchers
+
+Second Look is structured around a multidisciplinary cancer-center case review, combining rule-based clinical, genomic, radiologic, and pharmacologic checks with live literature and trial lookups before any AI synthesis takes place:
+
+- **Record harmonization, pre-analytical QC & acute clinical triage:** Consolidates heterogeneous clinical records—progress notes, pathology and commercial/academic CGP reports, scanned outside records (via OCR), FHIR R4 and HL7 C-CDA exports, lab flowsheets, VCFs, raw `BAM`/`CRAM`/`FASTQ` alignments, and non-pixel DICOM technical headers (modality, body region, slice thickness, and contrast protocol to flag cross-scan comparability shifts). Harmonizes cross-laboratory analyte synonyms prior to longitudinal windowing (preventing partial-interval draws from being misreported as annual ranges), cross-audits treatment hold and restart dates against toxicity peaks, and flags `<= 14`-day cross-assay or specimen-handling artifacts (such as bromocresol purple vs. green albumin shifts and hemolysis-driven pseudohyperkalemia). Automatically screens for **acute clinical red flags**—including Hy's Law drug-induced liver injury (`ALT/AST >= 3× ULN` with `total bilirubin >= 2× ULN` and `ALP <= 2× ULN` within 7 days), Grade 3–4 transaminitis (`>= 5× ULN`), critical electrolyte or hematologic derangements (`K+`, `Na+`, `Ca2+`, `Hgb <= 7.0 g/dL`, `platelets <= 50,000/µL`, `ANC <= 500/µL`), and emergent neuroimaging or spine findings (*spinal cord compression, midline shift, uncal/tonsillar herniation, intracranial or acute hemorrhage, acute hydrocephalus*)—surfacing an urgent triage banner at the top of the report.
+- **CTCAE grading, clinical calculators & oncology pharmacy safety:** Deterministically grades 14 core analytes under **CTCAE v5.0/v6.0** (`ANC`, `platelets`, `hemoglobin`, `ALT`, `AST`, `ALP`, `total bilirubin`, `creatinine`, `potassium`, `sodium`, `calcium`, `magnesium`, `glucose`, `TSH`) and computes **albumin-corrected calcium**, **Cockcroft–Gault CrCl**, **Mosteller BSA**, **Carboplatin Calvert AUC**, **NCI-ODWG hepatic dysfunction group**, and **Child–Pugh score/class**, alongside **ALP bone-vs-hepatic fractionation** and **corticosteroid-induced leukocytosis/hyperglycemia** cues. Audits active regimens and co-medications for **gastric-pH (PPI/H2RA) absorption interactions** with oral TKIs (separated from CYP/UGT metabolic interactions, and distinguishing clinical PK/DDI label studies from *in vitro*-only enzyme data), **cumulative QTc-prolongation burden** paired with hypokalemia or hypomagnesemia, **high-dose biotin immunoassay interference** and herbal/OTC interactions, and missing **ASCO/NCCN/CPIC baseline safety screenings** (HBV/HCV/HIV serologies, baseline LVEF/ECG, pulmonary/ILD baselines for ADCs/ICIs/TKIs, endocrine panels, and **CPIC Level A pharmacogenomics**: `DPYD`, `UGT1A1`, `TPMT`, `NUDT15`, `G6PD`, plus `CYP2D6`, `CYP2C19`, and `SLCO1B1`).
+- **Serial radiologic response assessment:** Computes longitudinal target-lesion trajectories under **RECIST 1.1**, **iRECIST** (tracking `iUPD` → `iCPD` confirmation and pseudoprogression resets on immunotherapy), **RANO 2.0**, and **Lugano 2014** (SLD/SPD, percent change from baseline and nadir, absolute millimeter change from nadir, and categorical response calls), while evaluating hyperprogression vs. pseudoprogression and potential targeted-therapy confounding of functional or spectroscopic imaging readouts.
+- **Molecular pathology, somatic/germline genomics & multi-omic quality control:**
+  - *Assay adequacy & pan-tumor biomarker completeness:* Runs a **5-point pre-analytical tissue and assay adequacy audit** (tumor cellularity, specimen QC caveats, archival FFPE availability, and DNA-only panel blind spots for RNA-best structural fusions) alongside a **9-marker pan-tumor biomarker matrix** tied to tissue-agnostic and targeted approvals (`MSI-H/dMMR`, `TMB-H`, `HER2 IHC 3+`, `NTRK1/2/3`, `RET`, `BRAF V600E`, `NRG1`, `HRD/BRCA1/2`, `POLE/POLD1`), and flags histologic vs. WHO molecular or DNA-methylation classifier discordance.
+  - *Variant, paralog & raw-alignment artifact filtering:* Screens VCFs and optional raw alignments (`GRCh37 ↔ GRCh38` liftover-verified) for somatic caller filter artifacts, paralog and processed-pseudogene/retrocopy cross-mapping (`MAPQ` stratification and paralog sequence variants), germline reference-minor allele artifacts (`gnomAD AF > 0.80`), automated warnings superseded by **ClinGen / ClinVar Expert Panel** benign adjudications, and false commercial pathway summary flags—along with GC-normalized exon copy-number ratios, split-read splice junctions, and spanning tandem-repeat alleles when raw sequencing data are provided.
+  - *Transcriptomic, neoantigen & hereditary triage:* Cross-checks focal copy-number amplifications against paired RNA expression (filtering out transcriptionally silent gains and comparing tumor expression against **GTEx** normal-tissue baselines), detects isoform-specific exon-silencing drops, aligns printed **personalized peptide-vaccine sequences** against canonical **UniProt** proteins, and tracks serial CD4+/CD8+ T-cell stimulation indices. Screens for **clonal hematopoiesis (CHIP)** (`DNMT3A`, `TET2`, `ASXL1`, `PPM1D`, `JAK2`, etc., particularly on ctDNA assays) and applies **ESMO Precision Medicine Working Group (PMWG)** tumor-only somatic-to-germline conversion criteria to flag putative hereditary variants warranting genetic counseling and confirmatory germline testing. An optional non-commercial **AlphaGenome 2** screen evaluates rare non-coding and cryptic-splice VUS (`AG..GT` pseudoexons, `>55 nt` NMD predictions, disease-tissue vs. lymphoblastoid cell line isolation, confirmatory RNA assay routing, and steric-blocking ASO feasibility).
+- **7-domain multidisciplinary synthesis & fine-print clinical trial matching:** Evaluates (1) longitudinal imaging response, (2) pathology and molecular classification, (3) active-treatment toxicity, hypersensitivity/desensitization co-management, and durability, (4) biomarker-to-trial readiness, (5) germline predisposition, pharmacogenomics, and comorbidity/medication safety, (6) locoregional surgical resectability/margins, oligometastatic or oligoprogressive SBRT/SRS/ablation, and prior radiation organ-at-risk constraints, and (7) supportive oncology (early palliative symptom care, Khorana VTE risk, bone health and ONJ dental clearance, G8/CARG geriatric assessment, oncofertility, and hereditary cascade testing)—explicitly supporting **"stay the course"** when current standard-of-care therapy is achieving disease control. Cross-references **19 biomedical and clinical sources** (PubMed, Europe PMC, OpenAlex, ClinicalTrials.gov, NCI Clinical Trials Search, openFDA labels, DailyMed, FAERS disproportionality via two-sided Fisher exact tests with Benjamini–Hochberg FDR `q < 0.05`, ClinVar, CIViC, Ensembl VEP, cBioPortal TCGA/AACR GENIE/MSK cohorts, gnomAD, UniProt, GTEx, CPIC, ClinPGx, plus opt-in non-commercial **MSKCC OncoKB** and **AlphaGenome 2**). Parses full trial inclusion and exclusion criteria against patient age/sex, per-site US recruiting status (flagging trials recruiting globally with zero active US sites), quantitative hematologic/hepatic/renal/QTcF/ECOG cutoffs, prior lines, washout windows, and active CNS or leptomeningeal disease—and surfaces **FDA Expanded Access (Project Facilitate)**, **NCI ComboMATCH / MyeloMATCH**, and **ASCO TAPUR** pathways when no local recruiting trial fits an actionable biomarker.
+- **Quantitative clinical pharmacology, epistemic quarantine & fail-closed verification:** Strictly separates clinical-grade findings (**Clinical Brief**: restricted to verified clinical-record and sequencing evidence, opening with a one-page Tumor Board Executive Summary, chronological lines-of-therapy table, biomarker/workup completeness scorecard, and 300-DPI treatment-imaging-biomarker swimmer plot) from exploratory translational concepts (**Research Dossier**). Any preclinical, *in silico*, or cross-indication mechanistic hypothesis is quarantined to the Research Dossier, screened through modality-specific **clinical pharmacology gates** (free human plasma exposure `Cmax,u` vs. potency, intracellular Cheng–Prusoff ATP shift, cell-free 0-ATP occupancy upper bounds, intra-platform target selectivity, CNS `Kp,uu,brain` penetration and P-gp/BCRP efflux, and silent-CNA exclusion for ADCs/biologics) and **drug-screen / ChEMBL bioactivity artifact filters** (`10^6`-fold unit errors, target mis-maps, PAINS/redox false hits, MIPE/NCATS/ALMANAC plate artifacts, and exact Clopper–Pearson upper bounds on `0/N` adverse-event cohorts), and paired with a concrete confirmatory assay and numeric stop rule. Before release, every quotation and citation (title, DOI, co-authors) is verified against its primary source, every calculated clinical, laboratory, radiologic, pharmacologic, and FAERS metric is independently recomputed (`<= 0.1%` tolerance), any prescriptive treatment directive is blocked, and an independent review audits the completed draft—halting output rather than releasing an unverified report.
+
+*(Software architecture, CLI flags, verification internals, and multi-provider benchmarks are covered under [For researchers and developers](#for-researchers-and-developers) and [docs/architecture.md](docs/architecture.md).)*
 
 ---
 
@@ -222,6 +244,7 @@ second-look keys test
 | `NCI_TRIALS_API_KEY` *(optional)* | Higher rate limits for NCI trial search (works without a key) | [NCI CTS API](https://clinicaltrialsapi.cancer.gov/) |
 | `ALPHAGENOME_API_KEY` *(optional)* | AlphaGenome 2 variant screening. **Non-commercial use only.** | [AlphaGenome](https://deepmind.google.com/science/alphagenome) |
 | `ONCOKB_API_KEY` *(optional)* | OncoKB treatment and resistance evidence. **Non-commercial use only.** | [OncoKB](https://www.oncokb.org/apiAccess) |
+| `TRIANGLE_API_KEY` *(optional)* | Publishing human-approved findings to Triangle Health Open Data | [Triangle Health](https://www.trianglehealth.com) |
 
 </details>
 
@@ -299,7 +322,7 @@ second-look run ~/Downloads/my-records --model claude-opus-5-5-high --live-bio-p
 second-look run ~/Downloads/my-records --model kimi-code/k3.1-pro --live-bio-pull
 ```
 
-With direct APIs, you can use any model name your provider accepts. [`config/models.yaml`](config/models.yaml) lists the models available through the CLIs. Names like `gemini-4-neon-*` and `gemini-helium-*` are Gemini model tiers offered through the `agy` (Antigravity) CLI.
+With direct APIs, you can use any model name your provider accepts. You can also set `OPENAI_BASE_URL` to route `--direct-api` to a custom gateway or a local OpenAI-compatible server (such as vLLM or Ollama). [`config/models.yaml`](config/models.yaml) lists the models available through the CLIs. Names like `gemini-4-neon-*` and `gemini-helium-*` are Gemini model tiers offered through the `agy` (Antigravity) CLI.
 
 > [!IMPORTANT]
 > **Only some models have been benchmarked so far:** `gemini-4-neon-xhigh` and `gemini-helium-xhigh`. Claude, OpenAI, and Kimi models are supported but do not have full v0.3.0 benchmark results listed here yet. See [How well does it work?](#how-well-does-it-work).
@@ -323,8 +346,8 @@ Three documents, each in Markdown and PDF, written for different readers:
 | Document | Written for | What's in it |
 |---|---|---|
 | **Patient Guide** | The patient and family | A plain-language summary, a prioritized list of questions for the next appointment, and a checklist of records and tests to request |
-| **Clinical Brief** | The oncology team | A one-page tumor-board summary (treatment history, which standard biomarker tests are done or missing, current lab grades and organ function), followed by suggested tests, referrals, and questions with their evidence |
-| **Research Dossier** | Researchers and specialists | The full reasoning, citations, trial-eligibility details, and the ideas that were considered and ruled out |
+| **Clinical Brief** | The oncology team | Verified clinical-record and sequencing findings only: a one-page tumor-board summary (treatment history, which standard biomarker tests are done or missing, current lab grades and organ function), followed by suggested tests, referrals, and questions with their evidence |
+| **Research Dossier** | Researchers and specialists | The full reasoning, citations, trial-eligibility details, ideas considered and ruled out, and any quarantined early-stage or cross-tumor hypotheses (each screened by quantitative pharmacology checks and paired with a concrete falsification test) |
 
 You also get:
 
@@ -371,12 +394,13 @@ flowchart LR
     A["Read records<br/>(PDFs, C-CDA, DOCX/XLSX,<br/>DICOM headers, NGS, OCR)"] --> B["Check the data<br/>(plain code, no AI)"]
     B --> C["Look up evidence<br/>(optional, 19 sources)"]
     C --> D["AI review<br/>(one model, 7 domains)"]
-    D --> E["Verify quotes,<br/>recompute numbers"]
+    D --> P["Pharmacology &<br/>quarantine gate"]
+    P --> E["Verify quotes, citations,<br/>recompute numbers"]
     E --> F["Fresh-session<br/>review"]
     F -->|pass| G["Three reports<br/>+ Swimmer Plot"]
     E -->|fail| R["Revise draft<br/>(up to 3 times)"]
     F -->|fail| R
-    R --> E
+    R --> P
     R -->|still failing| S["Stop:<br/>no final reports"]
 ```
 
@@ -393,9 +417,11 @@ Each step is described in [What it does](#what-it-does). The AI review covers **
 ### Built-in safety rules
 
 - It never tells the patient to start, stop, or change a medication or treatment.
-- Every quote must come word for word from a real source you can check.
+- Early-stage, in-silico, and cross-tumor research hypotheses are quarantined to the Research Dossier (never placed in the Clinical Brief) and must include a concrete falsification test and stop rule.
+- Every quote must come word for word from a real source you can check, and citation metadata (`refs.bib`) is checked against source titles, DOIs, and authors.
 - Every calculated number is independently recomputed before the reports are finalized.
-- Ideas that were considered and rejected are listed with the reason, so clinicians see the full picture.
+- Ideas that were considered and rejected are listed with the reason, so clinicians see the full picture—and proposing zero treatment changes ("stay the course") is explicitly supported when current care is on track.
+- Third-party web or board comments are quarantined against prompt injection, and rendered PDFs are checked for leaked API keys or local file paths.
 - Nothing is posted publicly unless a person explicitly approves it. That requires `OPEN_BOARD_CASE`, `--publish-triangle`, and a verified `--human-approved-token`.
 
 The full technical details are in [docs/architecture.md](docs/architecture.md).
@@ -538,6 +564,7 @@ Only with their permission, or if you are legally authorized to act for them.
 |---|---|
 | `second-look ui` | The browser app, available only on this computer |
 | `second-look run` | Runs a review |
+| `second-look init` | Creates a case workspace and sets its privacy and compute mode |
 | `second-look status` | Shows the progress of a run |
 | `second-look keys` | Manages stored API keys |
 | `second-look bio-query` | Queries one evidence source directly |
@@ -553,6 +580,8 @@ Only with their permission, or if you are legally authorized to act for them.
 - **AlphaGenome 2.** This is optional because its terms allow **non-commercial research use only** ([terms](https://alphagenome.google/terms)). Install it with `pip install -e ".[alphagenome]"` and set `ALPHAGENOME_API_KEY`. Commercial users should leave it out.
 - **MSKCC OncoKB.** Opt-in therapeutic and resistance level annotations enabled only when `ONCOKB_API_KEY` is configured; cleanly skipped when unset. Governed strictly by **non-commercial research use only** terms ([terms](https://www.oncokb.org/terms)). Commercial users should leave `ONCOKB_API_KEY` unset.
 - **Raw sequencing in the cloud.** Large BAM/CRAM/FASTQ jobs can run on Google Colab (`--compute colab --colab-gpu T4`) or Google Cloud Batch (`--compute gcp-batch`) instead of locally (`--compute local`).
+- **Custom or local OpenAI-compatible endpoints.** Set `OPENAI_BASE_URL` with `--direct-api` to route model calls to an enterprise gateway or a local OpenAI-compatible server such as vLLM or Ollama.
+- **Offline evidence bundles & experimental multi-model mode.** Pass `--offline-bundle <path>` to run deterministically from pre-fetched database evidence with zero network calls, or `--multi-model` (experimental) to pair an asymmetric proposer, a forensic skeptic, and a disjoint-family blind critic with a Consensus & Disagreement Map in the Research Dossier.
 - **Kimi Code CLI.** Install it with `curl -fsSL https://code.kimi.ai/kimi-code/install.sh | bash`, then run `kimi login`.
 - **Multi-provider verifier sweep.** Check all 12 provider configs offline with `python benchmarks/oncology_verifiers/scripts/run_sweep.py --dry-run`. See [docs/benchmarks.md](docs/benchmarks.md#running-the-benchmarks-yourself).
 - **Publishing to Triangle.** `--dry-run-triangle` formats a submission without sending anything. Live posting with `--publish-triangle` requires `OPEN_BOARD_CASE`, every verification check passing, and a `--human-approved-token` that matches `HARNESS_HUMAN_APPROVAL_TOKEN`.
@@ -564,6 +593,7 @@ Only with their permission, or if you are legally authorized to act for them.
 
 - `second-look ui` only listens on `127.0.0.1` and refuses connections from other machines. It loads nothing from external CDNs.
 - Web input only reads pages (`GET` requests) and refuses local or private network addresses, including after redirects. Any commands written inside `join.txt` are treated as plain text and never run.
+- XML, Word (`.docx`), Excel (`.xlsx`), and ZIP files are parsed with guards against XML entity expansion (XXE), path traversal ("zip slip"), and oversized archives, and any `MD5SUMS` or `SHA256SUMS.txt` checksum manifests in ingested folders are verified automatically.
 - API keys are stored in `~/.config/second-look/credentials.env` (`chmod 0600`) and are never printed or logged. Keys are looked up in this order: environment variables, then a project `.env` file, then `~/.config/second-look/credentials.env`, then a legacy credentials file from earlier versions, then `~/.env`. See [.env.example](.env.example).
 - To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
