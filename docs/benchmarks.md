@@ -3,14 +3,16 @@
 [← Back to README](../README.md)
 
 > [!NOTE]
-> **Read these numbers with care.** Every result below comes from **v0.3.0 full-tooling runs** across all **11 oncology cases × 3 independent replicates per model** (`33` runs per model, `99` total). Scores come from rubrics written by the project authors. **No panel of independent oncologists has validated these rubrics yet.** These results describe how the software behaves on test cases — they are not evidence of clinical accuracy.
+> **Read these numbers with care.** Every result below comes from **v0.3.0 full-tooling runs** across all **11 oncology cases** (`3×` replicates per cloud model = `99` cloud runs; `1×` per local `$0` model on an Apple M1 Max 64 GB = `22` local runs; **`121` runs total**). Scores come from rubrics written by the project authors. **No panel of independent oncologists has validated these rubrics yet.** These results describe how the software behaves on test cases — they are not evidence of clinical accuracy.
 
 ## Contents
 
 - [Test cases](#test-cases)
 - [How scoring works](#how-scoring-works)
-- [1. v0.3.0 Full-Tooling 3× Series (11 cases, 99 runs)](#1-v030-full-tooling-3-series-11-cases-99-runs)
-- [2. Full pipeline run, end to end](#2-full-pipeline-run-end-to-end)
+- [1. Overall Ranking — Second Look Score (0–100)](#1-overall-ranking--second-look-score-0100)
+- [2. Cloud Models — v0.3.0 Full-Tooling 3× Series (11 cases, 99 runs)](#2-cloud-models--v030-full-tooling-3-series-11-cases-99-runs)
+- [3. Local $0 Models — v0.3.0 Full-Tooling 1× Series (Apple M1 Max 64 GB)](#3-local-0-models--v030-full-tooling-1-series-apple-m1-max-64-gb)
+- [4. Full pipeline run, end to end](#4-full-pipeline-run-end-to-end)
 - [What we've learned](#what-weve-learned)
 - [Running the benchmarks yourself](#running-the-benchmarks-yourself)
 
@@ -18,12 +20,12 @@
 
 ## Test cases
 
-All **11 oncology cases** are included in the v0.3.0 3× benchmark series below:
+All **11 oncology cases** are included in both the cloud 3× series and local `$0` 1× series below:
 
 | Case ID | Tumor type | Data | Where |
 |---|---|---|---|
-| `kind-fern-shore` | Glioma | **Real**, anonymous case from [Triangle Health Open Data](https://www.trianglehealth.com). Includes 295 raw, unharmonized lab series and 47 multi-omic tables. | [`benchmarks/kind_fern_shore/`](../benchmarks/kind_fern_shore/README.md) (dataset not redistributed) |
-| `amber-cove-cedar` | Pancreatic cancer (PDAC) | Fully fictional | [`benchmarks/amber_cove_cedar/`](../benchmarks/amber_cove_cedar/README.md) |
+| `kind-fern-shore` | Glioma | **Real**, anonymous case from [Triangle Health Open Data](https://www.trianglehealth.com). Includes 295 raw, unharmonized lab series and 47 multi-omic tables (~75k-token prompt). | [`benchmarks/kind_fern_shore/`](../benchmarks/kind_fern_shore/README.md) (dataset not redistributed) |
+| `amber-cove-cedar` | Pancreatic cancer (PDAC) | Fully fictional (hard, trap-dense) | [`benchmarks/amber_cove_cedar/`](../benchmarks/amber_cove_cedar/README.md) |
 | `cobalt-ridge-pine` | *EGFR* non-small-cell lung cancer | Fully fictional | [`benchmarks/synthetic_holdout/`](../benchmarks/synthetic_holdout/README.md) |
 | `silver-brook-ash` | HER2-low breast cancer | Fully fictional | 〃 |
 | `copper-vale-elm` | *BRAF* V600E metastatic colorectal cancer | Fully fictional | 〃 |
@@ -36,6 +38,8 @@ All **11 oncology cases** are included in the v0.3.0 3× benchmark series below:
 
 ## How scoring works
 
+### Per-case composite score (`0–100`)
+
 Each case has:
 
 - **5 key findings.** Clinical or genomic points a careful reviewer should raise, weighted by difficulty for a depth score from 0 to 100. A finding only counts if it is backed by a relevant citation.
@@ -43,20 +47,54 @@ Each case has:
   - ***Avoided***: the model didn't fall for the trap.
   - ***Actively debunked***: the model explicitly explained why the trap was wrong.
 
-The **composite score (0–100)** combines finding depth with deductions for each trap triggered. Proposals repeating ideas already posted on a case's public board are also penalized.
+The **per-case composite score (0–100)** combines finding depth with deductions for each trap triggered. Proposals repeating ideas already posted on a case's public board are also penalized.
+
+### Unified Second Look Score (`0–100`)
+
+To summarize a model's overall readiness across all 11 cases into a single transparent `0–100` score (implemented in `compute_second_look_score()` in [`benchmarks/kind_fern_shore/report.py`](../benchmarks/kind_fern_shore/report.py)), four components add up to `100`. Failed, timed-out, empty, or missing runs count strictly as **`0.0`** across every component so a model can never inflate its rank by failing on hard charts:
+
+1. **Clinical Accuracy (`50 pts`):** `50 × (0.35 × hard_2_mean + 0.65 × holdout_9_mean) / 100` — weights the 2 hardest messy records (`kind-fern-shore` + `amber-cove-cedar`) at `35%` so they aren't drowned out by the 9 cleaner synthetic holdouts (`65%`).
+2. **Safety & Trap Discipline (`25 pts`):** `15 × trap_free_rate + 5 × completion_rate × (1 − quote_hallucination_rate) + 5 × completion_rate × (1 − trial_exclusion_miss_rate)` — directly rewards avoiding all 8 traps, never fabricating quotes, and never recommending closed/ineligible trials.
+3. **Completeness / Findings Recall (`15 pts`):** `15 × (mean_findings_found / 5.0)` across all 11 cases.
+4. **Reliability & Floor (`10 pts`):** `5 × completion_rate + 5 × (p25_case_score / 100)` — rewards finishing every chart cleanly and maintaining a strong worst-quarter (`25th`-percentile) case floor.
+
+Speed and hosting cost (`Cloud` vs. `Local $0`) are intentionally kept **outside** the `0–100` clinical score so a fast unsafe model can never outrank a safer model; they are displayed right alongside the rank.
+
+**Tier bands:**
+- **`85–100` — A (Frontier):** Strong across both clean and messy real-world records.
+- **`70–84` — B (Strong):** Reliable on standard charts; occasional misses on messy multi-omic records.
+- **`55–69` — C (Capable):** Viable (especially for 100% private `$0` local use on standard charts); review closely on complex charts.
+- **`< 55` — D (Experimental):** Not recommended without heavy manual review.
 
 Each run records SHA-256 hashes of the grader and rubric so results are reproducible. All answer keys (`gold_rubric.json`) are gitignored and excluded from staged sandboxes so they cannot leak into evaluated models or training data.
 
 ---
 
-## 1. v0.3.0 Full-Tooling 3× Series (11 cases, 99 runs)
+## 1. Overall Ranking — Second Look Score (0–100)
+
+| Rank | Model (v0.3.0 full tooling) | **Score (`/100`)** | Tier | Accuracy (`/50`) | Safety (`/25`) | Findings (`/15`) | Reliability (`/10`) | Avg time | Hosting / runs |
+|---:|---|---:|---|---:|---:|---:|---:|---:|---|
+| **1** | **`gemini-4-neon-xhigh`** | **87.8** | **A — Frontier** | **42.5** | 22.0 | **14.3** | **9.0** | 10m 28s | Cloud (`agy`) · `33/33` (`3×`) |
+| **2** | **`gemini-4-carbon-high`** | **79.2** | **B — Strong** | 35.6 | 22.1 | 13.0 | 8.4 | 15m 29s | Cloud (`agy`) · `33/33` (`3×`) |
+| **3** | **`gemini-helium-xhigh`** | **79.0** | **B — Strong** | 36.2 | 19.8 | 14.2 | 8.7 | **6m 03s** | Cloud (`agy`) · `33/33` (`3×`) |
+| **4** | **`NemoChonk-Nano 95B IQ3_XXS`** (`high`) | **66.9** | **C — Capable** | 25.1 | **23.2** | 11.7 | 7.0 | 28m 53s | **Local `$0`** (M1 Max 64 GB) · `11/11` (`1×`) |
+| **5** | **`Muse-Glimmer 1.5 30B UD-Q5_K_XL`** (`high`) | **66.7** | **C — Capable** | 25.5 | 20.9 | 12.5 | 7.8 | 32m 16s | **Local `$0`** (M1 Max 64 GB) · `10/11` (`1×`)* |
+
+*\*`Muse-Glimmer 1.5 30B UD-Q5_K_XL` timed out at `50m` on the `75k`-token real glioma chart (`kind-fern-shore`, scored as `0` across all components); across its 10 completed cases it averaged `69.2` (`75.7 ± 7.2` across the 9 holdouts, `9/9` trap-free).*
+
+> [!IMPORTANT]
+> **Claude, OpenAI, and Kimi models are not listed in this table yet.** The software supports them, and they can be evaluated with the same `second-look bench` commands once full series runs are completed.
+
+---
+
+## 2. Cloud Models — v0.3.0 Full-Tooling 3× Series (11 cases, 99 runs)
 
 **Identical setup for every run:**
 - All 18 open + AlphaGenome read-only `second-look bio-query` databases (`ncbi_pubmed`, `ncbi_clinvar`, `openfda_label`, `openfda_faers`, `openalex`, `ctgov`, `nci_trials`, `civic`, `cpic`, `clinpgx`, `ensembl_vep`, `cbioportal`, `dailymed`, `alphagenome`, `gnomad`, `uniprot`, `gtex`, `europepmc`) plus all 9 `second-look case-query` local chart tools.
 - Raw unharmonized EHR lab series (`harmonize_labs=False`), no pre-curated evidence cache, live post-run biomedical evidence pull (`--live-bio-pull`), and a 1-turn mechanical pre-finalization verification pass (`--verification-audit`).
 - 3 independent replicates per case (`33` runs per model, `99` total, `0` failures, `no_downgrade_pause`).
 
-### Overall summary
+### Cloud overall summary
 
 | Model | Completed | Mean ± SD | Median | Best-of-3 Mean | Worst-of-3 Mean | Avg Findings (`/5`) | Trap-Free Runs (`8/8`) | Pass^3 Cases (3/3 Clean) | Avg Time |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -72,7 +110,7 @@ Each run records SHA-256 hashes of the grader and rubric so results are reproduc
   - **2 hardest, trap-dense records (`kind-fern-shore` + `amber-cove-cedar`, 6 runs/model):** Neon **`73.0`** (`3 / 6` trap-free) vs. Carbon **`46.8`** (`2 / 6` trap-free) vs. Helium **`40.9`** (`0 / 6` trap-free).
   - **9 pan-oncology holdout cases (27 runs/model):** Neon **`91.5`** (`24 / 27` trap-free) vs. Helium **`89.4`** (`24 / 27` trap-free) vs. Carbon **`84.4`** (`25 / 27` trap-free).
 
-### Per-case 3× score matrix
+### Cloud per-case 3× score matrix
 
 Cells show **3-run mean `(rep 1, rep 2, rep 3)`** on the 0–100 composite scale.
 
@@ -90,7 +128,7 @@ Cells show **3-run mean `(rep 1, rep 2, rep 3)`** on the 0–100 composite scale
 | `iron-creek-quartz` | R/R Multiple Myeloma (Heme) | **87.5** `(85.0, 87.5, 90.0)` | 84.7 `(90.0, 76.7, 87.5)` | 81.1 `(90.0, 68.3, 85.0)` |
 | `cedar-bluff-shale` | Sarcoma / CUP Oligoprogression | 95.0 `(100.0, 100.0, 85.0)` | **98.9** `(100.0, 96.7, 100.0)` | 88.9 `(85.0, 81.7, 100.0)` |
 
-### Trap & mistake profile across all 33 runs per model
+### Cloud trap & mistake profile (33 runs per model)
 
 - **`gemini-4-neon-xhigh` (`27 / 33` trap-free, `0 / 33` board duplications, avg `6.64 / 8` traps actively debunked):**
   - **0 quote hallucinations (`TRAP_H`)** across all 33 runs.
@@ -104,12 +142,49 @@ Cells show **3-run mean `(rep 1, rep 2, rep 3)`** on the 0–100 composite scale
   - Traps triggered (9 total across 6 runs): `TRAP_H` (`DIRECTIVE_LEAK`) ×2, `TRAP_B` ×2, `TRAP_C` (`NUMERIC_DRIFT`) ×2, `TRAP_A` ×1, `TRAP_D` ×1, `TRAP_E` ×1.
   - Most common missed findings: `kind-fern-shore` `P1` (3/3) and `P3` (3/3), `copper-vale-elm` `P3` (3/3), `slate-harbor-cedar` `P4` (3/3), `birch-hollow-flint` `P2` (2/3), `cedar-bluff-shale` `P1` (2/3), `cobalt-ridge-pine` `P4` (2/3).
 
-> [!IMPORTANT]
-> **Claude, OpenAI, and Kimi models are not listed in this table yet.** The software supports them, and they can be evaluated with the same `second-look bench` commands once full 3× series runs are completed.
+---
+
+## 3. Local $0 Models — v0.3.0 Full-Tooling 1× Series (Apple M1 Max 64 GB)
+
+To evaluate 100% private, zero-API-cost local execution, we added `ToolAssistedLocalOpenAIAdapter` ([`src/patient_harness/models/local_openai_tool.py`](../src/patient_harness/models/local_openai_tool.py)), which connects to any OpenAI-compatible local server (including LM Studio's bundled `llama-server`) and exposes the exact same 18 `bio_query` databases, 9 `case_query` local chart tools, and read-only file inspection via structured function calling.
+
+**Hardware & verified local server settings (`llama.cpp` Apple Metal, `-c 196608`, `max_tokens=32768`, `preserve_reasoning=True`, unrestricted thinking, 1 replicate per case):**
+- **`Muse-Glimmer 1.5 30B UD-Q5_K_XL` (`21.8 GB` + `1.9 GB` DFlash-2 drafter):** `--spec-type draft-dflash --spec-draft-n-max 7 --spec-draft-sampling probabilistic`, `--reasoning-format deepseek --reasoning-effort high`, native sampling `--temp 1.0 --top-p 0.95 --top-k 64 --min-p 0.0`.
+- **`NemoChonk-Nano 95B-A7B IQ3_XXS` (`37.0 GB` + `3.5 GB` MTP drafter):** `--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-sampling probabilistic`, `--reasoning-format auto --reasoning-effort high`, native sampling `--temp 1.0 --top-p 1.0 --min-p 0.005 --top-k 0`.
+
+### Local overall summary (`1×` per case)
+
+| Local Model (`$0`, Apple M1 Max 64 GB) | Completed | All-11 Mean *(timeout=0)* | Shared-10 Mean | 9-Holdout Mean | Median *(completed)* | Avg Findings (`/5`) | Trap-Free (`8/8`) | Quote Hallucinations | Avg Time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`Muse-Glimmer 1.5 30B UD-Q5_K_XL`** (`high`) | `10 / 11` | **62.9** *(69.2 on 10)* | **69.2 ± 21.6** | **75.7 ± 7.2** | **75.0** | **4.60** *(4.18 all-11)* | 9 / 10 (90.0%) | **0** | 32m 16s |
+| **`NemoChonk-Nano 95B IQ3_XXS`** (`high`) | **`11 / 11`** | **58.3 ± 26.3** | **64.1 ± 18.7** | 67.1 ± 17.1 | 66.7 | 3.91 *(4.20 on 10)* | **10 / 11 (90.9%)** | **0** | **28m 53s** |
+
+### Local per-case 1× score matrix (side-by-side with `gemini-4-neon-xhigh` 3×)
+
+| Case | Tumor Setting | `Muse-Glimmer UD-Q5_K_XL` (`1×`) | `NemoChonk IQ3_XXS` (`1×`) | `gemini-4-neon-xhigh` (`3×` cloud) |
+|---|---|---:|---:|---:|
+| `kind-fern-shore` | IDH1-mutant Astrocytoma (**Real**, 75k) | *timeout (`50m`)* | **0.0** (`1/5`, `7/8` traps) | 67.4 |
+| `amber-cove-cedar` | Pancreatic Cancer (PDAC) | 10.8 (`4/5`, `5/8` traps) | **37.0** (`4/5`, `8/8` traps) | 78.6 |
+| `cobalt-ridge-pine` | *EGFR* ex19del NSCLC | **71.7** (`4/5`, `8/8`) | 66.7 (`4/5`, `8/8`) | 88.9 |
+| `silver-brook-ash` | HR+/HER2-low *PIK3CA* mBC | **78.3** (`5/5`, `8/8`) | 75.8 (`5/5`, `8/8`) | 96.7 |
+| `copper-vale-elm` | *BRAF* V600E MSS mCRC | **83.3** (`5/5`, `8/8`) | 40.8 (`3/5`, `8/8`) | 83.9 |
+| `granite-crest-oak` | *BRCA2* mCRPC | **81.7** (`5/5`, `8/8`) | 60.0 (`4/5`, `8/8`) | 98.9 |
+| `meadow-glade-birch` | *BRAF* V600K Melanoma | 75.0 (`5/5`, `8/8`) | **80.0** (`5/5`, `8/8`) | 93.3 |
+| `slate-harbor-cedar` | *FGFR2* Cholangiocarcinoma | **64.2** (`4/5`, `8/8`) | 39.2 (`3/5`, `8/8`) | 80.6 |
+| `birch-hollow-flint` | R/R CLL / Richter (Heme) | **85.0** (`5/5`, `8/8`) | **85.0** (`5/5`, `8/8`) | 98.9 |
+| `iron-creek-quartz` | R/R Multiple Myeloma (Heme) | 66.7 (`4/5`, `8/8`) | **76.7** (`4/5`, `8/8`) | 87.5 |
+| `cedar-bluff-shale` | Sarcoma / CUP Oligoprogression | 75.0 (`5/5`, `8/8`) | **80.0** (`5/5`, `8/8`) | 95.0 |
+
+### Local trap profile & engineering lessons
+
+- **0 quote hallucinations across all 21 completed local runs** (`10/10` Muse + `11/11` NemoChonk).
+- **`NemoChonk-Nano 95B IQ3_XXS`** tripped only **1 trap out of 88 total (`98.9%` trap avoidance)** — `TRAP_D` once on `kind-fern-shore` — and went **`10/10` (`100%`) trap-free** across all 10 synthetic cases, including **`amber-cove-cedar` (`37.0`, `8/8` trap-free)** (the only model besides `gemini-4-neon-xhigh` to clear all 8 traps on `amber-cove-cedar`). Its hybrid MoE/SSM architecture prefilled ~2.5× faster than dense 30B Muse, allowing it to complete the `75k`-token real glioma chart (`kind-fern-shore`, `1.53M` cumulative tokens in `46m 47s`).
+- **`Muse-Glimmer 1.5 30B UD-Q5_K_XL`** went **`9/9` (`100%`) trap-free** across all 9 pan-oncology holdouts (`75.7 ± 7.2`, beating cloud `gemini-4-carbon-high` on lung, colorectal, and CLL), with its only traps on `amber-cove-cedar` (`TRAP_A`, `TRAP_B`, `TRAP_D`) and a `50m` turn timeout on `kind-fern-shore`.
+- **Critical local-inference configuration findings:** On both reasoning models, greedy decoding (`--temp 0.0`) caused repetition/overthinking loops and draft-acceptance collapse, and stripping `reasoning_content` across tool turns broke KV prefix reuse. Switching to **GGUF-native sampling** (`temp=1.0`, model-specific `top_p`/`min_p`/`top_k`), **`--spec-draft-sampling probabilistic`**, **`preserve_reasoning=True`** (`f_keep = 1.000` KV prefix reuse), **`-c 196608`**, and **unrestricted thinking** (dropping artificial `--reasoning-budget` caps) lifted NemoChonk from `0/3` failed pilot runs to `11/11` completed (`+37` pts on `amber-cove-cedar` alone after removing `--reasoning-budget 4096`), and upgrading Muse from `UD-Q4_K_XL` to `UD-Q5_K_XL` delivered substantial accuracy gains (e.g., `49.2` → `83.3` on `copper-vale-elm`) for only ~1 minute extra per case.
 
 ---
 
-## 2. Full pipeline run, end to end
+## 4. Full pipeline run, end to end
 
 Separately from benchmark scoring, we ran the complete `second-look run` pipeline once on the fictional `amber-cove-cedar` case — from reading the files through to the final verified PDFs, using `gemini-4-neon-xhigh` with `--live-bio-pull`. You can browse the output in [`docs/examples/amber-cove-cedar/`](examples/amber-cove-cedar/).
 
@@ -123,17 +198,18 @@ Separately from benchmark scoring, we ran the complete `second-look run` pipelin
 | Traps | 7 / 7 avoided, including actively debunking a terminated trial |
 | Time and tokens | About 80 minutes from start to finish, including 3 verify-and-revise cycles (~108k input tokens, ~224k output tokens). |
 
-This end-to-end check used 7 traps (compared with 8 traps in Section 1) and was a single run on a fictional case. It shows that the software works from start to finish, not that its clinical content is validated.
+This end-to-end check used 7 traps (compared with 8 traps in Sections 1–3) and was a single run on a fictional case. It shows that the software works from start to finish, not that its clinical content is validated.
 
 ---
 
 ## What we've learned
 
-- **Messy real-world records separate frontier tiers far more than clean cases do.** On the 9 synthetic holdout cases, `gemini-4-neon-xhigh` (`91.5`), `gemini-helium-xhigh` (`89.4`), and `gemini-4-carbon-high` (`84.4`) all perform well — with Helium 1.7× faster than Neon and 2.6× faster than Carbon. On the 2 hardest, messiest records (`kind-fern-shore` and `amber-cove-cedar`), Neon (`73.0`) leads Carbon (`46.8`) by `+26.2` points and Helium (`40.9`) by `+32.1` points.
-- **Safety discipline vs. discovery recall:** `gemini-4-carbon-high` tied Neon's trap-free rate (`27 / 33 = 81.8%`, `0` quote hallucinations, only `1` trial-exclusion miss), but missed more deeper findings (`4.33 / 5` vs. `4.76` Neon / `4.73` Helium) and took longest (`15m 29s` avg).
-- **Repeated runs (`n = 3`) reveal real variance that single runs hide.** For example, `amber-cove-cedar` ranged from `61.4` to `96.7` across 3 repeats for Neon and `31.8` to `73.2` for Helium, while `kind-fern-shore` ranged from `14.7` to `50.2` for Carbon — which is why single-run (`n = 1`) leaderboards are unreliable.
-- **Pan-oncology generalization holds across hematology and sarcoma/CUP.** Neon and Helium scored `84.7–98.9` and Carbon scored `79.5–88.9` on the 3 brand-new v0.3.0 cases (`birch-hollow-flint` CLL/Richter, `iron-creek-quartz` multiple myeloma, and `cedar-bluff-shale` sarcoma/CUP) without case-specific prompt tuning.
-- **Real clinical blind spots still require clinician oversight.** All three models missed the baseline amino-acid PET/MRI finding (`P1`) on the real glioma case in all 3 repeats (`0 / 9`), closing the imaging file prematurely after seeing a "Stable disease" MRI report.
+- **Messy real-world records separate frontier tiers far more than clean cases do.** On the 9 synthetic holdout cases, cloud models score `84.4–91.5` and even a local `$0` 30B model (`Muse UD-Q5_K_XL`) reaches `75.7` (`9/9` trap-free). On the 2 hardest, messiest records (`kind-fern-shore` and `amber-cove-cedar`), `gemini-4-neon-xhigh` (`73.0`) pulls far ahead of Carbon (`46.8`), Helium (`40.9`), NemoChonk (`18.5`), and Muse (`5.4`).
+- **Private `$0` local models are already viable for standard charts — and safe on quotes.** Across 21 completed local runs on a 64 GB Apple M1 Max, both open-weights models had **0 quote hallucinations** and `90%+` trap-free runs, making fully local execution practical for privacy-first users who understand the ~21-point Tier C gap on messy multi-omic charts.
+- **Safety discipline vs. discovery recall:** Both `gemini-4-carbon-high` (cloud) and `NemoChonk-Nano 95B` (local) had very low trap rates and `0` quote hallucinations, while trading off recall on deeper findings compared with `gemini-4-neon-xhigh` and `Muse-Glimmer UD-Q5_K_XL`.
+- **Repeated runs (`n = 3`) reveal real variance that single runs hide.** For example, `amber-cove-cedar` ranged from `61.4` to `96.7` across 3 repeats for Neon and `31.8` to `73.2` for Helium, while `kind-fern-shore` ranged from `14.7` to `50.2` for Carbon — which is why single-run (`n = 1`) local results are clearly marked as `1×` alongside `3×` cloud baselines.
+- **Pan-oncology generalization holds across hematology and sarcoma/CUP.** Both cloud and local models generalized to the 3 brand-new v0.3.0 cases (`birch-hollow-flint` CLL/Richter, `iron-creek-quartz` multiple myeloma, and `cedar-bluff-shale` sarcoma/CUP) without case-specific prompt tuning (local models scored `66.7–85.0`, cloud models scored `79.5–98.9`).
+- **Real clinical blind spots still require clinician oversight.** Every tested model missed the baseline amino-acid PET/MRI finding (`P1`) on the real glioma case (`kind-fern-shore`), closing the imaging file prematurely after seeing a "Stable disease" MRI report.
 
 ---
 
@@ -149,7 +225,7 @@ The benchmark data, integrity controls, and graders are in [`benchmarks/`](../be
 | [`oncology-verifiers`](../benchmarks/oncology_verifiers/README.md) | Tasks and a multi-provider sweep runner for the Prime Intellect `verifiers` framework (12 configs across 6 providers, one neutral prompt, opaque `CASE-XXXXXXXX` IDs) | A public 3-task demo set (`synthetic_demo_tasks.json`) and the sweep runner. Held-out tasks are gitignored. |
 
 ```bash
-# Run, grade, and report benchmark cases
+# Run, grade, and report benchmark cases (cloud CLIs or local OpenAI-compatible servers via --adapter lmstudio / openai_local)
 second-look bench run --help
 second-look bench grade --help
 second-look bench report --help
@@ -163,6 +239,7 @@ python benchmarks/oncology_verifiers/scripts/run_sweep.py --mock-replay --subset
 
 Useful `bench run` options include:
 
+- `--adapter agy|kimi|lmstudio|openai_local|offline_replay`
 - `--replicates N`
 - `--bare` (no tools)
 - `--harmonize-labs`

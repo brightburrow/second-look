@@ -2521,8 +2521,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_b_run.add_argument(
         "--adapter",
         required=True,
-        choices=["agy", "kimi", "kimi_platform", "harness", "offline_replay"],
-        help="Execution adapter",
+        choices=["agy", "kimi", "kimi_platform", "openai_local", "lmstudio", "harness", "offline_replay"],
+        help="Execution adapter (cloud CLIs, local OpenAI-compatible/LM Studio server, full harness, or offline replay)",
     )
     p_b_run.add_argument("--model", required=True, help="Model slug (e.g. gemini-4-neon-xhigh)")
     p_b_run.add_argument(

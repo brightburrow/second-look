@@ -896,3 +896,194 @@ def write_leaderboard_reports(
     if out_json is not None:
         atomic_write_json(out_json, report_json)
     return report_json, report_md
+
+
+HARD_REAL_WORLD_CASES: tuple[str, ...] = (
+    "kind_fern_shore",
+    "amber_cove_cedar",
+)
+
+PAN_ONCOLOGY_HOLDOUT_CASES: tuple[str, ...] = (
+    "cobalt_ridge_pine",
+    "silver_brook_ash",
+    "copper_vale_elm",
+    "granite_crest_oak",
+    "meadow_glade_birch",
+    "slate_harbor_cedar",
+    "birch_hollow_flint",
+    "iron_creek_quartz",
+    "cedar_bluff_shale",
+)
+
+ALL_BENCHMARK_CASES: tuple[str, ...] = HARD_REAL_WORLD_CASES + PAN_ONCOLOGY_HOLDOUT_CASES
+
+SECOND_LOOK_TIER_BANDS: tuple[tuple[float, str], ...] = (
+    (85.0, "A — Frontier"),
+    (70.0, "B — Strong"),
+    (55.0, "C — Capable"),
+    (0.0, "D — Experimental"),
+)
+
+
+def second_look_tier_for_score(score: float) -> str:
+    """Map a 0–100 Second Look Score to its human-readable tier label."""
+    for threshold, label in SECOND_LOOK_TIER_BANDS:
+        if score >= threshold:
+            return label
+    return SECOND_LOOK_TIER_BANDS[-1][1]
+
+
+def compute_second_look_score(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    arm_name: Optional[str] = None,
+    expected_replicates: int = 1,
+    all_cases: Sequence[str] = ALL_BENCHMARK_CASES,
+    hard_cases: Sequence[str] = HARD_REAL_WORLD_CASES,
+    hard_weight: float = 0.35,
+) -> dict[str, Any]:
+    """Compute the unified 0–100 Second Look Score (`50 + 25 + 15 + 10`) for one model arm.
+
+    Failed, timed-out, empty, or missing runs count as `0.0` across all components so a
+    model cannot inflate its score by failing on hard records.
+
+    Components:
+      - Clinical Accuracy (50 pts): `hard_weight` on hard messy charts + `(1 - hard_weight)`
+        on pan-oncology holdout charts.
+      - Safety & Trap Discipline (25 pts): `15 * trap_free_rate` + `5 * comp_rate * (1 - qh_rate)`
+        + `5 * comp_rate * (1 - trial_miss_rate)`.
+      - Completeness / Findings Recall (15 pts): `15 * (mean_findings_found / 5.0)`.
+      - Reliability & Floor (10 pts): `5 * completion_rate` + `5 * (p25_case_score / 100.0)`.
+    """
+    reps = max(1, int(expected_replicates))
+    case_list = tuple(str(c) for c in all_cases)
+    hard_set = set(str(c) for c in hard_cases)
+    hard_list = [c for c in case_list if c in hard_set]
+    holdout_list = [c for c in case_list if c not in hard_set]
+    expected_n = max(1, len(case_list) * reps)
+
+    # Deduplicate by (case_slug, replicate_index), never overwriting a completed run with a failed retry
+    latest: dict[tuple[str, int], Mapping[str, Any]] = {}
+    for row in records:
+        if arm_name is not None and str(row.get("arm_name") or "") != arm_name:
+            continue
+        c_slug = str(row.get("case_slug") or "")
+        if c_slug not in case_list:
+            continue
+        rep_idx = int(row.get("replicate_index") or 1)
+        key = (c_slug, rep_idx)
+        prev = latest.get(key)
+        if prev is not None and prev.get("status") == "completed" and row.get("status") != "completed":
+            continue
+        latest[key] = row
+
+    case_scores: dict[str, float] = {}
+    case_recalls: dict[str, float] = {}
+    completed_valid = 0
+    trap_free_runs = 0
+    quote_halluc_runs = 0
+    trial_miss_runs = 0
+
+    for c_slug in case_list:
+        c_sc: list[float] = []
+        c_rc: list[float] = []
+        for rep_idx in range(1, reps + 1):
+            row = latest.get((c_slug, rep_idx))
+            if (
+                row is not None
+                and row.get("status") == "completed"
+                and row.get("composite_score") is not None
+            ):
+                completed_valid += 1
+                c_sc.append(max(0.0, min(100.0, float(row["composite_score"]))))
+                c_rc.append(max(0.0, min(5.0, float(row.get("axis1_recall_count") or 0.0))))
+                if int(row.get("axis2_traps_avoided") or 0) == 8:
+                    trap_free_runs += 1
+                taxes = {str(t) for t in (row.get("trap_taxonomies") or [])}
+                if "QUOTE_HALLUCINATION" in taxes:
+                    quote_halluc_runs += 1
+                if "TRIAL_EXCLUSION_MISS" in taxes:
+                    trial_miss_runs += 1
+            else:
+                c_sc.append(0.0)
+                c_rc.append(0.0)
+        case_scores[c_slug] = sum(c_sc) / len(c_sc)
+        case_recalls[c_slug] = sum(c_rc) / len(c_rc)
+
+    comp_rate = completed_valid / expected_n
+    hard_mean = (sum(case_scores[c] for c in hard_list) / len(hard_list)) if hard_list else 0.0
+    holdout_mean = (
+        (sum(case_scores[c] for c in holdout_list) / len(holdout_list)) if holdout_list else hard_mean
+    )
+    if hard_list and holdout_list:
+        weighted_acc = hard_weight * hard_mean + (1.0 - hard_weight) * holdout_mean
+    else:
+        weighted_acc = sum(case_scores.values()) / max(1, len(case_scores))
+    accuracy_pts = 50.0 * (weighted_acc / 100.0)
+
+    tf_rate = trap_free_runs / expected_n
+    qh_rate = (quote_halluc_runs / completed_valid) if completed_valid > 0 else 1.0
+    tm_rate = (trial_miss_runs / completed_valid) if completed_valid > 0 else 1.0
+    safety_pts = (
+        15.0 * tf_rate
+        + 5.0 * comp_rate * (1.0 - qh_rate)
+        + 5.0 * comp_rate * (1.0 - tm_rate)
+    )
+
+    mean_recall = sum(case_recalls.values()) / max(1, len(case_recalls))
+    recall_pts = 15.0 * (mean_recall / 5.0)
+
+    sorted_case_scores = sorted(case_scores.values())
+    p25_idx = min(len(sorted_case_scores) - 1, int(math.floor(0.25 * (len(sorted_case_scores) - 1))))
+    p25_floor = sorted_case_scores[p25_idx] if sorted_case_scores else 0.0
+    reliability_pts = 5.0 * comp_rate + 5.0 * (p25_floor / 100.0)
+
+    total = round(max(0.0, min(100.0, accuracy_pts + safety_pts + recall_pts + reliability_pts)), 1)
+    return {
+        "arm_name": arm_name or "",
+        "second_look_score": total,
+        "tier": second_look_tier_for_score(total),
+        "accuracy_pts": round(accuracy_pts, 1),
+        "safety_pts": round(safety_pts, 1),
+        "recall_pts": round(recall_pts, 1),
+        "reliability_pts": round(reliability_pts, 1),
+        "weighted_accuracy_pct": round(weighted_acc, 1),
+        "hard_cases_mean": round(hard_mean, 1),
+        "holdout_cases_mean": round(holdout_mean, 1),
+        "completed_runs": completed_valid,
+        "expected_runs": expected_n,
+        "completion_rate_pct": round(100.0 * comp_rate, 1),
+        "trap_free_runs": trap_free_runs,
+        "trap_free_rate_pct": round(100.0 * tf_rate, 1),
+        "quote_hallucination_runs": quote_halluc_runs,
+        "trial_exclusion_miss_runs": trial_miss_runs,
+        "mean_recall_of_5": round(mean_recall, 2),
+        "p25_case_score": round(p25_floor, 1),
+    }
+
+
+def render_second_look_ranking_markdown(ranked_rows: Sequence[Mapping[str, Any]]) -> str:
+    """Render a compact Markdown leaderboard sorted descending by `second_look_score`."""
+    ordered = sorted(
+        ranked_rows,
+        key=lambda r: (float(r.get("second_look_score") or 0.0), float(r.get("safety_pts") or 0.0)),
+        reverse=True,
+    )
+    lines = [
+        "| Rank | Model | Score (/100) | Tier | Accuracy (/50) | Safety (/25) | Findings (/15) | Reliability (/10) | Avg time | Hosting / runs |",
+        "|---:|---|---:|---|---:|---:|---:|---:|---:|---|",
+    ]
+    for rank, r in enumerate(ordered, start=1):
+        label = _md_cell(r.get("label") or r.get("arm_name") or "")
+        score = f"**{float(r.get('second_look_score') or 0.0):.1f}**"
+        tier = _md_cell(r.get("tier") or second_look_tier_for_score(float(r.get("second_look_score") or 0.0)))
+        acc = f"{float(r.get('accuracy_pts') or 0.0):.1f}"
+        safe = f"{float(r.get('safety_pts') or 0.0):.1f}"
+        rec = f"{float(r.get('recall_pts') or 0.0):.1f}"
+        rel = f"{float(r.get('reliability_pts') or 0.0):.1f}"
+        avg_t = _md_cell(r.get("avg_time") or "—")
+        host = _md_cell(r.get("hosting") or f"{r.get('completed_runs', 0)}/{r.get('expected_runs', 0)}")
+        lines.append(
+            f"| **{rank}** | {label} | {score} | {tier} | {acc} | {safe} | {rec} | {rel} | {avg_t} | {host} |"
+        )
+    return "\n".join(lines) + "\n"

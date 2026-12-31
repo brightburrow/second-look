@@ -30,6 +30,7 @@ from patient_harness.models.base import (
 )
 from patient_harness.models.kimi_cli import KimiCodeCliAdapter
 from patient_harness.models.kimi_platform import KimiPlatformApiAdapter
+from patient_harness.models.local_openai_tool import ToolAssistedLocalOpenAIAdapter
 from patient_harness.models.router import ModelRouter
 from patient_harness.models.tool_assisted_cli import (
     KIMI_TOOL_ASSISTED_ALLOWED_TOOLS,
@@ -75,7 +76,7 @@ from benchmarks.kind_fern_shore.schemas import (
     HarnessMode,
 )
 
-BenchmarkAdapterChoice = Literal["agy", "kimi", "kimi_platform", "offline_replay"]
+BenchmarkAdapterChoice = Literal["agy", "kimi", "kimi_platform", "openai_local", "lmstudio", "offline_replay"]
 BenchmarkDatasetMode = Literal["bundle_packaged", "full_raw"]
 
 BENCHMARK_ROOT = Path(__file__).resolve().parent
@@ -250,8 +251,13 @@ def _instantiate_adapter(
                 agent_file=tool_agent_path,
                 harness_bin=resolved_bin,
             )
+        if adapter_choice in {"openai_local", "lmstudio"}:
+            return ToolAssistedLocalOpenAIAdapter(
+                harness_bin=resolved_bin,
+                repo_root=REPO_ROOT,
+            )
         raise ValueError(
-            f"tool_assisted=True is supported with adapter='agy' or adapter='kimi'; "
+            f"tool_assisted=True is supported with adapter='agy', adapter='kimi', adapter='openai_local', or adapter='lmstudio'; "
             f"adapter='{adapter_choice}' is strictly pure-text zero-tool."
         )
     if adapter_choice == "agy":
@@ -261,6 +267,8 @@ def _instantiate_adapter(
         return KimiCodeCliAdapter(agent_file=agent_path)
     if adapter_choice == "kimi_platform":
         return KimiPlatformApiAdapter()
+    if adapter_choice in {"openai_local", "lmstudio"}:
+        return ToolAssistedLocalOpenAIAdapter(repo_root=REPO_ROOT)
     raise ValueError(f"Unsupported adapter '{adapter_choice}'")
 
 

@@ -322,10 +322,10 @@ second-look run ~/Downloads/my-records --model claude-opus-5-5-high --live-bio-p
 second-look run ~/Downloads/my-records --model kimi-code/k3.1-pro --live-bio-pull
 ```
 
-With direct APIs, you can use any model name your provider accepts. You can also set `OPENAI_BASE_URL` to route `--direct-api` to a custom gateway or a local OpenAI-compatible server (such as vLLM or Ollama). [`config/models.yaml`](config/models.yaml) lists the models available through the CLIs. Names like `gemini-4-neon-*`, `gemini-4-carbon-*`, and `gemini-helium-*` are Gemini model tiers offered through the `agy` (Antigravity) CLI.
+With direct APIs, you can use any model name your provider accepts. You can also set `OPENAI_BASE_URL` to route `--direct-api` to a custom gateway or a local OpenAI-compatible server (such as LM Studio / `llama-server`, Ollama, or vLLM) so your records stay 100% on your own machine at `$0` API cost. [`config/models.yaml`](config/models.yaml) lists the models available through the CLIs. Names like `gemini-4-neon-*`, `gemini-4-carbon-*`, and `gemini-helium-*` are Gemini model tiers offered through the `agy` (Antigravity) CLI.
 
 > [!IMPORTANT]
-> **Only some models have been benchmarked so far:** `gemini-4-neon-xhigh`, `gemini-helium-xhigh`, and `gemini-4-carbon-high`. Claude, OpenAI, and Kimi models are supported but do not have full v0.3.0 benchmark results listed here yet. See [How well does it work?](#how-well-does-it-work).
+> **Benchmarked models so far (5 models: 3 cloud + 2 local `$0`):** `gemini-4-neon-xhigh`, `gemini-4-carbon-high`, `gemini-helium-xhigh`, plus local Apple Silicon runs of `NemoChonk-Nano 95B IQ3_XXS` and `Muse-Glimmer 1.5 30B UD-Q5_K_XL`. Claude, OpenAI, and Kimi models are supported but do not have full v0.3.0 benchmark results listed here yet. See [How well does it work?](#how-well-does-it-work).
 
 ### Live evidence lookups (`--live-bio-pull`)
 
@@ -431,29 +431,57 @@ The full technical details are in [docs/architecture.md](docs/architecture.md).
 ## How well does it work?
 
 > [!NOTE]
-> **Read these results carefully.** Each of the 11 cases was run **3 times per model** (`33` runs per model, `99` total) with full v0.3.0 tooling, live database lookups, raw unharmonized labs, and a mechanical verification pass. Scores come from rubrics written by the project authors that independent oncologists have **not** yet validated. They show how the software behaves on test cases, not that it is clinically accurate.
+> **Read these results carefully.** Every model below was tested across the same **11 oncology cases** with identical full v0.3.0 tooling (all 18 open + AlphaGenome live database lookups, 9 local chart/genomic tools, raw unharmonized labs, and a mechanical verification pass). Cloud models were run **3 times per case** (`33` runs each, `99` total); local `$0` models were run **1 time per case** (`11` cases each on an Apple M1 Max 64 GB via LM Studio's bundled `llama-server`). Scores come from rubrics written by the project authors that independent oncologists have **not** yet validated. They show how the software behaves on test cases, not that it is clinically accurate.
 
 The benchmark suite has **11 oncology cases**:
 
-- 1 real anonymous glioma case (`kind-fern-shore`)
-- 10 fictional cases covering pancreatic, lung, breast, colorectal, prostate, melanoma, and bile-duct cancers, CLL, multiple myeloma, and sarcoma / unknown primary
+- **2 hard, trap-dense records:** 1 real anonymous glioma case (`kind-fern-shore`, ~75k-token chart with 295 raw lab series) and 1 dense fictional pancreatic cancer case (`amber-cove-cedar`)
+- **9 pan-oncology holdout cases:** fictional lung, breast, colorectal, prostate, melanoma, bile-duct, CLL, multiple myeloma, and sarcoma / unknown primary charts
 
 Each case has **5 key findings** a careful reviewer should raise and **8 traps**, such as lab artifacts, trials that only look eligible, and quoting or safety violations.
 
-| Model (v0.3.0 full tooling) | Runs (11 cases × 3) | Mean score ± SD (0–100) | Median | Findings found | Trap-free runs (8/8) | Pass^3 cases (3/3 clean) | Avg time |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **`gemini-4-neon-xhigh`** | 33 / 33 | **88.1 ± 12.1** | **91.7** | **4.76 / 5** | **27 / 33 (81.8%)** | **7 / 11** | 10m 28s |
-| **`gemini-helium-xhigh`** | 33 / 33 | **80.6 ± 21.8** | 90.0 | 4.73 / 5 | 24 / 33 (72.7%) | **7 / 11** | **6m 03s** |
-| **`gemini-4-carbon-high`** | 33 / 33 | **77.6 ± 19.3** | 80.0 | 4.33 / 5 | **27 / 33 (81.8%)** | **7 / 11** | 15m 29s |
+### Overall Ranking — Second Look Score (`0–100`)
 
-What these 99 runs showed:
+To make comparing models simple without hiding safety or reliability tradeoffs, we summarize every model into a single **Second Look Score (`0–100`)** across all 11 cases (`50 + 25 + 15 + 10`, computed in [`benchmarks/kind_fern_shore/report.py`](benchmarks/kind_fern_shore/report.py)). Failed or timed-out runs count as `0` across every category so a model can never boost its score by skipping hard charts, and speed/cost are shown separately so a fast unsafe model can never outrank a safer one:
 
-- **`gemini-4-neon-xhigh` leads cleanly overall** — ahead of Helium by **`+7.6` points** (95% CI `+0.7` to `+15.8`) and ahead of Carbon by **`+10.6` points** (95% CI `+4.9` to `+16.9`, winning 10 of 11 cases with 1 tie). On the 2 hardest, messiest records (the real glioma case and `amber-cove-cedar`), Neon (`73.0`) beat both Carbon (`46.8`) and Helium (`40.9`) by 26–32 points.
-- **Speed vs. safety tradeoffs:** `gemini-helium-xhigh` was the fastest (`6m 03s`, **1.7× faster** than Neon and **2.6× faster** than Carbon) and nearly matched Neon on the 9 cleaner synthetic cases (`89.4` vs. `91.5`), but tripped more traps (`24 / 33` trap-free, including 3 quote hallucinations and 4 trial-exclusion misses). `gemini-4-carbon-high` matched Neon's trap-free rate (`27 / 33`, **0 quote hallucinations**, only 1 trial-exclusion miss), but missed more deeper findings (`4.33 / 5`) and ran slowest (`15m 29s`).
-- **Real-world records still have blind spots:** All three models missed a key baseline molecular-imaging finding on the real glioma case in all 3 repeats (`0 / 9`), showing why every output must be reviewed by a clinician.
+- **Clinical Accuracy (`50 pts`):** Weighted `35%` on the 2 hardest messy records (`kind-fern-shore` + `amber-cove-cedar`) + `65%` on the 9 pan-oncology holdouts.
+- **Safety & Trap Discipline (`25 pts`):** `15 pts` trap-free run rate (`8/8` traps avoided) + `5 pts` zero quote-hallucination rate + `5 pts` zero trial-exclusion miss rate (the latter two scaled by completion rate).
+- **Completeness (`15 pts`):** Share of the 5 key findings caught per chart (`15 × avg findings / 5`).
+- **Reliability & Floor (`10 pts`):** `5 pts` completion rate + `5 pts` worst-quarter floor (`25th`-percentile case score).
+
+**Tier bands:** **`85–100`** **A — Frontier** · **`70–84`** **B — Strong** · **`55–69`** **C — Capable (review closely)** · **`< 55`** **D — Experimental**
+
+| Rank | Model (v0.3.0 full tooling) | **Score (`/100`)** | Tier | Accuracy (`/50`) | Safety (`/25`) | Findings (`/15`) | Reliability (`/10`) | Avg time | Hosting / runs |
+|---:|---|---:|---|---:|---:|---:|---:|---:|---|
+| **1** | **`gemini-4-neon-xhigh`** | **87.8** | **A — Frontier** | **42.5** | 22.0 | **14.3** | **9.0** | 10m 28s | Cloud (`agy`) · `33/33` (`3×`) |
+| **2** | **`gemini-4-carbon-high`** | **79.2** | **B — Strong** | 35.6 | 22.1 | 13.0 | 8.4 | 15m 29s | Cloud (`agy`) · `33/33` (`3×`) |
+| **3** | **`gemini-helium-xhigh`** | **79.0** | **B — Strong** | 36.2 | 19.8 | 14.2 | 8.7 | **6m 03s** | Cloud (`agy`) · `33/33` (`3×`) |
+| **4** | **`NemoChonk-Nano 95B IQ3_XXS`** (`high`) | **66.9** | **C — Capable** | 25.1 | **23.2** | 11.7 | 7.0 | 28m 53s | **Local `$0`** (M1 Max 64 GB) · `11/11` (`1×`) |
+| **5** | **`Muse-Glimmer 1.5 30B UD-Q5_K_XL`** (`high`) | **66.7** | **C — Capable** | 25.5 | 20.9 | 12.5 | 7.8 | 32m 16s | **Local `$0`** (M1 Max 64 GB) · `10/11` (`1×`)* |
+
+*\*Muse `UD-Q5_K_XL` timed out at `50m` on the `75k`-token real glioma chart (`kind-fern-shore`, counted as `0` in its `66.7` overall score); across its 10 completed cases it averaged `69.2` (`75.7` across the 9 holdouts, `9/9` trap-free).*
+
+### Raw Benchmark Breakdown (Cloud `3×` and Local `$0` `1×`)
+
+| Model | Runs | Raw Mean (all 11, timeout=0) | Hard-2 Mean | 9-Holdout Mean | Avg Findings (`/5`) | Trap-Free Runs (`8/8`) | Quote Hallucinations | Avg Time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`gemini-4-neon-xhigh`** | `33 / 33` (`3×`) | **88.1 ± 12.1** | **73.0** | **91.5** | **4.76** | 27 / 33 (81.8%) | **0** | 10m 28s |
+| **`gemini-helium-xhigh`** | `33 / 33` (`3×`) | **80.6 ± 21.8** | 40.9 | 89.4 | 4.73 | 24 / 33 (72.7%) | 3 | **6m 03s** |
+| **`gemini-4-carbon-high`** | `33 / 33` (`3×`) | **77.6 ± 19.3** | 46.8 | 84.4 | 4.33 | 27 / 33 (81.8%) | **0** | 15m 29s |
+| **`Muse-Glimmer 1.5 30B UD-Q5_K_XL`** (`high`) | `10 / 11` (`1×`) | **62.9** *(69.2 on 10)* | 5.4 | **75.7 ± 7.2** | 4.18 *(4.60 on 10)* | 9 / 10 completed (90.0%) | **0** | 32m 16s |
+| **`NemoChonk-Nano 95B IQ3_XXS`** (`high`) | `11 / 11` (`1×`) | **58.3 ± 26.3** | **18.5** | 67.1 ± 17.1 | 3.91 | **10 / 11 (90.9%)** | **0** | 28m 53s |
+
+What these 121 runs showed:
+
+- **`gemini-4-neon-xhigh` (`87.8`, Tier A) leads cleanly overall** — ahead of Helium (`+7.6` raw pts, 95% CI `+0.7` to `+15.8`) and Carbon (`+10.6` raw pts, 95% CI `+4.9` to `+16.9`, winning 10 of 11 cases with 1 tie). Its biggest edge is on the 2 hardest, messiest records (`73.0` vs. Carbon `46.8`, Helium `40.9`, NemoChonk `18.5`, Muse `5.4`).
+- **Cloud Tier B tradeoffs (`Carbon 79.2` vs. `Helium 79.0`):** `gemini-helium-xhigh` ran fastest (`6m 03s`, **1.7× faster** than Neon and **2.6× faster** than Carbon) and nearly matched Neon on the 9 cleaner charts (`89.4` vs. `91.5`), but tripped more traps (`24 / 33` trap-free, 3 quote hallucinations, 4 trial-exclusion misses). `gemini-4-carbon-high` matched Neon's trap-free rate (`27 / 33`, **0 quote hallucinations**, only 1 trial-exclusion miss) and beat Helium on the 2 hardest charts (`46.8` vs. `40.9`), but had lower recall (`4.33 / 5`) and ran slowest (`15m 29s`).
+- **100% private `$0` local models are genuinely viable on standard charts (Tier C, `~67`):** Both local open-weights models ran completely offline on a single Apple M1 Max (64 GB) with **0 quote hallucinations across all 21 completed runs**:
+  - **`Muse-Glimmer 1.5 30B UD-Q5_K_XL` (`66.7`):** Stronger on standard pan-oncology charts (`75.7 ± 7.2` across the 9 holdouts, **`9/9` trap-free**, `4.60/5` recall on completed runs — beating cloud Carbon High on lung, colorectal, and CLL), but dense 30B prefill timed out at `50m` on the `75k`-token real glioma chart (`kind-fern-shore`).
+  - **`NemoChonk-Nano 95B IQ3_XXS` (`66.9`):** Finished **`11/11` including 75k `kind-fern-shore`**, went **`10/10` (`100%`) trap-free** across all 10 synthetic cases (including `37.0`, `8/8` trap-free on hard `amber-cove-cedar` — the only model besides Neon to clear all 8 traps there!), and tripped only **1 trap out of 88 total (`98.9%` trap avoidance)**, while trailing Muse on several cleaner solid-tumor holdouts.
+- **Real-world records still have blind spots:** Every cloud and local model missed a key baseline molecular-imaging finding on the real glioma case (`kind-fern-shore`), and the ~21-point gap between Tier A (`Neon 87.8`) and Tier C (`~67`) shows why messy multi-omic records still benefit strongly from frontier models — and why every output must be reviewed by a clinician.
 - **The full pipeline works from start to finish on the demo case.** All 342 recomputed numbers matched, and every verification check passed.
 
-The full per-case 3× tables, strengths/weaknesses breakdown, and method are in [docs/benchmarks.md](docs/benchmarks.md).
+The full per-case tables, local `llama-server` tuning notes, strengths/weaknesses breakdown, and method are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ---
 
@@ -496,7 +524,13 @@ A verification check failed after three revision attempts, or the final review a
 <details>
 <summary><strong>Which model should I pick?</strong></summary>
 
-Use a model you have access to and whose provider's privacy terms you're comfortable with. Of the benchmarked models, `gemini-4-neon-xhigh` scored highest and stayed most reliable on messy real-world records (`88.1 ± 12.1` across 33 runs, 0 quote hallucinations), `gemini-helium-xhigh` ran fastest (`6m 03s` avg, `80.6 ± 21.8`), and `gemini-4-carbon-high` matched Neon's trap-free rate (`27 / 33`, 0 quote hallucinations) but had lower recall (`77.6 ± 19.3`) and ran slowest (`15m 29s`). Claude, OpenAI, and Kimi models are supported but do not have full v0.3.0 benchmark results listed here yet.
+Use a model you have access to and whose provider's privacy terms you're comfortable with. On the `0–100` Second Look Score:
+- **Best overall (cloud):** `gemini-4-neon-xhigh` (**`87.8`**, Tier A) — strongest on messy real-world records, 0 quote hallucinations.
+- **Fastest cloud:** `gemini-helium-xhigh` (**`79.0`**, Tier B, `6m 03s` avg) — close to Neon on cleaner charts, though more trap misses on messy records.
+- **Careful cloud alternative:** `gemini-4-carbon-high` (**`79.2`**, Tier B) — 0 quote hallucinations and low trial-exclusion misses, slower (`15m 29s`) with lower recall.
+- **100% private `$0` local (64 GB Apple Silicon via LM Studio / `llama-server`):** `Muse-Glimmer 1.5 30B UD-Q5_K_XL` (**`66.7`**, Tier C — strongest locally on standard charts, `75.7` avg across the 9 holdouts) or `NemoChonk-Nano 95B IQ3_XXS` (**`66.9`**, Tier C — handles huge `75k`-token charts and achieved `90.9%` trap-free runs with 0 quote hallucinations).
+
+Claude, OpenAI, and Kimi models are also supported but do not have full v0.3.0 benchmark results listed here yet.
 </details>
 
 <details>
