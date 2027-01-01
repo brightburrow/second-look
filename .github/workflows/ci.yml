@@ -95,6 +95,7 @@ jobs:
           uv venv --python 3.12 .venv
           uv pip install --python .venv/bin/python \
             "verifiers @ git+https://github.com/PrimeIntellect-ai/verifiers.git@1a23ea73ddedfa14861e4ea7a0ddcbcbd1a86918" \
+            "renderers<0.5.0" \
             "pytest>=8.0.0" \
             "pytest-asyncio>=0.24.0"
           uv pip install --python .venv/bin/python --no-deps -e .
